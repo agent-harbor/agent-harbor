@@ -140,15 +140,13 @@ export default function CustomersIndexRoute() {
       <Title>Customer Management - Agent Harbor Admin</Title>
       <PlatformOnly feature="billing" featureLabel="Customer Management">
         <div class="mx-auto max-w-7xl px-4 py-8">
-          {/* Header */}
           <div class="mb-6">
-            <h1 class="font-mono text-2xl font-bold text-gray-200">Customer Management</h1>
-            <p class="mt-1 font-mono text-sm text-gray-400">
+            <h1 class="font-mono text-2xl font-bold text-primary">Customer Management</h1>
+            <p class="mt-1 font-mono text-sm text-secondary">
               View and manage all customer organizations
             </p>
           </div>
 
-          {/* Filters */}
           <div
             class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center"
             data-testid="customer-filters"
@@ -158,7 +156,7 @@ export default function CustomersIndexRoute() {
               placeholder="Search by name..."
               value={search()}
               onInput={e => setSearch(e.currentTarget.value)}
-              class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400 sm:w-64"
+              class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary sm:w-64"
             />
             <select
               value={planFilter() ?? 'All'}
@@ -166,7 +164,7 @@ export default function CustomersIndexRoute() {
                 const val = e.currentTarget.value;
                 setPlanFilter(val === 'All' ? null : val);
               }}
-              class="rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+              class="rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
             >
               <For each={[...PLAN_OPTIONS]}>
                 {option => (
@@ -180,38 +178,40 @@ export default function CustomersIndexRoute() {
             </select>
           </div>
 
-          {/* Customer Table */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117]" data-testid="customer-table">
+          <div
+            class="rounded-lg border border-default bg-surface-card"
+            data-testid="customer-table"
+          >
             <div class="overflow-x-auto">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
+                  <tr class="border-b border-default">
                     <th
-                      class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400 hover:text-gray-200"
+                      class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary hover:text-primary"
                       onClick={() => handleSort('name')}
                     >
                       Org Name{sortIndicator('name')}
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Plan
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Seats
                     </th>
                     <th
-                      class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400 hover:text-gray-200"
+                      class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary hover:text-primary"
                       onClick={() => handleSort('mrr')}
                     >
                       MRR{sortIndicator('mrr')}
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Executor Spend
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Status
                     </th>
                     <th
-                      class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400 hover:text-gray-200"
+                      class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary hover:text-primary"
                       onClick={() => handleSort('created')}
                     >
                       Created{sortIndicator('created')}
@@ -223,27 +223,27 @@ export default function CustomersIndexRoute() {
                     {customer => {
                       const badge = getCustomerStatusBadge(customer.status);
                       return (
-                        <tr class="border-b border-gray-800/50 last:border-0 transition-colors hover:bg-gray-800/30">
+                        <tr class="border-b border-subtle last:border-0 transition-colors hover:bg-surface-hover/30">
                           <td class="px-4 py-3">
                             <A
                               href={`/admin/customers/${customer.orgId}`}
-                              class="font-mono text-sm text-cyan-400 hover:text-cyan-300"
+                              class="font-mono text-sm text-brand-primary hover:text-brand-hover"
                             >
                               {customer.orgName}
                             </A>
                           </td>
                           <td class="px-4 py-3">
-                            <span class="inline-block rounded border border-gray-600 bg-gray-800 px-2 py-0.5 font-mono text-xs text-gray-300">
+                            <span class="inline-block rounded border border-default bg-surface-hover px-2 py-0.5 font-mono text-xs text-primary">
                               {customer.plan}
                             </span>
                           </td>
-                          <td class="px-4 py-3 font-mono text-sm text-gray-300">
+                          <td class="px-4 py-3 font-mono text-sm text-primary">
                             {customer.seatsUsed}
                           </td>
-                          <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                          <td class="px-4 py-3 font-mono text-sm text-primary">
                             {formatMrr(customer.mrr)}
                           </td>
-                          <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                          <td class="px-4 py-3 font-mono text-sm text-secondary">
                             {formatCurrency(customer.executorSpend)}
                           </td>
                           <td class="px-4 py-3">
@@ -253,7 +253,7 @@ export default function CustomersIndexRoute() {
                               {badge.label}
                             </span>
                           </td>
-                          <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                          <td class="px-4 py-3 font-mono text-sm text-secondary">
                             {formatDate(customer.createdAt)}
                           </td>
                         </tr>
@@ -262,7 +262,7 @@ export default function CustomersIndexRoute() {
                   </For>
                   <Show when={filteredAndSorted().length === 0}>
                     <tr>
-                      <td colspan="7" class="px-4 py-8 text-center font-mono text-sm text-gray-500">
+                      <td colspan="7" class="px-4 py-8 text-center font-mono text-sm text-muted">
                         No customers found
                       </td>
                     </tr>

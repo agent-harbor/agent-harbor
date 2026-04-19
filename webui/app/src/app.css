@@ -10,18 +10,133 @@
 
 @import './styles/tom-select.css';
 
+/* =============================================================================
+ * Semantic Color Tokens — Dark Theme (default)
+ * =============================================================================
+ * These custom properties define the design system's color palette.
+ * Components use Tailwind utility classes mapped to these tokens.
+ */
+
+:root {
+  /* Surfaces */
+  --surface-page: #030712;
+  --surface-card: #0d1117;
+  --surface-overlay: #111827;
+  --surface-hover: #1f2937;
+
+  /* Text */
+  --text-primary: #e5e7eb;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
+  --text-heading: #ffffff;
+  --text-inverse: #030712;
+
+  /* Borders */
+  --border-default: #1f2937;
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --border-active: rgba(0, 255, 247, 0.5);
+
+  /* Brand */
+  --brand-primary: #00fff7;
+  --brand-hover: #00e0d9;
+  --brand-light: rgba(0, 255, 247, 0.1);
+  --brand-glow: rgba(0, 255, 247, 0.5);
+
+  /* Status */
+  --status-success: #4ade80;
+  --status-active: #fb923c;
+  --status-warning: #facc15;
+  --status-error: #f87171;
+  --status-neutral: #6b7280;
+
+  /* Scrollbar */
+  --scrollbar-track: #030712;
+  --scrollbar-thumb: #374151;
+  --scrollbar-thumb-hover: #4b5563;
+  --scrollbar-thumb-active: #00fff7;
+}
+
+/* =============================================================================
+ * Light Theme Overrides
+ * =============================================================================
+ * Activated by adding class="light" to <html>.
+ */
+
+:root.light {
+  /* Surfaces */
+  --surface-page: #ffffff;
+  --surface-card: #f3f3f3;
+  --surface-overlay: #ffffff;
+  --surface-hover: #f1f3f5;
+
+  /* Text */
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #7c7c7c;
+  --text-heading: #000000;
+  --text-inverse: #ffffff;
+
+  /* Borders */
+  --border-default: #e2e8f0;
+  --border-subtle: #dcdcdc;
+  --border-active: #0044ff;
+
+  /* Brand */
+  --brand-primary: #2881ff;
+  --brand-hover: #0044ff;
+  --brand-light: rgba(40, 129, 255, 0.08);
+  --brand-glow: transparent;
+
+  /* Status */
+  --status-success: #16a34a;
+  --status-active: #ea580c;
+  --status-warning: #ca8a04;
+  --status-error: #dc2626;
+  --status-neutral: #9ca3af;
+
+  /* Scrollbar */
+  --scrollbar-track: #f3f4f6;
+  --scrollbar-thumb: #d1d5db;
+  --scrollbar-thumb-hover: #9ca3af;
+  --scrollbar-thumb-active: #2881ff;
+}
+
 @theme {
   /* Font families */
   --font-manrope: Manrope, sans-serif;
   --font-jetbrains-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 
-  /* Brand colors - Agent Harbor cyan neon aesthetic */
-  --color-brand: #00fff7;
-  --color-brand-hover: #00e0d9;
-  --color-brand-light: rgba(0, 255, 247, 0.1);
-  --color-brand-glow: rgba(0, 255, 247, 0.5);
+  /* Semantic color tokens — values come from :root / :root.light */
+  --color-surface-page: var(--surface-page);
+  --color-surface-card: var(--surface-card);
+  --color-surface-overlay: var(--surface-overlay);
+  --color-surface-hover: var(--surface-hover);
 
-  /* Extended gray scale for dark theme */
+  --color-text-primary: var(--text-primary);
+  --color-text-secondary: var(--text-secondary);
+  --color-text-muted: var(--text-muted);
+  --color-text-heading: var(--text-heading);
+  --color-text-inverse: var(--text-inverse);
+
+  --color-border-default: var(--border-default);
+  --color-border-subtle: var(--border-subtle);
+  --color-border-active: var(--border-active);
+
+  --color-brand-primary: var(--brand-primary);
+  --color-brand-hover: var(--brand-hover);
+  --color-brand-light: var(--brand-light);
+  --color-brand-glow: var(--brand-glow);
+
+  --color-status-success: var(--status-success);
+  --color-status-active: var(--status-active);
+  --color-status-warning: var(--status-warning);
+  --color-status-error: var(--status-error);
+  --color-status-neutral: var(--status-neutral);
+
+  /* Keep existing brand colors for backward compat during migration */
+  --color-brand: var(--brand-primary);
+
+  /* Extended gray scale for backward compat */
   --color-gray-850: #1f2937;
   --color-gray-975: #0a0f1a;
 }
@@ -29,12 +144,12 @@
 /* =============================================================================
  * Global Scrollbar Styles
  * =============================================================================
- * Custom scrollbars matching the Agent Harbor dark theme aesthetic.
+ * Custom scrollbars using semantic tokens.
  */
 
 * {
   scrollbar-width: thin;
-  scrollbar-color: #374151 #030712;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
 }
 
 *::-webkit-scrollbar {
@@ -43,22 +158,22 @@
 }
 
 *::-webkit-scrollbar-track {
-  background: #030712;
+  background: var(--scrollbar-track);
   border-radius: 5px;
 }
 
 *::-webkit-scrollbar-thumb {
-  background: #374151;
+  background: var(--scrollbar-thumb);
   border-radius: 5px;
-  border: 2px solid #030712;
+  border: 2px solid var(--scrollbar-track);
 }
 
 *::-webkit-scrollbar-thumb:hover {
-  background: #4b5563;
+  background: var(--scrollbar-thumb-hover);
 }
 
 *::-webkit-scrollbar-thumb:active {
-  background: #00fff7;
+  background: var(--scrollbar-thumb-active);
 }
 
 /* Custom scrollbar for code blocks */
@@ -68,16 +183,16 @@
 }
 
 .code-scroll::-webkit-scrollbar-track {
-  background: #030712;
+  background: var(--scrollbar-track);
 }
 
 .code-scroll::-webkit-scrollbar-thumb {
-  background: #374151;
+  background: var(--scrollbar-thumb);
   border-radius: 4px;
 }
 
 .code-scroll::-webkit-scrollbar-thumb:hover {
-  background: #4b5563;
+  background: var(--scrollbar-thumb-hover);
 }
 
 /* Custom scrollbar for dropdowns and small containers */
@@ -87,65 +202,68 @@
 }
 
 .custom-scrollbar::-webkit-scrollbar-track {
-  background: #111827;
+  background: var(--surface-overlay);
   border-radius: 3px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb {
-  background: #4b5563;
+  background: var(--scrollbar-thumb-hover);
   border-radius: 3px;
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
-  background: #6b7280;
+  background: var(--status-neutral);
 }
 
 .custom-scrollbar::-webkit-scrollbar-thumb:active {
-  background: #00fff7;
+  background: var(--scrollbar-thumb-active);
 }
 
 /* Firefox scrollbar for custom-scrollbar */
 .custom-scrollbar {
   scrollbar-width: thin;
-  scrollbar-color: #4b5563 #111827;
+  scrollbar-color: var(--scrollbar-thumb-hover) var(--surface-overlay);
 }
 
 /* =============================================================================
  * Dark Theme Utilities
  * =============================================================================
- * Utility classes for the Agent Harbor dark theme aesthetic.
+ * Utility classes for the Agent Harbor aesthetic.
+ * In light theme, glow effects become transparent/no-op.
  */
 
-/* Grid pattern background with cyan dots */
+/* Grid pattern background with brand-colored dots */
 .bg-grid-pattern {
-  background-image: radial-gradient(#00fff7 1px, transparent 1px);
+  background-image: radial-gradient(var(--brand-primary) 1px, transparent 1px);
   background-size: 30px 30px;
   opacity: 0.15;
 }
 
 /* Neon text glow effect */
 .neon-text {
-  text-shadow: 0 0 10px rgba(0, 255, 247, 0.5);
+  text-shadow: 0 0 10px var(--brand-glow);
 }
 
 /* Brand glow shadow utility */
 .shadow-brand-glow {
-  box-shadow: 0 0 20px rgba(0, 255, 247, 0.3);
+  box-shadow: 0 0 20px var(--brand-glow);
 }
 
 .shadow-brand-glow-lg {
-  box-shadow: 0 0 40px rgba(0, 255, 247, 0.4);
+  box-shadow: 0 0 40px var(--brand-glow);
 }
 
 /* =============================================================================
  * Body and Base Styles
  * =============================================================================
- * Default styles for the dark theme.
+ * Default styles using semantic tokens.
  */
 
 body {
   font-family: var(--font-manrope);
-  @apply text-gray-200 antialiased bg-gray-950;
+  color: var(--text-primary);
+  background-color: var(--surface-page);
+  @apply antialiased;
 }
 
 .font-mono {
@@ -184,7 +302,7 @@ body {
  * Provides clear visual focus indicators for keyboard users.
  */
 .focus-visible-ring:focus-visible {
-  outline: 2px solid theme('colors.cyan.400');
+  outline: 2px solid var(--border-active);
   outline-offset: 2px;
 }
 
@@ -284,7 +402,7 @@ body {
 }
 
 [role='article']:focus-visible {
-  outline: 2px solid theme('colors.cyan.400');
+  outline: 2px solid var(--border-active);
   outline-offset: 2px;
   border-radius: theme('borderRadius.lg');
 }
@@ -297,7 +415,7 @@ body {
 }
 
 [role='feed']:focus-visible {
-  box-shadow: inset 0 0 0 2px rgb(34 211 238 / 50%);
+  box-shadow: inset 0 0 0 2px var(--border-active);
 }
 
 /**
@@ -308,8 +426,8 @@ body {
   position: absolute;
   top: -40px;
   left: 0;
-  background: theme('colors.gray.900');
-  color: theme('colors.cyan.400');
+  background: var(--surface-overlay);
+  color: var(--brand-primary);
   padding: theme('spacing.2') theme('spacing.4');
   z-index: 100;
   transition: top 0.2s;

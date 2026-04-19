@@ -45,11 +45,11 @@ export default function AdminLayout(props: RouteSectionProps) {
         content="Admin dashboard for managing Agent Harbor multi-tenant deployment"
       />
 
-      <div class="flex h-screen bg-gray-950">
+      <div class="flex h-screen bg-surface-page">
         {/* Sidebar */}
-        <aside class="hidden w-64 flex-shrink-0 border-r border-gray-800/60 bg-[#0d1117] md:block">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-card md:block">
           {/* Logo/Header */}
-          <div class="flex h-16 items-center border-b border-gray-800 px-6">
+          <div class="flex h-16 items-center border-b border-default px-6">
             <A href="/" class="flex items-center">
               <svg class="h-8 w-8 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -59,7 +59,7 @@ export default function AdminLayout(props: RouteSectionProps) {
                   d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z"
                 />
               </svg>
-              <span class="ml-2 text-lg font-mono font-bold text-white">Admin</span>
+              <span class="ml-2 text-lg font-mono font-bold text-heading">Admin</span>
             </A>
           </div>
 
@@ -69,7 +69,7 @@ export default function AdminLayout(props: RouteSectionProps) {
               {section => (
                 <div class={section.title ? 'mt-6' : ''}>
                   {section.title && (
-                    <h3 class="mb-2 px-3 text-xs font-semibold uppercase tracking-wider text-gray-500">
+                    <h3 class="mb-2 px-3 text-xs font-semibold uppercase tracking-wider text-muted">
                       {section.title}
                     </h3>
                   )}
@@ -81,15 +81,15 @@ export default function AdminLayout(props: RouteSectionProps) {
                             href={item.href}
                             class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
                               isActive(item)
-                                ? 'bg-brand/10 text-brand font-semibold border-l-2 border-brand'
-                                : 'text-gray-500 hover:bg-gray-800 hover:text-gray-200'
+                                ? 'bg-brand-light text-brand font-semibold border-l-2 border-brand'
+                                : 'text-muted hover:bg-surface-hover hover:text-primary'
                             }`}
                           >
                             <svg
                               class={`mr-3 h-5 w-5 ${
                                 isActive(item)
                                   ? 'text-brand'
-                                  : 'text-gray-500 group-hover:text-gray-300'
+                                  : 'text-muted group-hover:text-secondary'
                               }`}
                               fill="none"
                               stroke="currentColor"
@@ -114,8 +114,8 @@ export default function AdminLayout(props: RouteSectionProps) {
           </nav>
 
           {/* Back to main app */}
-          <div class="absolute bottom-0 left-0 right-0 border-t border-gray-800 p-4">
-            <A href="/" class="flex items-center text-sm text-gray-500 hover:text-brand">
+          <div class="absolute bottom-0 left-0 right-0 border-t border-default p-4">
+            <A href="/" class="flex items-center text-sm text-muted hover:text-brand">
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
@@ -132,7 +132,7 @@ export default function AdminLayout(props: RouteSectionProps) {
         {/* Main Content */}
         <div class="flex flex-1 flex-col overflow-hidden">
           {/* Top Header (Mobile) */}
-          <header class="flex h-16 items-center justify-between border-b border-gray-800 bg-gray-900 px-4 md:hidden">
+          <header class="flex h-16 items-center justify-between border-b border-default bg-surface-overlay px-4 md:hidden">
             <A href="/" class="flex items-center">
               <svg class="h-8 w-8 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -142,11 +142,11 @@ export default function AdminLayout(props: RouteSectionProps) {
                   d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z"
                 />
               </svg>
-              <span class="ml-2 text-lg font-semibold text-white">Admin</span>
+              <span class="ml-2 text-lg font-semibold text-heading">Admin</span>
             </A>
 
             {/* Mobile menu button - would need state management for dropdown */}
-            <button class="rounded-md p-2 text-gray-400 hover:bg-gray-800 hover:text-gray-300">
+            <button class="rounded-md p-2 text-secondary hover:bg-surface-hover hover:text-primary">
               <span class="sr-only">Open menu</span>
               <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path

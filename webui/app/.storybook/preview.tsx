@@ -15,7 +15,7 @@ import { Router, Route } from '@solidjs/router';
 import { create } from 'storybook/theming';
 
 import '../src/app.css';
-import theme from './theme';
+import { darkTheme } from './theme';
 
 /**
  * Global decorator that wraps all stories in a SolidJS Router with a catch-all route.
@@ -35,8 +35,40 @@ const withRouter = (Story: () => any) => (
   </Router>
 );
 
+/**
+ * Theme decorator that applies the selected theme class to the story container.
+ * Reads from the Storybook theme toolbar global.
+ */
+const withTheme = (Story: () => any, context: any) => {
+  const theme = context.globals.theme || 'dark';
+  // Apply theme class to document root for CSS custom properties
+  if (typeof document !== 'undefined') {
+    if (theme === 'light') {
+      document.documentElement.classList.add('light');
+    } else {
+      document.documentElement.classList.remove('light');
+    }
+  }
+  return <Story />;
+};
+
+export const globalTypes = {
+  theme: {
+    name: 'Theme',
+    description: 'Color theme',
+    defaultValue: 'dark',
+    toolbar: {
+      icon: 'paintbrush',
+      items: [
+        { value: 'dark', title: 'Dark (Neon Cyan)' },
+        { value: 'light', title: 'Light (Figma Clean)' },
+      ],
+    },
+  },
+};
+
 const preview: Preview = {
-  decorators: [withRouter],
+  decorators: [withTheme, withRouter],
 
   parameters: {
     controls: {
@@ -55,7 +87,7 @@ const preview: Preview = {
     },
     docs: {
       theme: create({
-        ...theme,
+        ...darkTheme,
         appBorderRadius: 8,
       }),
     },
@@ -67,6 +99,7 @@ const preview: Preview = {
     backgrounds: {
       value: 'dark',
     },
+    theme: 'dark',
   },
 };
 

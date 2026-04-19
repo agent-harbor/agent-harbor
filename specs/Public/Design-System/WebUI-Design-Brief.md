@@ -27,3 +27,7 @@ The Agent Harbor WebUI Dashboard — a task-centric interface for creating and m
 Under 200 words. Lead with 1-sentence overall impression. List specific issues with locations. End with 1-2 highest-priority fixes. Rate 1-10.
 
 **Consistency rule**: Do not evaluate against a different palette or spacing system than Design-System.md defines.
+
+## Dual Theme Evaluation
+
+Both themes (Dark Neon Cyan and Light Figma Clean) must pass the same evaluation criteria. When reviewing, check that all elements render correctly in both themes. Report any elements that look correct in one theme but broken in the other.

@@ -16,9 +16,9 @@ export interface UpgradeCTAProps {
 
 export function UpgradeCTA(props: UpgradeCTAProps) {
   return (
-    <div class="rounded-xl border border-gray-800/60 bg-gray-900 p-8 shadow-sm">
+    <div class="rounded-xl border border-default bg-surface-overlay p-8 shadow-sm">
       <div class="flex flex-col items-center justify-center py-12 text-center">
-        <div class="flex h-16 w-16 items-center justify-center rounded-full bg-brand/20">
+        <div class="flex h-16 w-16 items-center justify-center rounded-full bg-brand-light">
           <svg class="h-8 w-8 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path
               stroke-linecap="round"
@@ -29,12 +29,12 @@ export function UpgradeCTA(props: UpgradeCTAProps) {
           </svg>
         </div>
 
-        <h2 class="mt-6 text-xl font-semibold text-white">
+        <h2 class="mt-6 text-xl font-semibold text-heading">
           This feature requires Agent Harbor Platform
         </h2>
 
-        <p class="mt-2 max-w-md text-gray-400">
-          <strong class="text-gray-300">{props.featureLabel}</strong> is available with Agent Harbor
+        <p class="mt-2 max-w-md text-secondary">
+          <strong class="text-primary">{props.featureLabel}</strong> is available with Agent Harbor
           Platform. Upgrade to unlock this and other commercial features.
         </p>
 
@@ -42,7 +42,7 @@ export function UpgradeCTA(props: UpgradeCTAProps) {
           href="https://agent-harbor.com/platform"
           target="_blank"
           rel="noopener noreferrer"
-          class="mt-8 inline-flex items-center rounded-lg bg-brand px-6 py-2.5 text-sm font-medium text-gray-900 hover:bg-brand/90 transition-colors"
+          class="mt-8 inline-flex items-center rounded-lg bg-brand-primary px-6 py-2.5 text-sm font-medium text-inverse hover:bg-brand-hover transition-colors"
         >
           Learn More
           <svg class="ml-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">

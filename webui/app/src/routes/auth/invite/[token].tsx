@@ -55,31 +55,34 @@ export default function AcceptInviteRoute() {
   return (
     <>
       <Title>Accept Invitation - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-gray-950 px-4">
+      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
-            <h1 class="font-mono text-2xl font-bold text-cyan-400">Agent Harbor</h1>
-            <p class="mt-2 text-sm text-gray-400">You've been invited</p>
+            <h1 class="font-mono text-2xl font-bold text-brand-primary">Agent Harbor</h1>
+            <p class="mt-2 text-sm text-secondary">You've been invited</p>
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-8">
+          <div class="rounded-lg border border-default bg-surface-card p-8">
             {/* Loading state */}
             <Show when={state() === 'submitting'}>
               <div class="flex flex-col items-center gap-3">
-                <div class="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
-                <p class="font-mono text-sm text-gray-400">Loading invitation...</p>
+                <div class="h-8 w-8 animate-spin rounded-full border-2 border-brand-primary border-t-transparent" />
+                <p class="font-mono text-sm text-secondary">Loading invitation...</p>
               </div>
             </Show>
 
             {/* Error state */}
             <Show when={state() === 'error'}>
-              <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+              <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                 {errorMessage()}
               </div>
               <p class="mt-4 text-center">
-                <A href="/auth/login" class="font-mono text-sm text-cyan-400 hover:text-cyan-300">
+                <A
+                  href="/auth/login"
+                  class="font-mono text-sm text-brand-primary hover:text-brand-hover"
+                >
                   Go to Sign In
                 </A>
               </p>
@@ -89,31 +92,31 @@ export default function AcceptInviteRoute() {
             <Show when={state() === 'idle' && invitation()}>
               <div class="mb-6 text-center">
                 <Show when={invitation()?.inviterName}>
-                  <p class="text-sm text-gray-400">
-                    <span class="font-semibold text-gray-200">{invitation()!.inviterName}</span> has
+                  <p class="text-sm text-secondary">
+                    <span class="font-semibold text-primary">{invitation()!.inviterName}</span> has
                     invited you to join
                   </p>
                 </Show>
                 <Show when={invitation()?.organizationName}>
-                  <p class="mt-1 font-mono text-lg font-semibold text-gray-200">
+                  <p class="mt-1 font-mono text-lg font-semibold text-primary">
                     {invitation()!.organizationName}
                   </p>
                 </Show>
                 <Show when={!invitation()?.inviterName && !invitation()?.organizationName}>
-                  <p class="text-sm text-gray-400">You have been invited to join Agent Harbor.</p>
+                  <p class="text-sm text-secondary">You have been invited to join Agent Harbor.</p>
                 </Show>
               </div>
 
               <div class="space-y-3">
                 <A
                   href={`/auth/login?invite=${params['token']}`}
-                  class="flex w-full items-center justify-center rounded-md bg-cyan-600 px-4 py-2.5 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500"
+                  class="flex w-full items-center justify-center rounded-md bg-brand-primary px-4 py-2.5 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
                 >
                   Sign in to accept
                 </A>
                 <A
                   href={`/auth/signup?invite=${params['token']}${invitation()?.email ? `&email=${encodeURIComponent(invitation()!.email!)}` : ''}`}
-                  class="flex w-full items-center justify-center rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-200 transition-colors hover:bg-gray-800"
+                  class="flex w-full items-center justify-center rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-primary transition-colors hover:bg-surface-hover"
                 >
                   Create a new account
                 </A>

@@ -99,17 +99,14 @@ export default function OnboardingRoute() {
     setSubmitting(true);
 
     try {
-      // Create the organization
       const org = await apiClient.createOrg({
         name: orgName(),
         slug: orgSlug(),
         plan: selectedPlan(),
       });
 
-      // Send invitations (skip empty emails)
       const validInvites = invites().filter(inv => inv.email.trim());
       if (validInvites.length > 0) {
-        // Validate all invites
         for (const inv of validInvites) {
           const invErrors = validateInviteEntry(inv);
           if (Object.keys(invErrors).length > 0) {
@@ -140,12 +137,12 @@ export default function OnboardingRoute() {
   return (
     <>
       <Title>Get Started - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-gray-950 px-4">
+      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-lg">
           {/* Logo */}
           <div class="mb-8 text-center">
-            <h1 class="font-mono text-2xl font-bold text-cyan-400">Agent Harbor</h1>
-            <p class="mt-2 text-sm text-gray-400">Set up your workspace</p>
+            <h1 class="font-mono text-2xl font-bold text-brand-primary">Agent Harbor</h1>
+            <p class="mt-2 text-sm text-secondary">Set up your workspace</p>
           </div>
 
           {/* Progress indicator */}
@@ -156,21 +153,21 @@ export default function OnboardingRoute() {
                   <div
                     class={`flex h-8 w-8 items-center justify-center rounded-full font-mono text-sm font-semibold ${
                       i() <= stepIndex()
-                        ? 'bg-cyan-600 text-white'
-                        : 'border border-gray-700 text-gray-500'
+                        ? 'bg-brand-primary text-inverse'
+                        : 'border border-default text-muted'
                     }`}
                   >
                     {i() + 1}
                   </div>
                   <span
                     class={`hidden font-mono text-xs sm:inline ${
-                      i() <= stepIndex() ? 'text-gray-200' : 'text-gray-500'
+                      i() <= stepIndex() ? 'text-primary' : 'text-muted'
                     }`}
                   >
                     {STEP_LABELS[step]}
                   </span>
                   <Show when={i() < STEPS.length - 1}>
-                    <div class="mx-1 h-px w-6 bg-gray-700" />
+                    <div class="mx-1 h-px w-6 bg-border-default" />
                   </Show>
                 </div>
               )}
@@ -178,21 +175,21 @@ export default function OnboardingRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-8">
+          <div class="rounded-lg border border-default bg-surface-card p-8">
             <Show when={serverError()}>
-              <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+              <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                 {serverError()}
               </div>
             </Show>
 
             {/* Step 1: Create Organization */}
             <Show when={currentStep() === 'create-org'}>
-              <h2 class="mb-6 font-mono text-lg font-semibold text-gray-200">
+              <h2 class="mb-6 font-mono text-lg font-semibold text-primary">
                 Create your organization
               </h2>
               <div class="space-y-4">
                 <div>
-                  <label for="orgName" class="mb-1.5 block font-mono text-sm text-gray-200">
+                  <label for="orgName" class="mb-1.5 block font-mono text-sm text-primary">
                     Organization Name
                   </label>
                   <input
@@ -201,30 +198,30 @@ export default function OnboardingRoute() {
                     value={orgName()}
                     onInput={e => handleOrgNameInput(e.currentTarget.value)}
                     placeholder="Acme Corp"
-                    class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['name']}>
-                    <p class="mt-1 text-xs text-red-400">{errors()['name']}</p>
+                    <p class="mt-1 text-xs text-status-error">{errors()['name']}</p>
                   </Show>
                 </div>
 
                 <div>
-                  <label for="orgSlug" class="mb-1.5 block font-mono text-sm text-gray-200">
+                  <label for="orgSlug" class="mb-1.5 block font-mono text-sm text-primary">
                     URL Slug
                   </label>
                   <div class="flex items-center">
-                    <span class="mr-2 font-mono text-sm text-gray-500">harbor.dev/</span>
+                    <span class="mr-2 font-mono text-sm text-muted">harbor.dev/</span>
                     <input
                       id="orgSlug"
                       type="text"
                       value={orgSlug()}
                       onInput={e => handleSlugInput(e.currentTarget.value)}
                       placeholder="acme-corp"
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                   </div>
                   <Show when={errors()['slug']}>
-                    <p class="mt-1 text-xs text-red-400">{errors()['slug']}</p>
+                    <p class="mt-1 text-xs text-status-error">{errors()['slug']}</p>
                   </Show>
                 </div>
               </div>
@@ -232,7 +229,7 @@ export default function OnboardingRoute() {
 
             {/* Step 2: Choose Plan */}
             <Show when={currentStep() === 'choose-plan'}>
-              <h2 class="mb-6 font-mono text-lg font-semibold text-gray-200">Choose your plan</h2>
+              <h2 class="mb-6 font-mono text-lg font-semibold text-primary">Choose your plan</h2>
               <div class="space-y-3">
                 <For each={['free', 'team', 'enterprise'] as PlanChoice[]}>
                   {plan => {
@@ -243,20 +240,20 @@ export default function OnboardingRoute() {
                         onClick={() => setSelectedPlan(plan)}
                         class={`w-full rounded-md border p-4 text-left transition-colors ${
                           selectedPlan() === plan
-                            ? 'border-cyan-400 bg-cyan-900/20'
-                            : 'border-gray-700 bg-gray-900 hover:border-gray-600'
+                            ? 'border-brand-primary bg-brand-light'
+                            : 'border-default bg-surface-overlay hover:border-subtle'
                         }`}
                       >
                         <div class="flex items-center justify-between">
-                          <span class="font-mono text-sm font-semibold text-gray-200">
+                          <span class="font-mono text-sm font-semibold text-primary">
                             {info.name}
                           </span>
-                          <span class="font-mono text-sm text-cyan-400">{info.price}</span>
+                          <span class="font-mono text-sm text-brand-primary">{info.price}</span>
                         </div>
                         <ul class="mt-2 space-y-1">
                           <For each={info.features}>
                             {feature => (
-                              <li class="font-mono text-xs text-gray-400">- {feature}</li>
+                              <li class="font-mono text-xs text-secondary">- {feature}</li>
                             )}
                           </For>
                         </ul>
@@ -269,8 +266,8 @@ export default function OnboardingRoute() {
 
             {/* Step 3: Invite Team */}
             <Show when={currentStep() === 'invite-team'}>
-              <h2 class="mb-6 font-mono text-lg font-semibold text-gray-200">Invite your team</h2>
-              <p class="mb-4 font-mono text-xs text-gray-400">
+              <h2 class="mb-6 font-mono text-lg font-semibold text-primary">Invite your team</h2>
+              <p class="mb-4 font-mono text-xs text-secondary">
                 Optional. You can always invite team members later.
               </p>
               <div class="space-y-3">
@@ -283,13 +280,13 @@ export default function OnboardingRoute() {
                           value={invite.email}
                           onInput={e => updateInvite(i(), 'email', e.currentTarget.value)}
                           placeholder="colleague@example.com"
-                          class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                          class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                         />
                       </div>
                       <select
                         value={invite.role}
                         onChange={e => updateInvite(i(), 'role', e.currentTarget.value)}
-                        class="rounded-md border border-gray-700 bg-gray-900 px-2 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                        class="rounded-md border border-default bg-surface-overlay px-2 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                       >
                         <option value="admin">Admin</option>
                         <option value="operator">Operator</option>
@@ -299,7 +296,7 @@ export default function OnboardingRoute() {
                         <button
                           type="button"
                           onClick={() => removeInvite(i())}
-                          class="rounded-md px-2 py-2 text-gray-500 hover:text-red-400"
+                          class="rounded-md px-2 py-2 text-muted hover:text-status-error"
                         >
                           X
                         </button>
@@ -308,12 +305,12 @@ export default function OnboardingRoute() {
                   )}
                 </For>
                 <Show when={errors()['email']}>
-                  <p class="text-xs text-red-400">{errors()['email']}</p>
+                  <p class="text-xs text-status-error">{errors()['email']}</p>
                 </Show>
                 <button
                   type="button"
                   onClick={addInviteRow}
-                  class="font-mono text-sm text-cyan-400 hover:text-cyan-300"
+                  class="font-mono text-sm text-brand-primary hover:text-brand-hover"
                 >
                   + Add another
                 </button>
@@ -326,7 +323,7 @@ export default function OnboardingRoute() {
                 <button
                   type="button"
                   onClick={goBack}
-                  class="rounded-md border border-gray-700 px-4 py-2 font-mono text-sm text-gray-300 hover:border-gray-600 hover:text-gray-200"
+                  class="rounded-md border border-default px-4 py-2 font-mono text-sm text-primary hover:text-heading"
                 >
                   Back
                 </button>
@@ -338,7 +335,7 @@ export default function OnboardingRoute() {
                     type="button"
                     onClick={handleFinish}
                     disabled={submitting()}
-                    class="rounded-md border border-gray-700 px-4 py-2 font-mono text-sm text-gray-300 hover:border-gray-600 hover:text-gray-200 disabled:opacity-50"
+                    class="rounded-md border border-default px-4 py-2 font-mono text-sm text-primary hover:text-heading disabled:opacity-50"
                   >
                     Skip
                   </button>
@@ -348,7 +345,7 @@ export default function OnboardingRoute() {
                   <button
                     type="button"
                     onClick={goNext}
-                    class="rounded-md bg-cyan-600 px-6 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500"
+                    class="rounded-md bg-brand-primary px-6 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
                   >
                     Next
                   </button>
@@ -359,7 +356,7 @@ export default function OnboardingRoute() {
                     type="button"
                     onClick={handleFinish}
                     disabled={submitting()}
-                    class="rounded-md bg-cyan-600 px-6 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                    class="rounded-md bg-brand-primary px-6 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
                   >
                     {submitting() ? 'Creating...' : 'Finish'}
                   </button>

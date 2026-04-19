@@ -52,40 +52,46 @@ export default function VerifyEmailRoute() {
   return (
     <>
       <Title>Email Verification - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-gray-950 px-4">
+      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
-            <h1 class="font-mono text-2xl font-bold text-cyan-400">Agent Harbor</h1>
-            <p class="mt-2 text-sm text-gray-400">Email Verification</p>
+            <h1 class="font-mono text-2xl font-bold text-brand-primary">Agent Harbor</h1>
+            <p class="mt-2 text-sm text-secondary">Email Verification</p>
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-8 text-center">
+          <div class="rounded-lg border border-default bg-surface-card p-8 text-center">
             <Show when={state() === 'idle' || state() === 'submitting'}>
               <div class="flex flex-col items-center gap-3">
-                <div class="h-8 w-8 animate-spin rounded-full border-2 border-cyan-400 border-t-transparent" />
-                <p class="font-mono text-sm text-gray-400">Verifying your email...</p>
+                <div class="h-8 w-8 animate-spin rounded-full border-2 border-brand-primary border-t-transparent" />
+                <p class="font-mono text-sm text-secondary">Verifying your email...</p>
               </div>
             </Show>
 
             <Show when={state() === 'success'}>
-              <div class="rounded-md border border-green-800 bg-green-900/20 px-4 py-3 text-sm text-green-400">
+              <div class="rounded-md border border-green-800 bg-green-900/20 px-4 py-3 text-sm text-status-success">
                 {message()}
               </div>
               <p class="mt-4">
-                <A href="/auth/login" class="font-mono text-sm text-cyan-400 hover:text-cyan-300">
+                <A
+                  href="/auth/login"
+                  class="font-mono text-sm text-brand-primary hover:text-brand-hover"
+                >
                   Sign in to your account
                 </A>
               </p>
             </Show>
 
             <Show when={state() === 'error'}>
-              <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+              <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                 {message()}
               </div>
               <p class="mt-4">
-                <A href="/auth/login" class="font-mono text-sm text-cyan-400 hover:text-cyan-300">
+                <A
+                  href="/auth/login"
+                  class="font-mono text-sm text-brand-primary hover:text-brand-hover"
+                >
                   Back to Sign In
                 </A>
               </p>

@@ -54,36 +54,36 @@ export default function LoginRoute() {
   return (
     <>
       <Title>Sign In - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-gray-950 px-4">
+      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
-            <h1 class="font-mono text-2xl font-bold text-cyan-400">Agent Harbor</h1>
-            <p class="mt-2 text-sm text-gray-400">Sign in to your account</p>
+            <h1 class="font-mono text-2xl font-bold text-brand-primary">Agent Harbor</h1>
+            <p class="mt-2 text-sm text-secondary">Sign in to your account</p>
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-8">
+          <div class="rounded-lg border border-default bg-surface-card p-8">
             {/* OAuth placeholder buttons */}
             <div class="mb-6 space-y-3">
               <button
                 type="button"
                 disabled
-                class="flex w-full items-center justify-center gap-2 rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-400 opacity-60"
+                class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
               >
                 Continue with GitHub
               </button>
               <button
                 type="button"
                 disabled
-                class="flex w-full items-center justify-center gap-2 rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-400 opacity-60"
+                class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
               >
                 Continue with Google
               </button>
               <button
                 type="button"
                 disabled
-                class="flex w-full items-center justify-center gap-2 rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-400 opacity-60"
+                class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
               >
                 Continue with GitLab
               </button>
@@ -91,23 +91,23 @@ export default function LoginRoute() {
 
             <div class="relative mb-6">
               <div class="absolute inset-0 flex items-center">
-                <div class="w-full border-t border-gray-700" />
+                <div class="w-full border-t border-default" />
               </div>
               <div class="relative flex justify-center text-xs">
-                <span class="bg-[#0d1117] px-2 text-gray-500">or</span>
+                <span class="bg-surface-card px-2 text-muted">or</span>
               </div>
             </div>
 
             {/* Form */}
             <form onSubmit={handleSubmit} class="space-y-4">
               <Show when={serverError()}>
-                <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+                <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                   {serverError()}
                 </div>
               </Show>
 
               <div>
-                <label for="email" class="mb-1.5 block font-mono text-sm text-gray-200">
+                <label for="email" class="mb-1.5 block font-mono text-sm text-primary">
                   Email
                 </label>
                 <input
@@ -116,21 +116,21 @@ export default function LoginRoute() {
                   value={email()}
                   onInput={e => setEmail(e.currentTarget.value)}
                   placeholder="you@example.com"
-                  class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                  class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 />
                 <Show when={errors()['email']}>
-                  <p class="mt-1 text-xs text-red-400">{errors()['email']}</p>
+                  <p class="mt-1 text-xs text-status-error">{errors()['email']}</p>
                 </Show>
               </div>
 
               <div>
                 <div class="mb-1.5 flex items-center justify-between">
-                  <label for="password" class="font-mono text-sm text-gray-200">
+                  <label for="password" class="font-mono text-sm text-primary">
                     Password
                   </label>
                   <A
                     href="/auth/reset-password"
-                    class="font-mono text-xs text-cyan-400 hover:text-cyan-300"
+                    class="font-mono text-xs text-brand-primary hover:text-brand-hover"
                   >
                     Forgot password?
                   </A>
@@ -141,25 +141,25 @@ export default function LoginRoute() {
                   value={password()}
                   onInput={e => setPassword(e.currentTarget.value)}
                   placeholder="********"
-                  class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                  class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 />
                 <Show when={errors()['password']}>
-                  <p class="mt-1 text-xs text-red-400">{errors()['password']}</p>
+                  <p class="mt-1 text-xs text-status-error">{errors()['password']}</p>
                 </Show>
               </div>
 
               <button
                 type="submit"
                 disabled={formState() === 'submitting'}
-                class="w-full rounded-md bg-cyan-600 px-4 py-2.5 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                class="w-full rounded-md bg-brand-primary px-4 py-2.5 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
               >
                 {formState() === 'submitting' ? 'Signing in...' : 'Sign In'}
               </button>
             </form>
 
-            <p class="mt-6 text-center font-mono text-sm text-gray-400">
+            <p class="mt-6 text-center font-mono text-sm text-secondary">
               Don't have an account?{' '}
-              <A href="/auth/signup" class="text-cyan-400 hover:text-cyan-300">
+              <A href="/auth/signup" class="text-brand-primary hover:text-brand-hover">
                 Sign up
               </A>
             </p>

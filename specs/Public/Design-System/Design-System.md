@@ -2,45 +2,71 @@
 
 ## Purpose
 
-This document is the canonical design system reference for all Agent Harbor products. Visual review sub-agents read this file to evaluate screenshots against a consistent standard.
+This document is the canonical design system reference for all Agent Harbor products. It defines structural patterns, semantic tokens, typography, spacing, and component conventions that are **theme-agnostic**. Concrete color values live in theme-specific files:
 
-## Color Palette
+- [Theme-Dark-NeonCyan.md](Theme-Dark-NeonCyan.md) — dark theme (current default)
+- [Theme-Light-Figma.md](Theme-Light-Figma.md) — light theme (Figma Clean)
 
-### Brand Colors
+Visual review sub-agents read this file plus the active theme file to evaluate screenshots.
 
-- **Brand Primary**: `#00fff7` (cyan neon) — `text-brand`, `bg-brand`, `border-brand`
-- **Brand Hover**: `#00e0d9`
-- **Brand Light**: `rgba(0, 255, 247, 0.1)` — subtle backgrounds
-- **Brand Glow**: `rgba(0, 255, 247, 0.5)` — shadow effects
+## Semantic Color Tokens
 
-### Background Scale (dark theme)
+All colors in the UI are referenced through semantic tokens. Components use Tailwind utility classes mapped to these tokens (e.g., `bg-surface-page`, `text-primary`, `border-default`). Never hardcode raw hex values in components.
 
-- **Page**: `#030712` (`bg-gray-950`) — outermost background
-- **Cards/Panels**: `#0d1117` (`bg-[#0d1117]`) — elevated surfaces
-- **Dropdowns/Overlays**: `#111827` (`bg-gray-900`)
-- **Hover**: `#1f2937` (`bg-gray-800`) — interactive hover state
-- **Deep Background**: `#0a0f1a` (`bg-gray-975`)
+### Surfaces
 
-### Text Colors
+| Token               | Purpose                            |
+| ------------------- | ---------------------------------- |
+| `--surface-page`    | Outermost page background          |
+| `--surface-card`    | Elevated cards, panels, sidebar    |
+| `--surface-overlay` | Dropdowns, overlays, modals        |
+| `--surface-hover`   | Interactive hover state background |
 
-- **Primary**: `#e5e7eb` (`text-gray-200`)
-- **Secondary**: `#9ca3af` (`text-gray-400`)
-- **Muted**: `#6b7280` (`text-gray-500`)
-- **Headings**: `#ffffff` (`text-white`)
+### Text
 
-### Border Colors
+| Token              | Purpose                            |
+| ------------------ | ---------------------------------- |
+| `--text-primary`   | Default body text                  |
+| `--text-secondary` | Secondary/supporting text          |
+| `--text-muted`     | De-emphasized metadata, timestamps |
+| `--text-heading`   | Page/section headings              |
+| `--text-inverse`   | Text on brand-colored backgrounds  |
 
-- **Standard**: `#1f2937` (`border-gray-800`)
-- **Subtle**: `rgba(255,255,255,0.1)` (`border-white/10`)
-- **Active/Selected**: `rgba(0,255,247,0.5)` (`border-cyan-400/50`)
+### Borders
 
-### Status Colors
+| Token              | Purpose                      |
+| ------------------ | ---------------------------- |
+| `--border-default` | Standard card/table borders  |
+| `--border-subtle`  | Lighter separators, dividers |
+| `--border-active`  | Active/selected state border |
 
-- **Success/Completed**: `text-green-400` / `bg-green-400/20`
-- **Active/Running**: `text-orange-400`
-- **Error/Failed**: `text-red-400` / `bg-red-400/20`
-- **Warning/Paused**: `text-yellow-400`
-- **Stopped/Inactive**: `text-gray-500`
+### Brand
+
+| Token             | Purpose                                                |
+| ----------------- | ------------------------------------------------------ |
+| `--brand-primary` | Primary brand accent color                             |
+| `--brand-hover`   | Hover state for brand elements                         |
+| `--brand-light`   | Subtle brand-tinted background                         |
+| `--brand-glow`    | Glow/shadow effect (may be transparent in some themes) |
+
+### Status
+
+| Token              | Purpose                     |
+| ------------------ | --------------------------- |
+| `--status-success` | Completed, paid, healthy    |
+| `--status-active`  | Running, in-progress        |
+| `--status-warning` | Paused, pending, caution    |
+| `--status-error`   | Failed, overdue, danger     |
+| `--status-neutral` | Stopped, inactive, disabled |
+
+### Scrollbar
+
+| Token                      | Purpose                        |
+| -------------------------- | ------------------------------ |
+| `--scrollbar-track`        | Scrollbar track background     |
+| `--scrollbar-thumb`        | Scrollbar thumb default        |
+| `--scrollbar-thumb-hover`  | Scrollbar thumb on hover       |
+| `--scrollbar-thumb-active` | Scrollbar thumb while dragging |
 
 ## Typography
 
@@ -85,38 +111,32 @@ This document is the canonical design system reference for all Agent Harbor prod
 ### Cards & Surfaces
 
 - Border radius: `rounded-lg` (8px) standard, `rounded-xl` (12px) for main cards
-- Border: `border border-gray-800/60`
-- Shadow: none by default; `hover:shadow-[0_0_15px_rgba(0,255,247,0.06)]` on hover
-- Background: `bg-[#0d1117]` or `bg-gray-900`
+- Border: `border border-default`
+- Shadow: theme-dependent (see theme files)
+- Background: `bg-surface-card` or `bg-surface-overlay`
 
 ### Buttons
 
-- Primary: `bg-brand text-gray-950 hover:bg-brand-hover` — filled cyan
-- Secondary: `border border-gray-700 text-gray-300 hover:bg-gray-800`
+- Primary: `bg-brand-primary text-inverse hover:bg-brand-hover` — filled brand color
+- Secondary: `border border-default text-primary hover:bg-surface-hover`
 - Danger: `bg-red-600 hover:bg-red-700 text-white`
 - Always: `cursor-pointer`, `disabled:opacity-50 disabled:cursor-not-allowed`
 - Rounded: `rounded-md` or `rounded-lg`
 
 ### Focus States
 
-- `focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400`
+- `focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-border-active`
 
 ### Scrollbars
 
-- Track: `#030712`, Thumb: `#374151`, Active: `#00fff7`
 - Width: 10px standard, 8px for code blocks
+- Colors: use scrollbar semantic tokens
 
 ## Responsive Breakpoints
 
 - **Wide** (>=1200px): Multi-column grid layouts
 - **Medium** (768-1199px): Single column
 - **Mobile** (<768px): Full width, stacked layout
-
-## Visual Effects
-
-- **Neon glow**: `text-shadow: 0 0 10px rgba(0,255,247,0.5)` (`.neon-text`)
-- **Grid background**: `.bg-grid-pattern` — subtle cyan dot grid on dark bg
-- **Backdrop blur**: `backdrop-blur-md` for overlays/modals
 
 ## Accessibility
 

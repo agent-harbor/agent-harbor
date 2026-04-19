@@ -152,8 +152,6 @@ export default function ExecutorsRoute() {
   const [activeTab, setActiveTab] = createSignal<ExecutorTab>('active');
   const [executors, setExecutors] = createSignal<ManagedExecutor[]>(INITIAL_EXECUTORS);
   const [machineClasses] = createSignal<MachineClass[]>(MOCK_MACHINE_CLASSES);
-
-  // Provision modal state
   const [showProvisionModal, setShowProvisionModal] = createSignal(false);
   const [provisionMachineClass, setProvisionMachineClass] = createSignal('');
   const [provisionOs, setProvisionOs] = createSignal('');
@@ -161,32 +159,21 @@ export default function ExecutorsRoute() {
   const [provisionName, setProvisionName] = createSignal('');
   const [provisionErrors, setProvisionErrors] = createSignal<Record<string, string>>({});
   const [provisionSubmitting, setProvisionSubmitting] = createSignal(false);
-
-  // Action feedback
   const [actionError, setActionError] = createSignal('');
 
-  // Derived data
   const activeExecutors = createMemo(() => executors().filter(e => e.status !== 'terminated'));
-
   const terminatedExecutors = createMemo(() => executors().filter(e => e.status === 'terminated'));
-
   const selectedMachineClass = createMemo(() =>
     machineClasses().find(mc => mc.id === provisionMachineClass()),
   );
-
   const filteredOs = createMemo(() => {
     const mc = selectedMachineClass();
     return mc ? mc.availableOs : [];
   });
-
   const filteredRegions = createMemo(() => {
     const mc = selectedMachineClass();
     return mc ? mc.availableRegions : [];
   });
-
-  // ---------------------------------------------------------------------------
-  // Handlers
-  // ---------------------------------------------------------------------------
 
   function resetProvisionForm() {
     setProvisionMachineClass('');
@@ -199,18 +186,15 @@ export default function ExecutorsRoute() {
   async function handleProvision(e: Event) {
     e.preventDefault();
     setProvisionErrors({});
-
     const errors = validateProvisionForm({
       machineClass: provisionMachineClass(),
       os: provisionOs(),
       region: provisionRegion(),
     });
-
     if (Object.keys(errors).length > 0) {
       setProvisionErrors(errors);
       return;
     }
-
     setProvisionSubmitting(true);
     try {
       const request: ProvisionExecutorRequest = {
@@ -246,7 +230,6 @@ export default function ExecutorsRoute() {
       setActionError(err instanceof Error ? err.message : 'Failed to stop executor');
     }
   }
-
   async function handleStart(executorId: string) {
     setActionError('');
     try {
@@ -258,7 +241,6 @@ export default function ExecutorsRoute() {
       setActionError(err instanceof Error ? err.message : 'Failed to start executor');
     }
   }
-
   async function handleTerminate(executorId: string) {
     setActionError('');
     try {
@@ -275,97 +257,81 @@ export default function ExecutorsRoute() {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Render
-  // ---------------------------------------------------------------------------
-
   return (
     <>
       <Title>Managed Executors - Agent Harbor</Title>
       <PlatformOnly feature="managedExecutors" featureLabel="Managed Executors">
         <div class="mx-auto max-w-5xl px-4 py-8">
-          {/* Header */}
           <div class="mb-6 flex items-center justify-between">
             <div>
-              <h1 class="font-mono text-2xl font-bold text-gray-200">Managed Executors</h1>
-              <p class="mt-1 font-mono text-sm text-gray-400">
+              <h1 class="font-mono text-2xl font-bold text-primary">Managed Executors</h1>
+              <p class="mt-1 font-mono text-sm text-secondary">
                 Provision and manage cloud executor instances
               </p>
             </div>
             <button
               type="button"
               onClick={() => setShowProvisionModal(true)}
-              class="rounded-md bg-cyan-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500"
+              class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
               data-testid="provision-button"
             >
               Provision Executor
             </button>
           </div>
 
-          {/* Action error */}
           <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
               {actionError()}
             </div>
           </Show>
 
-          {/* Tabs */}
-          <div class="mb-6 flex gap-1 border-b border-gray-800">
+          <div class="mb-6 flex gap-1 border-b border-default">
             <button
               type="button"
-              class={`px-4 py-2 font-mono text-sm transition-colors ${
-                activeTab() === 'active'
-                  ? 'border-b-2 border-cyan-400 text-cyan-400'
-                  : 'text-gray-400 hover:text-gray-200'
-              }`}
+              class={`px-4 py-2 font-mono text-sm transition-colors ${activeTab() === 'active' ? 'border-b-2 border-brand-primary text-brand-primary' : 'text-secondary hover:text-primary'}`}
               onClick={() => setActiveTab('active')}
             >
               Active Executors
             </button>
             <button
               type="button"
-              class={`px-4 py-2 font-mono text-sm transition-colors ${
-                activeTab() === 'history'
-                  ? 'border-b-2 border-cyan-400 text-cyan-400'
-                  : 'text-gray-400 hover:text-gray-200'
-              }`}
+              class={`px-4 py-2 font-mono text-sm transition-colors ${activeTab() === 'history' ? 'border-b-2 border-brand-primary text-brand-primary' : 'text-secondary hover:text-primary'}`}
               onClick={() => setActiveTab('history')}
             >
               History
             </button>
           </div>
 
-          {/* Active Executors Tab */}
           <Show when={activeTab() === 'active'}>
             <div
-              class="rounded-lg border border-gray-800 bg-[#0d1117]"
+              class="rounded-lg border border-default bg-surface-card"
               data-testid="active-executors-table"
             >
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Name
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Machine Class
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       OS
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Region
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Status
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Uptime
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Running Cost
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Actions
                     </th>
                   </tr>
@@ -373,15 +339,17 @@ export default function ExecutorsRoute() {
                 <tbody>
                   <For each={activeExecutors()}>
                     {executor => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {executor.name ?? executor.id}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {getMachineClassName(executor.machineClass)}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.os}</td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.region}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">{executor.os}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
+                          {executor.region}
+                        </td>
                         <td class="px-4 py-3">
                           <span
                             class={`inline-block rounded border px-2 py-0.5 font-mono text-xs ${statusBadgeClasses(getStatusColor(executor.status))}`}
@@ -389,10 +357,10 @@ export default function ExecutorsRoute() {
                             {getStatusLabel(executor.status)}
                           </span>
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {calculateUptime(executor.provisionedAt, executor.terminatedAt)}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {formatCurrency(
                             calculateRunningCost(
                               executor.provisionedAt,
@@ -407,7 +375,7 @@ export default function ExecutorsRoute() {
                               <button
                                 type="button"
                                 onClick={() => handleStop(executor.id)}
-                                class="rounded px-2 py-1 font-mono text-xs text-yellow-400 transition-colors hover:bg-yellow-900/30 hover:text-yellow-300"
+                                class="rounded px-2 py-1 font-mono text-xs text-status-warning transition-colors hover:bg-yellow-900/30"
                               >
                                 Stop
                               </button>
@@ -416,7 +384,7 @@ export default function ExecutorsRoute() {
                               <button
                                 type="button"
                                 onClick={() => handleStart(executor.id)}
-                                class="rounded px-2 py-1 font-mono text-xs text-green-400 transition-colors hover:bg-green-900/30 hover:text-green-300"
+                                class="rounded px-2 py-1 font-mono text-xs text-status-success transition-colors hover:bg-green-900/30"
                               >
                                 Start
                               </button>
@@ -425,7 +393,7 @@ export default function ExecutorsRoute() {
                               <button
                                 type="button"
                                 onClick={() => handleTerminate(executor.id)}
-                                class="rounded px-2 py-1 font-mono text-xs text-red-400 transition-colors hover:bg-red-900/30 hover:text-red-300"
+                                class="rounded px-2 py-1 font-mono text-xs text-status-error transition-colors hover:bg-red-900/30"
                               >
                                 Terminate
                               </button>
@@ -437,7 +405,7 @@ export default function ExecutorsRoute() {
                   </For>
                   <Show when={activeExecutors().length === 0}>
                     <tr>
-                      <td colspan="8" class="px-4 py-8 text-center font-mono text-sm text-gray-500">
+                      <td colspan="8" class="px-4 py-8 text-center font-mono text-sm text-muted">
                         No active executors
                       </td>
                     </tr>
@@ -447,28 +415,30 @@ export default function ExecutorsRoute() {
             </div>
           </Show>
 
-          {/* History Tab */}
           <Show when={activeTab() === 'history'}>
-            <div class="rounded-lg border border-gray-800 bg-[#0d1117]" data-testid="history-table">
+            <div
+              class="rounded-lg border border-default bg-surface-card"
+              data-testid="history-table"
+            >
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Name
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Machine Class
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       OS
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Region
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Total Runtime
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Total Cost
                     </th>
                   </tr>
@@ -476,19 +446,21 @@ export default function ExecutorsRoute() {
                 <tbody>
                   <For each={terminatedExecutors()}>
                     {executor => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {executor.name ?? executor.id}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {getMachineClassName(executor.machineClass)}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.os}</td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.region}</td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">{executor.os}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
+                          {executor.region}
+                        </td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {calculateUptime(executor.provisionedAt, executor.terminatedAt)}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {formatCurrency(
                             calculateRunningCost(
                               executor.provisionedAt,
@@ -502,7 +474,7 @@ export default function ExecutorsRoute() {
                   </For>
                   <Show when={terminatedExecutors().length === 0}>
                     <tr>
-                      <td colspan="6" class="px-4 py-8 text-center font-mono text-sm text-gray-500">
+                      <td colspan="6" class="px-4 py-8 text-center font-mono text-sm text-muted">
                         No terminated executors
                       </td>
                     </tr>
@@ -512,24 +484,20 @@ export default function ExecutorsRoute() {
             </div>
           </Show>
 
-          {/* Provision Modal */}
           <Show when={showProvisionModal()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-lg rounded-lg border border-gray-800 bg-[#0d1117] p-6">
-                <h2 class="mb-4 font-mono text-lg font-bold text-gray-200">Provision Executor</h2>
-
+              <div class="w-full max-w-lg rounded-lg border border-default bg-surface-card p-6">
+                <h2 class="mb-4 font-mono text-lg font-bold text-primary">Provision Executor</h2>
                 <form onSubmit={handleProvision} class="space-y-4">
                   <Show when={provisionErrors()['_form']}>
-                    <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+                    <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                       {provisionErrors()['_form']}
                     </div>
                   </Show>
-
-                  {/* Machine Class */}
                   <div>
                     <label
                       for="provision-machine-class"
-                      class="mb-1.5 block font-mono text-sm text-gray-200"
+                      class="mb-1.5 block font-mono text-sm text-primary"
                     >
                       Machine Class
                     </label>
@@ -541,7 +509,7 @@ export default function ExecutorsRoute() {
                         setProvisionOs('');
                         setProvisionRegion('');
                       }}
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     >
                       <option value="">Select machine class...</option>
                       <For each={machineClasses()}>
@@ -554,15 +522,13 @@ export default function ExecutorsRoute() {
                       </For>
                     </select>
                     <Show when={provisionErrors()['machineClass']}>
-                      <p class="mt-1 font-mono text-xs text-red-400">
+                      <p class="mt-1 font-mono text-xs text-status-error">
                         {provisionErrors()['machineClass']}
                       </p>
                     </Show>
                   </div>
-
-                  {/* OS */}
                   <div>
-                    <label for="provision-os" class="mb-1.5 block font-mono text-sm text-gray-200">
+                    <label for="provision-os" class="mb-1.5 block font-mono text-sm text-primary">
                       Operating System
                     </label>
                     <select
@@ -570,21 +536,21 @@ export default function ExecutorsRoute() {
                       value={provisionOs()}
                       onChange={e => setProvisionOs(e.currentTarget.value)}
                       disabled={!provisionMachineClass()}
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400 disabled:opacity-50"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
                     >
                       <option value="">Select OS...</option>
                       <For each={filteredOs()}>{os => <option value={os}>{os}</option>}</For>
                     </select>
                     <Show when={provisionErrors()['os']}>
-                      <p class="mt-1 font-mono text-xs text-red-400">{provisionErrors()['os']}</p>
+                      <p class="mt-1 font-mono text-xs text-status-error">
+                        {provisionErrors()['os']}
+                      </p>
                     </Show>
                   </div>
-
-                  {/* Region */}
                   <div>
                     <label
                       for="provision-region"
-                      class="mb-1.5 block font-mono text-sm text-gray-200"
+                      class="mb-1.5 block font-mono text-sm text-primary"
                     >
                       Region
                     </label>
@@ -593,7 +559,7 @@ export default function ExecutorsRoute() {
                       value={provisionRegion()}
                       onChange={e => setProvisionRegion(e.currentTarget.value)}
                       disabled={!provisionMachineClass()}
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400 disabled:opacity-50"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
                     >
                       <option value="">Select region...</option>
                       <For each={filteredRegions()}>
@@ -601,19 +567,14 @@ export default function ExecutorsRoute() {
                       </For>
                     </select>
                     <Show when={provisionErrors()['region']}>
-                      <p class="mt-1 font-mono text-xs text-red-400">
+                      <p class="mt-1 font-mono text-xs text-status-error">
                         {provisionErrors()['region']}
                       </p>
                     </Show>
                   </div>
-
-                  {/* Name (optional) */}
                   <div>
-                    <label
-                      for="provision-name"
-                      class="mb-1.5 block font-mono text-sm text-gray-200"
-                    >
-                      Name <span class="text-gray-500">(optional)</span>
+                    <label for="provision-name" class="mb-1.5 block font-mono text-sm text-primary">
+                      Name <span class="text-muted">(optional)</span>
                     </label>
                     <input
                       id="provision-name"
@@ -621,23 +582,19 @@ export default function ExecutorsRoute() {
                       value={provisionName()}
                       onInput={e => setProvisionName(e.currentTarget.value)}
                       placeholder="e.g., Dev Build Server"
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                   </div>
-
-                  {/* Cost estimate */}
                   <Show when={selectedMachineClass()}>
-                    <div class="rounded-md border border-gray-700 bg-gray-900/50 px-4 py-3">
+                    <div class="rounded-md border border-default bg-surface-overlay/50 px-4 py-3">
                       <div class="flex items-center justify-between">
-                        <span class="font-mono text-sm text-gray-400">Estimated cost</span>
-                        <span class="font-mono text-sm font-semibold text-cyan-400">
+                        <span class="font-mono text-sm text-secondary">Estimated cost</span>
+                        <span class="font-mono text-sm font-semibold text-brand-primary">
                           {formatHourlyRate(selectedMachineClass()!.hourlyRateCents)}
                         </span>
                       </div>
                     </div>
                   </Show>
-
-                  {/* Actions */}
                   <div class="flex justify-end gap-3">
                     <button
                       type="button"
@@ -645,14 +602,14 @@ export default function ExecutorsRoute() {
                         setShowProvisionModal(false);
                         resetProvisionForm();
                       }}
-                      class="rounded-md border border-gray-700 px-4 py-2 font-mono text-sm text-gray-400 transition-colors hover:text-gray-200"
+                      class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={provisionSubmitting()}
-                      class="rounded-md bg-cyan-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                      class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
                     >
                       {provisionSubmitting() ? 'Provisioning...' : 'Provision'}
                     </button>

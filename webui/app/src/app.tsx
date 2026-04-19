@@ -10,6 +10,7 @@ import { isServer, getRequestEvent } from 'solid-js/web';
 import { Suspense } from 'solid-js';
 
 import { PlatformProvider } from './contexts/PlatformContext';
+import { ThemeProvider } from './contexts/ThemeContext';
 import { SessionProvider } from './contexts/SessionContext';
 import { DraftProvider } from './contexts/DraftContext';
 import { FocusProvider } from './contexts/FocusContext';
@@ -33,21 +34,26 @@ export default function App() {
       <Meta name="description" content="Create and manage AI agent coding sessions" />
       <Meta name="viewport" content="width=device-width, initial-scale=1.0" />
       <PlatformProvider>
-        <ToastProvider>
-          <SessionProvider>
-            <DraftProvider>
-              <FocusProvider>
-                <BreadcrumbProvider>
-                  <TokenUsageProvider>
-                    <Router url={initialUrl} root={props => <Suspense>{props.children}</Suspense>}>
-                      <FileRoutes />
-                    </Router>
-                  </TokenUsageProvider>
-                </BreadcrumbProvider>
-              </FocusProvider>
-            </DraftProvider>
-          </SessionProvider>
-        </ToastProvider>
+        <ThemeProvider>
+          <ToastProvider>
+            <SessionProvider>
+              <DraftProvider>
+                <FocusProvider>
+                  <BreadcrumbProvider>
+                    <TokenUsageProvider>
+                      <Router
+                        url={initialUrl}
+                        root={props => <Suspense>{props.children}</Suspense>}
+                      >
+                        <FileRoutes />
+                      </Router>
+                    </TokenUsageProvider>
+                  </BreadcrumbProvider>
+                </FocusProvider>
+              </DraftProvider>
+            </SessionProvider>
+          </ToastProvider>
+        </ThemeProvider>
       </PlatformProvider>
     </MetaProvider>
   );

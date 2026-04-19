@@ -197,27 +197,27 @@ export default function BillingRoute() {
         <div class="mx-auto max-w-5xl px-4 py-8">
           {/* Header */}
           <div class="mb-6">
-            <h1 class="font-mono text-2xl font-bold text-gray-200">Billing & Invoices</h1>
-            <p class="mt-1 font-mono text-sm text-gray-400">
+            <h1 class="font-mono text-2xl font-bold text-primary">Billing & Invoices</h1>
+            <p class="mt-1 font-mono text-sm text-secondary">
               View charges, manage payment methods, and download invoices
             </p>
           </div>
 
           {/* Action error */}
           <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
               {actionError()}
             </div>
           </Show>
 
           {/* Current Period Summary Section */}
           <div
-            class="mb-8 rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
             data-testid="current-period-section"
           >
             <div class="mb-4 flex items-center justify-between">
-              <h2 class="font-mono text-lg font-semibold text-gray-200">Current Period Estimate</h2>
-              <span class="font-mono text-xs text-gray-500">
+              <h2 class="font-mono text-lg font-semibold text-primary">Current Period Estimate</h2>
+              <span class="font-mono text-xs text-muted">
                 {formatPeriodRange(billingSummary().periodStart, billingSummary().periodEnd)}
               </span>
             </div>
@@ -225,12 +225,12 @@ export default function BillingRoute() {
             {/* Seat charges */}
             <div class="mb-4">
               <div class="mb-2 flex items-center justify-between">
-                <span class="font-mono text-sm text-gray-400">Seat Charges</span>
-                <span class="font-mono text-sm text-gray-200">
+                <span class="font-mono text-sm text-secondary">Seat Charges</span>
+                <span class="font-mono text-sm text-primary">
                   {formatCurrency(billingSummary().seatCharges.total)}
                 </span>
               </div>
-              <p class="font-mono text-xs text-gray-500">
+              <p class="font-mono text-xs text-muted">
                 {billingSummary().seatCharges.count} seats ×{' '}
                 {formatCurrency(billingSummary().seatCharges.ratePerSeat)}/seat
               </p>
@@ -239,20 +239,20 @@ export default function BillingRoute() {
             {/* Executor charges */}
             <Show when={billingSummary().executorCharges.length > 0}>
               <div class="mb-4">
-                <span class="mb-2 block font-mono text-sm text-gray-400">Executor Charges</span>
+                <span class="mb-2 block font-mono text-sm text-secondary">Executor Charges</span>
                 <table class="w-full">
                   <thead>
-                    <tr class="border-b border-gray-800/50">
-                      <th class="pb-2 text-left font-mono text-xs font-semibold uppercase text-gray-500">
+                    <tr class="border-b border-subtle">
+                      <th class="pb-2 text-left font-mono text-xs font-semibold uppercase text-muted">
                         Machine Class
                       </th>
-                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-gray-500">
+                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-muted">
                         Hours
                       </th>
-                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-gray-500">
+                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-muted">
                         Rate
                       </th>
-                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-gray-500">
+                      <th class="pb-2 text-right font-mono text-xs font-semibold uppercase text-muted">
                         Subtotal
                       </th>
                     </tr>
@@ -260,17 +260,15 @@ export default function BillingRoute() {
                   <tbody>
                     <For each={billingSummary().executorCharges}>
                       {charge => (
-                        <tr class="border-b border-gray-800/30 last:border-0">
-                          <td class="py-2 font-mono text-xs text-gray-300">
-                            {charge.machineClass}
-                          </td>
-                          <td class="py-2 text-right font-mono text-xs text-gray-400">
+                        <tr class="border-b border-subtle last:border-0">
+                          <td class="py-2 font-mono text-xs text-primary">{charge.machineClass}</td>
+                          <td class="py-2 text-right font-mono text-xs text-secondary">
                             {formatHours(charge.hours)}
                           </td>
-                          <td class="py-2 text-right font-mono text-xs text-gray-400">
+                          <td class="py-2 text-right font-mono text-xs text-secondary">
                             {formatCurrency(charge.ratePerHour)}/hr
                           </td>
-                          <td class="py-2 text-right font-mono text-xs text-gray-200">
+                          <td class="py-2 text-right font-mono text-xs text-primary">
                             {formatCurrency(charge.total)}
                           </td>
                         </tr>
@@ -282,10 +280,10 @@ export default function BillingRoute() {
             </Show>
 
             {/* Total */}
-            <div class="border-t border-gray-800 pt-3">
+            <div class="border-t border-default pt-3">
               <div class="flex items-center justify-between">
-                <span class="font-mono text-sm font-semibold text-gray-200">Estimated Total</span>
-                <span class="font-mono text-lg font-bold text-cyan-400">
+                <span class="font-mono text-sm font-semibold text-primary">Estimated Total</span>
+                <span class="font-mono text-lg font-bold text-brand-primary">
                   {formatCurrency(billingSummary().totalEstimate)}
                 </span>
               </div>
@@ -294,23 +292,23 @@ export default function BillingRoute() {
 
           {/* Payment Methods Section */}
           <div
-            class="mb-8 rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
             data-testid="payment-methods-section"
           >
             <div class="mb-4 flex items-center justify-between">
-              <h2 class="font-mono text-lg font-semibold text-gray-200">Payment Methods</h2>
+              <h2 class="font-mono text-lg font-semibold text-primary">Payment Methods</h2>
               <div class="flex gap-2">
                 <button
                   type="button"
                   onClick={handleAddPaymentMethod}
-                  class="rounded-md border border-gray-700 px-3 py-1.5 font-mono text-xs text-gray-300 transition-colors hover:border-gray-600 hover:text-white"
+                  class="rounded-md border border-default px-3 py-1.5 font-mono text-xs text-primary transition-colors hover:text-heading"
                 >
                   Add Payment Method
                 </button>
                 <button
                   type="button"
                   onClick={handleManageInStripe}
-                  class="rounded-md bg-cyan-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500"
+                  class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover"
                 >
                   Manage in Stripe
                 </button>
@@ -318,17 +316,17 @@ export default function BillingRoute() {
             </div>
             <Show
               when={paymentMethods().length > 0}
-              fallback={<p class="font-mono text-sm text-gray-500">No payment methods on file</p>}
+              fallback={<p class="font-mono text-sm text-muted">No payment methods on file</p>}
             >
               <div class="space-y-3">
                 <For each={paymentMethods()}>
                   {pm => (
-                    <div class="flex items-center justify-between rounded-md border border-gray-800 bg-gray-900/50 px-4 py-3">
+                    <div class="flex items-center justify-between rounded-md border border-default bg-surface-overlay/50 px-4 py-3">
                       <div class="flex items-center gap-3">
-                        <span class="font-mono text-sm text-gray-200">
+                        <span class="font-mono text-sm text-primary">
                           {formatCardDisplay(pm.cardBrand, pm.cardLast4)}
                         </span>
-                        <span class="font-mono text-xs text-gray-500">
+                        <span class="font-mono text-xs text-muted">
                           Exp {pm.cardExpMonth.toString().padStart(2, '0')}/{pm.cardExpYear}
                         </span>
                         <Show when={pm.isDefault}>
@@ -342,7 +340,7 @@ export default function BillingRoute() {
                           <button
                             type="button"
                             onClick={() => handleSetDefault(pm.id)}
-                            class="rounded px-2 py-1 font-mono text-xs text-gray-400 transition-colors hover:text-cyan-400"
+                            class="rounded px-2 py-1 font-mono text-xs text-secondary transition-colors hover:text-brand-primary"
                           >
                             Set Default
                           </button>
@@ -351,7 +349,7 @@ export default function BillingRoute() {
                           <button
                             type="button"
                             onClick={() => handleRemovePaymentMethod(pm.id)}
-                            class="rounded px-2 py-1 font-mono text-xs text-red-400 transition-colors hover:bg-red-900/30 hover:text-red-300"
+                            class="rounded px-2 py-1 font-mono text-xs text-status-error transition-colors hover:bg-red-900/30"
                           >
                             Remove
                           </button>
@@ -366,27 +364,27 @@ export default function BillingRoute() {
 
           {/* Invoice History Section */}
           <div
-            class="rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+            class="rounded-lg border border-default bg-surface-card p-6"
             data-testid="invoice-history-section"
           >
-            <h2 class="mb-4 font-mono text-lg font-semibold text-gray-200">Invoice History</h2>
+            <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Invoice History</h2>
             <div class="overflow-x-auto">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Invoice #
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Date
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Amount
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Status
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Actions
                     </th>
                   </tr>
@@ -394,14 +392,14 @@ export default function BillingRoute() {
                 <tbody>
                   <For each={invoices()}>
                     {invoice => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {invoice.number ?? '—'}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {formatInvoiceDate(invoice.createdAt)}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {formatCurrency(invoice.amountDue, invoice.currency)}
                         </td>
                         <td class="px-4 py-3">
@@ -417,7 +415,7 @@ export default function BillingRoute() {
                               href={invoice.pdfUrl!}
                               target="_blank"
                               rel="noopener noreferrer"
-                              class="font-mono text-xs text-cyan-400 transition-colors hover:text-cyan-300"
+                              class="font-mono text-xs text-brand-primary transition-colors hover:text-brand-hover"
                             >
                               Download PDF
                             </a>
@@ -428,7 +426,7 @@ export default function BillingRoute() {
                   </For>
                   <Show when={invoices().length === 0}>
                     <tr>
-                      <td colspan="5" class="px-4 py-8 text-center font-mono text-sm text-gray-500">
+                      <td colspan="5" class="px-4 py-8 text-center font-mono text-sm text-muted">
                         No invoices yet
                       </td>
                     </tr>
@@ -443,7 +441,7 @@ export default function BillingRoute() {
                 type="button"
                 disabled={loadingMore()}
                 onClick={handleLoadMore}
-                class="rounded-md border border-gray-700 px-4 py-2 font-mono text-sm text-gray-400 transition-colors hover:border-gray-600 hover:text-gray-200 disabled:opacity-50"
+                class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary disabled:opacity-50"
               >
                 {loadingMore() ? 'Loading...' : 'Load More'}
               </button>

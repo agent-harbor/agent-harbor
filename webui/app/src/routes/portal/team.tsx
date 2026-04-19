@@ -195,8 +195,8 @@ export default function TeamRoute() {
           {/* Header */}
           <div class="mb-6 flex items-center justify-between">
             <div>
-              <h1 class="font-mono text-2xl font-bold text-gray-200">Team Management</h1>
-              <p class="mt-1 font-mono text-sm text-gray-400">
+              <h1 class="font-mono text-2xl font-bold text-primary">Team Management</h1>
+              <p class="mt-1 font-mono text-sm text-secondary">
                 {formatMemberCount(members().length, seatLimit())}
               </p>
             </div>
@@ -204,19 +204,19 @@ export default function TeamRoute() {
 
           {/* Action error */}
           <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
               {actionError()}
             </div>
           </Show>
 
           {/* Tabs */}
-          <div class="mb-6 flex gap-1 border-b border-gray-800">
+          <div class="mb-6 flex gap-1 border-b border-default">
             <button
               type="button"
               class={`px-4 py-2 font-mono text-sm transition-colors ${
                 activeTab() === 'members'
-                  ? 'border-b-2 border-cyan-400 text-cyan-400'
-                  : 'text-gray-400 hover:text-gray-200'
+                  ? 'border-b-2 border-brand-primary text-brand-primary'
+                  : 'text-secondary hover:text-primary'
               }`}
               onClick={() => setActiveTab('members')}
             >
@@ -226,8 +226,8 @@ export default function TeamRoute() {
               type="button"
               class={`px-4 py-2 font-mono text-sm transition-colors ${
                 activeTab() === 'invitations'
-                  ? 'border-b-2 border-cyan-400 text-cyan-400'
-                  : 'text-gray-400 hover:text-gray-200'
+                  ? 'border-b-2 border-brand-primary text-brand-primary'
+                  : 'text-secondary hover:text-primary'
               }`}
               onClick={() => setActiveTab('invitations')}
             >
@@ -237,23 +237,23 @@ export default function TeamRoute() {
 
           {/* Members Tab */}
           <Show when={activeTab() === 'members'}>
-            <div class="rounded-lg border border-gray-800 bg-[#0d1117]">
+            <div class="rounded-lg border border-default bg-surface-card">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Name
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Email
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Role
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Joined
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Actions
                     </th>
                   </tr>
@@ -261,9 +261,9 @@ export default function TeamRoute() {
                 <tbody>
                   <For each={members()}>
                     {member => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">{member.name}</td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{member.email}</td>
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">{member.name}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">{member.email}</td>
                         <td class="px-4 py-3">
                           <span
                             class={`inline-block rounded border px-2 py-0.5 font-mono text-xs ${badgeClasses(getRoleBadgeColor(member.role))}`}
@@ -271,7 +271,7 @@ export default function TeamRoute() {
                             {getRoleLabel(member.role)}
                           </span>
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {formatDate(member.joinedAt)}
                         </td>
                         <td class="px-4 py-3">
@@ -290,7 +290,7 @@ export default function TeamRoute() {
                                     e.currentTarget.value as MemberRole,
                                   )
                                 }
-                                class="rounded border border-gray-700 bg-gray-900 px-2 py-1 font-mono text-xs text-gray-200 focus:border-cyan-400 focus:outline-none"
+                                class="rounded border border-default bg-surface-overlay px-2 py-1 font-mono text-xs text-primary focus:border-brand-primary focus:outline-none"
                               >
                                 <option value="admin">Admin</option>
                                 <option value="operator">Operator</option>
@@ -307,7 +307,7 @@ export default function TeamRoute() {
                               <button
                                 type="button"
                                 onClick={() => handleRemoveMember(member.userId)}
-                                class="rounded px-2 py-1 font-mono text-xs text-red-400 transition-colors hover:bg-red-900/30 hover:text-red-300"
+                                class="rounded px-2 py-1 font-mono text-xs text-status-error transition-colors hover:bg-red-900/30"
                               >
                                 Remove
                               </button>
@@ -326,7 +326,7 @@ export default function TeamRoute() {
           <Show when={activeTab() === 'invitations'}>
             <div class="mb-4 flex items-center justify-between">
               <Show when={atLimit()}>
-                <p class="font-mono text-sm text-yellow-400">
+                <p class="font-mono text-sm text-status-warning">
                   Seat limit reached. Remove a member or revoke an invitation to invite more.
                 </p>
               </Show>
@@ -336,7 +336,7 @@ export default function TeamRoute() {
                     type="button"
                     disabled={atLimit()}
                     onClick={() => setShowInviteModal(true)}
-                    class="rounded-md bg-cyan-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                    class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
                   >
                     Invite Member
                   </button>
@@ -344,20 +344,20 @@ export default function TeamRoute() {
               </div>
             </div>
 
-            <div class="rounded-lg border border-gray-800 bg-[#0d1117]">
+            <div class="rounded-lg border border-default bg-surface-card">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Email
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Role
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Sent Date
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Actions
                     </th>
                   </tr>
@@ -365,10 +365,8 @@ export default function TeamRoute() {
                 <tbody>
                   <For each={invitations()}>
                     {invitation => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
-                          {invitation.email}
-                        </td>
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">{invitation.email}</td>
                         <td class="px-4 py-3">
                           <span
                             class={`inline-block rounded border px-2 py-0.5 font-mono text-xs ${badgeClasses(getRoleBadgeColor(invitation.role as MemberRole))}`}
@@ -376,7 +374,7 @@ export default function TeamRoute() {
                             {getRoleLabel(invitation.role as MemberRole)}
                           </span>
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
                           {formatDate(invitation.createdAt)}
                         </td>
                         <td class="px-4 py-3">
@@ -384,7 +382,7 @@ export default function TeamRoute() {
                             <button
                               type="button"
                               onClick={() => handleRevokeInvitation(invitation.id)}
-                              class="rounded px-2 py-1 font-mono text-xs text-red-400 transition-colors hover:bg-red-900/30 hover:text-red-300"
+                              class="rounded px-2 py-1 font-mono text-xs text-status-error transition-colors hover:bg-red-900/30"
                             >
                               Revoke
                             </button>
@@ -395,7 +393,7 @@ export default function TeamRoute() {
                   </For>
                   <Show when={invitations().length === 0}>
                     <tr>
-                      <td colspan="4" class="px-4 py-8 text-center font-mono text-sm text-gray-500">
+                      <td colspan="4" class="px-4 py-8 text-center font-mono text-sm text-muted">
                         No pending invitations
                       </td>
                     </tr>
@@ -408,18 +406,18 @@ export default function TeamRoute() {
           {/* Invite Modal */}
           <Show when={showInviteModal()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-md rounded-lg border border-gray-800 bg-[#0d1117] p-6">
-                <h2 class="mb-4 font-mono text-lg font-bold text-gray-200">Invite Member</h2>
+              <div class="w-full max-w-md rounded-lg border border-default bg-surface-card p-6">
+                <h2 class="mb-4 font-mono text-lg font-bold text-primary">Invite Member</h2>
 
                 <form onSubmit={handleSendInvitation} class="space-y-4">
                   <Show when={inviteError()}>
-                    <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+                    <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                       {inviteError()}
                     </div>
                   </Show>
 
                   <div>
-                    <label for="invite-email" class="mb-1.5 block font-mono text-sm text-gray-200">
+                    <label for="invite-email" class="mb-1.5 block font-mono text-sm text-primary">
                       Email
                     </label>
                     <input
@@ -428,19 +426,19 @@ export default function TeamRoute() {
                       value={inviteEmail()}
                       onInput={e => setInviteEmail(e.currentTarget.value)}
                       placeholder="colleague@example.com"
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                   </div>
 
                   <div>
-                    <label for="invite-role" class="mb-1.5 block font-mono text-sm text-gray-200">
+                    <label for="invite-role" class="mb-1.5 block font-mono text-sm text-primary">
                       Role
                     </label>
                     <select
                       id="invite-role"
                       value={inviteRole()}
                       onChange={e => setInviteRole(e.currentTarget.value as MemberRole)}
-                      class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     >
                       <option value="admin">Admin</option>
                       <option value="operator">Operator</option>
@@ -455,14 +453,14 @@ export default function TeamRoute() {
                         setShowInviteModal(false);
                         setInviteError('');
                       }}
-                      class="rounded-md border border-gray-700 px-4 py-2 font-mono text-sm text-gray-400 transition-colors hover:text-gray-200"
+                      class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                     >
                       Cancel
                     </button>
                     <button
                       type="submit"
                       disabled={inviteSubmitting()}
-                      class="rounded-md bg-cyan-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                      class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
                     >
                       {inviteSubmitting() ? 'Sending...' : 'Send Invitation'}
                     </button>

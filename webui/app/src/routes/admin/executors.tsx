@@ -93,12 +93,10 @@ export default function ExecutorFleetRoute() {
   const [statusFilter, setStatusFilter] = createSignal<string | null>(null);
   const [classFilter, setClassFilter] = createSignal<string | null>(null);
 
-  // Unique values for filter dropdowns
   const statusOptions = createMemo(() => {
     const statuses = new Set(fleet().map(e => e.status));
     return ['All', ...Array.from(statuses).sort()];
   });
-
   const classOptions = createMemo(() => {
     const classes = new Set(fleet().map(e => e.machineClass));
     return ['All', ...Array.from(classes).sort()];
@@ -112,7 +110,6 @@ export default function ExecutorFleetRoute() {
     });
   });
 
-  // Summary stats
   const summaryStats = createMemo(() => {
     const items = fleet();
     const totalActive = items.filter(e => e.status === 'running').length;
@@ -128,32 +125,30 @@ export default function ExecutorFleetRoute() {
       <Title>Executor Fleet - Agent Harbor Admin</Title>
       <PlatformOnly feature="managedExecutors" featureLabel="Executor Fleet">
         <div class="mx-auto max-w-7xl px-4 py-8">
-          {/* Header */}
           <div class="mb-6">
-            <h1 class="font-mono text-2xl font-bold text-gray-200">Executor Fleet</h1>
-            <p class="mt-1 font-mono text-sm text-gray-400">
+            <h1 class="font-mono text-2xl font-bold text-primary">Executor Fleet</h1>
+            <p class="mt-1 font-mono text-sm text-secondary">
               Overview of all managed executors across organizations
             </p>
           </div>
 
-          {/* Summary Stats */}
           <div class="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="fleet-summary">
-            <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-4">
-              <span class="block font-mono text-xs text-gray-500">Total Active</span>
-              <span class="font-mono text-2xl font-bold text-green-400">
+            <div class="rounded-lg border border-default bg-surface-card p-4">
+              <span class="block font-mono text-xs text-muted">Total Active</span>
+              <span class="font-mono text-2xl font-bold text-status-success">
                 {summaryStats().totalActive}
               </span>
             </div>
-            <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-4">
-              <span class="block font-mono text-xs text-gray-500">Total Executors</span>
-              <span class="font-mono text-2xl font-bold text-gray-200">{fleet().length}</span>
+            <div class="rounded-lg border border-default bg-surface-card p-4">
+              <span class="block font-mono text-xs text-muted">Total Executors</span>
+              <span class="font-mono text-2xl font-bold text-primary">{fleet().length}</span>
             </div>
-            <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-4">
-              <span class="block font-mono text-xs text-gray-500">By Machine Class</span>
+            <div class="rounded-lg border border-default bg-surface-card p-4">
+              <span class="block font-mono text-xs text-muted">By Machine Class</span>
               <div class="mt-1 space-y-0.5">
                 <For each={Object.entries(summaryStats().byClass)}>
                   {([cls, count]) => (
-                    <span class="block font-mono text-xs text-gray-400">
+                    <span class="block font-mono text-xs text-secondary">
                       {cls}: {count}
                     </span>
                   )}
@@ -162,7 +157,6 @@ export default function ExecutorFleetRoute() {
             </div>
           </div>
 
-          {/* Filters */}
           <div
             class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center"
             data-testid="fleet-filters"
@@ -173,7 +167,7 @@ export default function ExecutorFleetRoute() {
                 const val = e.currentTarget.value;
                 setStatusFilter(val === 'All' ? null : val);
               }}
-              class="rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none"
+              class="rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
             >
               <For each={statusOptions()}>
                 {option => (
@@ -191,7 +185,7 @@ export default function ExecutorFleetRoute() {
                 const val = e.currentTarget.value;
                 setClassFilter(val === 'All' ? null : val);
               }}
-              class="rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 focus:border-cyan-400 focus:outline-none"
+              class="rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
             >
               <For each={classOptions()}>
                 {option => (
@@ -201,31 +195,30 @@ export default function ExecutorFleetRoute() {
             </select>
           </div>
 
-          {/* Fleet Table */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117]" data-testid="fleet-table">
+          <div class="rounded-lg border border-default bg-surface-card" data-testid="fleet-table">
             <div class="overflow-x-auto">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Executor ID
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Org
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Machine Class
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       OS
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Region
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Status
                     </th>
-                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Uptime
                     </th>
                   </tr>
@@ -233,20 +226,20 @@ export default function ExecutorFleetRoute() {
                 <tbody>
                   <For each={filtered()}>
                     {executor => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-3 font-mono text-sm text-gray-200">
-                          <code class="rounded bg-gray-800 px-1.5 py-0.5">
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
+                          <code class="rounded bg-surface-hover px-1.5 py-0.5">
                             {executor.executorId}
                           </code>
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-300">
-                          {executor.orgName}
-                        </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-300">
+                        <td class="px-4 py-3 font-mono text-sm text-primary">{executor.orgName}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-primary">
                           {executor.machineClass}
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.os}</td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.region}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">{executor.os}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
+                          {executor.region}
+                        </td>
                         <td class="px-4 py-3">
                           <span
                             class={`inline-block rounded border px-2 py-0.5 font-mono text-xs ${statusBadgeClasses(executor.status)}`}
@@ -254,13 +247,15 @@ export default function ExecutorFleetRoute() {
                             {executor.status}
                           </span>
                         </td>
-                        <td class="px-4 py-3 font-mono text-sm text-gray-400">{executor.uptime}</td>
+                        <td class="px-4 py-3 font-mono text-sm text-secondary">
+                          {executor.uptime}
+                        </td>
                       </tr>
                     )}
                   </For>
                   <Show when={filtered().length === 0}>
                     <tr>
-                      <td colspan="7" class="px-4 py-8 text-center font-mono text-sm text-gray-500">
+                      <td colspan="7" class="px-4 py-8 text-center font-mono text-sm text-muted">
                         No executors found
                       </td>
                     </tr>

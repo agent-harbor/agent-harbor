@@ -120,15 +120,15 @@ export default function PortalUsagePage() {
         {/* Header */}
         <div class="flex items-center justify-between">
           <div>
-            <h1 class="text-2xl font-bold text-white">Usage Statistics</h1>
-            <p class="mt-1 text-sm text-gray-400">
+            <h1 class="text-2xl font-bold text-heading">Usage Statistics</h1>
+            <p class="mt-1 text-sm text-secondary">
               Monitor your resource usage and quota consumption.
             </p>
           </div>
           <button
             data-testid="export-csv-btn"
             onClick={handleExportCsv}
-            class="inline-flex items-center rounded-md border border-gray-700 bg-gray-800 px-4 py-2 text-sm font-medium text-gray-300 hover:bg-gray-700 transition-colors"
+            class="inline-flex items-center rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-overlay transition-colors"
           >
             <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
@@ -143,7 +143,7 @@ export default function PortalUsagePage() {
         </div>
 
         {/* Tabs */}
-        <div class="border-b border-gray-800">
+        <div class="border-b border-default">
           <nav class="-mb-px flex space-x-8" aria-label="Usage tabs">
             <button
               data-testid="tab-control-plane"
@@ -151,7 +151,7 @@ export default function PortalUsagePage() {
               class={`whitespace-nowrap border-b-2 px-1 py-3 text-sm font-medium transition-colors ${
                 activeTab() === 'control-plane'
                   ? 'border-brand text-brand'
-                  : 'border-transparent text-gray-400 hover:border-gray-600 hover:text-gray-300'
+                  : 'border-transparent text-secondary hover:border-default hover:text-primary'
               }`}
             >
               Control Plane
@@ -162,7 +162,7 @@ export default function PortalUsagePage() {
               class={`whitespace-nowrap border-b-2 px-1 py-3 text-sm font-medium transition-colors ${
                 activeTab() === 'executors'
                   ? 'border-brand text-brand'
-                  : 'border-transparent text-gray-400 hover:border-gray-600 hover:text-gray-300'
+                  : 'border-transparent text-secondary hover:border-default hover:text-primary'
               }`}
             >
               Executors
@@ -172,7 +172,7 @@ export default function PortalUsagePage() {
 
         {/* Date range selector */}
         <div class="flex items-center space-x-2" data-testid="date-range-selector">
-          <span class="text-sm text-gray-400">Period:</span>
+          <span class="text-sm text-secondary">Period:</span>
           <For each={DATE_RANGES}>
             {r => (
               <button
@@ -180,8 +180,8 @@ export default function PortalUsagePage() {
                 onClick={() => setDateRange(r.value)}
                 class={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
                   dateRange() === r.value
-                    ? 'bg-brand/20 text-brand'
-                    : 'bg-gray-800 text-gray-400 hover:bg-gray-700 hover:text-gray-300'
+                    ? 'bg-brand-light text-brand'
+                    : 'bg-surface-hover text-secondary hover:text-primary'
                 }`}
               >
                 {r.label}
@@ -213,15 +213,15 @@ export default function PortalUsagePage() {
             </div>
 
             {/* Seat usage table (simple bar representation) */}
-            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-white">
+            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-heading">
                 Active Seats Over Time ({dateRange()})
               </h3>
               <div class="space-y-1">
                 <For each={filteredSeatData().slice(-14)}>
                   {dp => (
                     <div class="flex items-center gap-3 text-xs">
-                      <span class="w-20 text-gray-500">{dp.date.slice(5)}</span>
+                      <span class="w-20 text-muted">{dp.date.slice(5)}</span>
                       <div class="flex-1">
                         <div
                           class="h-4 rounded bg-brand/60 transition-all"
@@ -230,7 +230,7 @@ export default function PortalUsagePage() {
                           }}
                         />
                       </div>
-                      <span class="w-8 text-right text-gray-400">{dp.value}</span>
+                      <span class="w-8 text-right text-secondary">{dp.value}</span>
                     </div>
                   )}
                 </For>
@@ -260,11 +260,11 @@ export default function PortalUsagePage() {
             </div>
 
             {/* Machine class breakdown table */}
-            <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm">
-              <h3 class="mb-4 text-sm font-medium text-white">Hours by Machine Class</h3>
+            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+              <h3 class="mb-4 text-sm font-medium text-heading">Hours by Machine Class</h3>
               <table class="w-full text-sm" data-testid="machine-class-table">
                 <thead>
-                  <tr class="border-b border-gray-800 text-left text-gray-500">
+                  <tr class="border-b border-default text-left text-muted">
                     <th class="pb-3 font-medium">Machine Class</th>
                     <th class="pb-3 font-medium text-right">Hours</th>
                     <th class="pb-3 font-medium text-right">Cost</th>
@@ -273,12 +273,12 @@ export default function PortalUsagePage() {
                 <tbody>
                   <For each={Object.entries(MOCK_EXECUTOR_DATA.byMachineClass)}>
                     {([className, data]) => (
-                      <tr class="border-b border-gray-800/50">
-                        <td class="py-3 text-gray-300">{className}</td>
-                        <td class="py-3 text-right text-gray-400">
+                      <tr class="border-b border-subtle">
+                        <td class="py-3 text-primary">{className}</td>
+                        <td class="py-3 text-right text-secondary">
                           {formatUsageValue(data.hours, 'hours')}
                         </td>
-                        <td class="py-3 text-right text-gray-400">{formatCurrency(data.cost)}</td>
+                        <td class="py-3 text-right text-secondary">{formatCurrency(data.cost)}</td>
                       </tr>
                     )}
                   </For>
@@ -298,11 +298,11 @@ export default function PortalUsagePage() {
 
 function StatCard(props: { title: string; value: string; subtitle?: string }) {
   return (
-    <div class="rounded-xl border border-gray-800 bg-gray-900 p-6 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200">
-      <p class="text-sm font-medium text-gray-500">{props.title}</p>
-      <p class="mt-1 text-2xl font-semibold text-white">{props.value}</p>
+    <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm transition-all duration-200">
+      <p class="text-sm font-medium text-muted">{props.title}</p>
+      <p class="mt-1 text-2xl font-semibold text-heading">{props.value}</p>
       <Show when={props.subtitle}>
-        <p class="mt-1 text-xs text-gray-500">{props.subtitle}</p>
+        <p class="mt-1 text-xs text-muted">{props.subtitle}</p>
       </Show>
     </div>
   );

@@ -159,9 +159,7 @@ export default function CustomerDetailsRoute() {
 
   async function handleToggleSuspend() {
     setActionError('');
-    // TODO: Wire to real admin API
     try {
-      // Placeholder for suspend/unsuspend action
       console.log('Toggle suspend for', detail().orgId);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Action failed');
@@ -173,31 +171,28 @@ export default function CustomerDetailsRoute() {
       <Title>Customer Details - Agent Harbor Admin</Title>
       <PlatformOnly feature="billing" featureLabel="Customer Details">
         <div class="mx-auto max-w-5xl px-4 py-8">
-          {/* Back link */}
           <A
             href="/admin/customers"
-            class="mb-4 inline-block font-mono text-sm text-cyan-400 hover:text-cyan-300"
+            class="mb-4 inline-block font-mono text-sm text-brand-primary hover:text-brand-hover"
           >
             &larr; Back to Customers
           </A>
 
-          {/* Action error */}
           <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
               {actionError()}
             </div>
           </Show>
 
-          {/* Organization Info Card */}
           <div
-            class="mb-8 rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
             data-testid="org-info-card"
           >
             <div class="flex items-start justify-between">
               <div>
-                <h1 class="font-mono text-2xl font-bold text-gray-200">{detail().orgName}</h1>
-                <p class="mt-1 font-mono text-sm text-gray-500">
-                  <code class="rounded bg-gray-800 px-1.5 py-0.5">{detail().slug}</code>
+                <h1 class="font-mono text-2xl font-bold text-primary">{detail().orgName}</h1>
+                <p class="mt-1 font-mono text-sm text-muted">
+                  <code class="rounded bg-surface-hover px-1.5 py-0.5">{detail().slug}</code>
                 </p>
               </div>
               <div class="flex items-center gap-3">
@@ -209,11 +204,7 @@ export default function CustomerDetailsRoute() {
                 <button
                   type="button"
                   onClick={handleToggleSuspend}
-                  class={`rounded-md px-3 py-1.5 font-mono text-xs font-semibold transition-colors ${
-                    detail().status === 'suspended'
-                      ? 'bg-green-600 text-white hover:bg-green-500'
-                      : 'bg-yellow-600 text-white hover:bg-yellow-500'
-                  }`}
+                  class={`rounded-md px-3 py-1.5 font-mono text-xs font-semibold transition-colors ${detail().status === 'suspended' ? 'bg-green-600 text-white hover:bg-green-500' : 'bg-yellow-600 text-white hover:bg-yellow-500'}`}
                 >
                   {detail().status === 'suspended' ? 'Unsuspend' : 'Suspend'}
                 </button>
@@ -221,47 +212,44 @@ export default function CustomerDetailsRoute() {
             </div>
             <div class="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4">
               <div>
-                <span class="block font-mono text-xs text-gray-500">Plan</span>
-                <span class="font-mono text-sm text-gray-200">{detail().plan}</span>
+                <span class="block font-mono text-xs text-muted">Plan</span>
+                <span class="font-mono text-sm text-primary">{detail().plan}</span>
               </div>
               <div>
-                <span class="block font-mono text-xs text-gray-500">Seats</span>
-                <span class="font-mono text-sm text-gray-200">{detail().seatsUsed}</span>
+                <span class="block font-mono text-xs text-muted">Seats</span>
+                <span class="font-mono text-sm text-primary">{detail().seatsUsed}</span>
               </div>
               <div>
-                <span class="block font-mono text-xs text-gray-500">MRR</span>
-                <span class="font-mono text-sm text-gray-200">{formatMrr(detail().mrr)}</span>
+                <span class="block font-mono text-xs text-muted">MRR</span>
+                <span class="font-mono text-sm text-primary">{formatMrr(detail().mrr)}</span>
               </div>
               <div>
-                <span class="block font-mono text-xs text-gray-500">Created</span>
-                <span class="font-mono text-sm text-gray-200">
-                  {formatDate(detail().createdAt)}
-                </span>
+                <span class="block font-mono text-xs text-muted">Created</span>
+                <span class="font-mono text-sm text-primary">{formatDate(detail().createdAt)}</span>
               </div>
             </div>
           </div>
 
-          {/* Members List */}
           <div
-            class="mb-8 rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
             data-testid="members-section"
           >
-            <h2 class="mb-4 font-mono text-lg font-semibold text-gray-200">
+            <h2 class="mb-4 font-mono text-lg font-semibold text-primary">
               Members ({detail().members.length})
             </h2>
             <table class="w-full">
               <thead>
-                <tr class="border-b border-gray-800">
-                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                <tr class="border-b border-default">
+                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                     Name
                   </th>
-                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                     Email
                   </th>
-                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                     Role
                   </th>
-                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                     Joined
                   </th>
                 </tr>
@@ -269,9 +257,9 @@ export default function CustomerDetailsRoute() {
               <tbody>
                 <For each={detail().members}>
                   {member => (
-                    <tr class="border-b border-gray-800/50 last:border-0">
-                      <td class="px-4 py-2 font-mono text-sm text-gray-200">{member.name}</td>
-                      <td class="px-4 py-2 font-mono text-sm text-gray-400">{member.email}</td>
+                    <tr class="border-b border-subtle last:border-0">
+                      <td class="px-4 py-2 font-mono text-sm text-primary">{member.name}</td>
+                      <td class="px-4 py-2 font-mono text-sm text-secondary">{member.email}</td>
                       <td class="px-4 py-2">
                         <span
                           class={`inline-block rounded border px-2 py-0.5 font-mono text-xs ${roleBadgeClasses(member.role)}`}
@@ -279,7 +267,7 @@ export default function CustomerDetailsRoute() {
                           {member.role}
                         </span>
                       </td>
-                      <td class="px-4 py-2 font-mono text-sm text-gray-400">
+                      <td class="px-4 py-2 font-mono text-sm text-secondary">
                         {formatDate(member.joinedAt)}
                       </td>
                     </tr>
@@ -289,38 +277,37 @@ export default function CustomerDetailsRoute() {
             </table>
           </div>
 
-          {/* Subscription Details */}
           <Show when={detail().subscriptionInfo}>
             {subInfo => (
               <div
-                class="mb-8 rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+                class="mb-8 rounded-lg border border-default bg-surface-card p-6"
                 data-testid="subscription-section"
               >
-                <h2 class="mb-4 font-mono text-lg font-semibold text-gray-200">Subscription</h2>
+                <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Subscription</h2>
                 <div class="grid grid-cols-2 gap-4 sm:grid-cols-4">
                   <div>
-                    <span class="block font-mono text-xs text-gray-500">Plan</span>
-                    <span class="font-mono text-sm text-gray-200">{subInfo().plan}</span>
+                    <span class="block font-mono text-xs text-muted">Plan</span>
+                    <span class="font-mono text-sm text-primary">{subInfo().plan}</span>
                   </div>
                   <div>
-                    <span class="block font-mono text-xs text-gray-500">Status</span>
-                    <span class="font-mono text-sm text-gray-200">{subInfo().status}</span>
+                    <span class="block font-mono text-xs text-muted">Status</span>
+                    <span class="font-mono text-sm text-primary">{subInfo().status}</span>
                   </div>
                   <div>
-                    <span class="block font-mono text-xs text-gray-500">Seats</span>
-                    <span class="font-mono text-sm text-gray-200">
+                    <span class="block font-mono text-xs text-muted">Seats</span>
+                    <span class="font-mono text-sm text-primary">
                       {subInfo().seatsUsed} / {subInfo().seatsLimit}
                     </span>
                   </div>
                   <div>
-                    <span class="block font-mono text-xs text-gray-500">Renews</span>
-                    <span class="font-mono text-sm text-gray-200">
+                    <span class="block font-mono text-xs text-muted">Renews</span>
+                    <span class="font-mono text-sm text-primary">
                       {formatDate(subInfo().currentPeriodEnd)}
                     </span>
                   </div>
                 </div>
                 <Show when={subInfo().cancelAtPeriodEnd}>
-                  <p class="mt-3 font-mono text-xs text-yellow-400">
+                  <p class="mt-3 font-mono text-xs text-status-warning">
                     Subscription will cancel at end of current period
                   </p>
                 </Show>
@@ -328,32 +315,31 @@ export default function CustomerDetailsRoute() {
             )}
           </Show>
 
-          {/* Recent Invoices */}
           <div
-            class="rounded-lg border border-gray-800 bg-[#0d1117] p-6"
+            class="rounded-lg border border-default bg-surface-card p-6"
             data-testid="invoices-section"
           >
-            <h2 class="mb-4 font-mono text-lg font-semibold text-gray-200">Recent Invoices</h2>
+            <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Recent Invoices</h2>
             <Show
               when={detail().recentInvoices.length > 0}
-              fallback={<p class="font-mono text-sm text-gray-500">No invoices yet</p>}
+              fallback={<p class="font-mono text-sm text-muted">No invoices yet</p>}
             >
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-gray-800">
-                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                  <tr class="border-b border-default">
+                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Invoice #
                     </th>
-                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Date
                     </th>
-                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Amount
                     </th>
-                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Status
                     </th>
-                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-gray-400">
+                    <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       PDF
                     </th>
                   </tr>
@@ -361,14 +347,14 @@ export default function CustomerDetailsRoute() {
                 <tbody>
                   <For each={detail().recentInvoices}>
                     {invoice => (
-                      <tr class="border-b border-gray-800/50 last:border-0">
-                        <td class="px-4 py-2 font-mono text-sm text-gray-200">
+                      <tr class="border-b border-subtle last:border-0">
+                        <td class="px-4 py-2 font-mono text-sm text-primary">
                           {invoice.number ?? '\u2014'}
                         </td>
-                        <td class="px-4 py-2 font-mono text-sm text-gray-400">
+                        <td class="px-4 py-2 font-mono text-sm text-secondary">
                           {formatDate(invoice.createdAt)}
                         </td>
-                        <td class="px-4 py-2 font-mono text-sm text-gray-200">
+                        <td class="px-4 py-2 font-mono text-sm text-primary">
                           {formatCurrency(invoice.amountDue, invoice.currency)}
                         </td>
                         <td class="px-4 py-2">
@@ -384,7 +370,7 @@ export default function CustomerDetailsRoute() {
                               href={invoice.pdfUrl!}
                               target="_blank"
                               rel="noopener noreferrer"
-                              class="font-mono text-xs text-cyan-400 hover:text-cyan-300"
+                              class="font-mono text-xs text-brand-primary hover:text-brand-hover"
                             >
                               Download
                             </a>

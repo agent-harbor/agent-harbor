@@ -94,7 +94,6 @@ export default function SettingsRoute() {
       });
       setOrgSettings(updated);
       setSaveSuccess(true);
-      // Clear success after 3 seconds
       setTimeout(() => setSaveSuccess(false), 3000);
     } catch (err: unknown) {
       setActionError(err instanceof Error ? err.message : 'Failed to update organization name');
@@ -108,7 +107,6 @@ export default function SettingsRoute() {
     setDeleting(true);
     try {
       await apiClient.deleteOrg(MOCK_ORG_ID, { confirmSlug: deleteSlugInput() });
-      // Redirect to landing page after deletion
       window.location.href = '/';
     } catch (err: unknown) {
       setDeleteError(err instanceof Error ? err.message : 'Failed to delete organization');
@@ -126,31 +124,27 @@ export default function SettingsRoute() {
       <Title>Organization Settings - Agent Harbor</Title>
       <PlatformOnly feature="teams" featureLabel="Organization Settings">
         <div class="mx-auto max-w-3xl px-4 py-8">
-          {/* Header */}
           <div class="mb-6">
-            <h1 class="font-mono text-2xl font-bold text-gray-200">Organization Settings</h1>
-            <p class="mt-1 font-mono text-sm text-gray-400">
+            <h1 class="font-mono text-2xl font-bold text-primary">Organization Settings</h1>
+            <p class="mt-1 font-mono text-sm text-secondary">
               Manage your organization's details and preferences
             </p>
           </div>
 
-          {/* Action error */}
           <Show when={actionError()}>
-            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+            <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
               {actionError()}
             </div>
           </Show>
 
-          {/* Organization Info Section */}
-          <div class="mb-8 rounded-lg border border-gray-800 bg-[#0d1117] p-6">
-            <h2 class="mb-4 font-mono text-lg font-semibold text-gray-200">
+          <div class="mb-8 rounded-lg border border-default bg-surface-card p-6">
+            <h2 class="mb-4 font-mono text-lg font-semibold text-primary">
               Organization Information
             </h2>
 
             <form onSubmit={handleSaveName} class="space-y-4">
-              {/* Organization Name */}
               <div>
-                <label for="org-name" class="mb-1.5 block font-mono text-sm text-gray-200">
+                <label for="org-name" class="mb-1.5 block font-mono text-sm text-primary">
                   Organization Name
                 </label>
                 <div class="flex items-center gap-3">
@@ -163,35 +157,35 @@ export default function SettingsRoute() {
                       setNameError('');
                       setSaveSuccess(false);
                     }}
-                    class="flex-1 rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                    class="flex-1 rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <button
                     type="submit"
                     disabled={saving() || !isNameDirty()}
-                    class="rounded-md bg-cyan-600 px-4 py-2 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                    class="rounded-md bg-brand-primary px-4 py-2 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
                   >
                     {saving() ? 'Saving...' : 'Save'}
                   </button>
                 </div>
                 <Show when={nameError()}>
-                  <p class="mt-1 font-mono text-xs text-red-400">{nameError()}</p>
+                  <p class="mt-1 font-mono text-xs text-status-error">{nameError()}</p>
                 </Show>
                 <Show when={saveSuccess()}>
-                  <p class="mt-1 font-mono text-xs text-green-400">Organization name updated</p>
+                  <p class="mt-1 font-mono text-xs text-status-success">
+                    Organization name updated
+                  </p>
                 </Show>
               </div>
 
-              {/* Slug (read-only) */}
               <div>
-                <label class="mb-1.5 block font-mono text-sm text-gray-200">Slug</label>
-                <div class="rounded-md border border-gray-700 bg-gray-900/50 px-3 py-2 font-mono text-sm text-gray-400">
+                <label class="mb-1.5 block font-mono text-sm text-primary">Slug</label>
+                <div class="rounded-md border border-default bg-surface-overlay/50 px-3 py-2 font-mono text-sm text-secondary">
                   {orgSettings().slug}
                 </div>
               </div>
 
-              {/* Plan */}
               <div>
-                <label class="mb-1.5 block font-mono text-sm text-gray-200">Current Plan</label>
+                <label class="mb-1.5 block font-mono text-sm text-primary">Current Plan</label>
                 <span
                   class={`inline-block rounded border px-2.5 py-1 font-mono text-xs font-semibold capitalize ${planBadgeClasses(orgSettings().plan)}`}
                 >
@@ -199,19 +193,17 @@ export default function SettingsRoute() {
                 </span>
               </div>
 
-              {/* Created date */}
               <div>
-                <p class="font-mono text-sm text-gray-400">
+                <p class="font-mono text-sm text-secondary">
                   {formatOrgCreatedDate(orgSettings().createdAt)}
                 </p>
               </div>
             </form>
           </div>
 
-          {/* Danger Zone */}
-          <div class="rounded-lg border-2 border-red-800 bg-[#0d1117] p-6">
-            <h2 class="mb-2 font-mono text-lg font-semibold text-red-400">Danger Zone</h2>
-            <p class="mb-4 font-mono text-sm text-gray-400">
+          <div class="rounded-lg border-2 border-red-800 bg-surface-card p-6">
+            <h2 class="mb-2 font-mono text-lg font-semibold text-status-error">Danger Zone</h2>
+            <p class="mb-4 font-mono text-sm text-secondary">
               Deleting an organization is permanent and cannot be undone. All data, members, and
               billing information will be removed.
             </p>
@@ -222,24 +214,25 @@ export default function SettingsRoute() {
                 setDeleteSlugInput('');
                 setDeleteError('');
               }}
-              class="rounded-md border border-red-700 bg-red-900/20 px-4 py-2 font-mono text-sm font-semibold text-red-400 transition-colors hover:bg-red-900/40 hover:text-red-300"
+              class="rounded-md border border-red-700 bg-red-900/20 px-4 py-2 font-mono text-sm font-semibold text-status-error transition-colors hover:bg-red-900/40"
             >
               Delete Organization
             </button>
           </div>
 
-          {/* Delete Confirmation Modal */}
           <Show when={showDeleteModal()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-md rounded-lg border border-gray-800 bg-[#0d1117] p-6">
-                <h2 class="mb-2 font-mono text-lg font-bold text-red-400">Delete Organization</h2>
-                <p class="mb-4 font-mono text-sm text-gray-400">
+              <div class="w-full max-w-md rounded-lg border border-default bg-surface-card p-6">
+                <h2 class="mb-2 font-mono text-lg font-bold text-status-error">
+                  Delete Organization
+                </h2>
+                <p class="mb-4 font-mono text-sm text-secondary">
                   This action is irreversible. Type the organization slug{' '}
-                  <span class="font-semibold text-gray-200">{orgSettings().slug}</span> to confirm.
+                  <span class="font-semibold text-primary">{orgSettings().slug}</span> to confirm.
                 </p>
 
                 <Show when={deleteError()}>
-                  <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+                  <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                     {deleteError()}
                   </div>
                 </Show>
@@ -250,7 +243,7 @@ export default function SettingsRoute() {
                     value={deleteSlugInput()}
                     onInput={e => setDeleteSlugInput(e.currentTarget.value)}
                     placeholder="Type the organization slug to confirm"
-                    class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-red-400 focus:outline-none focus:ring-1 focus:ring-red-400"
+                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-red-400 focus:outline-none focus:ring-1 focus:ring-red-400"
                   />
                 </div>
 
@@ -258,7 +251,7 @@ export default function SettingsRoute() {
                   <button
                     type="button"
                     onClick={() => setShowDeleteModal(false)}
-                    class="rounded-md border border-gray-700 px-4 py-2 font-mono text-sm text-gray-400 transition-colors hover:text-gray-200"
+                    class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                   >
                     Cancel
                   </button>

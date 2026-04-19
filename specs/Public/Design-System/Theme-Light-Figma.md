@@ -1,0 +1,69 @@
+# Theme: Light (Figma Clean)
+
+**Inherits**: [Design-System.md](Design-System.md)
+
+Clean, minimal light theme derived from Figma designs. White backgrounds, blue accents, no glow effects.
+
+## Token Values
+
+### Surfaces
+
+| Token               | Value     | Origin                          |
+| ------------------- | --------- | ------------------------------- |
+| `--surface-page`    | `#ffffff` | White                           |
+| `--surface-card`    | `#f3f3f3` | Light gray (Figma sidebar/card) |
+| `--surface-overlay` | `#ffffff` | White                           |
+| `--surface-hover`   | `#f1f3f5` | Very light gray                 |
+
+### Text
+
+| Token              | Value     | Origin                      |
+| ------------------ | --------- | --------------------------- |
+| `--text-primary`   | `#111827` | Near-black (Figma headings) |
+| `--text-secondary` | `#4b5563` | Gray-600 (Figma body text)  |
+| `--text-muted`     | `#7c7c7c` | Mid-gray (Figma metadata)   |
+| `--text-heading`   | `#000000` | Black (Figma card titles)   |
+| `--text-inverse`   | `#ffffff` | White on dark bg            |
+
+### Borders
+
+| Token              | Value     | Origin                               |
+| ------------------ | --------- | ------------------------------------ |
+| `--border-default` | `#e2e8f0` | Light border (Figma inputs)          |
+| `--border-subtle`  | `#dcdcdc` | Lighter border (Figma separators)    |
+| `--border-active`  | `#0044ff` | Blue selection (Figma selected card) |
+
+### Brand
+
+| Token             | Value                   | Origin                              |
+| ----------------- | ----------------------- | ----------------------------------- |
+| `--brand-primary` | `#2881ff`               | Blue accent (Figma file edit links) |
+| `--brand-hover`   | `#0044ff`               | Darker blue                         |
+| `--brand-light`   | `rgba(40,129,255,0.08)` | Subtle blue bg                      |
+| `--brand-glow`    | `transparent`           | No glow in light theme              |
+
+### Status
+
+| Token              | Value     | Origin     |
+| ------------------ | --------- | ---------- |
+| `--status-success` | `#16a34a` | green-600  |
+| `--status-active`  | `#ea580c` | orange-600 |
+| `--status-warning` | `#ca8a04` | yellow-600 |
+| `--status-error`   | `#dc2626` | red-600    |
+| `--status-neutral` | `#9ca3af` | gray-400   |
+
+### Scrollbar
+
+| Token                      | Value     |
+| -------------------------- | --------- |
+| `--scrollbar-track`        | `#f3f4f6` |
+| `--scrollbar-thumb`        | `#d1d5db` |
+| `--scrollbar-thumb-hover`  | `#9ca3af` |
+| `--scrollbar-thumb-active` | `#2881ff` |
+
+## Light-Specific Notes
+
+- **No glow effects**: `--brand-glow` is `transparent`. The `.neon-text` and `.shadow-brand-glow` classes produce no visible effect.
+- **No grid background**: The `.bg-grid-pattern` is not used in the light theme.
+- **Clean, flat aesthetic**: Cards use subtle borders and light gray backgrounds. No box shadows on hover.
+- **Backdrop blur**: Modals still use `backdrop-blur-md` but over a lighter overlay.

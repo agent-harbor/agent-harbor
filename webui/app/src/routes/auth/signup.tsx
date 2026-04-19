@@ -85,22 +85,22 @@ export default function SignUpRoute() {
   return (
     <>
       <Title>Sign Up - Agent Harbor</Title>
-      <div class="flex min-h-screen items-center justify-center bg-gray-950 px-4">
+      <div class="flex min-h-screen items-center justify-center bg-surface-page px-4">
         <div class="w-full max-w-md">
           {/* Logo */}
           <div class="mb-8 text-center">
-            <h1 class="font-mono text-2xl font-bold text-cyan-400">Agent Harbor</h1>
-            <p class="mt-2 text-sm text-gray-400">Create your account</p>
+            <h1 class="font-mono text-2xl font-bold text-brand-primary">Agent Harbor</h1>
+            <p class="mt-2 text-sm text-secondary">Create your account</p>
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-gray-800 bg-[#0d1117] p-8">
+          <div class="rounded-lg border border-default bg-surface-card p-8">
             <Show when={formState() === 'success'}>
-              <div class="rounded-md border border-green-800 bg-green-900/20 px-4 py-3 text-sm text-green-400">
+              <div class="rounded-md border border-green-800 bg-green-900/20 px-4 py-3 text-sm text-status-success">
                 {successMessage()}
               </div>
-              <p class="mt-4 text-center font-mono text-sm text-gray-400">
-                <A href="/auth/login" class="text-cyan-400 hover:text-cyan-300">
+              <p class="mt-4 text-center font-mono text-sm text-secondary">
+                <A href="/auth/login" class="text-brand-primary hover:text-brand-hover">
                   Go to Sign In
                 </A>
               </p>
@@ -112,21 +112,21 @@ export default function SignUpRoute() {
                 <button
                   type="button"
                   disabled
-                  class="flex w-full items-center justify-center gap-2 rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-400 opacity-60"
+                  class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
                 >
                   Continue with GitHub
                 </button>
                 <button
                   type="button"
                   disabled
-                  class="flex w-full items-center justify-center gap-2 rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-400 opacity-60"
+                  class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
                 >
                   Continue with Google
                 </button>
                 <button
                   type="button"
                   disabled
-                  class="flex w-full items-center justify-center gap-2 rounded-md border border-gray-700 bg-gray-900 px-4 py-2.5 font-mono text-sm text-gray-400 opacity-60"
+                  class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
                 >
                   Continue with GitLab
                 </button>
@@ -134,23 +134,23 @@ export default function SignUpRoute() {
 
               <div class="relative mb-6">
                 <div class="absolute inset-0 flex items-center">
-                  <div class="w-full border-t border-gray-700" />
+                  <div class="w-full border-t border-default" />
                 </div>
                 <div class="relative flex justify-center text-xs">
-                  <span class="bg-[#0d1117] px-2 text-gray-500">or</span>
+                  <span class="bg-surface-card px-2 text-muted">or</span>
                 </div>
               </div>
 
               {/* Form */}
               <form onSubmit={handleSubmit} class="space-y-4">
                 <Show when={serverError()}>
-                  <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
+                  <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                     {serverError()}
                   </div>
                 </Show>
 
                 <div>
-                  <label for="name" class="mb-1.5 block font-mono text-sm text-gray-200">
+                  <label for="name" class="mb-1.5 block font-mono text-sm text-primary">
                     Name
                   </label>
                   <input
@@ -159,15 +159,15 @@ export default function SignUpRoute() {
                     value={name()}
                     onInput={e => setName(e.currentTarget.value)}
                     placeholder="Your name"
-                    class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['name']}>
-                    <p class="mt-1 text-xs text-red-400">{errors()['name']}</p>
+                    <p class="mt-1 text-xs text-status-error">{errors()['name']}</p>
                   </Show>
                 </div>
 
                 <div>
-                  <label for="email" class="mb-1.5 block font-mono text-sm text-gray-200">
+                  <label for="email" class="mb-1.5 block font-mono text-sm text-primary">
                     Email
                   </label>
                   <input
@@ -176,15 +176,15 @@ export default function SignUpRoute() {
                     value={email()}
                     onInput={e => setEmail(e.currentTarget.value)}
                     placeholder="you@example.com"
-                    class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['email']}>
-                    <p class="mt-1 text-xs text-red-400">{errors()['email']}</p>
+                    <p class="mt-1 text-xs text-status-error">{errors()['email']}</p>
                   </Show>
                 </div>
 
                 <div>
-                  <label for="password" class="mb-1.5 block font-mono text-sm text-gray-200">
+                  <label for="password" class="mb-1.5 block font-mono text-sm text-primary">
                     Password
                   </label>
                   <input
@@ -193,27 +193,27 @@ export default function SignUpRoute() {
                     value={password()}
                     onInput={e => setPassword(e.currentTarget.value)}
                     placeholder="Min. 8 characters"
-                    class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={password()}>
                     <div class="mt-2">
-                      <div class="h-1 w-full rounded-full bg-gray-800">
+                      <div class="h-1 w-full rounded-full bg-surface-hover">
                         <div
                           class={`h-1 rounded-full transition-all ${strengthColor()} ${strengthWidth()}`}
                         />
                       </div>
-                      <p class="mt-1 text-xs text-gray-500">
+                      <p class="mt-1 text-xs text-muted">
                         Strength: <span class="capitalize">{strengthLabel()}</span>
                       </p>
                     </div>
                   </Show>
                   <Show when={errors()['password']}>
-                    <p class="mt-1 text-xs text-red-400">{errors()['password']}</p>
+                    <p class="mt-1 text-xs text-status-error">{errors()['password']}</p>
                   </Show>
                 </div>
 
                 <div>
-                  <label for="confirmPassword" class="mb-1.5 block font-mono text-sm text-gray-200">
+                  <label for="confirmPassword" class="mb-1.5 block font-mono text-sm text-primary">
                     Confirm Password
                   </label>
                   <input
@@ -222,10 +222,10 @@ export default function SignUpRoute() {
                     value={confirmPassword()}
                     onInput={e => setConfirmPassword(e.currentTarget.value)}
                     placeholder="Re-enter password"
-                    class="w-full rounded-md border border-gray-700 bg-gray-900 px-3 py-2 font-mono text-sm text-gray-200 placeholder-gray-500 focus:border-cyan-400 focus:outline-none focus:ring-1 focus:ring-cyan-400"
+                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['confirmPassword']}>
-                    <p class="mt-1 text-xs text-red-400">{errors()['confirmPassword']}</p>
+                    <p class="mt-1 text-xs text-status-error">{errors()['confirmPassword']}</p>
                   </Show>
                 </div>
 
@@ -235,28 +235,28 @@ export default function SignUpRoute() {
                     type="checkbox"
                     checked={acceptTerms()}
                     onChange={e => setAcceptTerms(e.currentTarget.checked)}
-                    class="mt-1 h-4 w-4 rounded border-gray-700 bg-gray-900 text-cyan-400 focus:ring-cyan-400"
+                    class="mt-1 h-4 w-4 rounded border-default bg-surface-overlay text-brand-primary focus:ring-brand-primary"
                   />
-                  <label for="acceptTerms" class="font-mono text-xs text-gray-400">
+                  <label for="acceptTerms" class="font-mono text-xs text-secondary">
                     I agree to the Terms of Service and Privacy Policy
                   </label>
                 </div>
                 <Show when={errors()['acceptTerms']}>
-                  <p class="text-xs text-red-400">{errors()['acceptTerms']}</p>
+                  <p class="text-xs text-status-error">{errors()['acceptTerms']}</p>
                 </Show>
 
                 <button
                   type="submit"
                   disabled={formState() === 'submitting'}
-                  class="w-full rounded-md bg-cyan-600 px-4 py-2.5 font-mono text-sm font-semibold text-white transition-colors hover:bg-cyan-500 disabled:opacity-50"
+                  class="w-full rounded-md bg-brand-primary px-4 py-2.5 font-mono text-sm font-semibold text-inverse transition-colors hover:bg-brand-hover disabled:opacity-50"
                 >
                   {formState() === 'submitting' ? 'Creating account...' : 'Create Account'}
                 </button>
               </form>
 
-              <p class="mt-6 text-center font-mono text-sm text-gray-400">
+              <p class="mt-6 text-center font-mono text-sm text-secondary">
                 Already have an account?{' '}
-                <A href="/auth/login" class="text-cyan-400 hover:text-cyan-300">
+                <A href="/auth/login" class="text-brand-primary hover:text-brand-hover">
                   Sign in
                 </A>
               </p>
