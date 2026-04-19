@@ -9,6 +9,7 @@ import { MetaProvider, Title, Meta } from '@solidjs/meta';
 import { isServer, getRequestEvent } from 'solid-js/web';
 import { Suspense } from 'solid-js';
 
+import { PlatformProvider } from './contexts/PlatformContext';
 import { SessionProvider } from './contexts/SessionContext';
 import { DraftProvider } from './contexts/DraftContext';
 import { FocusProvider } from './contexts/FocusContext';
@@ -31,21 +32,23 @@ export default function App() {
       <Title>Agent Harbor</Title>
       <Meta name="description" content="Create and manage AI agent coding sessions" />
       <Meta name="viewport" content="width=device-width, initial-scale=1.0" />
-      <ToastProvider>
-        <SessionProvider>
-          <DraftProvider>
-            <FocusProvider>
-              <BreadcrumbProvider>
-                <TokenUsageProvider>
-                  <Router url={initialUrl} root={props => <Suspense>{props.children}</Suspense>}>
-                    <FileRoutes />
-                  </Router>
-                </TokenUsageProvider>
-              </BreadcrumbProvider>
-            </FocusProvider>
-          </DraftProvider>
-        </SessionProvider>
-      </ToastProvider>
+      <PlatformProvider>
+        <ToastProvider>
+          <SessionProvider>
+            <DraftProvider>
+              <FocusProvider>
+                <BreadcrumbProvider>
+                  <TokenUsageProvider>
+                    <Router url={initialUrl} root={props => <Suspense>{props.children}</Suspense>}>
+                      <FileRoutes />
+                    </Router>
+                  </TokenUsageProvider>
+                </BreadcrumbProvider>
+              </FocusProvider>
+            </DraftProvider>
+          </SessionProvider>
+        </ToastProvider>
+      </PlatformProvider>
     </MetaProvider>
   );
 }

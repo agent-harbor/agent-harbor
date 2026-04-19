@@ -17,56 +17,21 @@
 
 import { RouteSectionProps, A, useLocation } from '@solidjs/router';
 import { Title, Meta } from '@solidjs/meta';
+import { For } from 'solid-js';
 
-/**
- * Navigation items for the portal sidebar.
- */
-const NAV_ITEMS = [
-  {
-    name: 'Dashboard',
-    href: '/portal',
-    icon: 'M3 12l2-2m0 0l7-7 7 7M5 10v10a1 1 0 001 1h3m10-11l2 2m-2-2v10a1 1 0 01-1 1h-3m-6 0a1 1 0 001-1v-4a1 1 0 011-1h2a1 1 0 011 1v4a1 1 0 001 1m-6 0h6',
-    exact: true,
-  },
-  {
-    name: 'API Keys',
-    href: '/portal/api-keys',
-    icon: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z',
-    exact: true,
-  },
-  {
-    name: 'Usage',
-    href: '/portal/usage',
-    icon: 'M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z',
-    exact: true,
-  },
-  {
-    name: 'Documentation',
-    href: '/portal/docs',
-    icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z',
-    exact: true,
-  },
-  {
-    name: 'Support',
-    href: '/portal/support',
-    icon: 'M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z',
-    exact: true,
-  },
-  {
-    name: 'Billing',
-    href: '/portal/billing',
-    icon: 'M3 10h18M7 15h1m4 0h1m-7 4h12a3 3 0 003-3V8a3 3 0 00-3-3H6a3 3 0 00-3 3v8a3 3 0 003 3z',
-    exact: true,
-  },
-];
+import { usePlatform } from '~/contexts/PlatformContext';
+import { getPortalNavSections, type NavItem } from '~/lib/nav-registry';
 
 export default function PortalLayout(props: RouteSectionProps) {
   const location = useLocation();
+  const { capabilities } = usePlatform();
+
+  const sections = () => getPortalNavSections(capabilities());
 
   /**
    * Check if a nav item is currently active.
    */
-  const isActive = (item: (typeof NAV_ITEMS)[0]) => {
+  const isActive = (item: NavItem) => {
     if (item.exact) {
       return location.pathname === item.href;
     }
@@ -98,37 +63,52 @@ export default function PortalLayout(props: RouteSectionProps) {
 
           {/* Navigation */}
           <nav class="mt-6 px-3">
-            <ul class="space-y-1">
-              {NAV_ITEMS.map(item => (
-                <li>
-                  <A
-                    href={item.href}
-                    class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
-                      isActive(item)
-                        ? 'bg-brand/10 text-brand font-semibold border-l-2 border-brand'
-                        : 'text-gray-500 hover:bg-gray-800 hover:text-gray-200'
-                    }`}
-                  >
-                    <svg
-                      class={`mr-3 h-5 w-5 ${
-                        isActive(item) ? 'text-brand' : 'text-gray-500 group-hover:text-gray-300'
-                      }`}
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d={item.icon}
-                      />
-                    </svg>
-                    {item.name}
-                  </A>
-                </li>
-              ))}
-            </ul>
+            <For each={sections()}>
+              {section => (
+                <div class={section.title ? 'mt-6' : ''}>
+                  {section.title && (
+                    <h3 class="mb-2 px-3 text-xs font-semibold uppercase tracking-wider text-gray-500">
+                      {section.title}
+                    </h3>
+                  )}
+                  <ul class="space-y-1">
+                    <For each={section.items}>
+                      {item => (
+                        <li>
+                          <A
+                            href={item.href}
+                            class={`group flex items-center rounded-md px-3 py-2 text-sm font-medium ${
+                              isActive(item)
+                                ? 'bg-brand/10 text-brand font-semibold border-l-2 border-brand'
+                                : 'text-gray-500 hover:bg-gray-800 hover:text-gray-200'
+                            }`}
+                          >
+                            <svg
+                              class={`mr-3 h-5 w-5 ${
+                                isActive(item)
+                                  ? 'text-brand'
+                                  : 'text-gray-500 group-hover:text-gray-300'
+                              }`}
+                              fill="none"
+                              stroke="currentColor"
+                              viewBox="0 0 24 24"
+                            >
+                              <path
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                stroke-width="2"
+                                d={item.icon}
+                              />
+                            </svg>
+                            {item.name}
+                          </A>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </div>
+              )}
+            </For>
           </nav>
 
           {/* Back to main app */}

@@ -63,6 +63,7 @@ export default defineConfig({
     // Define environment variables available at build time
     define: {
       'import.meta.env.VITE_STATIC_BUILD': JSON.stringify(isStaticBuild ? 'true' : 'false'),
+      'import.meta.env.VITE_AH_PLATFORM': JSON.stringify(process.env['AH_PLATFORM'] || 'false'),
     },
     plugins: [
       tailwindcss(),

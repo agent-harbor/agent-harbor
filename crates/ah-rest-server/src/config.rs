@@ -10,7 +10,7 @@
 //!
 //! Configuration is loaded in that order, with later sources overriding earlier ones.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
 // =============================================================================
@@ -68,6 +68,34 @@ impl DeploymentMode {
     }
 }
 
+// =============================================================================
+// Platform Configuration (Commercial Features)
+// =============================================================================
+
+/// Platform feature configuration for commercial/hosted deployments.
+///
+/// When `enabled` is false (the default), the server operates in local/OSS mode
+/// with no platform-specific features (auth, billing, teams, managed executors).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlatformConfig {
+    /// Enable platform features (auth, billing, teams, managed executors).
+    /// Defaults to `false` for local/OSS deployments.
+    pub enabled: bool,
+
+    /// URL of the billing service (e.g., Stripe integration proxy).
+    /// Only used when `enabled` is true.
+    pub billing_service_url: Option<String>,
+}
+
+impl Default for PlatformConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            billing_service_url: None,
+        }
+    }
+}
+
 /// Server configuration
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
@@ -112,6 +140,9 @@ pub struct ServerConfig {
     ///
     /// If not explicitly set, auto-detected from database URL.
     pub deployment_mode: DeploymentMode,
+
+    /// Platform feature configuration for commercial/hosted deployments.
+    pub platform: PlatformConfig,
 }
 
 /// Execution environment configuration
@@ -192,6 +223,7 @@ impl Default for ServerConfig {
             execution: ExecutionConfig::default(),
             enable_webui: false,
             deployment_mode,
+            platform: PlatformConfig::default(),
         }
     }
 }
@@ -399,6 +431,9 @@ pub struct TomlConfig {
 
     #[serde(default)]
     pub rate_limit: TomlRateLimitConfig,
+
+    #[serde(default)]
+    pub platform: TomlPlatformConfig,
 }
 
 /// Server section of TOML config
@@ -467,6 +502,16 @@ pub struct TomlRateLimitConfig {
 
     /// Burst size
     pub burst_size: Option<u64>,
+}
+
+/// Platform section of TOML config
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TomlPlatformConfig {
+    /// Enable platform features
+    pub enabled: Option<bool>,
+
+    /// Billing service URL
+    pub billing_service_url: Option<String>,
 }
 
 impl ServerConfig {
@@ -583,6 +628,15 @@ impl ServerConfig {
 
         if let Some(burst) = toml.rate_limit.burst_size {
             config.rate_limit.burst_size = burst;
+        }
+
+        // Merge platform config
+        if let Some(enabled) = toml.platform.enabled {
+            config.platform.enabled = enabled;
+        }
+
+        if let Some(url) = &toml.platform.billing_service_url {
+            config.platform.billing_service_url = Some(url.clone());
         }
 
         config

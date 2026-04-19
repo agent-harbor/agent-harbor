@@ -1,0 +1,15 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "ah-platform-api"
+description = "Agent Harbor Platform API endpoints (commercial features)"
+version = "0.0.1"
+edition = "2021"
+license = "AGPL-3.0-only"
+authors = ["Schelling Point Labs Inc."]
+
+[dependencies]
+axum = { version = "0.7" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

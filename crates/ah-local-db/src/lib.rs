@@ -896,6 +896,266 @@ mod integration_tests {
         assert!(updated.last_used_at.is_some());
     }
 
+    // =========================================================================
+    // Platform Schema Migration Tests (M0 — Commercial Features Foundation)
+    // =========================================================================
+
+    /// Test: Platform schema migration applies cleanly and all tables exist
+    /// with the expected columns.
+    #[tokio::test]
+    async fn test_db_migration_platform_schema() {
+        // Database::open_in_memory() runs all migrations automatically
+        let db = Database::open_in_memory().await.unwrap();
+
+        // Helper to verify a table exists and has the expected columns
+        async fn verify_table_columns(pool: &sqlx::AnyPool, table: &str, expected_cols: &[&str]) {
+            use sqlx::Row;
+            let rows = sqlx::query(&format!("PRAGMA table_info({})", table))
+                .fetch_all(pool)
+                .await
+                .unwrap_or_default();
+
+            let col_names: Vec<String> = rows.iter().map(|r| r.get::<String, _>("name")).collect();
+            for expected in expected_cols {
+                assert!(
+                    col_names.iter().any(|n| n == expected),
+                    "Table '{}' missing column '{}'. Found: {:?}",
+                    table,
+                    expected,
+                    col_names
+                );
+            }
+        }
+
+        let pool = db.pool();
+
+        // Verify tenants table has the new platform columns
+        verify_table_columns(
+            pool,
+            "tenants",
+            &[
+                "stripe_customer_id",
+                "plan",
+                "plan_seats_limit",
+                "billing_email",
+                "trial_ends_at",
+            ],
+        )
+        .await;
+
+        // Verify users table
+        verify_table_columns(
+            pool,
+            "users",
+            &[
+                "id",
+                "email",
+                "email_verified",
+                "password_hash",
+                "name",
+                "avatar_url",
+                "oauth_provider",
+                "oauth_provider_id",
+                "created_at",
+                "updated_at",
+            ],
+        )
+        .await;
+
+        // Verify org_members table
+        verify_table_columns(
+            pool,
+            "org_members",
+            &["id", "org_id", "user_id", "role", "invited_by", "joined_at"],
+        )
+        .await;
+
+        // Verify invitations table
+        verify_table_columns(
+            pool,
+            "invitations",
+            &[
+                "id",
+                "org_id",
+                "email",
+                "role",
+                "token",
+                "invited_by",
+                "expires_at",
+                "accepted_at",
+                "created_at",
+            ],
+        )
+        .await;
+
+        // Verify subscriptions table
+        verify_table_columns(
+            pool,
+            "subscriptions",
+            &[
+                "id",
+                "org_id",
+                "stripe_subscription_id",
+                "stripe_price_id",
+                "plan",
+                "status",
+                "current_period_start",
+                "current_period_end",
+                "cancel_at_period_end",
+                "created_at",
+                "updated_at",
+            ],
+        )
+        .await;
+
+        // Verify payment_methods table
+        verify_table_columns(
+            pool,
+            "payment_methods",
+            &[
+                "id",
+                "org_id",
+                "stripe_payment_method_id",
+                "card_brand",
+                "card_last4",
+                "card_exp_month",
+                "card_exp_year",
+                "is_default",
+                "created_at",
+            ],
+        )
+        .await;
+
+        // Verify invoices table
+        verify_table_columns(
+            pool,
+            "invoices",
+            &[
+                "id",
+                "org_id",
+                "stripe_invoice_id",
+                "number",
+                "amount_due",
+                "amount_paid",
+                "currency",
+                "status",
+                "period_start",
+                "period_end",
+                "pdf_url",
+                "created_at",
+            ],
+        )
+        .await;
+
+        // Verify managed_executors table
+        verify_table_columns(
+            pool,
+            "managed_executors",
+            &[
+                "id",
+                "org_id",
+                "machine_class",
+                "os",
+                "region",
+                "name",
+                "status",
+                "provisioned_at",
+                "terminated_at",
+                "hourly_rate_cents",
+                "created_at",
+                "updated_at",
+            ],
+        )
+        .await;
+
+        // Verify executor_usage_records table
+        verify_table_columns(
+            pool,
+            "executor_usage_records",
+            &[
+                "id",
+                "org_id",
+                "executor_id",
+                "period_start",
+                "period_end",
+                "duration_seconds",
+                "reported_to_stripe",
+                "stripe_usage_record_id",
+                "created_at",
+            ],
+        )
+        .await;
+
+        // Verify we can insert into the new tables (smoke test)
+        sqlx::query("INSERT INTO users (id, email) VALUES ('usr-001', 'test@example.com')")
+            .execute(pool)
+            .await
+            .unwrap();
+
+        // Use the default tenant for org_id
+        sqlx::query(
+            "INSERT INTO org_members (id, org_id, user_id, role) VALUES ('om-001', '00000000-0000-0000-0000-000000000000', 'usr-001', 'owner')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO invitations (id, org_id, email, token, expires_at) VALUES ('inv-001', '00000000-0000-0000-0000-000000000000', 'invite@example.com', 'tok-abc', '2026-12-31T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO subscriptions (id, org_id, plan, status) VALUES ('sub-001', '00000000-0000-0000-0000-000000000000', 'pro', 'active')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO payment_methods (id, org_id) VALUES ('pm-001', '00000000-0000-0000-0000-000000000000')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO invoices (id, org_id) VALUES ('inv-bill-001', '00000000-0000-0000-0000-000000000000')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO managed_executors (id, org_id) VALUES ('exec-001', '00000000-0000-0000-0000-000000000000')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            "INSERT INTO executor_usage_records (org_id, executor_id, period_start) VALUES ('00000000-0000-0000-0000-000000000000', 'exec-001', '2026-01-01T00:00:00Z')",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+
+        // Verify cascade delete works (delete tenant should cascade)
+        // We won't actually delete the default tenant since other tests depend on it,
+        // but we can verify the foreign key relationship by checking that the insert succeeded.
+        let user_count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM users").fetch_one(pool).await.unwrap();
+        assert_eq!(user_count.0, 1);
+
+        let member_count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM org_members")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(member_count.0, 1);
+    }
+
     /// Test: Migration adds the starting_points table correctly.
     #[tokio::test]
     async fn test_db_migration_starting_points() {

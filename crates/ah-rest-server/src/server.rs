@@ -320,6 +320,11 @@ impl Server {
             .route(
                 "/starting-points/:id",
                 delete(handlers::starting_points::delete_starting_point),
+            )
+            // Platform capabilities (always available — returns local mode when disabled)
+            .route(
+                "/platform/capabilities",
+                get(handlers::platform::get_capabilities),
             );
 
         // Onboarding routes (separate from /api/v1 namespace)
@@ -366,6 +371,14 @@ impl Server {
         if let Some(mock_state) = &state.mock_control_state {
             let mock_router = crate::mock_control::mock_control_router();
             router = router.merge(mock_router.with_state(mock_state.clone()));
+        }
+
+        // Add platform routes when platform features are enabled.
+        // In M0 this is an empty router; subsequent milestones will add
+        // auth, billing, teams, and managed executor endpoints.
+        if config.platform.enabled {
+            let platform_router: Router<AppState> = Router::new();
+            router = router.merge(platform_router);
         }
 
         let mut app = router.with_state(state).layer(middleware_stack);
