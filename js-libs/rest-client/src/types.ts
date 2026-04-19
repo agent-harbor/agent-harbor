@@ -1408,6 +1408,43 @@ export interface ProvisionExecutorRequest {
 }
 
 // =============================================================================
+// Organization Settings Types (M13)
+// =============================================================================
+
+/**
+ * Organization settings returned by GET /api/v1/orgs/:org_id.
+ */
+export interface OrgSettings {
+  /** Unique organization identifier */
+  id: string;
+  /** Organization display name */
+  name: string;
+  /** URL-safe slug */
+  slug: string;
+  /** Active plan tier */
+  plan: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Request body for updating organization settings.
+ */
+export interface UpdateOrgRequest {
+  /** New organization name (optional) */
+  name?: string;
+}
+
+/**
+ * Confirmation payload for deleting an organization.
+ * The caller must supply the org slug to confirm deletion.
+ */
+export interface DeleteOrgConfirmation {
+  /** Must match the organization slug exactly */
+  confirmSlug: string;
+}
+
+// =============================================================================
 // Admin Panel Types (M12)
 // =============================================================================
 

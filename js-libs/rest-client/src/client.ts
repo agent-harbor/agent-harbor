@@ -41,6 +41,7 @@ import type {
   CheckoutSessionResponse,
   CreateOrgRequest,
   CreateTaskRequest,
+  DeleteOrgConfirmation,
   CreateTaskResponse,
   DraftCreate,
   DraftTask,
@@ -54,6 +55,7 @@ import type {
   ManagedExecutor,
   OrgMember,
   OrgResponse,
+  OrgSettings,
   PaymentMethod,
   PortalSessionResponse,
   ProvisionExecutorRequest,
@@ -74,6 +76,7 @@ import type {
   SignUpRequest,
   SubscriptionInfo,
   TaskExecutorRequest,
+  UpdateOrgRequest,
   UsageExportParams,
 } from './types.js';
 
@@ -706,6 +709,49 @@ export class ApiClient {
     return this.request(`/orgs/${orgId}/invitations`, {
       method: 'POST',
       body: JSON.stringify(data),
+    });
+  }
+
+  // ===========================================================================
+  // Organization Settings Operations (M13)
+  // ===========================================================================
+
+  /**
+   * Gets organization settings.
+   *
+   * @param orgId - Organization ID
+   * @returns Organization settings
+   */
+  async getOrgSettings(orgId: string): Promise<OrgSettings> {
+    return this.request(`/orgs/${orgId}`);
+  }
+
+  /**
+   * Updates organization settings.
+   *
+   * @param orgId - Organization ID
+   * @param data - Fields to update
+   * @returns Updated organization settings
+   */
+  async updateOrgSettings(orgId: string, data: UpdateOrgRequest): Promise<OrgSettings> {
+    return this.request(`/orgs/${orgId}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Deletes an organization.
+   *
+   * The caller must provide the org slug as confirmation.
+   *
+   * @param orgId - Organization ID
+   * @param confirmation - Deletion confirmation with slug
+   */
+  async deleteOrg(orgId: string, confirmation: DeleteOrgConfirmation): Promise<void> {
+    await this.request(`/orgs/${orgId}`, {
+      method: 'DELETE',
+      body: JSON.stringify(confirmation),
     });
   }
 

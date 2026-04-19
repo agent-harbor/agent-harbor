@@ -120,6 +120,10 @@ export type {
   CreateOrgRequest,
   OrgResponse,
   InviteMembersRequest,
+  // Organization settings types (M13)
+  OrgSettings,
+  UpdateOrgRequest,
+  DeleteOrgConfirmation,
   // Team management types (M5)
   OrgMember,
   ChangeRoleRequest,

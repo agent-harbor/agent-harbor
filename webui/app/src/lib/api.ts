@@ -108,6 +108,13 @@ export type {
   InviteMembersRequest,
 } from '@agent-harbor/rest-client';
 
+// Re-export organization settings types (M13)
+export type {
+  OrgSettings,
+  UpdateOrgRequest,
+  DeleteOrgConfirmation,
+} from '@agent-harbor/rest-client';
+
 // Re-export team management types (M5)
 export type {
   OrgMember,

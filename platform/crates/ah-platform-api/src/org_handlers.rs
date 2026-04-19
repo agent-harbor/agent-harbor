@@ -8,10 +8,11 @@ use crate::auth_handlers::{AuthError, MessageResponse};
 use axum::{
     Json,
     extract::{Path, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use tracing::info;
 
 // =============================================================================
@@ -33,6 +34,17 @@ pub struct OrgResponse {
     pub slug: String,
     pub plan: String,
     pub created_at: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateOrgRequest {
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteOrgConfirmation {
+    pub confirm_slug: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,6 +212,160 @@ pub async fn invite_members(
     Ok(Json(MessageResponse {
         message: format!("{} invitation(s) sent", req.invitations.len()),
     }))
+}
+
+/// GET /api/v1/orgs/:org_id
+pub async fn get_org_settings(
+    State(state): State<PlatformApiState>,
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<OrgResponse>, AuthError> {
+    // Authenticate caller
+    let user_id = crate::middleware::extract_auth_user(&headers, &state.jwt_config)?;
+
+    // Verify membership
+    crate::middleware::get_member_role(&state.pool, &user_id, &org_id).await?;
+
+    // Fetch tenant
+    let row = sqlx::query(
+        "SELECT id, name, slug, settings, created_at FROM tenants WHERE id = $1 AND status = 'active'",
+    )
+    .bind(&org_id)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    let row = row.ok_or_else(|| AuthError::NotFound("Organization not found".to_string()))?;
+
+    let id: String = row.get("id");
+    let name: String = row.get("name");
+    let slug: String = row.get("slug");
+    let settings: String = row.get("settings");
+    let created_at: String = row.get("created_at");
+
+    // Extract plan from settings JSON
+    let plan = serde_json::from_str::<serde_json::Value>(&settings)
+        .ok()
+        .and_then(|v| v["plan"].as_str().map(String::from))
+        .unwrap_or_else(|| "free".to_string());
+
+    Ok(Json(OrgResponse {
+        id,
+        name,
+        slug,
+        plan,
+        created_at,
+    }))
+}
+
+/// PATCH /api/v1/orgs/:org_id
+pub async fn update_org_settings(
+    State(state): State<PlatformApiState>,
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateOrgRequest>,
+) -> Result<Json<OrgResponse>, AuthError> {
+    // Authenticate caller
+    let user_id = crate::middleware::extract_auth_user(&headers, &state.jwt_config)?;
+
+    // Only admins can update
+    crate::middleware::require_admin(&state.pool, &user_id, &org_id).await?;
+
+    // Validate name if provided
+    if let Some(ref name) = req.name {
+        if name.trim().is_empty() {
+            return Err(AuthError::BadRequest(
+                "Organization name is required".to_string(),
+            ));
+        }
+        if name.len() > 255 {
+            return Err(AuthError::BadRequest(
+                "Organization name must be 255 characters or fewer".to_string(),
+            ));
+        }
+    }
+
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    // Update name if provided
+    if let Some(ref name) = req.name {
+        sqlx::query("UPDATE tenants SET name = $1, updated_at = $2 WHERE id = $3")
+            .bind(name)
+            .bind(&now)
+            .bind(&org_id)
+            .execute(&state.pool)
+            .await?;
+
+        info!(org_id = %org_id, new_name = %name, "Organization name updated");
+    }
+
+    // Fetch and return updated org
+    let row = sqlx::query("SELECT id, name, slug, settings, created_at FROM tenants WHERE id = $1")
+        .bind(&org_id)
+        .fetch_optional(&state.pool)
+        .await?;
+
+    let row = row.ok_or_else(|| AuthError::NotFound("Organization not found".to_string()))?;
+
+    let id: String = row.get("id");
+    let name: String = row.get("name");
+    let slug: String = row.get("slug");
+    let settings: String = row.get("settings");
+    let created_at: String = row.get("created_at");
+
+    let plan = serde_json::from_str::<serde_json::Value>(&settings)
+        .ok()
+        .and_then(|v| v["plan"].as_str().map(String::from))
+        .unwrap_or_else(|| "free".to_string());
+
+    Ok(Json(OrgResponse {
+        id,
+        name,
+        slug,
+        plan,
+        created_at,
+    }))
+}
+
+/// DELETE /api/v1/orgs/:org_id
+pub async fn delete_org(
+    State(state): State<PlatformApiState>,
+    Path(org_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteOrgConfirmation>,
+) -> Result<Response, AuthError> {
+    // Authenticate caller
+    let user_id = crate::middleware::extract_auth_user(&headers, &state.jwt_config)?;
+
+    // Only admins can delete
+    crate::middleware::require_admin(&state.pool, &user_id, &org_id).await?;
+
+    // Fetch org to verify slug
+    let row = sqlx::query("SELECT slug FROM tenants WHERE id = $1 AND status = 'active'")
+        .bind(&org_id)
+        .fetch_optional(&state.pool)
+        .await?;
+
+    let row = row.ok_or_else(|| AuthError::NotFound("Organization not found".to_string()))?;
+    let actual_slug: String = row.get("slug");
+
+    if req.confirm_slug != actual_slug {
+        return Err(AuthError::BadRequest(
+            "Confirmation slug does not match the organization slug".to_string(),
+        ));
+    }
+
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    // Soft-delete: mark tenant as deleted
+    sqlx::query("UPDATE tenants SET status = 'deleted', updated_at = $1 WHERE id = $2")
+        .bind(&now)
+        .bind(&org_id)
+        .execute(&state.pool)
+        .await?;
+
+    info!(org_id = %org_id, "Organization deleted — subscription cancellation would be triggered");
+
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 // =============================================================================

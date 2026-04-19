@@ -62,12 +62,20 @@ pub fn auth_router() -> axum::Router<PlatformApiState> {
 ///
 /// Mounts all `/api/v1/orgs/*` endpoints under a nested Axum router.
 pub fn org_router() -> axum::Router<PlatformApiState> {
-    use axum::routing::post;
+    use axum::routing::{delete, get, patch, post};
 
-    axum::Router::new().route("/api/v1/orgs", post(org_handlers::create_org)).route(
-        "/api/v1/orgs/:org_id/invitations",
-        post(org_handlers::invite_members),
-    )
+    axum::Router::new()
+        .route("/api/v1/orgs", post(org_handlers::create_org))
+        .route(
+            "/api/v1/orgs/:org_id",
+            get(org_handlers::get_org_settings)
+                .patch(org_handlers::update_org_settings)
+                .delete(org_handlers::delete_org),
+        )
+        .route(
+            "/api/v1/orgs/:org_id/invitations",
+            post(org_handlers::invite_members),
+        )
 }
 
 /// Build the team management router.

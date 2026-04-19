@@ -3,7 +3,7 @@
 
 //! Integration tests for the platform organization endpoints.
 
-use ah_auth::{JwtConfig, RateLimiter};
+use ah_auth::{AccessTokenClaims, JwtConfig, RateLimiter, create_access_token};
 use ah_platform_api::PlatformApiState;
 use axum::{
     Router,
@@ -263,6 +263,165 @@ async fn test_create_org_empty_name() {
         .uri("/api/v1/orgs")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"name":"","slug":"test-org"}"#))
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+// ============================================================================
+// M13: Organization Settings Tests
+// ============================================================================
+
+/// Helper: create an org and set up a user + org_member row, returning
+/// (org_id, bearer_token).
+async fn create_org_with_auth(pool: &AnyPool, slug: &str) -> (String, String) {
+    let user_id = uuid::Uuid::new_v4().to_string();
+    let org_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+
+    // Insert user
+    sqlx::query("INSERT INTO users (id, email, name) VALUES ($1, $2, $3)")
+        .bind(&user_id)
+        .bind(&format!("{}@test.com", slug))
+        .bind("Test User")
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // Insert tenant
+    sqlx::query(
+        "INSERT INTO tenants (id, name, slug, status, settings, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', '{\"plan\":\"team\"}', $4, $5)",
+    )
+    .bind(&org_id)
+    .bind(&format!("{} Corp", slug))
+    .bind(slug)
+    .bind(&now)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Insert org_member as admin
+    let member_id = uuid::Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO org_members (id, org_id, user_id, role, created_at)
+         VALUES ($1, $2, $3, 'admin', $4)",
+    )
+    .bind(&member_id)
+    .bind(&org_id)
+    .bind(&user_id)
+    .bind(&now)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Create JWT
+    let config = jwt_config();
+    let exp = chrono::Utc::now().timestamp() + 900;
+    let claims = AccessTokenClaims {
+        sub: user_id,
+        email: format!("{}@test.com", slug),
+        org_id: Some(org_id.clone()),
+        role: Some("admin".to_string()),
+        exp,
+        iat: chrono::Utc::now().timestamp(),
+    };
+    let token = create_access_token(&config, &claims).unwrap();
+
+    (org_id, format!("Bearer {}", token))
+}
+
+#[tokio::test]
+async fn test_get_org_settings() {
+    let pool = setup_db("org_get_settings_test").await;
+    let state = make_state(pool.clone());
+    let (org_id, bearer) = create_org_with_auth(&pool, "settings-get").await;
+
+    let app = app(state);
+    let req = Request::builder()
+        .method("GET")
+        .uri(&format!("/api/v1/orgs/{}", org_id))
+        .header("Authorization", &bearer)
+        .body(Body::empty())
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp.into_body()).await;
+    assert_eq!(json["id"], org_id);
+    assert_eq!(json["slug"], "settings-get");
+    assert_eq!(json["plan"], "team");
+    assert!(json["name"].is_string());
+    assert!(json["createdAt"].is_string());
+}
+
+#[tokio::test]
+async fn test_update_org_name() {
+    let pool = setup_db("org_update_name_test").await;
+    let state = make_state(pool.clone());
+    let (org_id, bearer) = create_org_with_auth(&pool, "update-name").await;
+
+    let app = app(state);
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&format!("/api/v1/orgs/{}", org_id))
+        .header("content-type", "application/json")
+        .header("Authorization", &bearer)
+        .body(Body::from(r#"{"name":"New Name"}"#))
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let json = body_json(resp.into_body()).await;
+    assert_eq!(json["name"], "New Name");
+    assert_eq!(json["slug"], "update-name");
+}
+
+#[tokio::test]
+async fn test_delete_org() {
+    let pool = setup_db("org_delete_test").await;
+    let state = make_state(pool.clone());
+    let (org_id, bearer) = create_org_with_auth(&pool, "delete-me").await;
+
+    let app = app(state);
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(&format!("/api/v1/orgs/{}", org_id))
+        .header("content-type", "application/json")
+        .header("Authorization", &bearer)
+        .body(Body::from(r#"{"confirmSlug":"delete-me"}"#))
+        .unwrap();
+
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    // Verify tenant status is 'deleted'
+    let row = sqlx::query("SELECT status FROM tenants WHERE id = $1")
+        .bind(&org_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let status: String = sqlx::Row::get(&row, "status");
+    assert_eq!(status, "deleted");
+}
+
+#[tokio::test]
+async fn test_delete_org_wrong_slug() {
+    let pool = setup_db("org_delete_wrong_slug_test").await;
+    let state = make_state(pool.clone());
+    let (org_id, bearer) = create_org_with_auth(&pool, "keep-me").await;
+
+    let app = app(state);
+    let req = Request::builder()
+        .method("DELETE")
+        .uri(&format!("/api/v1/orgs/{}", org_id))
+        .header("content-type", "application/json")
+        .header("Authorization", &bearer)
+        .body(Body::from(r#"{"confirmSlug":"wrong-slug"}"#))
         .unwrap();
 
     let resp = app.oneshot(req).await.unwrap();
