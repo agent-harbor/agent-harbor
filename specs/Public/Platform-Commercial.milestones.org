@@ -58,7 +58,8 @@
 
 ** M0: Platform Architecture, Schema, and Feature Slots Foundation
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :estimated_effort: 5 days
    :END:
 

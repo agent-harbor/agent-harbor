@@ -5,6 +5,7 @@
 
 import type { StorybookConfig } from 'storybook-solidjs-vite';
 import { dirname, resolve } from 'path';
+import { existsSync } from 'fs';
 import { fileURLToPath } from 'url';
 import type { UserConfig } from 'vite';
 import solidSvg from 'vite-plugin-solid-svg';
@@ -16,7 +17,14 @@ function getAbsolutePath(value: string): any {
 }
 
 const config: StorybookConfig = {
-  stories: ['../src/**/*.mdx', '../src/**/*.stories.@(js|jsx|mjs|ts|tsx)'],
+  stories: [
+    '../src/**/*.mdx',
+    '../src/**/*.stories.@(js|jsx|mjs|ts|tsx)',
+    // Include platform stories when the submodule is checked out
+    ...(existsSync(resolve(__dirname, '../../../platform/src'))
+      ? ['../../../platform/src/**/*.stories.@(js|jsx|mjs|ts|tsx)']
+      : []),
+  ],
   addons: [
     getAbsolutePath('@storybook/addon-docs'),
     getAbsolutePath('@storybook/addon-a11y'),
@@ -30,6 +38,7 @@ const config: StorybookConfig = {
     config.resolve.alias = {
       ...(config.resolve.alias as Record<string, string>),
       '~': resolve(__dirname, '../src'),
+      '@agent-harbor/platform': resolve(__dirname, '../../../platform/src'),
     };
 
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components
