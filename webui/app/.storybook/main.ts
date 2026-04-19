@@ -38,7 +38,7 @@ const config: StorybookConfig = {
     config.resolve.alias = {
       ...(config.resolve.alias as Record<string, string>),
       '~': resolve(__dirname, '../src'),
-      '@agent-harbor/platform': resolve(__dirname, '../../../platform/src'),
+      '@agent-harbor/platform': resolve(__dirname, '../../../platform'),
     };
 
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components

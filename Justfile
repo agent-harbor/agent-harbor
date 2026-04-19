@@ -2532,6 +2532,10 @@ electron-format:
 electron-type-check:
     yarn workspace agent-harbor-gui run type-check
 
+# Capture Electron app screenshots for visual design review
+electron-screenshot-stories *args:
+    cd electron-app && npx tsx scripts/capture-screenshots.ts {{args}}
+
 # Test Electron GUI with Playwright
 electron-test: electron-build-webui electron-build-mock-server
     @echo "Building Electron app for testing..."

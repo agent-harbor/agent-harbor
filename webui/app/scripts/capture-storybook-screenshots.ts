@@ -19,7 +19,11 @@
 
 import { chromium, type Browser, type Page } from 'playwright';
 import { existsSync, mkdirSync, rmSync, readdirSync } from 'fs';
-import { resolve, join } from 'path';
+import { resolve, join, dirname } from 'path';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
 
 const SIZES: Record<string, { width: number; height: number }> = {
   wide: { width: 1920, height: 1080 },
