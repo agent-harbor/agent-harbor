@@ -47,10 +47,13 @@ import type {
   Invoice,
   InviteMembersRequest,
   LogsResponse,
+  MachineClass,
+  ManagedExecutor,
   OrgMember,
   OrgResponse,
   PaymentMethod,
   PortalSessionResponse,
+  ProvisionExecutorRequest,
   RefreshTokenRequest,
   RepositoriesListResponse,
   RepositoryItem,
@@ -973,6 +976,79 @@ export class ApiClient {
     }
 
     return response.blob();
+  }
+
+  // ===========================================================================
+  // Managed Executor Operations (M11)
+  // ===========================================================================
+
+  /**
+   * Lists available machine classes for provisioning executors.
+   *
+   * @returns Array of machine classes
+   */
+  async listMachineClasses(): Promise<MachineClass[]> {
+    return this.request('/machine-classes');
+  }
+
+  /**
+   * Lists managed executors for an organization.
+   *
+   * @param orgId - Organization ID
+   * @returns Array of managed executors
+   */
+  async listExecutors(orgId: string): Promise<ManagedExecutor[]> {
+    return this.request(`/orgs/${orgId}/executors`);
+  }
+
+  /**
+   * Provisions a new managed executor.
+   *
+   * @param orgId - Organization ID
+   * @param data - Provision request data
+   * @returns Created managed executor
+   */
+  async provisionExecutor(orgId: string, data: ProvisionExecutorRequest): Promise<ManagedExecutor> {
+    return this.request(`/orgs/${orgId}/executors`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Stops a running managed executor.
+   *
+   * @param orgId - Organization ID
+   * @param executorId - Executor ID
+   */
+  async stopExecutor(orgId: string, executorId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/executors/${executorId}/stop`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Starts a stopped managed executor.
+   *
+   * @param orgId - Organization ID
+   * @param executorId - Executor ID
+   */
+  async startExecutor(orgId: string, executorId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/executors/${executorId}/start`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Terminates a managed executor permanently.
+   *
+   * @param orgId - Organization ID
+   * @param executorId - Executor ID
+   */
+  async terminateExecutor(orgId: string, executorId: string): Promise<void> {
+    await this.request(`/orgs/${orgId}/executors/${executorId}/terminate`, {
+      method: 'POST',
+    });
   }
 }
 

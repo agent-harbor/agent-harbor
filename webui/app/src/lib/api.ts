@@ -135,6 +135,13 @@ export type {
   UsageExportParams,
 } from '@agent-harbor/rest-client';
 
+// Re-export managed executor types (M11)
+export type {
+  MachineClass,
+  ManagedExecutor,
+  ProvisionExecutorRequest,
+} from '@agent-harbor/rest-client';
+
 // Import the factory function to create our configured client
 import { createApiClient } from '@agent-harbor/rest-client';
 

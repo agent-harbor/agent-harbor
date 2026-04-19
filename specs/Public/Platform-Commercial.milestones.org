@@ -728,7 +728,8 @@
 
 ** M11: Managed Executor UI
    :PROPERTIES:
-   :status: not_started
+   :status: completed
+   :completed: 2026-04-19
    :depends_on: M3, M10
    :estimated_effort: 4 days
    :END:

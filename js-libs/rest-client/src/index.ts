@@ -138,6 +138,10 @@ export type {
   SeatUsageData,
   ExecutorUsageData,
   UsageExportParams,
+  // Managed executor types (M11)
+  MachineClass,
+  ManagedExecutor,
+  ProvisionExecutorRequest,
 } from './types.js';
 
 // Re-export type guards for session events

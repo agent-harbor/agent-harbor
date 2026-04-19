@@ -1338,3 +1338,71 @@ export interface UsageExportParams {
   /** Export format */
   format: 'csv';
 }
+
+// =============================================================================
+// Managed Executor Types (M11)
+// =============================================================================
+
+/**
+ * A machine class available for provisioning managed executors.
+ */
+export interface MachineClass {
+  /** Unique machine class identifier */
+  id: string;
+  /** Human-readable name */
+  name: string;
+  /** Number of virtual CPUs */
+  vcpus: number;
+  /** RAM in gigabytes */
+  ramGb: number;
+  /** Storage in gigabytes */
+  storageGb: number;
+  /** Storage type (e.g., 'SSD', 'NVMe') */
+  storageType: string;
+  /** Hourly rate in cents */
+  hourlyRateCents: number;
+  /** Available operating systems */
+  availableOs: string[];
+  /** Available deployment regions */
+  availableRegions: string[];
+}
+
+/**
+ * A managed executor instance.
+ */
+export interface ManagedExecutor {
+  /** Unique executor identifier */
+  id: string;
+  /** Machine class ID */
+  machineClass: string;
+  /** Operating system */
+  os: string;
+  /** Deployment region */
+  region: string;
+  /** Optional display name */
+  name: string | null;
+  /** Current executor status */
+  status: 'provisioning' | 'running' | 'stopped' | 'terminated';
+  /** ISO 8601 timestamp when the executor was provisioned */
+  provisionedAt: string | null;
+  /** ISO 8601 timestamp when the executor was terminated */
+  terminatedAt: string | null;
+  /** Hourly rate in cents */
+  hourlyRateCents: number;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Request body for provisioning a new managed executor.
+ */
+export interface ProvisionExecutorRequest {
+  /** Machine class ID */
+  machineClass: string;
+  /** Operating system */
+  os: string;
+  /** Deployment region */
+  region: string;
+  /** Optional display name */
+  name?: string;
+}
