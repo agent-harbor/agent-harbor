@@ -24,11 +24,10 @@ import {
   formatHourlyRate,
   validateProvisionForm,
   type ExecutorTab,
-  type ExecutorStatus,
 } from '@agent-harbor/platform/src/viewmodel/executors-vm';
 import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
 import { apiClient } from '~/lib/api';
-import type { ManagedExecutor, MachineClass } from '~/lib/api';
+import type { ManagedExecutor, MachineClass, ProvisionExecutorRequest } from '~/lib/api';
 
 // =============================================================================
 // Mock data — will be replaced with real API calls once org context is wired
@@ -214,12 +213,16 @@ export default function ExecutorsRoute() {
 
     setProvisionSubmitting(true);
     try {
-      const executor = await apiClient.provisionExecutor(MOCK_ORG_ID, {
+      const request: ProvisionExecutorRequest = {
         machineClass: provisionMachineClass(),
         os: provisionOs(),
         region: provisionRegion(),
-        name: provisionName() || undefined,
-      });
+      };
+      const nameValue = provisionName();
+      if (nameValue) {
+        request.name = nameValue;
+      }
+      const executor = await apiClient.provisionExecutor(MOCK_ORG_ID, request);
       setExecutors(prev => [...prev, executor]);
       setShowProvisionModal(false);
       resetProvisionForm();
@@ -516,9 +519,9 @@ export default function ExecutorsRoute() {
                 <h2 class="mb-4 font-mono text-lg font-bold text-gray-200">Provision Executor</h2>
 
                 <form onSubmit={handleProvision} class="space-y-4">
-                  <Show when={provisionErrors()._form}>
+                  <Show when={provisionErrors()['_form']}>
                     <div class="rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-red-400">
-                      {provisionErrors()._form}
+                      {provisionErrors()['_form']}
                     </div>
                   </Show>
 
@@ -550,9 +553,9 @@ export default function ExecutorsRoute() {
                         )}
                       </For>
                     </select>
-                    <Show when={provisionErrors().machineClass}>
+                    <Show when={provisionErrors()['machineClass']}>
                       <p class="mt-1 font-mono text-xs text-red-400">
-                        {provisionErrors().machineClass}
+                        {provisionErrors()['machineClass']}
                       </p>
                     </Show>
                   </div>
@@ -572,8 +575,8 @@ export default function ExecutorsRoute() {
                       <option value="">Select OS...</option>
                       <For each={filteredOs()}>{os => <option value={os}>{os}</option>}</For>
                     </select>
-                    <Show when={provisionErrors().os}>
-                      <p class="mt-1 font-mono text-xs text-red-400">{provisionErrors().os}</p>
+                    <Show when={provisionErrors()['os']}>
+                      <p class="mt-1 font-mono text-xs text-red-400">{provisionErrors()['os']}</p>
                     </Show>
                   </div>
 
@@ -597,8 +600,10 @@ export default function ExecutorsRoute() {
                         {region => <option value={region}>{region}</option>}
                       </For>
                     </select>
-                    <Show when={provisionErrors().region}>
-                      <p class="mt-1 font-mono text-xs text-red-400">{provisionErrors().region}</p>
+                    <Show when={provisionErrors()['region']}>
+                      <p class="mt-1 font-mono text-xs text-red-400">
+                        {provisionErrors()['region']}
+                      </p>
                     </Show>
                   </div>
 

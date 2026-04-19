@@ -168,13 +168,13 @@ export function validateProvisionForm(data: {
   const errors: Record<string, string> = {};
 
   if (!data.machineClass) {
-    errors.machineClass = 'Machine class is required';
+    errors['machineClass'] = 'Machine class is required';
   }
   if (!data.os) {
-    errors.os = 'Operating system is required';
+    errors['os'] = 'Operating system is required';
   }
   if (!data.region) {
-    errors.region = 'Region is required';
+    errors['region'] = 'Region is required';
   }
 
   return errors;
