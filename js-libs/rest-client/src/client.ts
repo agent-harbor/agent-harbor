@@ -104,6 +104,13 @@ import type {
   BrowserProfileListResponse,
   FsBranch,
   SnapshotBrowserData,
+  ArenaStartRequest,
+  ArenaBattle,
+  ArenaVoteRequest,
+  ArenaVoteResponse,
+  ArenaCategory,
+  LeaderboardFilters,
+  LeaderboardResponse,
 } from './types.js';
 
 // =============================================================================
@@ -1693,6 +1700,75 @@ export class ApiClient {
    */
   async listBranches(sessionId: string): Promise<FsBranch[]> {
     return this.request(`/sessions/${sessionId}/branches`);
+  }
+
+  // ===========================================================================
+  // Arena Operations
+  // ===========================================================================
+
+  /**
+   * Starts a new arena battle between two anonymized models.
+   *
+   * The server selects two models based on the arena mode and returns
+   * a battle object with anonymized identities. Model names are revealed
+   * only after voting.
+   *
+   * @param data - Arena start request with prompt, category, mode, and thinking level
+   * @returns The created arena battle
+   */
+  async startArenaBattle(data: ArenaStartRequest): Promise<ArenaBattle> {
+    return this.request('/arena/battles', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Submits a vote for an arena battle.
+   *
+   * Reveals the actual model identities and returns updated ELO ratings.
+   *
+   * @param data - Vote request with battle ID and result
+   * @returns Model reveals and new ELO ratings
+   */
+  async voteArenaBattle(data: ArenaVoteRequest): Promise<ArenaVoteResponse> {
+    return this.request(`/arena/battles/${data.battleId}/vote`, {
+      method: 'POST',
+      body: JSON.stringify({ result: data.result }),
+    });
+  }
+
+  /**
+   * Gets leaderboard data for a category with optional filters.
+   *
+   * @param filters - Category, optional language, and time range
+   * @returns Leaderboard with ranked model ratings
+   */
+  async getLeaderboard(filters: LeaderboardFilters): Promise<LeaderboardResponse> {
+    const params = new URLSearchParams();
+    params.set('category', filters.category);
+    if (filters.language) params.set('language', filters.language);
+    if (filters.timeRange) params.set('timeRange', filters.timeRange);
+
+    return this.request(`/arena/leaderboard?${params.toString()}`);
+  }
+
+  /**
+   * Gets arena battle history with optional filters.
+   *
+   * @param params - Optional limit and category filter
+   * @returns Array of past arena battles
+   */
+  async getArenaBattleHistory(params?: {
+    limit?: number;
+    category?: ArenaCategory;
+  }): Promise<ArenaBattle[]> {
+    const searchParams = new URLSearchParams();
+    if (params?.limit) searchParams.set('limit', params.limit.toString());
+    if (params?.category) searchParams.set('category', params.category);
+
+    const query = searchParams.toString();
+    return this.request(`/arena/battles${query ? `?${query}` : ''}`);
   }
 }
 

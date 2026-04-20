@@ -210,6 +210,19 @@ export type {
   FsBranch,
   FsProviderStatus,
   SnapshotBrowserData,
+  // Arena types
+  ArenaCategory,
+  ArenaMode,
+  ArenaBattleResult,
+  ThinkingLevel,
+  ArenaBattle,
+  ArenaStartRequest,
+  ArenaVoteRequest,
+  ArenaVoteResponse,
+  // ELO & leaderboard types
+  ModelRating,
+  LeaderboardResponse,
+  LeaderboardFilters,
 } from './types.js';
 
 // Re-export type guards for session events

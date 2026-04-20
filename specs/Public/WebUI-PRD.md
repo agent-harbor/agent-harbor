@@ -1006,6 +1006,101 @@ Provides a visual timeline and branch viewer for AgentFS filesystem snapshots wi
 - `POST /api/v1/snapshots/:id/branch` — create a new branch from a snapshot
 - `GET /api/v1/sessions/:id/branches` — list branches for a session
 
+### Arena & Leaderboard System
+
+A competitive evaluation framework that lets users compare LLM outputs head-to-head and track model performance over time. The system has four pillars: a Chat/Research Arena for ad-hoc queries, unified arena integration in the model picker for coding tasks, an ELO rating engine, and leaderboard views.
+
+#### Chat/Research Arena Page (`/arena/chat`)
+
+Presents a single-question input that fans out to two anonymized models, streaming responses side-by-side for blind comparison.
+
+**Layout:**
+
+- **Header**: Page title "Arena", category tabs — Chat / Research / Deep Thinking
+- **Input Area**: Question textarea (multi-line), thinking level selector (Instant / Think / XThink / Deep Think as four pill buttons), arena mode dropdown (High Effort / Balanced / Low Cost / Random), "Battle!" submit button
+- **Response Area** (two side-by-side panes):
+  - Left pane: "Model A" header, streaming response with loading skeleton, thinking indicator
+  - Right pane: "Model B" header, streaming response with loading skeleton, thinking indicator
+- **Vote Row** (appears after both responses complete): Four buttons — "A is better" / "B is better" / "Tie" / "Both bad"
+- **Reveal Panel** (appears after voting): Shows actual model names, providers, and ELO change (e.g., "+12" / "-12") with trend arrows
+- **Battle History** (below, collapsible): Chronological list of past arena battles with prompt preview, result, and models
+
+**Thinking Levels:**
+
+- Instant — standard speed, no extended reasoning
+- Think — moderate chain-of-thought (e.g., Claude with thinking, o1-mini)
+- XThink — extended reasoning budget (e.g., Claude with extended thinking, o1)
+- Deep Think — maximum reasoning depth (e.g., ChatGPT Pro o3, Gemini DeepThink, Grok Heavy)
+
+**API Endpoints:**
+
+- `POST /api/v1/arena/battles` — start a new arena battle (returns battle ID + SSE stream URLs)
+- `POST /api/v1/arena/battles/:id/vote` — submit vote, returns model reveals and ELO changes
+- `GET /api/v1/arena/battles` — list battle history with optional category filter
+
+#### Arena Mode in Model Picker (Unified Approach)
+
+Instead of a separate toggle button, arena options appear directly in the model picker dropdown as a top section.
+
+**Arena Modes Section** (at top of model picker dropdown, separated by a divider):
+
+- **Arena High Effort** — pairs two top-tier models (highest ELO in the relevant category)
+- **Arena Balanced** — pairs models with similar ELO ratings (closest match)
+- **Arena Low Cost** — pairs budget-friendly models (lowest cost per token)
+- **Arena Random** — truly random pairing from all available models
+
+**Behavior:**
+
+- When an arena mode is selected, the model selector badge shows "Arena: Balanced" (or whichever mode) instead of specific model names
+- The actual model pairing is determined server-side at task launch time
+- Models are revealed only AFTER the user picks a winner
+- This applies to both the coding task draft card and the chat/research arena
+- Deselecting the arena mode returns to normal multi-model selection
+
+#### ELO Rating System
+
+Standard ELO calculation tracks model performance across categories.
+
+- **Initial rating**: 1500 for all models
+- **K-factor**: 32 (standard chess ELO)
+- **Categories**: coding, chat, research, deep-thinking (independent ratings per category)
+- **Per-language breakdown**: For coding category, separate ratings per language (Rust, TypeScript, Python, Go, Java, C/C++, Ruby)
+- **Result scoring**: Winner gets score 1, loser gets 0, tie gives 0.5 each, "both bad" gives 0.5 each
+- **Storage**: localStorage for personal ratings; server-side aggregation for platform-wide leaderboards
+- **History**: Rating snapshots over time for trend visualization
+
+#### Leaderboard Pages
+
+##### Coding Leaderboard (`/leaderboard/coding`)
+
+- **Table columns**: Rank (medal for top 3), Model, Provider, ELO, Battles, Win Rate, Trend (7-day ELO change)
+- **Filters**: Programming language (All / Rust / TypeScript / Python / Go / Java / C/C++ / Ruby), task type (All / Bug Fix / Feature / Refactor / Test Writing), time range (All Time / Last 30 Days / Last 7 Days)
+- **Sorting**: By ELO descending (default), clickable column headers
+
+##### Chat Leaderboard (`/leaderboard/chat`)
+
+- Same table structure as coding
+- **Filters**: Question complexity (All / Simple Q&A / Analysis / Creative), time range
+
+##### Deep Thinking Leaderboard (`/leaderboard/deep-thinking`)
+
+- Separate from chat — deep thinking models have fundamentally different use cases
+- **Models**: ChatGPT Pro (o3), Grok Heavy, Gemini DeepThink, Claude with extended thinking
+- Same table and filter structure
+
+##### Research Leaderboard (`/leaderboard/research`)
+
+- Models evaluated on research depth, citation quality, and completeness
+- Same table and filter structure
+- **Filters**: Research type (All / Literature Review / Technical Analysis / Competitive Analysis), time range
+
+**Common Leaderboard Features:**
+
+- Footer showing total battle count and last updated timestamp
+- Trend column: green up-arrow for positive, red down-arrow for negative, dash for zero
+- Provider column: colored badge per provider (Anthropic, OpenAI, Google, xAI, DeepSeek, Alibaba)
+- Responsive layout: table scrolls horizontally on narrow viewports
+
 ### Implementation Plan
 
 Planning and status tracking for this WebUI implementation live in [WebUI.status.md](WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.

@@ -2142,3 +2142,165 @@ export interface SnapshotBrowserData {
   /** ID of the currently active snapshot */
   currentSnapshotId?: string;
 }
+
+// =============================================================================
+// Arena Types
+// =============================================================================
+
+/**
+ * Arena category for segmented ELO tracking and leaderboards.
+ */
+export type ArenaCategory = 'coding' | 'chat' | 'research' | 'deep-thinking';
+
+/**
+ * Arena pairing mode that determines how two models are matched.
+ *
+ * - `high-effort`: Pairs top-tier models (highest ELO)
+ * - `balanced`: Pairs models with similar ELO ratings
+ * - `low-cost`: Pairs budget-friendly models
+ * - `random`: Truly random pairing with no ELO matching
+ */
+export type ArenaMode = 'high-effort' | 'balanced' | 'low-cost' | 'random';
+
+/**
+ * Result of an arena battle vote.
+ */
+export type ArenaBattleResult = 'model_a' | 'model_b' | 'tie' | 'both_bad';
+
+/**
+ * Thinking/reasoning depth level for arena queries.
+ *
+ * - `instant`: Standard speed, no extended reasoning
+ * - `think`: Moderate chain-of-thought
+ * - `xthink`: Extended reasoning budget
+ * - `deep-think`: Maximum reasoning depth (o3, DeepThink, Grok Heavy)
+ */
+export type ThinkingLevel = 'instant' | 'think' | 'xthink' | 'deep-think';
+
+/**
+ * An arena battle between two anonymized models.
+ *
+ * Model identities are concealed until the user votes.
+ */
+export interface ArenaBattle {
+  /** Unique battle identifier */
+  id: string;
+  /** Battle category */
+  category: ArenaCategory;
+  /** Pairing mode used */
+  mode: ArenaMode;
+  /** The prompt or question posed to both models */
+  prompt: string;
+  /** Thinking depth level */
+  thinkingLevel: ThinkingLevel;
+  /** Model A identity (revealed after vote) */
+  modelA: { id: string; name: string; provider: string };
+  /** Model B identity (revealed after vote) */
+  modelB: { id: string; name: string; provider: string };
+  /** Response from Model A */
+  responseA: string;
+  /** Response from Model B */
+  responseB: string;
+  /** Vote result (undefined if not yet voted) */
+  result?: ArenaBattleResult;
+  /** ISO 8601 timestamp of when the vote was cast */
+  votedAt?: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Request body for starting a new arena battle.
+ */
+export interface ArenaStartRequest {
+  /** The prompt or question to send to both models */
+  prompt: string;
+  /** Battle category */
+  category: ArenaCategory;
+  /** Pairing mode */
+  mode: ArenaMode;
+  /** Thinking depth level */
+  thinkingLevel: ThinkingLevel;
+  /** Programming language (for coding category) */
+  language?: string;
+}
+
+/**
+ * Request body for voting on an arena battle.
+ */
+export interface ArenaVoteRequest {
+  /** Battle ID to vote on */
+  battleId: string;
+  /** The vote result */
+  result: ArenaBattleResult;
+}
+
+/**
+ * Response from voting on an arena battle.
+ *
+ * Reveals the model identities and updated ELO ratings.
+ */
+export interface ArenaVoteResponse {
+  /** Model A display name */
+  modelA: string;
+  /** Model B display name */
+  modelB: string;
+  /** New ELO rating for Model A */
+  newEloA: number;
+  /** New ELO rating for Model B */
+  newEloB: number;
+}
+
+// =============================================================================
+// ELO & Leaderboard Types
+// =============================================================================
+
+/**
+ * A model's rating and performance statistics within a category.
+ */
+export interface ModelRating {
+  /** Unique model identifier */
+  modelId: string;
+  /** Human-readable model name */
+  modelName: string;
+  /** Model provider (e.g., "Anthropic", "OpenAI") */
+  provider: string;
+  /** Current ELO rating */
+  elo: number;
+  /** Total number of battles */
+  battles: number;
+  /** Number of wins */
+  wins: number;
+  /** Number of losses */
+  losses: number;
+  /** Number of ties */
+  ties: number;
+  /** ELO change over the last 7 days */
+  trend: number;
+}
+
+/**
+ * Leaderboard response with ranked model ratings.
+ */
+export interface LeaderboardResponse {
+  /** The category this leaderboard covers */
+  category: ArenaCategory;
+  /** Model ratings sorted by ELO descending */
+  ratings: ModelRating[];
+  /** ISO 8601 timestamp of last update */
+  lastUpdated: string;
+  /** Total number of battles in this category */
+  totalBattles: number;
+}
+
+/**
+ * Filters for querying leaderboard data.
+ */
+export interface LeaderboardFilters {
+  /** Leaderboard category */
+  category: ArenaCategory;
+  /** Programming language filter (for coding category) */
+  language?: string;
+  /** Time range filter */
+  timeRange?: '7d' | '30d' | 'all';
+}
