@@ -28,11 +28,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Determine which CI areas are affected by the PR's changed files.
+  check-changes:
+    uses: ./.github/workflows/analyze-changes.yml
+    secrets: inherit
+
   # ============================================================================
   # Job 1: Build dev shells for supported platforms
   # ============================================================================
   build-devshell:
-    if: github.event_name != 'push'
+    needs: [check-changes]
+    if: >-
+      github.event_name != 'push' &&
+      (needs.check-changes.outputs.nix-config == 'true' ||
+       needs.check-changes.outputs.rust-workspace == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -78,6 +87,8 @@ jobs:
   # Builds, pushes to Cachix, and collects metadata (store path, stats) in one step
   # ============================================================================
   build-package:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.nix-config == 'true' || needs.check-changes.outputs.rust-workspace == 'true'
     strategy:
       fail-fast: false
       matrix:
