@@ -15,3 +15,4 @@ export { QuotaEditor, type QuotaEditorProps } from './QuotaEditor';
 export { ApiKeyManager, type ApiKeyManagerProps } from './ApiKeyManager';
 export { UsageChart, type UsageChartProps } from './UsageChart';
 export { AuditLogViewer, type AuditLogViewerProps } from './AuditLogViewer';
+export { FleetDashboard, type FleetDashboardProps } from './FleetDashboard';
