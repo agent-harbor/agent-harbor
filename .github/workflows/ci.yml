@@ -145,10 +145,6 @@ jobs:
       - name: Check test environment
         run: just check-test-environment || true
 
-      - name: Run sandbox-fs tests to fail-fast check the CI runner permissions (Linux)
-        if: matrix.shard == 1 && matrix.name == 'x86_64-linux'
-        run: cargo test -p sandbox-fs
-
       - name: Check compilation
         if: matrix.shard == 1
         run: just check
