@@ -137,7 +137,7 @@ export function getMomentPosition(moment: SessionMoment, timeline: SessionTimeli
     return 0;
   }
 
-  const firstTimestamp = new Date(timeline.moments[0].timestamp).getTime();
+  const firstTimestamp = new Date(timeline.moments[0]!.timestamp).getTime();
   const totalDurationMs = timeline.totalDuration * 1000;
 
   const momentTime = new Date(moment.timestamp).getTime();
@@ -213,31 +213,34 @@ export function groupMomentsByPhase(moments: SessionMoment[]): MomentGroup[] {
   }
 
   const groups: MomentGroup[] = [];
+  const first = moments[0]!;
   let currentGroup: MomentGroup = {
-    label: moments[0].label,
-    moments: [moments[0]],
-    startTime: moments[0].timestamp,
-    endTime: moments[0].timestamp,
+    label: first.label,
+    moments: [first],
+    startTime: first.timestamp,
+    endTime: first.timestamp,
   };
 
   for (let i = 1; i < moments.length; i++) {
-    const prevTime = new Date(moments[i - 1].timestamp).getTime();
-    const currTime = new Date(moments[i].timestamp).getTime();
+    const prev = moments[i - 1]!;
+    const curr = moments[i]!;
+    const prevTime = new Date(prev.timestamp).getTime();
+    const currTime = new Date(curr.timestamp).getTime();
     const gap = currTime - prevTime;
 
     if (gap > PHASE_GROUP_THRESHOLD_MS) {
       // Start a new group
       groups.push(currentGroup);
       currentGroup = {
-        label: moments[i].label,
-        moments: [moments[i]],
-        startTime: moments[i].timestamp,
-        endTime: moments[i].timestamp,
+        label: curr.label,
+        moments: [curr],
+        startTime: curr.timestamp,
+        endTime: curr.timestamp,
       };
     } else {
       // Add to current group
-      currentGroup.moments.push(moments[i]);
-      currentGroup.endTime = moments[i].timestamp;
+      currentGroup.moments.push(curr);
+      currentGroup.endTime = curr.timestamp;
     }
   }
 

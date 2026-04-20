@@ -1513,11 +1513,7 @@ export class ApiClient {
       },
     );
     if (!response.ok) {
-      throw new ApiClientError(
-        `Failed to get screenshot: ${response.statusText}`,
-        response.status,
-        await response.text(),
-      );
+      throw new ApiClientError(`Failed to get screenshot: ${response.statusText}`, response.status);
     }
     return response.blob();
   }

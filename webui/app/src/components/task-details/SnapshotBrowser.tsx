@@ -79,7 +79,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
   const providerIconName = () =>
     getProviderIcon(props.providerStatus.provider as FsSnapshotProvider);
   const providerIconPath = () =>
-    PROVIDER_ICON_PATHS[providerIconName()] ?? PROVIDER_ICON_PATHS.layers;
+    PROVIDER_ICON_PATHS[providerIconName()] ?? PROVIDER_ICON_PATHS['layers'];
 
   const handleCreateBranch = () => {
     const snapId = branchDialogSnapshotId();

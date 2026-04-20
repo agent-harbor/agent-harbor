@@ -216,17 +216,17 @@ describe('sortFindings', () => {
       createFinding({ severity: 'warning', message: 'Warning finding' }),
     ];
     const sorted = sortFindings(findings);
-    expect(sorted[0].severity).toBe('critical');
-    expect(sorted[1].severity).toBe('warning');
-    expect(sorted[2].severity).toBe('info');
+    expect(sorted[0]!.severity).toBe('critical');
+    expect(sorted[1]!.severity).toBe('warning');
+    expect(sorted[2]!.severity).toBe('info');
   });
 
   it('does not mutate the original array', () => {
     const findings = [createFinding({ severity: 'info' }), createFinding({ severity: 'critical' })];
     const original = [...findings];
     sortFindings(findings);
-    expect(findings[0].severity).toBe(original[0].severity);
-    expect(findings[1].severity).toBe(original[1].severity);
+    expect(findings[0]!.severity).toBe(original[0]!.severity);
+    expect(findings[1]!.severity).toBe(original[1]!.severity);
   });
 
   it('maintains relative order within same severity', () => {
@@ -236,16 +236,16 @@ describe('sortFindings', () => {
       createFinding({ severity: 'critical', message: 'Critical' }),
     ];
     const sorted = sortFindings(findings);
-    expect(sorted[0].message).toBe('Critical');
-    expect(sorted[1].message).toBe('First warning');
-    expect(sorted[2].message).toBe('Second warning');
+    expect(sorted[0]!.message).toBe('Critical');
+    expect(sorted[1]!.message).toBe('First warning');
+    expect(sorted[2]!.message).toBe('Second warning');
   });
 
   it('handles single finding', () => {
     const findings = [createFinding({ severity: 'info' })];
     const sorted = sortFindings(findings);
     expect(sorted).toHaveLength(1);
-    expect(sorted[0].severity).toBe('info');
+    expect(sorted[0]!.severity).toBe('info');
   });
 });
 

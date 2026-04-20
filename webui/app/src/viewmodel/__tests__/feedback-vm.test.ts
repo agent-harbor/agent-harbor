@@ -217,7 +217,7 @@ describe('getPendingRequests', () => {
     });
     const result = getPendingRequests([responded, pending]);
     expect(result).toHaveLength(1);
-    expect(result[0].id).toBe('fb-2');
+    expect(result[0]!.id).toBe('fb-2');
   });
 
   it('returns all requests when all are pending', () => {

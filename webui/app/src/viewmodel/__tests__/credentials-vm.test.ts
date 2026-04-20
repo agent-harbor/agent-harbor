@@ -162,7 +162,7 @@ describe('groupByAgentType', () => {
     ];
 
     const groups = groupByAgentType(credentials);
-    expect(groups['Claude Code'][0].id).toBe('b');
-    expect(groups['Claude Code'][1].id).toBe('a');
+    expect(groups['Claude Code']![0]!.id).toBe('b');
+    expect(groups['Claude Code']![1]!.id).toBe('a');
   });
 });

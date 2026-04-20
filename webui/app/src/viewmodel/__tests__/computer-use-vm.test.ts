@@ -126,8 +126,8 @@ describe('flattenTree', () => {
     const node = createNode();
     const flat = flattenTree(node);
     expect(flat).toHaveLength(1);
-    expect(flat[0].depth).toBe(0);
-    expect(flat[0].node.id).toBe('node-1');
+    expect(flat[0]!.depth).toBe(0);
+    expect(flat[0]!.node.id).toBe('node-1');
   });
 
   it('flattens a tree with correct depths', () => {
@@ -135,12 +135,12 @@ describe('flattenTree', () => {
     const flat = flattenTree(tree);
     // root(0) + toolbar(1) + btn-1(2) + btn-2(2) + content(1) + input-1(2)
     expect(flat).toHaveLength(6);
-    expect(flat[0].depth).toBe(0); // root
-    expect(flat[1].depth).toBe(1); // toolbar
-    expect(flat[2].depth).toBe(2); // btn-1
-    expect(flat[3].depth).toBe(2); // btn-2
-    expect(flat[4].depth).toBe(1); // content
-    expect(flat[5].depth).toBe(2); // input-1
+    expect(flat[0]!.depth).toBe(0); // root
+    expect(flat[1]!.depth).toBe(1); // toolbar
+    expect(flat[2]!.depth).toBe(2); // btn-1
+    expect(flat[3]!.depth).toBe(2); // btn-2
+    expect(flat[4]!.depth).toBe(1); // content
+    expect(flat[5]!.depth).toBe(2); // input-1
   });
 
   it('preserves depth-first order', () => {
@@ -159,7 +159,7 @@ describe('flattenTree', () => {
   it('supports custom initial depth', () => {
     const node = createNode();
     const flat = flattenTree(node, 5);
-    expect(flat[0].depth).toBe(5);
+    expect(flat[0]!.depth).toBe(5);
   });
 });
 

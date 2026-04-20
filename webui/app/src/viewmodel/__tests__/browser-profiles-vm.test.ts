@@ -196,8 +196,8 @@ describe('groupByAgent', () => {
     ];
 
     const groups = groupByAgent(profiles);
-    expect(groups['claude'][0].id).toBe('b');
-    expect(groups['claude'][1].id).toBe('a');
+    expect(groups['claude']![0]!.id).toBe('b');
+    expect(groups['claude']![1]!.id).toBe('a');
   });
 });
 
@@ -213,8 +213,8 @@ describe('sortProfiles', () => {
     ];
 
     const sorted = sortProfiles(profiles);
-    expect(sorted[0].status).toBe('authenticated');
-    expect(sorted[1].status).toBe('unauthenticated');
+    expect(sorted[0]!.status).toBe('authenticated');
+    expect(sorted[1]!.status).toBe('unauthenticated');
   });
 
   it('sorts by agent name within same status', () => {
@@ -225,9 +225,9 @@ describe('sortProfiles', () => {
     ];
 
     const sorted = sortProfiles(profiles);
-    expect(sorted[0].agent).toBe('chatgpt');
-    expect(sorted[1].agent).toBe('claude');
-    expect(sorted[2].agent).toBe('grok');
+    expect(sorted[0]!.agent).toBe('chatgpt');
+    expect(sorted[1]!.agent).toBe('claude');
+    expect(sorted[2]!.agent).toBe('grok');
   });
 
   it('sorts expired before unauthenticated', () => {
@@ -237,8 +237,8 @@ describe('sortProfiles', () => {
     ];
 
     const sorted = sortProfiles(profiles);
-    expect(sorted[0].status).toBe('expired');
-    expect(sorted[1].status).toBe('unauthenticated');
+    expect(sorted[0]!.status).toBe('expired');
+    expect(sorted[1]!.status).toBe('unauthenticated');
   });
 
   it('does not mutate the original array', () => {
@@ -249,7 +249,7 @@ describe('sortProfiles', () => {
 
     const sorted = sortProfiles(profiles);
     expect(sorted).not.toBe(profiles);
-    expect(profiles[0].status).toBe('unauthenticated');
+    expect(profiles[0]!.status).toBe('unauthenticated');
   });
 
   it('returns empty array for empty input', () => {

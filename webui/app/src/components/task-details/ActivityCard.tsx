@@ -86,6 +86,7 @@ function getCardIcon(type: ActivityCardTypeLabel): string {
     plan: '📋',
     user: '👤',
     completed: '✅',
+    feedback: '💬',
   };
   return icons[type] ?? '📝';
 }
@@ -106,6 +107,7 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     plan: 'text-yellow-400 border-yellow-400/30',
     user: 'text-orange-400 border-orange-400/30',
     completed: 'text-emerald-400 border-emerald-400/30',
+    feedback: 'text-teal-400 border-teal-400/30',
   };
   return colors[type] ?? 'text-secondary border-gray-400/30';
 }
@@ -126,6 +128,7 @@ function getCardGlowColor(type: ActivityCardTypeLabel): string {
     plan: 'hover:shadow-yellow-500/10',
     user: 'hover:shadow-orange-500/10',
     completed: 'hover:shadow-emerald-500/10',
+    feedback: 'hover:shadow-teal-500/10',
   };
   return colors[type] ?? 'hover:shadow-gray-500/10';
 }

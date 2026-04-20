@@ -247,8 +247,8 @@ describe('groupByOs', () => {
 
   it('preserves host order within groups', () => {
     const groups = groupByOs(REALISTIC_FLEET);
-    expect(groups.linux[0].hostname).toBe('linux-build-01');
-    expect(groups.linux[1].hostname).toBe('linux-build-02');
+    expect(groups.linux[0]!.hostname).toBe('linux-build-01');
+    expect(groups.linux[1]!.hostname).toBe('linux-build-02');
   });
 
   it('handles all same OS', () => {

@@ -198,7 +198,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
 
   return (
     <div
-      class={`rounded-md overflow-hidden bg-surface-page border border-default ${props.class ?? ''}`}
+      class={`rounded-md overflow-hidden bg-surface-card border border-default ${props.class ?? ''}`}
       data-testid="code-block"
     >
       {/* Code header with language/title and copy button */}
@@ -207,7 +207,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-3 py-1.5
-            bg-surface-overlay/50 border-b border-default
+            bg-surface-overlay border-b border-default
           `}
           data-testid="code-block-header"
         >

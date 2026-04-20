@@ -142,20 +142,20 @@ export function validateChannelConfig(type: ChannelType, config: Record<string, 
 
   switch (type) {
     case 'slack':
-      if (!config.webhookUrl?.trim()) {
+      if (!config['webhookUrl']?.trim()) {
         errors.push('Webhook URL is required');
       }
-      if (!config.channel?.trim()) {
+      if (!config['channel']?.trim()) {
         errors.push('Channel name is required');
       }
       break;
     case 'email':
-      if (!config.address?.trim()) {
+      if (!config['address']?.trim()) {
         errors.push('Email address is required');
       }
       break;
     case 'webhook':
-      if (!config.url?.trim()) {
+      if (!config['url']?.trim()) {
         errors.push('URL is required');
       }
       break;

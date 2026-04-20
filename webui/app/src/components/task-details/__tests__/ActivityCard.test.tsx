@@ -340,6 +340,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
         plan: 'text-yellow-400',
         user: 'text-orange-400',
         completed: 'text-emerald-400',
+        feedback: 'text-teal-400',
       };
 
       Object.entries(typeColors).forEach(([type, expectedColor]) => {

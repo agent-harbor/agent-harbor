@@ -139,10 +139,11 @@ export function groupByAgentType(credentials: Credential[]): Record<string, Cred
   const groups: Record<string, Credential[]> = {};
 
   for (const credential of credentials) {
-    if (!groups[credential.agentType]) {
-      groups[credential.agentType] = [];
+    const key = credential.agentType;
+    if (!groups[key]) {
+      groups[key] = [];
     }
-    groups[credential.agentType].push(credential);
+    groups[key]!.push(credential);
   }
 
   return groups;

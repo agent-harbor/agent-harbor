@@ -202,24 +202,24 @@ describe('buildSnapshotTree', () => {
     const snapshots = [createSnapshot({ id: 'root' })];
     const tree = buildSnapshotTree(snapshots);
     expect(tree).toHaveLength(1);
-    expect(tree[0].snapshot.id).toBe('root');
-    expect(tree[0].children).toHaveLength(0);
-    expect(tree[0].depth).toBe(0);
+    expect(tree[0]!.snapshot.id).toBe('root');
+    expect(tree[0]!.children).toHaveLength(0);
+    expect(tree[0]!.depth).toBe(0);
   });
 
   it('builds a linear chain', () => {
     const snapshots = [
-      createSnapshot({ id: 'snap-1', parentId: undefined }),
+      createSnapshot({ id: 'snap-1' }),
       createSnapshot({ id: 'snap-2', parentId: 'snap-1' }),
       createSnapshot({ id: 'snap-3', parentId: 'snap-2' }),
     ];
 
     const tree = buildSnapshotTree(snapshots);
     expect(tree).toHaveLength(1);
-    expect(tree[0].snapshot.id).toBe('snap-1');
-    expect(tree[0].children).toHaveLength(1);
-    expect(tree[0].children[0].snapshot.id).toBe('snap-2');
-    expect(tree[0].children[0].children[0].snapshot.id).toBe('snap-3');
+    expect(tree[0]!.snapshot.id).toBe('snap-1');
+    expect(tree[0]!.children).toHaveLength(1);
+    expect(tree[0]!.children[0]!.snapshot.id).toBe('snap-2');
+    expect(tree[0]!.children[0]!.children[0]!.snapshot.id).toBe('snap-3');
   });
 
   it('builds a branching tree', () => {
@@ -231,7 +231,7 @@ describe('buildSnapshotTree', () => {
 
     const tree = buildSnapshotTree(snapshots);
     expect(tree).toHaveLength(1);
-    expect(tree[0].children).toHaveLength(2);
+    expect(tree[0]!.children).toHaveLength(2);
   });
 
   it('keeps same depth for linear chains (no branching)', () => {
@@ -242,9 +242,9 @@ describe('buildSnapshotTree', () => {
     ];
 
     const tree = buildSnapshotTree(snapshots);
-    expect(tree[0].depth).toBe(0);
-    expect(tree[0].children[0].depth).toBe(0);
-    expect(tree[0].children[0].children[0].depth).toBe(0);
+    expect(tree[0]!.depth).toBe(0);
+    expect(tree[0]!.children[0]!.depth).toBe(0);
+    expect(tree[0]!.children[0]!.children[0]!.depth).toBe(0);
   });
 
   it('increases depth only at branch points (multiple children)', () => {
@@ -256,18 +256,18 @@ describe('buildSnapshotTree', () => {
     ];
 
     const tree = buildSnapshotTree(snapshots);
-    expect(tree[0].depth).toBe(0);
+    expect(tree[0]!.depth).toBe(0);
     // root has 2 children, so they get depth+1
-    expect(tree[0].children[0].depth).toBe(1);
-    expect(tree[0].children[1].depth).toBe(1);
+    expect(tree[0]!.children[0]!.depth).toBe(1);
+    expect(tree[0]!.children[1]!.depth).toBe(1);
     // child-a has 1 child, so grandchild keeps same depth
-    expect(tree[0].children[0].children[0].depth).toBe(1);
+    expect(tree[0]!.children[0]!.children[0]!.depth).toBe(1);
   });
 
   it('handles orphaned nodes as roots', () => {
     const snapshots = [
       createSnapshot({ id: 'snap-1', parentId: 'nonexistent' }),
-      createSnapshot({ id: 'snap-2', parentId: undefined }),
+      createSnapshot({ id: 'snap-2' }),
     ];
 
     const tree = buildSnapshotTree(snapshots);
@@ -299,7 +299,7 @@ describe('calculateStorageUsage', () => {
   });
 
   it('returns zero for missing space data', () => {
-    const status = createProviderStatus({ usedSpace: undefined, totalSpace: undefined });
+    const status = createProviderStatus();
     const result = calculateStorageUsage(status);
     expect(result.percent).toBe(0);
     expect(result.label).toBe('Unknown');

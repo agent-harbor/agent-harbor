@@ -27,7 +27,6 @@ import {
   groupByOs,
   type FleetHost,
   type FleetStatus,
-  type FleetHostStatus,
 } from '~/viewmodel/fleet-vm';
 
 // =============================================================================
@@ -191,7 +190,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
  */
 export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
   const healthSummary = createMemo(() => getFleetHealthSummary(props.fleet.hosts));
-  const hostsByOs = createMemo(() => groupByOs(props.fleet.hosts));
+  const _hostsByOs = createMemo(() => groupByOs(props.fleet.hosts));
 
   const leader = createMemo(() => props.fleet.hosts.find(h => h.role === 'leader'));
   const followers = createMemo(() => props.fleet.hosts.filter(h => h.role === 'follower'));
@@ -254,7 +253,10 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
         <Show when={leader()}>
           {leaderHost => (
             <div>
-              <HostCard host={leaderHost()} onClick={props.onHostClick} />
+              <HostCard
+                host={leaderHost()}
+                {...(props.onHostClick ? { onClick: props.onHostClick } : {})}
+              />
             </div>
           )}
         </Show>
@@ -270,7 +272,12 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
         <Show when={followers().length > 0}>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
             <For each={followers()}>
-              {host => <HostCard host={host} onClick={props.onHostClick} />}
+              {host => (
+                <HostCard
+                  host={host}
+                  {...(props.onHostClick ? { onClick: props.onHostClick } : {})}
+                />
+              )}
             </For>
           </div>
         </Show>

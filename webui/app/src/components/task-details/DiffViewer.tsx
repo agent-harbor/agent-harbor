@@ -411,7 +411,7 @@ const LAZY_LOAD_THRESHOLD = 100;
  */
 const lineClasses = {
   /** Hunk header styling - distinct blue border for navigation */
-  hunk: 'bg-surface-hover text-secondary px-2 py-1 text-xs border-l-4 border-blue-400',
+  hunk: 'bg-surface-overlay text-secondary px-2 py-1 text-xs border-l-4 border-blue-400',
   /** Added lines - green-tinted background (#193223) */
   addition: 'text-green-300 border-l-4 border-green-400',
   /** Removed lines - red-tinted background (#3c1923) */

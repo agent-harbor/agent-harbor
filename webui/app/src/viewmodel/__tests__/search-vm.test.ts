@@ -107,19 +107,19 @@ describe('getResultTypeColor', () => {
 describe('highlightMatch', () => {
   it('wraps matching text in <mark> tags', () => {
     expect(highlightMatch('OAuth2 sign-in flow', 'sign-in')).toBe(
-      'OAuth2 <mark>sign-in</mark> flow',
+      'OAuth2 <mark style="background-color: var(--brand-light); color: inherit;">sign-in</mark> flow',
     );
   });
 
   it('is case-insensitive', () => {
     expect(highlightMatch('Authentication System', 'auth')).toBe(
-      '<mark>Auth</mark>entication System',
+      '<mark style="background-color: var(--brand-light); color: inherit;">Auth</mark>entication System',
     );
   });
 
   it('highlights all occurrences', () => {
     expect(highlightMatch('test the test case', 'test')).toBe(
-      '<mark>test</mark> the <mark>test</mark> case',
+      '<mark style="background-color: var(--brand-light); color: inherit;">test</mark> the <mark style="background-color: var(--brand-light); color: inherit;">test</mark> case',
     );
   });
 
@@ -132,7 +132,9 @@ describe('highlightMatch', () => {
   });
 
   it('escapes special regex characters in query', () => {
-    expect(highlightMatch('price is $10.00', '$10.00')).toBe('price is <mark>$10.00</mark>');
+    expect(highlightMatch('price is $10.00', '$10.00')).toBe(
+      'price is <mark style="background-color: var(--brand-light); color: inherit;">$10.00</mark>',
+    );
   });
 
   it('handles query with no matches', () => {
@@ -197,7 +199,7 @@ describe('groupByType', () => {
     ];
 
     const groups = groupByType(results);
-    expect(groups['spec'][0].title).toBe('B');
-    expect(groups['spec'][1].title).toBe('A');
+    expect(groups['spec']![0]!.title).toBe('B');
+    expect(groups['spec']![1]!.title).toBe('A');
   });
 });

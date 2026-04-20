@@ -13,7 +13,6 @@ import { createSignal, For, Show } from 'solid-js';
 import type { MemoryFile, MemoryFileContent, MemoryType } from '@agent-harbor/rest-client';
 
 import {
-  getMemoryTypeIcon,
   getMemoryTypeLabel,
   getMemoryTypeColor,
   formatFileSize,
@@ -121,7 +120,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
               const count = () => typeCount(type);
               const isActive = () => typeFilter() === type;
               const colorClasses = () =>
-                isActive() ? TYPE_COLOR_CLASSES[color].active : TYPE_COLOR_CLASSES[color].badge;
+                isActive() ? TYPE_COLOR_CLASSES[color]!.active : TYPE_COLOR_CLASSES[color]!.badge;
 
               return (
                 <button
@@ -219,7 +218,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
           {selectedFile => {
             const file = selectedFile();
             const color = getMemoryTypeColor(file.type);
-            const colorClasses = TYPE_COLOR_CLASSES[color].badge;
+            const colorClasses = TYPE_COLOR_CLASSES[color]!.badge;
 
             return (
               <>

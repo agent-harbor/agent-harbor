@@ -138,30 +138,30 @@ describe('getMomentPosition', () => {
       moments: [createMoment()],
       totalDuration: 0,
     });
-    expect(getMomentPosition(timeline.moments[0], timeline)).toBe(0);
+    expect(getMomentPosition(timeline.moments[0]!, timeline)).toBe(0);
   });
 
   it('returns 0 for the first moment', () => {
     const timeline = createTimeline();
-    expect(getMomentPosition(timeline.moments[0], timeline)).toBe(0);
+    expect(getMomentPosition(timeline.moments[0]!, timeline)).toBe(0);
   });
 
   it('returns 100 for the last moment in a 45-min timeline', () => {
     const timeline = createTimeline();
-    const lastMoment = timeline.moments[timeline.moments.length - 1];
+    const lastMoment = timeline.moments[timeline.moments.length - 1]!;
     expect(getMomentPosition(lastMoment, timeline)).toBe(100);
   });
 
   it('returns correct percentage for a middle moment', () => {
     const timeline = createTimeline();
     // m-2 is at 5 minutes into a 45-minute timeline
-    const position = getMomentPosition(timeline.moments[1], timeline);
+    const position = getMomentPosition(timeline.moments[1]!, timeline);
     expect(position).toBeCloseTo(11.11, 1); // 5/45 * 100
   });
 
   it('returns 0 when totalDuration is 0', () => {
     const timeline = createTimeline({ totalDuration: 0 });
-    expect(getMomentPosition(timeline.moments[1], timeline)).toBe(0);
+    expect(getMomentPosition(timeline.moments[1]!, timeline)).toBe(0);
   });
 
   it('clamps to 0-100 range', () => {
@@ -257,8 +257,8 @@ describe('groupMomentsByPhase', () => {
     const moments = [createMoment({ id: 'm-1' })];
     const groups = groupMomentsByPhase(moments);
     expect(groups).toHaveLength(1);
-    expect(groups[0].moments).toHaveLength(1);
-    expect(groups[0].label).toBe('Task started');
+    expect(groups[0]!.moments).toHaveLength(1);
+    expect(groups[0]!.label).toBe('Task started');
   });
 
   it('groups moments within 5 minutes together', () => {
@@ -269,7 +269,7 @@ describe('groupMomentsByPhase', () => {
     ];
     const groups = groupMomentsByPhase(moments);
     expect(groups).toHaveLength(1);
-    expect(groups[0].moments).toHaveLength(3);
+    expect(groups[0]!.moments).toHaveLength(3);
   });
 
   it('creates new group when gap exceeds 5 minutes', () => {
@@ -281,10 +281,10 @@ describe('groupMomentsByPhase', () => {
     ];
     const groups = groupMomentsByPhase(moments);
     expect(groups).toHaveLength(2);
-    expect(groups[0].moments).toHaveLength(2);
-    expect(groups[0].label).toBe('Phase A');
-    expect(groups[1].moments).toHaveLength(2);
-    expect(groups[1].label).toBe('Phase B');
+    expect(groups[0]!.moments).toHaveLength(2);
+    expect(groups[0]!.label).toBe('Phase A');
+    expect(groups[1]!.moments).toHaveLength(2);
+    expect(groups[1]!.label).toBe('Phase B');
   });
 
   it('sets correct start and end times for groups', () => {
@@ -293,8 +293,8 @@ describe('groupMomentsByPhase', () => {
       createMoment({ id: 'm-2', timestamp: '2025-01-15T10:03:00Z' }),
     ];
     const groups = groupMomentsByPhase(moments);
-    expect(groups[0].startTime).toBe('2025-01-15T10:00:00Z');
-    expect(groups[0].endTime).toBe('2025-01-15T10:03:00Z');
+    expect(groups[0]!.startTime).toBe('2025-01-15T10:00:00Z');
+    expect(groups[0]!.endTime).toBe('2025-01-15T10:03:00Z');
   });
 
   it('handles exact 5-minute boundary (not split)', () => {

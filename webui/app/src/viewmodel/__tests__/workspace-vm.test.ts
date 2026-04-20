@@ -109,8 +109,8 @@ describe('sortWorkspaces', () => {
     ];
 
     const sorted = sortWorkspaces(workspaces);
-    expect(sorted[0].name).toBe('Alpha');
-    expect(sorted[0].isDefault).toBe(true);
+    expect(sorted[0]!.name).toBe('Alpha');
+    expect(sorted[0]!.isDefault).toBe(true);
   });
 
   it('sorts non-default workspaces alphabetically', () => {
@@ -143,7 +143,7 @@ describe('sortWorkspaces', () => {
     const workspaces = [createWorkspace({ name: 'Solo' })];
     const sorted = sortWorkspaces(workspaces);
     expect(sorted).toHaveLength(1);
-    expect(sorted[0].name).toBe('Solo');
+    expect(sorted[0]!.name).toBe('Solo');
   });
 
   it('sorts case-insensitively', () => {
@@ -153,8 +153,8 @@ describe('sortWorkspaces', () => {
     ];
 
     const sorted = sortWorkspaces(workspaces);
-    expect(sorted[0].name).toBe('Alpha');
-    expect(sorted[1].name).toBe('beta');
+    expect(sorted[0]!.name).toBe('Alpha');
+    expect(sorted[1]!.name).toBe('beta');
   });
 });
 

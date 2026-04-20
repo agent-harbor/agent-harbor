@@ -210,7 +210,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
         <For each={Object.entries(grouped())}>
           {([agent, agentProfiles]) => {
             const iconName = getAgentIcon(agent as BrowserProfileAgent);
-            const iconPath = ICON_PATHS[iconName] ?? ICON_PATHS.globe;
+            const iconPath = ICON_PATHS[iconName] ?? ICON_PATHS['globe'];
 
             return (
               <div class="space-y-1">
@@ -258,7 +258,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                         {profile => {
                           const statusColor = getProfileStatusColor(profile.status);
                           const statusClasses =
-                            STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES.gray;
+                            STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES['gray'];
 
                           return (
                             <tr class="border-b border-subtle last:border-b-0 bg-surface-card hover:bg-surface-hover/30 transition-colors">
@@ -270,10 +270,10 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                               {/* Status */}
                               <td class="px-4 py-3">
                                 <span
-                                  class={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${statusClasses.badge}`}
+                                  class={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${statusClasses?.badge}`}
                                 >
                                   <span
-                                    class={`mr-1.5 h-1.5 w-1.5 rounded-full ${statusClasses.dot}`}
+                                    class={`mr-1.5 h-1.5 w-1.5 rounded-full ${statusClasses?.dot}`}
                                   />
                                   {getProfileStatusLabel(profile.status)}
                                 </span>

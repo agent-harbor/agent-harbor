@@ -60,8 +60,8 @@ export const Navbar = (props: NavbarProps) => {
         <WorkspaceSwitcher
           workspaces={workspaces()}
           currentWorkspace={current()}
-          onSwitch={props.onSwitchWorkspace}
-          onCreate={props.onCreateWorkspace}
+          {...(props.onSwitchWorkspace ? { onSwitch: props.onSwitchWorkspace } : {})}
+          {...(props.onCreateWorkspace ? { onCreate: props.onCreateWorkspace } : {})}
         />
         <Breadcrumbs />
         <nav class="flex items-center space-x-1" aria-label="Primary">

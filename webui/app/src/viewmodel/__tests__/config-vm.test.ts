@@ -25,7 +25,6 @@ import {
   validateConfigValue,
   type ConfigEntry,
   ALL_CONFIG_SOURCES,
-  ALL_CONFIG_TYPES,
 } from '../config-vm';
 
 // =============================================================================
@@ -185,7 +184,7 @@ describe('groupBySection', () => {
   it('puts undotted keys into general section', () => {
     const groups = groupBySection(sampleEntries);
     expect(groups.has('general')).toBe(true);
-    expect(groups.get('general')![0].key).toBe('debug');
+    expect(groups.get('general')![0]!.key).toBe('debug');
   });
 
   it('preserves all entries', () => {
@@ -214,19 +213,19 @@ describe('filterConfig', () => {
   it('filters by key', () => {
     const result = filterConfig(sampleEntries, 'pool');
     expect(result).toHaveLength(1);
-    expect(result[0].key).toBe('database.pool-size');
+    expect(result[0]!.key).toBe('database.pool-size');
   });
 
   it('filters by value', () => {
     const result = filterConfig(sampleEntries, 'localhost');
     expect(result).toHaveLength(1);
-    expect(result[0].key).toBe('database.host');
+    expect(result[0]!.key).toBe('database.host');
   });
 
   it('filters by description', () => {
     const result = filterConfig(sampleEntries, 'pool size');
     expect(result).toHaveLength(1);
-    expect(result[0].key).toBe('database.pool-size');
+    expect(result[0]!.key).toBe('database.pool-size');
   });
 
   it('is case-insensitive', () => {

@@ -225,7 +225,7 @@ describe('getDeliverableProgress', () => {
   });
 
   it('shows partial progress', () => {
-    const milestone = platformMilestones[3]; // Platform Shell: 2/4
+    const milestone = platformMilestones[3]!; // Platform Shell: 2/4
     expect(getDeliverableProgress(milestone)).toBe('2/4');
   });
 
@@ -257,12 +257,12 @@ describe('getBlockedReason', () => {
         dependsOn: ['dep-1'],
       }),
     ];
-    const result = getBlockedReason(milestones[1], milestones);
+    const result = getBlockedReason(milestones[1]!, milestones);
     expect(result).toBe('Blocked by: Prerequisite');
   });
 
   it('returns empty string when all dependencies are completed', () => {
-    const result = getBlockedReason(platformMilestones[4], platformMilestones);
+    const result = getBlockedReason(platformMilestones[4]!, platformMilestones);
     // m4 depends on m1, which is completed
     expect(result).toBe('');
   });
@@ -278,7 +278,7 @@ describe('getBlockedReason', () => {
         dependsOn: ['dep-a', 'dep-b'],
       }),
     ];
-    const result = getBlockedReason(milestones[2], milestones);
+    const result = getBlockedReason(milestones[2]!, milestones);
     expect(result).toBe('Blocked by: First Dep, Second Dep');
   });
 

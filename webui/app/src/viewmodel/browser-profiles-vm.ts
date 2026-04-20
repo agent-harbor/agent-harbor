@@ -159,10 +159,11 @@ export function groupByAgent(profiles: BrowserProfile[]): Record<string, Browser
   const groups: Record<string, BrowserProfile[]> = {};
 
   for (const profile of profiles) {
-    if (!groups[profile.agent]) {
-      groups[profile.agent] = [];
+    const key = profile.agent;
+    if (!groups[key]) {
+      groups[key] = [];
     }
-    groups[profile.agent].push(profile);
+    groups[key]!.push(profile);
   }
 
   return groups;

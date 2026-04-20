@@ -168,8 +168,8 @@ describe('groupByDate', () => {
     ];
 
     const groups = groupByDate(notifications, now);
-    expect(groups.Today[0].id).toBe('a');
-    expect(groups.Today[1].id).toBe('b');
+    expect(groups.Today[0]!.id).toBe('a');
+    expect(groups.Today[1]!.id).toBe('b');
   });
 });
 

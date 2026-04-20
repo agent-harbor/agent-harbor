@@ -206,7 +206,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                 {channel => {
                   const statusColor = getChannelStatusColor(channel.status);
                   const statusClasses =
-                    STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES.gray;
+                    STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES['gray'];
                   const iconPath = ICON_PATHS[getChannelIcon(channel.type)];
                   const isTesting = () => props.testingChannelId === channel.id;
 
@@ -236,8 +236,8 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                       {/* Status */}
                       <td class="px-4 py-3">
                         <div class="flex items-center gap-1.5">
-                          <span class={`h-2 w-2 rounded-full ${statusClasses.dot}`} />
-                          <span class={`text-xs ${statusClasses.text}`}>
+                          <span class={`h-2 w-2 rounded-full ${statusClasses?.dot}`} />
+                          <span class={`text-xs ${statusClasses?.text}`}>
                             {getChannelStatusLabel(channel.status)}
                           </span>
                         </div>

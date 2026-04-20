@@ -205,7 +205,7 @@ export const Default: Story = {
 export const ZfsProvider: Story = {
   args: {
     snapshots: defaultSnapshots.map(s => ({ ...s, provider: 'zfs' as const })),
-    branches: [defaultBranches[0]],
+    branches: [defaultBranches[0]!],
     providerStatus: zfsProvider,
     currentSnapshotId: 'snap-6',
     onCreateBranch: (id, name) => console.log('Create branch:', name, 'from', id),
@@ -240,10 +240,8 @@ export const Empty: Story = {
  */
 export const LargeHistory: Story = {
   args: {
-    snapshots: Array.from({ length: 24 }, (_, i) => ({
-      id: `snap-${i + 1}`,
-      sessionId: 'session-1',
-      label: [
+    snapshots: Array.from({ length: 24 }, (_, i) => {
+      const labels = [
         'Initial clone',
         'Dependency install',
         'Config setup',
@@ -268,13 +266,21 @@ export const LargeHistory: Story = {
         'Dead code removal',
         'Final tests',
         'Release prep',
-      ][i],
-      provider: 'agentfs' as const,
-      createdAt: new Date(now - (24 - i) * 5 * 60 * 1000).toISOString(),
-      size: Math.floor(Math.random() * 100 + 5) * MB,
-      isBranchPoint: i === 4 || i === 12,
-      parentId: i > 0 ? `snap-${i}` : undefined,
-    })),
+      ];
+      const base: FsSnapshot = {
+        id: `snap-${i + 1}`,
+        sessionId: 'session-1',
+        label: labels[i] ?? `Snapshot ${i + 1}`,
+        provider: 'agentfs',
+        createdAt: new Date(now - (24 - i) * 5 * 60 * 1000).toISOString(),
+        size: Math.floor(Math.random() * 100 + 5) * MB,
+        isBranchPoint: i === 4 || i === 12,
+      };
+      if (i > 0) {
+        base.parentId = `snap-${i}`;
+      }
+      return base;
+    }),
     branches: [
       {
         id: 'branch-main',

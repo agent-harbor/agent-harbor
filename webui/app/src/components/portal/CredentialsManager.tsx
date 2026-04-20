@@ -61,7 +61,7 @@ const AGENT_TYPES = ['Claude Code', 'GitHub Copilot', 'Codex', 'Gemini'];
 
 export const CredentialsManager = (props: CredentialsManagerProps) => {
   const [showAddForm, setShowAddForm] = createSignal(false);
-  const [newAgentType, setNewAgentType] = createSignal(AGENT_TYPES[0]);
+  const [newAgentType, setNewAgentType] = createSignal(AGENT_TYPES[0]!);
   const [newAccountLabel, setNewAccountLabel] = createSignal('');
   const [newCredentialData, setNewCredentialData] = createSignal('');
 
@@ -215,9 +215,9 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                 {credential => {
                   const statusColor = getCredentialStatusColor(credential.status);
                   const statusClasses =
-                    STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES.green;
+                    STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES['green'];
                   const iconName = getAgentTypeIcon(credential.agentType);
-                  const iconPath = ICON_PATHS[iconName] ?? ICON_PATHS.key;
+                  const iconPath = ICON_PATHS[iconName] ?? ICON_PATHS['key'];
 
                   return (
                     <tr class="border-b border-subtle last:border-b-0 bg-surface-card hover:bg-surface-hover/30 transition-colors">
@@ -243,9 +243,9 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                       {/* Status */}
                       <td class="px-4 py-3">
                         <span
-                          class={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${statusClasses.badge}`}
+                          class={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${statusClasses?.badge}`}
                         >
-                          <span class={`mr-1.5 h-1.5 w-1.5 rounded-full ${statusClasses.dot}`} />
+                          <span class={`mr-1.5 h-1.5 w-1.5 rounded-full ${statusClasses?.dot}`} />
                           {getCredentialStatusLabel(credential.status)}
                         </span>
                       </td>

@@ -312,7 +312,11 @@ export function ConfigurationPanel(props: ConfigurationPanelProps): JSX.Element 
                 {/* Entries */}
                 <For each={entries()}>
                   {entry => (
-                    <ConfigRow entry={entry} onUpdate={props.onUpdate} onReset={props.onReset} />
+                    <ConfigRow
+                      entry={entry}
+                      {...(props.onUpdate ? { onUpdate: props.onUpdate } : {})}
+                      {...(props.onReset ? { onReset: props.onReset } : {})}
+                    />
                   )}
                 </For>
               </div>

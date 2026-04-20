@@ -59,7 +59,7 @@ export function getWorkspaceInitials(name: string): string {
 
   const words = trimmed.split(/\s+/);
   if (words.length >= 2) {
-    return (words[0][0] + words[1][0]).toUpperCase();
+    return (words[0]![0]! + words[1]![0]!).toUpperCase();
   }
 
   // Single word: take first two characters

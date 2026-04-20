@@ -23,7 +23,6 @@ import {
   getMomentPosition,
   getMomentIcon,
   formatMomentTime,
-  type SessionMoment,
   type SessionTimeline,
 } from '~/viewmodel/timeline-vm';
 
@@ -65,7 +64,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
   const [contextMomentId, setContextMomentId] = createSignal<string | null>(null);
 
   const startTime = () =>
-    props.timeline.moments.length > 0 ? props.timeline.moments[0].timestamp : '';
+    props.timeline.moments.length > 0 ? props.timeline.moments[0]!.timestamp : '';
 
   const currentMomentPosition = () => {
     const current = props.timeline.moments.find(m => m.id === props.timeline.currentMomentId);

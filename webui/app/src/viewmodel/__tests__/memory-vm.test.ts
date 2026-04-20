@@ -186,8 +186,8 @@ describe('groupByType', () => {
     ];
 
     const groups = groupByType(files);
-    expect(groups.preference[0].name).toBe('b.md');
-    expect(groups.preference[1].name).toBe('a.md');
+    expect(groups.preference[0]!.name).toBe('b.md');
+    expect(groups.preference[1]!.name).toBe('a.md');
   });
 });
 
@@ -211,20 +211,20 @@ describe('filterMemoryFiles', () => {
   it('filters by query (case-insensitive)', () => {
     const result = filterMemoryFiles(files, 'auth');
     expect(result).toHaveLength(2);
-    expect(result[0].name).toBe('auth-architecture-decision.md');
-    expect(result[1].name).toBe('2026-03-15-auth-refactor.md');
+    expect(result[0]!.name).toBe('auth-architecture-decision.md');
+    expect(result[1]!.name).toBe('2026-03-15-auth-refactor.md');
   });
 
   it('filters by type', () => {
     const result = filterMemoryFiles(files, '', 'procedure');
     expect(result).toHaveLength(1);
-    expect(result[0].name).toBe('release-procedure.md');
+    expect(result[0]!.name).toBe('release-procedure.md');
   });
 
   it('filters by both query and type', () => {
     const result = filterMemoryFiles(files, 'auth', 'decision');
     expect(result).toHaveLength(1);
-    expect(result[0].name).toBe('auth-architecture-decision.md');
+    expect(result[0]!.name).toBe('auth-architecture-decision.md');
   });
 
   it('returns empty when query matches nothing', () => {
@@ -234,6 +234,6 @@ describe('filterMemoryFiles', () => {
   it('trims whitespace from query', () => {
     const result = filterMemoryFiles(files, '  release  ');
     expect(result).toHaveLength(1);
-    expect(result[0].name).toBe('release-procedure.md');
+    expect(result[0]!.name).toBe('release-procedure.md');
   });
 });

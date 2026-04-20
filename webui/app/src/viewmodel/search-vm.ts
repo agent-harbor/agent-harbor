@@ -106,7 +106,10 @@ export function highlightMatch(text: string, query: string): string {
   // Escape special regex characters
   const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const regex = new RegExp(`(${escaped})`, 'gi');
-  return text.replace(regex, '<mark>$1</mark>');
+  return text.replace(
+    regex,
+    '<mark style="background-color: var(--brand-light); color: inherit;">$1</mark>',
+  );
 }
 
 /**
@@ -135,10 +138,11 @@ export function groupByType(results: SearchResult[]): Record<string, SearchResul
   const groups: Record<string, SearchResult[]> = {};
 
   for (const result of results) {
-    if (!groups[result.type]) {
-      groups[result.type] = [];
+    const key = result.type;
+    if (!groups[key]) {
+      groups[key] = [];
     }
-    groups[result.type].push(result);
+    groups[key]!.push(result);
   }
 
   return groups;

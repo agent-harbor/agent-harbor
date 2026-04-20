@@ -161,7 +161,7 @@ export const NotificationPanel = (props: NotificationPanelProps) => {
                       <div class="mb-2 text-xs font-medium uppercase tracking-wider text-muted">
                         {group}
                       </div>
-                      <div class="space-y-1">
+                      <div class="space-y-2">
                         <For each={notifications()}>
                           {notification => {
                             const color = getNotificationColor(notification.type);
@@ -172,8 +172,8 @@ export const NotificationPanel = (props: NotificationPanelProps) => {
                             return (
                               <button
                                 type="button"
-                                class={`flex w-full items-start gap-3 rounded-lg px-3 py-2.5 text-left transition-colors duration-150 hover:bg-surface-hover/50 ${
-                                  !notification.read ? 'bg-surface-hover/20' : ''
+                                class={`flex w-full items-start gap-3 rounded-lg bg-surface-card p-3 text-left transition-colors duration-150 hover:bg-surface-hover/50 ${
+                                  !notification.read ? 'ring-1 ring-brand-light' : ''
                                 }`}
                                 onClick={() => props.onNotificationClick?.(notification)}
                               >
