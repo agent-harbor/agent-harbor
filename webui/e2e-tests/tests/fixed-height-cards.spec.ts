@@ -137,8 +137,8 @@ test.describe('Fixed-Height Session Cards (M2)', () => {
     expect(activityCount).toBeLessThanOrEqual(1);
 
     // Should have metadata visible in the card
-    // Current UI uses flex with items-start for metadata row
-    await expect(completedCard.locator('.flex.items-start')).toBeVisible();
+    // Current UI uses flex with items-center for metadata row
+    await expect(completedCard.locator('.flex.items-center').first()).toBeVisible();
 
     // ========== CLEANUP ==========
     await context.cleanup();
@@ -173,8 +173,8 @@ test.describe('Fixed-Height Session Cards (M2)', () => {
     await expect(card).toBeVisible();
 
     // ========== ASSERT ==========
-    // Metadata section should exist - current UI uses flex with items-start
-    const metadataSection = card.locator('.flex.items-start').first();
+    // Metadata section should exist - current UI uses flex with items-center
+    const metadataSection = card.locator('.flex.items-center').first();
     await expect(metadataSection).toBeVisible();
 
     // Should contain metadata elements (repo, branch, agent) as text

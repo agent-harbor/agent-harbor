@@ -3,13 +3,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { For } from 'solid-js';
+import { createSignal, For, onMount, Show } from 'solid-js';
 
 import { useSession } from '../../contexts/SessionContext';
 
 export const TaskFeedHeader = () => {
   const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
     useSession();
+
+  // Gate dynamic <option> rendering until after hydration to avoid SSR mismatch.
+  // Server-rendered <select> contains only the static "All" option; dynamic repo
+  // options are added on the client once hydration completes.
+  const [hydrated, setHydrated] = createSignal(false);
+  onMount(() => setHydrated(true));
 
   /** Extract unique repository names from all sessions for the filter dropdown. */
   const repoOptions = () => {
@@ -50,7 +56,11 @@ export const TaskFeedHeader = () => {
             }}
           >
             <option value="">All</option>
-            <For each={repoOptions()}>{repo => <option value={repo.url}>{repo.name}</option>}</For>
+            <Show when={hydrated()}>
+              <For each={repoOptions()}>
+                {repo => <option value={repo.url}>{repo.name}</option>}
+              </For>
+            </Show>
           </select>
         </label>
 

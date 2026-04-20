@@ -201,9 +201,8 @@ test.describe('Layout and Navigation Tests', () => {
       },
     ]);
 
-    // Start on the main page
-    await page.goto('/');
-    await page.waitForLoadState('load');
+    // Start on the main page with proper mock data isolation
+    await context.gotoWithMockData(page);
 
     // Navigate to task details page with retry for mock server rate limiting
     await context.gotoWithMockData(

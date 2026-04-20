@@ -252,8 +252,9 @@ test.describe('M15: Performance & Load Tests', () => {
    * Target: FCP < 1500ms (1.5s)
    */
   test('test_perf_first_contentful_paint', async ({ page }) => {
-    // Navigate to home page
-    await page.goto('/', { waitUntil: 'domcontentloaded' });
+    // Navigate to home page — use 'load' to ensure all resources are fetched
+    // and paint entries are recorded before measuring.
+    await page.goto('/', { waitUntil: 'load' });
 
     // Capture Web Vitals metrics
     const metrics = await captureWebVitals(page);

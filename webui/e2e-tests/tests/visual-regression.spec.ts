@@ -120,15 +120,20 @@ async function triggerToastImpl(page: Page, type: 'error' | 'success' | 'info') 
         success: 'Task created successfully!',
         info: 'Draft autosaved',
       };
-      const colors: Record<string, { bg: string; border: string; text: string; icon: string }> = {
-        error: { bg: 'bg-red-50', border: 'border-red-200', text: 'text-red-800', icon: '✕' },
+      // Colors match the actual Toast component (dark theme)
+      const colors: Record<string, { classes: string; icon: string }> = {
+        error: {
+          classes: 'bg-red-900/50 text-red-300 border border-red-700',
+          icon: '✕',
+        },
         success: {
-          bg: 'bg-green-50',
-          border: 'border-green-200',
-          text: 'text-green-800',
+          classes: 'bg-green-900/50 text-green-300 border border-green-700',
           icon: '✓',
         },
-        info: { bg: 'bg-blue-50', border: 'border-blue-200', text: 'text-blue-800', icon: 'ℹ' },
+        info: {
+          classes: 'bg-cyan-900/50 text-cyan-300 border border-cyan-700',
+          icon: 'ℹ',
+        },
       };
 
       const style = colors[toastType] || colors.info;
@@ -139,18 +144,23 @@ async function triggerToastImpl(page: Page, type: 'error' | 'success' | 'info') 
         container = document.createElement('div');
         container.setAttribute('role', 'region');
         container.setAttribute('aria-label', 'Notifications');
-        (container as HTMLElement).className = 'fixed right-4 top-4 z-50 flex flex-col gap-2';
+        (container as HTMLElement).className = 'fixed top-4 right-4 z-50 max-w-sm';
         document.body.appendChild(container);
       }
 
       const toast = document.createElement('div');
       toast.setAttribute('role', 'alert');
       toast.setAttribute('aria-live', 'assertive');
-      toast.className = `flex items-center gap-2 rounded-md border ${style.bg} ${style.border} ${style.text} px-4 py-3 shadow-lg`;
+      toast.setAttribute('data-toast', '');
+      toast.className = `flex items-center p-4 mb-4 text-sm rounded-lg transition-all duration-300 ${style.classes}`;
       toast.innerHTML = `
-        <span class="text-lg font-bold">${style.icon}</span>
-        <span class="text-sm font-medium">${messages[toastType]}</span>
-        <button class="ml-2 text-xs opacity-60">✕</button>
+        <div class="mr-3 flex-shrink-0"><span class="text-lg" aria-hidden="true">${style.icon}</span></div>
+        <div class="flex-1 font-medium">${messages[toastType]}</div>
+        <div class="ml-3 flex items-center space-x-2">
+          <button class="flex-shrink-0 rounded p-1 text-current transition-opacity hover:opacity-75" aria-label="Dismiss notification">
+            <span class="text-lg" aria-hidden="true">×</span>
+          </button>
+        </div>
       `;
       container.appendChild(toast);
     },
@@ -213,9 +223,12 @@ test.describe('M14: Visual Regression Tests', () => {
     // Wait for task feed to load
     await page.waitForSelector('[data-testid="task-feed"]', { timeout: 10000 });
 
-    // Take screenshot of entire page
+    // Take screenshot of entire page.
+    // Allow small pixel diffs for dynamic content (timestamps, cursor blink).
     const screenshot = await page.screenshot({ fullPage: true });
-    expect(screenshot).toMatchSnapshot('task-feed-light-theme.png');
+    expect(screenshot).toMatchSnapshot('task-feed-light-theme.png', {
+      maxDiffPixels: 200,
+    });
   });
 
   /**
@@ -230,9 +243,12 @@ test.describe('M14: Visual Regression Tests', () => {
     // Wait for task feed to load
     await page.waitForSelector('[data-testid="task-feed"]', { timeout: 10000 });
 
-    // Take screenshot of entire page
+    // Take screenshot of entire page.
+    // Allow small pixel diffs for dynamic content (timestamps, cursor blink).
     const screenshot = await page.screenshot({ fullPage: true });
-    expect(screenshot).toMatchSnapshot('task-feed-dark-theme.png');
+    expect(screenshot).toMatchSnapshot('task-feed-dark-theme.png', {
+      maxDiffPixels: 200,
+    });
   });
 
   /**
@@ -255,7 +271,7 @@ test.describe('M14: Visual Regression Tests', () => {
 
     // Take screenshot of just the draft card
     const screenshot = await draftCard.screenshot();
-    expect(screenshot).toMatchSnapshot('draft-card.png');
+    expect(screenshot).toMatchSnapshot('draft-card.png', { maxDiffPixels: 200 });
   });
 
   /**
@@ -290,7 +306,7 @@ test.describe('M14: Visual Regression Tests', () => {
     await expect(sessionCard).toBeVisible({ timeout: 5000 });
 
     const screenshot = await sessionCard.screenshot();
-    expect(screenshot).toMatchSnapshot('active-session-card.png');
+    expect(screenshot).toMatchSnapshot('active-session-card.png', { maxDiffPixels: 200 });
   });
 
   /**
@@ -320,7 +336,7 @@ test.describe('M14: Visual Regression Tests', () => {
     await expect(sessionCard).toBeVisible({ timeout: 5000 });
 
     const screenshot = await sessionCard.screenshot();
-    expect(screenshot).toMatchSnapshot('completed-session-card.png');
+    expect(screenshot).toMatchSnapshot('completed-session-card.png', { maxDiffPixels: 200 });
   });
 
   /**
@@ -559,7 +575,7 @@ test.describe('M14: Visual Regression Tests', () => {
 
     // Take full page screenshot at mobile size
     const screenshot = await page.screenshot({ fullPage: true });
-    expect(screenshot).toMatchSnapshot('task-feed-mobile.png');
+    expect(screenshot).toMatchSnapshot('task-feed-mobile.png', { maxDiffPixels: 200 });
   });
 
   test('test_visual_responsive_tablet', async ({ page }) => {
@@ -573,6 +589,6 @@ test.describe('M14: Visual Regression Tests', () => {
 
     // Take full page screenshot at tablet size
     const screenshot = await page.screenshot({ fullPage: true });
-    expect(screenshot).toMatchSnapshot('task-feed-tablet.png');
+    expect(screenshot).toMatchSnapshot('task-feed-tablet.png', { maxDiffPixels: 200 });
   });
 });
