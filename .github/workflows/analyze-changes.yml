@@ -65,10 +65,6 @@ on:
         description: 'Packaging/deploy config changed'
         value: ${{ jobs.analyze-changes.outputs.packaging }}
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
-
 jobs:
   analyze-changes:
     name: Analyze changed filesets

@@ -38,10 +38,7 @@ jobs:
   # ============================================================================
   build-devshell:
     needs: [check-changes]
-    if: >-
-      github.event_name != 'push' &&
-      (needs.check-changes.outputs.nix-config == 'true' ||
-       needs.check-changes.outputs.rust-workspace == 'true')
+    if: github.event_name != 'push' && (needs.check-changes.outputs.nix-config == 'true' || needs.check-changes.outputs.rust-workspace == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -372,10 +369,7 @@ jobs:
   # Job 6: Summary
   # ============================================================================
   summary:
-    if: >-
-      github.event_name != 'push' && always() &&
-      (needs.check-changes.outputs.nix-config == 'true' ||
-       needs.check-changes.outputs.rust-workspace == 'true')
+    if: github.event_name != 'push' && always() && (needs.check-changes.outputs.nix-config == 'true' || needs.check-changes.outputs.rust-workspace == 'true')
     needs:
       - check-changes
       - build-devshell
