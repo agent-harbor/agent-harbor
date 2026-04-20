@@ -151,6 +151,15 @@ export type {
   Workspace,
   WorkspaceDetail,
   CreateWorkspaceRequest,
+  // Memory types
+  MemoryType,
+  MemoryFile,
+  MemoryFileContent,
+  MemorySearchResult,
+  // Semantic search types
+  SearchResultType,
+  SearchResult,
+  SearchResponse,
   // Admin panel types (M12)
   AdminCustomer,
   AdminCustomerDetail,

@@ -1591,3 +1591,92 @@ export interface RevenueMetrics {
   /** Revenue from executor charges in cents */
   executorRevenue: number;
 }
+
+// =============================================================================
+// Memory Types
+// =============================================================================
+
+/**
+ * Memory file type categories.
+ *
+ * Corresponds to the categorized files in `.ah/memory/`:
+ * - `preference`: User preferences and working patterns
+ * - `decision`: Architectural choices and design rationale
+ * - `procedure`: How-to knowledge for the workspace
+ * - `episode`: Narrative records of specific tasks/sessions
+ * - `context`: Project facts, technologies, and codebase layout
+ */
+export type MemoryType = 'preference' | 'decision' | 'procedure' | 'episode' | 'context';
+
+/**
+ * A memory file in a workspace's `.ah/memory/` directory.
+ */
+export interface MemoryFile {
+  /** Relative path within the memory directory */
+  path: string;
+  /** Human-readable file name */
+  name: string;
+  /** Memory type category */
+  type: MemoryType;
+  /** File size in bytes */
+  size: number;
+  /** ISO 8601 timestamp of last modification */
+  lastModified: string;
+}
+
+/**
+ * A memory file with its full content loaded.
+ */
+export interface MemoryFileContent extends MemoryFile {
+  /** Raw file content (markdown) */
+  content: string;
+}
+
+/**
+ * A search result from querying memory files.
+ */
+export interface MemorySearchResult {
+  /** The matching memory file */
+  file: MemoryFile;
+  /** Snippet of matching content */
+  snippet: string;
+  /** Relevance score (0-1) */
+  score: number;
+}
+
+// =============================================================================
+// Semantic Search Types
+// =============================================================================
+
+/**
+ * Result type for semantic search across the workspace index.
+ */
+export type SearchResultType = 'spec' | 'milestone' | 'code_doc' | 'memory';
+
+/**
+ * A single result from a semantic search query.
+ */
+export interface SearchResult {
+  /** Type of the matched resource */
+  type: SearchResultType;
+  /** Human-readable title of the result */
+  title: string;
+  /** Path to the matched file or resource */
+  path: string;
+  /** Snippet of matching content */
+  snippet: string;
+  /** Relevance score (0-1) */
+  score: number;
+}
+
+/**
+ * Response from a semantic search query.
+ */
+export interface SearchResponse {
+  /** Matching results ordered by relevance */
+  results: SearchResult[];
+  /** Original query string */
+  query: string;
+  /** Total number of matches (may exceed returned results) */
+  totalCount: number;
+}

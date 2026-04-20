@@ -81,6 +81,10 @@ import type {
   TaskExecutorRequest,
   UpdateOrgRequest,
   UsageExportParams,
+  MemoryFile,
+  MemoryFileContent,
+  MemorySearchResult,
+  SearchResponse,
   Workspace,
   WorkspaceDetail,
 } from './types.js';
@@ -1197,6 +1201,65 @@ export class ApiClient {
     return this.request(`/workspaces/${id}/activate`, {
       method: 'POST',
     });
+  }
+
+  // ===========================================================================
+  // Memory Operations
+  // ===========================================================================
+
+  /**
+   * Lists memory files in a workspace's `.ah/memory/` directory.
+   *
+   * @param workspaceId - Workspace ID
+   * @returns Array of memory files
+   */
+  async listMemoryFiles(workspaceId: string): Promise<MemoryFile[]> {
+    return this.request(`/workspaces/${workspaceId}/memory`);
+  }
+
+  /**
+   * Gets a specific memory file with its content.
+   *
+   * @param workspaceId - Workspace ID
+   * @param path - Relative path within the memory directory
+   * @returns Memory file with content
+   */
+  async getMemoryFile(workspaceId: string, path: string): Promise<MemoryFileContent> {
+    const encodedPath = encodeURIComponent(path);
+    return this.request(`/workspaces/${workspaceId}/memory/${encodedPath}`);
+  }
+
+  /**
+   * Searches memory files using the Semantic Index.
+   *
+   * @param workspaceId - Workspace ID
+   * @param query - Search query string
+   * @returns Array of search results with snippets and scores
+   */
+  async searchMemory(workspaceId: string, query: string): Promise<MemorySearchResult[]> {
+    const searchParams = new URLSearchParams();
+    searchParams.set('q', query);
+    return this.request(`/workspaces/${workspaceId}/memory/search?${searchParams.toString()}`);
+  }
+
+  // ===========================================================================
+  // Semantic Search Operations
+  // ===========================================================================
+
+  /**
+   * Searches the workspace index across specs, milestones, docs, and memory.
+   *
+   * @param query - Search query string
+   * @param filters - Optional type filters
+   * @returns Search response with results and total count
+   */
+  async searchIndex(query: string, filters?: { types?: string[] }): Promise<SearchResponse> {
+    const searchParams = new URLSearchParams();
+    searchParams.set('q', query);
+    if (filters?.types?.length) {
+      searchParams.set('types', filters.types.join(','));
+    }
+    return this.request(`/search?${searchParams.toString()}`);
   }
 
   // ===========================================================================
