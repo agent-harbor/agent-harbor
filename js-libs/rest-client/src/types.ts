@@ -2011,3 +2011,134 @@ export interface MilestoneTracker {
   /** Overall progress as a percentage (0-100) */
   progress: number;
 }
+
+// =============================================================================
+// Browser Profile Types
+// =============================================================================
+
+/**
+ * Supported browser automation agent types.
+ */
+export type BrowserProfileAgent = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'custom';
+
+/**
+ * Authentication status of a browser profile.
+ */
+export type BrowserProfileStatus = 'authenticated' | 'expired' | 'unauthenticated' | 'unknown';
+
+/**
+ * A browser profile for AI agent web automation.
+ *
+ * Browser profiles store per-agent browser sessions with authentication state,
+ * enabling automated interactions with web-based AI services (ChatGPT, Claude, etc.).
+ */
+export interface BrowserProfile {
+  /** Unique profile identifier */
+  id: string;
+  /** Human-readable profile name */
+  name: string;
+  /** Agent type this profile is for */
+  agent: BrowserProfileAgent;
+  /** Path to the browser profile directory */
+  directory: string;
+  /** Current authentication status */
+  status: BrowserProfileStatus;
+  /** ISO 8601 timestamp of last use (if any) */
+  lastUsed?: string;
+  /** Login URL for the agent's web interface */
+  loginUrl: string;
+  /** Username or email associated with the profile */
+  username?: string;
+}
+
+/**
+ * Response from listing browser profiles.
+ */
+export interface BrowserProfileListResponse {
+  /** Array of browser profiles */
+  profiles: BrowserProfile[];
+}
+
+// =============================================================================
+// Snapshot Browser Types
+// =============================================================================
+
+/**
+ * Filesystem snapshot provider type.
+ */
+export type FsSnapshotProvider = 'agentfs' | 'zfs' | 'btrfs' | 'git' | 'overlay' | 'copy';
+
+/**
+ * A filesystem snapshot within a session.
+ *
+ * Snapshots capture the state of the workspace at a point in time,
+ * enabling branching and rollback during agent execution.
+ */
+export interface FsSnapshot {
+  /** Unique snapshot identifier */
+  id: string;
+  /** Session this snapshot belongs to */
+  sessionId: string;
+  /** Human-readable snapshot label */
+  label: string;
+  /** Snapshot provider type */
+  provider: FsSnapshotProvider;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+  /** Snapshot size in bytes */
+  size?: number;
+  /** Whether this snapshot is a branch point */
+  isBranchPoint: boolean;
+  /** Parent snapshot ID (for tree construction) */
+  parentId?: string;
+  /** Additional metadata */
+  metadata?: Record<string, string>;
+}
+
+/**
+ * A branch in the snapshot tree.
+ */
+export interface FsBranch {
+  /** Unique branch identifier */
+  id: string;
+  /** Branch name */
+  name: string;
+  /** ID of the head snapshot on this branch */
+  headSnapshotId: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+  /** Number of snapshots on this branch */
+  snapshotCount: number;
+}
+
+/**
+ * Status of a filesystem snapshot provider.
+ */
+export interface FsProviderStatus {
+  /** Provider type */
+  provider: string;
+  /** Whether the provider is available and operational */
+  available: boolean;
+  /** Filesystem mount point */
+  mountPoint?: string;
+  /** Total storage space in bytes */
+  totalSpace?: number;
+  /** Used storage space in bytes */
+  usedSpace?: number;
+  /** Number of snapshots managed by this provider */
+  snapshotCount: number;
+}
+
+/**
+ * Aggregated snapshot browser data for a session.
+ */
+export interface SnapshotBrowserData {
+  /** All snapshots in the session */
+  snapshots: FsSnapshot[];
+  /** All branches in the session */
+  branches: FsBranch[];
+  /** Provider status information */
+  providerStatus: FsProviderStatus;
+  /** ID of the currently active snapshot */
+  currentSnapshotId?: string;
+}

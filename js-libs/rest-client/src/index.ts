@@ -199,6 +199,17 @@ export type {
   MilestoneDeliverable,
   Milestone,
   MilestoneTracker,
+  // Browser profile types
+  BrowserProfileAgent,
+  BrowserProfileStatus,
+  BrowserProfile,
+  BrowserProfileListResponse,
+  // Snapshot browser types
+  FsSnapshotProvider,
+  FsSnapshot,
+  FsBranch,
+  FsProviderStatus,
+  SnapshotBrowserData,
 } from './types.js';
 
 // Re-export type guards for session events

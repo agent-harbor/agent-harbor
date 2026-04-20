@@ -964,6 +964,48 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 - State normalized by session id; optimistic UI for pause/stop/resume.
 - **Development Data**: Mock server returns 5 sessions (3 completed, 2 active) with continuous SSE event streams for active sessions
 
+### Browser Profile Manager
+
+Provides a management interface for browser automation profiles used by AI agent web integrations (ChatGPT, Claude, Gemini, Grok). Each profile stores a persistent browser session with authentication state, enabling automated interactions with web-based AI services.
+
+**Layout:**
+
+- **Header**: Title "Browser Profiles" with description and "Add Profile" button
+- **Profile Table**: Grouped by agent type with section headers
+  - Columns: Agent icon + name, Profile name, Status badge, Username, Last used, Actions
+  - Actions per row: "Check Status" button, "Launch Login" button (opens browser for re-auth), "Delete" with confirmation
+- **Status Badges**: green "Authenticated", yellow "Expired", red "Unauthenticated", gray "Unknown"
+- **Add Profile Form**: Agent selector dropdown, profile name input, custom login URL (optional for non-standard endpoints)
+- **Empty State**: "No browser profiles configured. Add a profile to enable AI agent integrations."
+
+**API Endpoints:**
+
+- `GET /api/v1/browser-profiles` — list all profiles
+- `POST /api/v1/browser-profiles` — create a new profile
+- `DELETE /api/v1/browser-profiles/:id` — delete a profile
+- `POST /api/v1/browser-profiles/:id/status` — check authentication status
+- `POST /api/v1/browser-profiles/:id/login` — launch login flow in browser
+
+### AgentFS Snapshot Browser
+
+Provides a visual timeline and branch viewer for AgentFS filesystem snapshots within a session. Enables users to inspect the snapshot history, understand branching points, and create new branches from any snapshot.
+
+**Layout:**
+
+- **Provider Status Bar** (top): Provider icon + name, availability indicator dot, storage usage progress bar (used/total with percentage), total snapshot count
+- **Snapshot Timeline** (vertical, main area): Chronological list of snapshots connected by vertical lines
+  - Each snapshot node: label, relative timestamp ("2m ago"), size, branch point indicator icon
+  - Current/active snapshot highlighted with brand accent border
+  - "Create Branch" action button visible on branch-point snapshots
+- **Branches Panel** (collapsible side panel): Lists all branches with head snapshot reference, snapshot count, and creation date
+- **Empty State**: "No snapshots available for this session."
+
+**API Endpoints:**
+
+- `GET /api/v1/sessions/:id/snapshots` — get snapshot browser data (snapshots, branches, provider status)
+- `POST /api/v1/snapshots/:id/branch` — create a new branch from a snapshot
+- `GET /api/v1/sessions/:id/branches` — list branches for a session
+
 ### Implementation Plan
 
 Planning and status tracking for this WebUI implementation live in [WebUI.status.md](WebUI.status.md). That document defines milestones, success criteria, and a precise, automated test plan per specs/AGENTS.md.

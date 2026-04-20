@@ -100,6 +100,10 @@ import type {
   ConfigEntry,
   ConfigUpdateRequest,
   MilestoneTracker,
+  BrowserProfile,
+  BrowserProfileListResponse,
+  FsBranch,
+  SnapshotBrowserData,
 } from './types.js';
 
 // =============================================================================
@@ -1586,6 +1590,109 @@ export class ApiClient {
    */
   async getMilestoneTracker(projectId: string): Promise<MilestoneTracker> {
     return this.request(`/projects/${projectId}/milestones`);
+  }
+
+  // ===========================================================================
+  // Browser Profile Operations
+  // ===========================================================================
+
+  /**
+   * Lists all browser profiles.
+   *
+   * @returns List of browser profiles
+   */
+  async listBrowserProfiles(): Promise<BrowserProfileListResponse> {
+    return this.request('/browser-profiles');
+  }
+
+  /**
+   * Creates a new browser profile.
+   *
+   * @param data - Profile creation data
+   * @returns Created browser profile
+   */
+  async createBrowserProfile(
+    data: Omit<BrowserProfile, 'id' | 'status' | 'lastUsed'>,
+  ): Promise<BrowserProfile> {
+    return this.request('/browser-profiles', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Deletes a browser profile.
+   *
+   * @param id - Profile ID to delete
+   */
+  async deleteBrowserProfile(id: string): Promise<void> {
+    await this.request(`/browser-profiles/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Checks the authentication status of a browser profile.
+   *
+   * @param id - Profile ID
+   * @returns Updated profile with current status
+   */
+  async checkProfileStatus(id: string): Promise<BrowserProfile> {
+    return this.request(`/browser-profiles/${id}/status`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Launches the login flow for a browser profile.
+   *
+   * Opens a browser window for the user to authenticate.
+   *
+   * @param id - Profile ID
+   * @returns Status response
+   */
+  async launchLoginFlow(id: string): Promise<{ status: string }> {
+    return this.request(`/browser-profiles/${id}/login`, {
+      method: 'POST',
+    });
+  }
+
+  // ===========================================================================
+  // Snapshot Browser Operations
+  // ===========================================================================
+
+  /**
+   * Gets snapshot browser data for a session.
+   *
+   * @param sessionId - Session ID
+   * @returns Snapshot browser data including snapshots, branches, and provider status
+   */
+  async getSnapshotBrowser(sessionId: string): Promise<SnapshotBrowserData> {
+    return this.request(`/sessions/${sessionId}/snapshots`);
+  }
+
+  /**
+   * Creates a branch from a snapshot.
+   *
+   * @param snapshotId - Snapshot ID to branch from
+   * @param branchName - Name for the new branch
+   * @returns Created branch
+   */
+  async createBranchFromSnapshot(snapshotId: string, branchName: string): Promise<FsBranch> {
+    return this.request(`/snapshots/${snapshotId}/branch`, {
+      method: 'POST',
+      body: JSON.stringify({ name: branchName }),
+    });
+  }
+
+  /**
+   * Lists branches for a session.
+   *
+   * @param sessionId - Session ID
+   * @returns Array of branches
+   */
+  async listBranches(sessionId: string): Promise<FsBranch[]> {
+    return this.request(`/sessions/${sessionId}/branches`);
   }
 }
 
