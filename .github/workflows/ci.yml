@@ -37,7 +37,15 @@ env:
   CHECK_MERMAID: ${{ vars.CHECK_MERMAID }}
 
 jobs:
+  # Determine which CI areas are affected by the PR's changed files.
+  # All jobs that depend on specific file areas gate on its outputs.
+  check-changes:
+    uses: ./.github/workflows/analyze-changes.yml
+    secrets: inherit
+
   lint:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true' || needs.check-changes.outputs.scripts == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 10
     permissions:
@@ -86,6 +94,8 @@ jobs:
 
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true' || needs.check-changes.outputs.tests == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -116,7 +126,8 @@ jobs:
           echo "matrix=$matrix" >> $GITHUB_OUTPUT
 
   test:
-    needs: [test-matrix]
+    needs: [test-matrix, check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true' || needs.check-changes.outputs.tests == 'true'
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.test-matrix.outputs.matrix) }}
@@ -204,8 +215,9 @@ jobs:
     steps:
       - name: Check shard results
         run: |
-          if [ "${{ needs.test.result }}" != "success" ]; then
-            echo "::error::One or more test shards failed (result: ${{ needs.test.result }})"
+          result="${{ needs.test.result }}"
+          if [ "$result" != "success" ] && [ "$result" != "skipped" ]; then
+            echo "::error::One or more test shards failed (result: $result)"
             exit 1
           fi
 
@@ -308,6 +320,8 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.webui == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 10
 
@@ -349,6 +363,8 @@ jobs:
 
   build-electron-windows:
     name: Build Electron Windows packages (DIY env)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.electron-app == 'true' || needs.check-changes.outputs.webui == 'true' || needs.check-changes.outputs.rust-workspace == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     continue-on-error: true
@@ -448,6 +464,8 @@ jobs:
   # and uses -j 1 to prevent LLVM memory exhaustion.
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true' || needs.check-changes.outputs.tests == 'true'
     runs-on: windows-latest
     timeout-minutes: 30
     continue-on-error: true
@@ -539,6 +557,8 @@ jobs:
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
     name: Build Linux packages
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true' || needs.check-changes.outputs.packaging == 'true' || needs.check-changes.outputs.scripts == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 10
 
