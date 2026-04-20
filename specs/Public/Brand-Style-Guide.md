@@ -27,6 +27,19 @@ the words "agent" and "harbor" to the right:
 Each circle is colored with a unique shade from the cyan-blue gradient defined
 below. The text is rendered in bold near-white.
 
+## UI Brand Colors
+
+While the logo uses a 12-color gradient, the UI across all properties uses a simplified brand palette:
+
+| Token         | Value   | Usage                                               |
+| ------------- | ------- | --------------------------------------------------- |
+| Brand Primary | #8ff5ff | Accent color, interactive elements, selected states |
+| Brand Hover   | #00deec | Hover states for brand-colored elements             |
+| Brand Dim     | #00eefc | Secondary accent, fixed container                   |
+| Secondary     | #ac89ff | Supporting accent (purple)                          |
+| Tertiary      | #65afff | Additional accent (blue)                            |
+| Error         | #ff716c | Error states, destructive actions                   |
+
 ### Logo Variants
 
 | Variant             | When Used                                                    | Details                                                                                                                              |

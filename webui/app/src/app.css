@@ -5,6 +5,7 @@
 
 @import url('https://fonts.googleapis.com/css2?family=Manrope:wght@200..800&display=swap');
 @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&display=swap');
 
 @import 'tailwindcss';
 
@@ -18,42 +19,42 @@
  */
 
 :root {
-  /* Surfaces */
-  --surface-page: #030712;
-  --surface-card: #0d1117;
-  --surface-overlay: #111827;
-  --surface-hover: #1f2937;
+  /* Surfaces — aligned to website's blue-tinted dark palette */
+  --surface-page: #05070d;
+  --surface-card: #0a101f;
+  --surface-overlay: #111a2e;
+  --surface-hover: #1a2542;
 
-  /* Text */
-  --text-primary: #e5e7eb;
-  --text-secondary: #9ca3af;
-  --text-muted: #6b7280;
-  --text-heading: #ffffff;
-  --text-inverse: #030712;
+  /* Text — aligned to website's slightly brighter, purple-tinted text */
+  --text-primary: #f7f5fd;
+  --text-secondary: #abaab1;
+  --text-muted: #475c85;
+  --text-heading: #f7f5fd;
+  --text-inverse: #05070d;
 
-  /* Borders */
-  --border-default: #1f2937;
-  --border-subtle: rgba(255, 255, 255, 0.1);
-  --border-active: rgba(0, 255, 247, 0.5);
+  /* Borders — aligned to website's blue-tinted borders */
+  --border-default: #2d3a54;
+  --border-subtle: #111a2e;
+  --border-active: rgba(143, 245, 255, 0.5);
 
-  /* Brand */
-  --brand-primary: #00fff7;
-  --brand-hover: #00e0d9;
-  --brand-light: rgba(0, 255, 247, 0.1);
-  --brand-glow: rgba(0, 255, 247, 0.5);
+  /* Brand — aligned to website's softer cyan */
+  --brand-primary: #8ff5ff;
+  --brand-hover: #00deec;
+  --brand-light: rgba(143, 245, 255, 0.1);
+  --brand-glow: rgba(143, 245, 255, 0.5);
 
   /* Status */
   --status-success: #4ade80;
   --status-active: #fb923c;
   --status-warning: #facc15;
-  --status-error: #f87171;
+  --status-error: #ff716c;
   --status-neutral: #6b7280;
 
-  /* Scrollbar */
-  --scrollbar-track: #030712;
-  --scrollbar-thumb: #374151;
-  --scrollbar-thumb-hover: #4b5563;
-  --scrollbar-thumb-active: #00fff7;
+  /* Scrollbar — aligned to new surface colors */
+  --scrollbar-track: #05070d;
+  --scrollbar-thumb: #2d3a54;
+  --scrollbar-thumb-hover: #475c85;
+  --scrollbar-thumb-active: #8ff5ff;
 }
 
 /* =============================================================================
@@ -104,6 +105,7 @@
 @theme {
   /* Font families */
   --font-manrope: Manrope, sans-serif;
+  --font-headline: 'Space Grotesk', Manrope, sans-serif;
   --font-jetbrains-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
 
   /* Semantic color tokens — values come from :root / :root.light */

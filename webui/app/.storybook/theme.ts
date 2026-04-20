@@ -18,25 +18,25 @@ export const darkTheme = create({
   brandImage: '/brand.svg',
   brandTarget: '_target',
 
-  colorPrimary: '#00fff7',
+  colorPrimary: '#8ff5ff',
   colorSecondary: '#484848',
 
   // UI
-  appBg: '#1F1F1F',
-  appContentBg: '#171717',
-  appPreviewBg: '#171717',
-  appBorderColor: '#484848',
+  appBg: '#05070d',
+  appContentBg: '#0a101f',
+  appPreviewBg: '#0a101f',
+  appBorderColor: '#2d3a54',
   appBorderRadius: 20,
 
   // Text colors
-  textColor: '#F4F3F3',
+  textColor: '#f7f5fd',
   textInverseColor: '#171717',
   textMutedColor: '#FFFFFF',
 
   // Toolbar default and active colors
   barTextColor: '#D2D2D2',
-  barSelectedColor: '#00fff7',
-  barHoverColor: '#00fff7',
+  barSelectedColor: '#8ff5ff',
+  barHoverColor: '#8ff5ff',
   barBg: '#2B2929',
 
   // Form colors

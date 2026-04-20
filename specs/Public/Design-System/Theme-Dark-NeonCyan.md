@@ -1,65 +1,65 @@
-# Theme: Dark (Neon Cyan)
+# Theme: Dark (Website-Aligned)
 
 **Inherits**: [Design-System.md](Design-System.md)
 
-This is the default Agent Harbor theme. Terminal-inspired dark aesthetic with neon cyan accents.
+This is the default Agent Harbor theme. Blue-tinted dark aesthetic with soft cyan accents, aligned to the agent-harbor.com website design tokens.
 
 ## Token Values
 
 ### Surfaces
 
-| Token               | Value     | Origin               |
-| ------------------- | --------- | -------------------- |
-| `--surface-page`    | `#030712` | Tailwind gray-950    |
-| `--surface-card`    | `#0d1117` | GitHub-inspired dark |
-| `--surface-overlay` | `#111827` | Tailwind gray-900    |
-| `--surface-hover`   | `#1f2937` | Tailwind gray-800    |
+| Token               | Value     | Origin                            |
+| ------------------- | --------- | --------------------------------- |
+| `--surface-page`    | `#05070d` | Website --color-background        |
+| `--surface-card`    | `#0a101f` | Website --color-surface-container |
+| `--surface-overlay` | `#111a2e` | Website --color-surface-variant   |
+| `--surface-hover`   | `#1a2542` | Website --color-surface-bright    |
 
 ### Text
 
-| Token              | Value     | Origin               |
-| ------------------ | --------- | -------------------- |
-| `--text-primary`   | `#e5e7eb` | Tailwind gray-200    |
-| `--text-secondary` | `#9ca3af` | Tailwind gray-400    |
-| `--text-muted`     | `#6b7280` | Tailwind gray-500    |
-| `--text-heading`   | `#ffffff` | White                |
-| `--text-inverse`   | `#030712` | For text on brand bg |
+| Token              | Value     | Origin                             |
+| ------------------ | --------- | ---------------------------------- |
+| `--text-primary`   | `#f7f5fd` | Website --color-on-surface         |
+| `--text-secondary` | `#abaab1` | Website --color-on-surface-variant |
+| `--text-muted`     | `#475c85` | Website --color-outline            |
+| `--text-heading`   | `#f7f5fd` | Aligned with primary               |
+| `--text-inverse`   | `#05070d` | For text on brand bg               |
 
 ### Borders
 
-| Token              | Value                   | Origin            |
-| ------------------ | ----------------------- | ----------------- |
-| `--border-default` | `#1f2937`               | Tailwind gray-800 |
-| `--border-subtle`  | `rgba(255,255,255,0.1)` | 10% white         |
-| `--border-active`  | `rgba(0,255,247,0.5)`   | Cyan glow         |
+| Token              | Value                      | Origin                          |
+| ------------------ | -------------------------- | ------------------------------- |
+| `--border-default` | `#2d3a54`                  | Website --color-outline-variant |
+| `--border-subtle`  | `#111a2e`                  | Matches surface-variant         |
+| `--border-active`  | `rgba(143, 245, 255, 0.5)` | Soft cyan glow                  |
 
 ### Brand
 
-| Token             | Value                 | Origin      |
-| ----------------- | --------------------- | ----------- |
-| `--brand-primary` | `#00fff7`             | Neon cyan   |
-| `--brand-hover`   | `#00e0d9`             | Darker cyan |
-| `--brand-light`   | `rgba(0,255,247,0.1)` | 10% cyan    |
-| `--brand-glow`    | `rgba(0,255,247,0.5)` | Glow effect |
+| Token             | Value                      | Origin                      |
+| ----------------- | -------------------------- | --------------------------- |
+| `--brand-primary` | `#8ff5ff`                  | Website --color-primary     |
+| `--brand-hover`   | `#00deec`                  | Website --color-primary-dim |
+| `--brand-light`   | `rgba(143, 245, 255, 0.1)` | 10% brand primary           |
+| `--brand-glow`    | `rgba(143, 245, 255, 0.5)` | Glow effect                 |
 
 ### Status
 
-| Token              | Value     | Origin     |
-| ------------------ | --------- | ---------- |
-| `--status-success` | `#4ade80` | green-400  |
-| `--status-active`  | `#fb923c` | orange-400 |
-| `--status-warning` | `#facc15` | yellow-400 |
-| `--status-error`   | `#f87171` | red-400    |
-| `--status-neutral` | `#6b7280` | gray-500   |
+| Token              | Value     | Origin                |
+| ------------------ | --------- | --------------------- |
+| `--status-success` | `#4ade80` | green-400             |
+| `--status-active`  | `#fb923c` | orange-400            |
+| `--status-warning` | `#facc15` | yellow-400            |
+| `--status-error`   | `#ff716c` | Website --color-error |
+| `--status-neutral` | `#6b7280` | gray-500              |
 
 ### Scrollbar
 
 | Token                      | Value     |
 | -------------------------- | --------- |
-| `--scrollbar-track`        | `#030712` |
-| `--scrollbar-thumb`        | `#374151` |
-| `--scrollbar-thumb-hover`  | `#4b5563` |
-| `--scrollbar-thumb-active` | `#00fff7` |
+| `--scrollbar-track`        | `#05070d` |
+| `--scrollbar-thumb`        | `#2d3a54` |
+| `--scrollbar-thumb-hover`  | `#475c85` |
+| `--scrollbar-thumb-active` | `#8ff5ff` |
 
 ## Dark-Specific Effects
 
@@ -77,7 +77,7 @@ Applied to hero headings, brand logo text, and accent labels where a terminal gl
 
 ```css
 .bg-grid-pattern {
-  background-image: radial-gradient(#00fff7 1px, transparent 1px);
+  background-image: radial-gradient(#8ff5ff 1px, transparent 1px);
   background-size: 30px 30px;
   opacity: 0.15;
 }
@@ -97,7 +97,7 @@ Used on hover states for primary cards and action elements.
 
 ### Card Hover Shadow
 
-On card hover: `hover:shadow-[0_0_15px_rgba(0,255,247,0.06)]`
+On card hover: `hover:shadow-[0_0_15px_rgba(143,245,255,0.06)]`
 
 ### Backdrop Blur
 
