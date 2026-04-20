@@ -41,6 +41,7 @@ import type {
   CheckoutSessionResponse,
   CreateOrgRequest,
   CreateTaskRequest,
+  CreateWorkspaceRequest,
   DeleteOrgConfirmation,
   CreateTaskResponse,
   DraftCreate,
@@ -80,6 +81,8 @@ import type {
   TaskExecutorRequest,
   UpdateOrgRequest,
   UsageExportParams,
+  Workspace,
+  WorkspaceDetail,
 } from './types.js';
 
 // =============================================================================
@@ -1146,6 +1149,54 @@ export class ApiClient {
       `/sessions/${sessionId}/feedback/pending-count`,
     );
     return result.count;
+  }
+
+  // ===========================================================================
+  // Workspace Operations
+  // ===========================================================================
+
+  /**
+   * Lists all workspaces registered with the server.
+   *
+   * @returns Array of workspaces
+   */
+  async listWorkspaces(): Promise<Workspace[]> {
+    return this.request('/workspaces');
+  }
+
+  /**
+   * Gets detailed information about a specific workspace.
+   *
+   * @param id - Workspace ID
+   * @returns Workspace details including repository list
+   */
+  async getWorkspace(id: string): Promise<WorkspaceDetail> {
+    return this.request(`/workspaces/${id}`);
+  }
+
+  /**
+   * Creates a new workspace.
+   *
+   * @param data - Workspace creation request data
+   * @returns Created workspace details
+   */
+  async createWorkspace(data: CreateWorkspaceRequest): Promise<Workspace> {
+    return this.request('/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Switches the active workspace context.
+   *
+   * @param id - Workspace ID to switch to
+   * @returns The activated workspace
+   */
+  async switchWorkspace(id: string): Promise<Workspace> {
+    return this.request(`/workspaces/${id}/activate`, {
+      method: 'POST',
+    });
   }
 
   // ===========================================================================

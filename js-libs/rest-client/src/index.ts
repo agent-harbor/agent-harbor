@@ -147,6 +147,10 @@ export type {
   MachineClass,
   ManagedExecutor,
   ProvisionExecutorRequest,
+  // Workspace types
+  Workspace,
+  WorkspaceDetail,
+  CreateWorkspaceRequest,
   // Admin panel types (M12)
   AdminCustomer,
   AdminCustomerDetail,

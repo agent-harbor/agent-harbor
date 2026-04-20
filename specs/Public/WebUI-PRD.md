@@ -610,6 +610,37 @@ When multiple feedback requests are pending:
 6. UI shows confirmation
 7. Agent receives response via SSE/ACP
 
+#### Workspace Navigation
+
+The WebUI exposes workspace awareness through a lightweight switcher in the navbar,
+allowing users to see and change the active workspace context.
+
+**Workspace Switcher** (navbar dropdown):
+
+- Positioned in the navbar between the logo/title area and the navigation links
+- Displays the current workspace name as a clickable dropdown trigger
+- Click opens a dropdown listing all registered workspaces:
+  - Each entry shows workspace initials (two-letter avatar), name, and repository count
+  - The default workspace is sorted first, remaining sorted alphabetically
+  - A "Create Workspace" option appears at the bottom of the list
+- Selecting a workspace switches the active context (task feed, sessions, etc.)
+- Single-workspace deployments show the workspace name without dropdown behavior
+
+**Workspace Detail Panel**:
+
+- Accessible from the Settings page or by clicking a workspace name in the switcher
+- Shows workspace name, slug, creation date, default status
+- Lists all repositories within the workspace with name, path, and default branch
+- Provides workspace settings (rename, set as default)
+
+**Workspace Creation Flow**:
+
+1. User clicks "Create Workspace" from the switcher dropdown
+2. Modal appears with workspace name input
+3. Validation: name must be 2-50 characters, no leading/trailing whitespace
+4. On submit, workspace is created and becomes the active workspace
+5. User is redirected to configure repositories for the new workspace
+
 #### Global Controls
 
 #### Filter Bar

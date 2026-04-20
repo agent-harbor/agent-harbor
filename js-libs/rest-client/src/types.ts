@@ -1027,6 +1027,56 @@ export interface FeedbackListResponse {
 }
 
 // =============================================================================
+// Workspace Types
+// =============================================================================
+
+/**
+ * A workspace containing one or more VCS repositories.
+ *
+ * Workspaces are the primary organizational unit in Agent Harbor:
+ * tasks, sessions, and memory are scoped to a workspace.
+ */
+export interface Workspace {
+  /** Unique workspace identifier */
+  id: string;
+  /** Human-readable workspace name */
+  name: string;
+  /** URL-safe slug */
+  slug: string;
+  /** Number of repositories in this workspace */
+  repoCount: number;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+  /** Whether this is the default workspace */
+  isDefault: boolean;
+}
+
+/**
+ * Detailed workspace information including repository list.
+ */
+export interface WorkspaceDetail extends Workspace {
+  /** Repositories within this workspace */
+  repos: Array<{
+    /** Repository identifier */
+    id: string;
+    /** Repository name */
+    name: string;
+    /** Path relative to workspace root */
+    path: string;
+    /** Default branch name */
+    defaultBranch: string;
+  }>;
+}
+
+/**
+ * Request body for creating a new workspace.
+ */
+export interface CreateWorkspaceRequest {
+  /** Human-readable workspace name */
+  name: string;
+}
+
+// =============================================================================
 // Auth Types
 // =============================================================================
 

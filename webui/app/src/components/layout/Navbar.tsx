@@ -7,11 +7,37 @@ import { A, useLocation } from '@solidjs/router';
 
 import agentHarborLogo from '../../assets/agent-harbor-logo.svg';
 import { Breadcrumbs } from './Breadcrumbs';
+import { WorkspaceSwitcher } from './WorkspaceSwitcher';
+import type { Workspace } from '@agent-harbor/rest-client';
 
-export const Navbar = () => {
+/** Default workspace shown when no workspace data is loaded yet. */
+const defaultWorkspace: Workspace = {
+  id: 'default',
+  name: 'Agent Harbor',
+  slug: 'agent-harbor',
+  repoCount: 0,
+  createdAt: '',
+  isDefault: true,
+};
+
+export interface NavbarProps {
+  /** Available workspaces for the switcher. Falls back to a single default. */
+  workspaces?: Workspace[];
+  /** Currently active workspace. Falls back to defaultWorkspace. */
+  currentWorkspace?: Workspace;
+  /** Called when the user selects a different workspace. */
+  onSwitchWorkspace?: (workspace: Workspace) => void;
+  /** Called when the user clicks "Create Workspace". */
+  onCreateWorkspace?: () => void;
+}
+
+export const Navbar = (props: NavbarProps) => {
   const location = useLocation();
 
   const isActive = (path: string) => location.pathname === path;
+
+  const workspaces = () => props.workspaces ?? [defaultWorkspace];
+  const current = () => props.currentWorkspace ?? defaultWorkspace;
 
   return (
     <header class="border-b border-subtle bg-surface-page/80 px-6 py-4 backdrop-blur-md">
@@ -26,6 +52,12 @@ export const Navbar = () => {
           />
           <h1 class="font-mono text-lg font-bold tracking-tight text-heading">Agent Harbor</h1>
         </div>
+        <WorkspaceSwitcher
+          workspaces={workspaces()}
+          currentWorkspace={current()}
+          onSwitch={props.onSwitchWorkspace}
+          onCreate={props.onCreateWorkspace}
+        />
         <Breadcrumbs />
         <nav class="flex space-x-1" aria-label="Primary">
           <A
