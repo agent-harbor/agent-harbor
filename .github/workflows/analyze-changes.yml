@@ -67,6 +67,7 @@ jobs:
           cachix-cache: ${{ vars.CACHIX_CACHE }}
           trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
           substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
 
       - name: Get changed files
         id: changed

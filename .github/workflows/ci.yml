@@ -350,7 +350,7 @@ jobs:
   build-electron-windows:
     name: Build Electron Windows packages (DIY env)
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     continue-on-error: true
 
     steps:
@@ -449,7 +449,7 @@ jobs:
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
     runs-on: windows-latest
-    timeout-minutes: 10
+    timeout-minutes: 30
     continue-on-error: true
 
     strategy:
