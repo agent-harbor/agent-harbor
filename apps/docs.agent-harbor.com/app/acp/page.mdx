@@ -150,39 +150,45 @@ Agent Harbor extends ACP with custom methods under the `_ah/*` namespace. These 
 }
 ```
 
+### Terminal Methods
+
+**`_ah/terminal/follow`**: Subscribe to a PTY stream. Replays any buffered backlog then streams live output as `session/update` events.
+
+**`_ah/terminal/write`**: Send input to a terminal session.
+
+**`_ah/terminal/detach`**: Detach from a terminal stream and stop receiving events.
+
 ### Workspace Methods
 
 **`_ah/workspace/info`**: Returns metadata about the Harbor-managed workspace (provider, working copy mode, exec path, disk usage).
-
-**`_ah/workspace/list`**: Browse the workspace tree with optional filters (`recursive`, `modifiedOnly`).
-
-**`_ah/workspace/diff`**: Fetch file diffs in unified format.
-
-**`_ah/workspace/file`**: Fetch file metadata and content.
 
 ### Snapshot Methods
 
 **`_ah/snapshot_create`**: Create a manual snapshot of the current workspace with optional label and anchor.
 
-**`_ah/snapshot_list`**: List snapshots with filtering (`branchable`, `provider`, `createdAfter`).
-
 ### Branching Methods
 
 **`_ah/branch_create`**: Create a new session from an existing snapshot or timeline moment. Supports launching multiple agents per branch.
 
-**`_ah/branch_list`**, **`_ah/branch_delete`**: Enumerate and remove branches.
-
-**`_ah/session_seek`**: Mount a read-only filesystem view for exploration at a specific snapshot.
-
-### Pipeline Introspection
-
-**`_ah/tool_pipeline_list`**: Returns pipelines and steps detected for a specific execution.
-
-**`_ah/tool_pipeline_stream`**: Stream stdout/stderr for a specific pipeline step with optional follow mode.
-
 ### Multi-Agent Sessions
 
 **`_ah/session/new`**: Launch multiple agents from one request. Each agent gets its own isolated ACP session.
+
+### Planned Methods
+
+<Callout type="info">
+  The following extension methods are specified but not yet implemented. They are included here for
+  completeness and to document the intended API surface.
+</Callout>
+
+- **`_ah/workspace/list`**: Browse the workspace tree with optional filters
+- **`_ah/workspace/diff`**: Fetch file diffs in unified format
+- **`_ah/workspace/file`**: Fetch file metadata and content
+- **`_ah/snapshot_list`**: List snapshots with filtering
+- **`_ah/branch_list`**, **`_ah/branch_delete`**: Enumerate and remove branches
+- **`_ah/session_seek`**: Mount a read-only filesystem view at a specific snapshot
+- **`_ah/tool_pipeline_list`**: Returns pipelines and steps for an execution
+- **`_ah/tool_pipeline_stream`**: Stream stdout/stderr for a pipeline step
 
 ## Notifications
 

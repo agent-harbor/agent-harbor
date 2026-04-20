@@ -22,7 +22,7 @@ concurrency:
 jobs:
   unit-tests:
     name: Unit Tests
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 5
 
     steps:
@@ -57,7 +57,7 @@ jobs:
 
   scenario-tests:
     name: Scenario Tests
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 5
 
     steps:
@@ -90,7 +90,7 @@ jobs:
 
   e2e-tests:
     name: E2E Tests (Playwright)
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 10
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
@@ -159,7 +159,7 @@ jobs:
 
   accessibility-tests:
     name: Accessibility Tests (WCAG AA)
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 2
 
     steps:
@@ -170,7 +170,7 @@ jobs:
 
   performance-tests:
     name: Performance Tests
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 10
     # Allow failure until Nix chromium compatibility is fixed (see PR #310)
     continue-on-error: true
@@ -214,7 +214,7 @@ jobs:
   # Summary job that requires all tests to pass
   tests-complete:
     name: All Tests Complete
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     needs:
       - unit-tests
       - scenario-tests

@@ -125,7 +125,7 @@ AgentFS provides several I/O optimization modes:
 | ---------------- | ---------------------- | ----------- | ------------- |
 | KBP (default)    | Through adapter        | ~90% native | All platforms |
 | FUSE Passthrough | Direct to backing file | ~native     | Linux 6.9+    |
-| Interpose Mode   | FD forwarding          | ~native     | macOS, Linux  |
+| Interpose Mode   | FD forwarding          | ~native     | macOS only    |
 
 ### Kernel-Backstore Proxy (KBP)
 
@@ -137,7 +137,12 @@ On Linux 6.9+, the kernel forwards read/write directly to backing files, complet
 
 ### Interpose Mode
 
-For selected processes, AgentFS injects a syscall shim that receives real OS file descriptors from the daemon. Data I/O bypasses the adapter entirely while path operations still route through AgentFS.
+On macOS, AgentFS can inject a DYLD interposer shim (`libagentfs_interpose_shim.dylib`) that intercepts filesystem operations and receives real OS file descriptors from the daemon. Data I/O bypasses the adapter entirely while path operations still route through AgentFS.
+
+<Callout type="info">
+  Interpose mode is currently **macOS-only**. It relies on `DYLD_INSERT_LIBRARIES` for dynamic
+  library injection. On Linux, FUSE passthrough mode provides similar near-native performance.
+</Callout>
 
 ## Comparison with Alternatives
 

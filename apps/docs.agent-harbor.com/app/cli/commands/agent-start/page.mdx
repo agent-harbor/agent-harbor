@@ -8,14 +8,33 @@ ah agent start [OPTIONS]
 
 ## Agent Options
 
-| Option                   | Description                                                                   | Default |
-| ------------------------ | ----------------------------------------------------------------------------- | ------- |
-| `--agent <TYPE>`         | Agent: claude, codex, copilot, gemini, opencode, qwen, cursor-cli, goose, acp | mock    |
-| `--model <NAME>`         | Model to use (can be overridden by agent-specific flags)                      | —       |
-| `--claude-model <NAME>`  | Model for Claude (overrides --model)                                          | —       |
-| `--codex-model <NAME>`   | Model for Codex (overrides --model)                                           | —       |
-| `--copilot-model <NAME>` | Model for Copilot (overrides --model)                                         | —       |
-| `--gemini-model <NAME>`  | Model for Gemini (overrides --model)                                          | —       |
+| Option                   | Description                                              | Default |
+| ------------------------ | -------------------------------------------------------- | ------- |
+| `--agent <TYPE>`         | Agent type (see table below)                             | mock    |
+| `--model <NAME>`         | Model to use (can be overridden by agent-specific flags) | —       |
+| `--claude-model <NAME>`  | Model for Claude (overrides --model)                     | —       |
+| `--codex-model <NAME>`   | Model for Codex (overrides --model)                      | —       |
+| `--copilot-model <NAME>` | Model for Copilot (overrides --model)                    | —       |
+| `--gemini-model <NAME>`  | Model for Gemini (overrides --model)                     | —       |
+
+### Agent Types
+
+| CLI Value       | Agent          | Mode      |
+| --------------- | -------------- | --------- |
+| `claude`        | Claude Code    | CLI       |
+| `codex`         | OpenAI Codex   | CLI       |
+| `copilot`       | GitHub Copilot | CLI       |
+| `gemini`        | Google Gemini  | CLI       |
+| `amp`           | Amp            | CLI       |
+| `opencode`      | OpenCode       | CLI       |
+| `qwen`          | Qwen Code      | CLI       |
+| `cursor-cli`    | Cursor         | CLI       |
+| `goose`         | Goose          | CLI       |
+| `acp`           | ACP client     | ACP       |
+| `cloud-codex`   | OpenAI Codex   | Cloud/Web |
+| `cloud-copilot` | GitHub Copilot | Cloud/Web |
+| `cloud-cursor`  | Cursor         | Cloud/Web |
+| `cloud-jules`   | Google Jules   | Cloud/Web |
 
 ## Execution Options
 
@@ -39,11 +58,11 @@ ah agent start [OPTIONS]
 
 ## Filesystem Options
 
-| Option                  | Description                                                              | Default |
-| ----------------------- | ------------------------------------------------------------------------ | ------- |
-| `--fs-snapshots <TYPE>` | auto, zfs, btrfs, agentfs, agentfs-fuse, agentfs-interpose, git, disable | auto    |
-| `--working-copy <MODE>` | auto, cow-overlay, worktree, in-place                                    | auto    |
-| `--from-snapshot <ID>`  | Restore workspace from filesystem snapshot                               | —       |
+| Option                  | Description                                                                             | Default |
+| ----------------------- | --------------------------------------------------------------------------------------- | ------- |
+| `--fs-snapshots <TYPE>` | auto, zfs, btrfs, agentfs, agentfs-fuse, agentfs-fskit, agentfs-interpose, git, disable | auto    |
+| `--working-copy <MODE>` | auto, cow-overlay, worktree, in-place                                                   | auto    |
+| `--from-snapshot <ID>`  | Restore workspace from filesystem snapshot                                              | —       |
 
 ## MCP Options
 

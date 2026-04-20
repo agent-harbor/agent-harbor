@@ -39,5 +39,6 @@ export default {
   },
   development: {
     title: 'Development',
+    display: 'hidden',
   },
 };
