@@ -28,6 +28,16 @@ Under 200 words. Lead with 1-sentence overall impression. List specific issues w
 
 **Consistency rule**: Do not evaluate against a different palette or spacing system than Design-System.md defines.
 
+## Electron App Evaluation
+
+The WebUI runs both in-browser and as an Electron desktop app. When reviewing Electron screenshots, additionally evaluate:
+
+- **Title bar integration** — on macOS, `hiddenInset` style blends the title bar into the app. Content should not overlap the traffic light buttons. On Windows/Linux, the system title bar sits above the content.
+- **Window edge spacing** — content should have adequate padding from window borders, especially the top edge where the title bar integrates.
+- **Scroll and resize** — layout should adapt without clipping at the window boundary. Sidebar and main content should resize proportionally.
+- **Focus rings** — should stay inset from the window frame, not extend to edges.
+- **Native feel** — the app should feel like a native desktop tool, not a web page in a frame. Scrollbars, selection, and drag behavior should feel platform-appropriate.
+
 ## Dual Theme Evaluation
 
 Both themes (Dark Neon Cyan and Light Figma Clean) must pass the same evaluation criteria. When reviewing, check that all elements render correctly in both themes. Report any elements that look correct in one theme but broken in the other.

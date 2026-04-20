@@ -226,18 +226,49 @@ This project's design system and review briefs are at:
 
 - **Shared design system**: `specs/Public/Design-System/Design-System.md`
 - **Product briefs**: `specs/Public/Design-System/<Product>-Design-Brief.md`
-- **Screenshot capture**: `just webui-screenshot-stories [--view <name>] [--size <size>]`
-- **Screenshot output**: `webui/app/screenshots/<view>/<storyId>-<size>.png`
+
+### Screenshot capture tools
+
+| Target                      | Command                                                         | Output                      |
+| --------------------------- | --------------------------------------------------------------- | --------------------------- |
+| **Storybook** (components)  | `just webui-screenshot-stories [--view <name>] [--size <size>]` | `webui/app/screenshots/`    |
+| **Electron app** (full app) | `just electron-screenshot-stories [--size <size>]`              | `electron-app/screenshots/` |
 
 ### Available products
 
-- `WebUI-Design-Brief.md` — Dashboard (task feed, session details)
+- `WebUI-Design-Brief.md` — Dashboard (task feed, session details), including Electron app
 - `Platform-Design-Brief.md` — Platform (auth, portal, admin)
 - `TUI-Design-Brief.md` — Terminal UI
 - `Docs-Site-Design-Brief.md` — Documentation site
 
-### Quick start
+### Quick start — Storybook (component-level)
 
 1. Start Storybook: `just webui-storybook`
 2. Capture: `just webui-screenshot-stories --view portal-team --size desktop`
-3. Review: Launch sub-agent with Design-System.md + Platform-Design-Brief.md + screenshot path
+3. Review: Launch sub-agent with Design-System.md + WebUI-Design-Brief.md + screenshot path
+
+### Quick start — Electron app (full app with OS integration)
+
+The Electron app wraps the WebUI with native OS window decorations. On macOS it uses
+`titleBarStyle: 'hiddenInset'` which blends the title bar into the app content. On
+Windows/Linux it uses the default system title bar. Both cases require visual review
+beyond what Storybook captures.
+
+1. Build: `just manual-test-electron` (mock mode) or `just manual-test-electron-production`
+2. Capture: `just electron-screenshot-stories --size desktop`
+3. Review: Launch sub-agent with Design-System.md + WebUI-Design-Brief.md + screenshot path
+
+The Electron screenshot script supports two capture modes:
+
+- `--web-only` — captures just the web content (same as Storybook, useful for comparison)
+- `--native-only` — captures the full window including OS title bar and decorations
+
+### What Electron adds to visual review
+
+When reviewing Electron screenshots, additionally evaluate:
+
+- **Title bar integration** — does the content blend naturally with the OS window chrome?
+- **Window padding** — is there adequate spacing between content and window edges?
+- **Scroll behavior** — does scrollable content interact correctly with the window frame?
+- **Focus states** — do focus rings extend to the window boundary or stay inset?
+- **Resize behavior** — at different window sizes, does the layout adapt without clipping?
