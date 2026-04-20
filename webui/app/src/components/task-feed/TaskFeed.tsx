@@ -141,7 +141,9 @@ export const TaskFeed = (props: TaskFeedProps) => {
         {announcementText()}
       </div>
 
-      <TaskFeedHeader initialSessions={props.initialSessions} />
+      <TaskFeedHeader
+        {...(props.initialSessions ? { initialSessions: props.initialSessions } : {})}
+      />
 
       <section
         class="flex-1 overflow-y-auto"
