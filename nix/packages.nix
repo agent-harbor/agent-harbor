@@ -262,8 +262,16 @@
         buildInputs = [
           pkgs.openssl
           pkgs.zlib
+          pkgs.onnxruntime
         ]
-        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
+        env = {
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
+        };
         cargoBuildFlags = [
           "--bin"
           "ah"
@@ -294,8 +302,12 @@
         buildInputs = [
           pkgs.openssl
           pkgs.zlib
+          pkgs.onnxruntime
         ]
-        ++ pkgs.lib.optionals isLinux [ pkgs.libseccomp ];
+        ++ pkgs.lib.optionals isLinux [
+          pkgs.libseccomp
+          pkgs.alsa-lib
+        ];
         cargoBuildFlags = [
           "--bin"
           "ah"
@@ -304,6 +316,8 @@
         # Provide default sandbox tools dir to the binary and wrap to set env for runtime discovery
         env = {
           AH_SANDBOX_TOOLS_DIR_DEFAULT = "${sandbox-tools}";
+          ORT_LIB_LOCATION = "${pkgs.onnxruntime}/lib";
+          ORT_PREFER_DYNAMIC_LINK = "1";
         };
         postInstall = ''
           wrapProgram $out/bin/ah --set-default AH_SANDBOX_TOOLS_DIR ${sandbox-tools}
