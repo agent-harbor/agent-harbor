@@ -82,7 +82,7 @@ jobs:
       matrix:
         include:
           - name: x86_64-linux (NixOS, self-hosted)
-            runner: [self-hosted, nixos, x86-64-v3]
+            runner: [self-hosted, nixos, x86-64-v3, bare-metal]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
             runner: ghcr.io/cirruslabs/macos-runner:tahoe
@@ -150,7 +150,7 @@ jobs:
     name: Build install script
     needs:
       - build-package
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     timeout-minutes: 10
     outputs:
       deployment-url: ${{ steps.deploy-site.outputs.deployment-url }}
