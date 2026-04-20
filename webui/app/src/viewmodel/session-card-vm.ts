@@ -207,6 +207,11 @@ export interface SessionCardViewProps {
    */
   changeSummary?: string | undefined;
 
+  // -- Feedback --
+
+  /** Number of pending feedback requests for this session (0 = no badge shown) */
+  pendingFeedbackCount?: number;
+
   // -- Selection / Focus --
 
   /** Whether this card is currently selected (keyboard or click) */

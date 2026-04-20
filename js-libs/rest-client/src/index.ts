@@ -165,6 +165,20 @@ export type {
   AdminCustomerDetail,
   AdminExecutorFleetItem,
   RevenueMetrics,
+  // Manager notification types
+  ManagerNotificationType,
+  ManagerNotification,
+  NotificationSeverity,
+  NotificationListResponse,
+  // Communication channel types
+  ChannelType,
+  ChannelStatus,
+  NotificationChannel,
+  UpdateChannelRequest,
+  // Credential types
+  CredentialStatus,
+  Credential,
+  CreateCredentialRequest,
 } from './types.js';
 
 // Re-export type guards for session events

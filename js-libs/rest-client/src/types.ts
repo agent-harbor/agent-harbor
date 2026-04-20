@@ -1680,3 +1680,138 @@ export interface SearchResponse {
   /** Total number of matches (may exceed returned results) */
   totalCount: number;
 }
+
+// =============================================================================
+// Manager Notification Types
+// =============================================================================
+
+/**
+ * Notification type from the Manager Agent.
+ */
+export type ManagerNotificationType = 'heartbeat' | 'decision' | 'alert' | 'completion' | 'issue';
+
+/**
+ * Severity level for a manager notification.
+ */
+export type NotificationSeverity = 'info' | 'warning' | 'error';
+
+/**
+ * A notification from the Manager Agent.
+ *
+ * Manager Agents send periodic heartbeat updates and proactive notifications
+ * about task progress, decisions, alerts, and issues.
+ */
+export interface ManagerNotification {
+  /** Unique notification identifier */
+  id: string;
+  /** Session this notification relates to (if any) */
+  sessionId?: string;
+  /** Notification type */
+  type: ManagerNotificationType;
+  /** Short notification title */
+  title: string;
+  /** Notification message body */
+  message: string;
+  /** Severity level */
+  severity: NotificationSeverity;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+  /** Whether the notification has been read */
+  read: boolean;
+}
+
+/**
+ * Response from listing notifications.
+ */
+export interface NotificationListResponse {
+  /** Array of notifications */
+  notifications: ManagerNotification[];
+  /** Number of unread notifications */
+  unreadCount: number;
+}
+
+// =============================================================================
+// Communication Channel Types
+// =============================================================================
+
+/**
+ * Type of notification channel.
+ */
+export type ChannelType = 'slack' | 'email' | 'webhook' | 'desktop';
+
+/**
+ * Status of a notification channel connection.
+ */
+export type ChannelStatus = 'connected' | 'disconnected' | 'error';
+
+/**
+ * A configured notification channel for receiving alerts and updates.
+ */
+export interface NotificationChannel {
+  /** Unique channel identifier */
+  id: string;
+  /** Channel type */
+  type: ChannelType;
+  /** Human-readable channel name */
+  name: string;
+  /** Whether the channel is enabled */
+  enabled: boolean;
+  /** Channel-specific configuration (e.g., webhook URL, Slack channel) */
+  config: Record<string, string>;
+  /** ISO 8601 timestamp of last use (if any) */
+  lastUsed?: string;
+  /** Current connection status */
+  status: ChannelStatus;
+}
+
+/**
+ * Request body for updating a notification channel.
+ */
+export interface UpdateChannelRequest {
+  /** Whether the channel should be enabled */
+  enabled?: boolean;
+  /** Updated channel configuration */
+  config?: Record<string, string>;
+}
+
+// =============================================================================
+// Credential Types
+// =============================================================================
+
+/**
+ * Status of a stored credential.
+ */
+export type CredentialStatus = 'active' | 'expired' | 'invalid';
+
+/**
+ * A stored credential for an agent type.
+ *
+ * Credentials allow agents to authenticate with external services
+ * (e.g., GitHub, cloud providers) during task execution.
+ */
+export interface Credential {
+  /** Unique credential identifier */
+  id: string;
+  /** Agent type this credential is for (e.g., "Claude Code", "GitHub Copilot") */
+  agentType: string;
+  /** Human-readable account label */
+  accountLabel: string;
+  /** Credential status */
+  status: CredentialStatus;
+  /** ISO 8601 timestamp of last use (if any) */
+  lastUsed?: string;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+}
+
+/**
+ * Request body for creating a new credential.
+ */
+export interface CreateCredentialRequest {
+  /** Agent type this credential is for */
+  agentType: string;
+  /** Human-readable account label */
+  accountLabel: string;
+  /** The credential data (API key, token, etc.) */
+  credentialData: string;
+}

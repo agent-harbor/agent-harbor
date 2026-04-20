@@ -87,6 +87,12 @@ import type {
   SearchResponse,
   Workspace,
   WorkspaceDetail,
+  ManagerNotification,
+  NotificationListResponse,
+  NotificationChannel,
+  UpdateChannelRequest,
+  Credential,
+  CreateCredentialRequest,
 } from './types.js';
 
 // =============================================================================
@@ -1307,6 +1313,148 @@ export class ApiClient {
    */
   async getRevenueMetrics(): Promise<RevenueMetrics> {
     return this.request('/admin/revenue');
+  }
+
+  // ===========================================================================
+  // Notification Operations (Manager Agent)
+  // ===========================================================================
+
+  /**
+   * Lists manager agent notifications.
+   *
+   * @param params - Optional filter parameters
+   * @returns Notification list with unread count
+   */
+  async listNotifications(params?: {
+    unreadOnly?: boolean;
+    limit?: number;
+  }): Promise<NotificationListResponse> {
+    const searchParams = new URLSearchParams();
+    if (params?.unreadOnly) searchParams.set('unreadOnly', 'true');
+    if (params?.limit) searchParams.set('limit', params.limit.toString());
+
+    const query = searchParams.toString();
+    return this.request(`/notifications${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Marks a single notification as read.
+   *
+   * @param id - Notification ID
+   * @returns Updated notification
+   */
+  async markNotificationRead(id: string): Promise<ManagerNotification> {
+    return this.request(`/notifications/${id}/read`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Marks all notifications as read.
+   */
+  async markAllNotificationsRead(): Promise<void> {
+    await this.request('/notifications/read-all', {
+      method: 'POST',
+    });
+  }
+
+  // ===========================================================================
+  // Communication Channel Operations
+  // ===========================================================================
+
+  /**
+   * Lists configured notification channels.
+   *
+   * @returns Array of notification channels
+   */
+  async listChannels(): Promise<NotificationChannel[]> {
+    return this.request('/channels');
+  }
+
+  /**
+   * Updates a notification channel's configuration.
+   *
+   * @param id - Channel ID
+   * @param data - Fields to update
+   * @returns Updated channel
+   */
+  async updateChannel(id: string, data: UpdateChannelRequest): Promise<NotificationChannel> {
+    return this.request(`/channels/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Sends a test message through a notification channel.
+   *
+   * @param id - Channel ID
+   * @returns Success status
+   */
+  async testChannel(id: string): Promise<{ success: boolean; message: string }> {
+    return this.request(`/channels/${id}/test`, {
+      method: 'POST',
+    });
+  }
+
+  /**
+   * Deletes a notification channel.
+   *
+   * @param id - Channel ID
+   */
+  async deleteChannel(id: string): Promise<void> {
+    await this.request(`/channels/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ===========================================================================
+  // Credential Operations
+  // ===========================================================================
+
+  /**
+   * Lists stored credentials.
+   *
+   * @returns Array of credentials (without sensitive data)
+   */
+  async listCredentials(): Promise<Credential[]> {
+    return this.request('/credentials');
+  }
+
+  /**
+   * Adds a new credential.
+   *
+   * @param data - Credential creation data
+   * @returns Created credential (without sensitive data)
+   */
+  async addCredential(data: CreateCredentialRequest): Promise<Credential> {
+    return this.request('/credentials', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Deletes a credential.
+   *
+   * @param id - Credential ID
+   */
+  async deleteCredential(id: string): Promise<void> {
+    await this.request(`/credentials/${id}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * Rotates a credential (generates new credential data).
+   *
+   * @param id - Credential ID
+   * @returns Updated credential
+   */
+  async rotateCredential(id: string): Promise<Credential> {
+    return this.request(`/credentials/${id}/rotate`, {
+      method: 'POST',
+    });
   }
 }
 
