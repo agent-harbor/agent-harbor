@@ -93,6 +93,13 @@ import type {
   UpdateChannelRequest,
   Credential,
   CreateCredentialRequest,
+  DesktopSession,
+  AccessibilityNode,
+  VoiceSession,
+  VoiceTranscript,
+  ConfigEntry,
+  ConfigUpdateRequest,
+  MilestoneTracker,
 } from './types.js';
 
 // =============================================================================
@@ -1455,6 +1462,130 @@ export class ApiClient {
     return this.request(`/credentials/${id}/rotate`, {
       method: 'POST',
     });
+  }
+
+  // ===========================================================================
+  // Desktop Session / Computer Use Operations
+  // ===========================================================================
+
+  /**
+   * Lists desktop sessions for a given parent session.
+   *
+   * @param sessionId - Parent session ID
+   * @returns Array of desktop sessions
+   */
+  async listDesktopSessions(sessionId: string): Promise<DesktopSession[]> {
+    return this.request(`/sessions/${sessionId}/desktop-sessions`);
+  }
+
+  /**
+   * Gets the accessibility tree for a desktop session.
+   *
+   * @param desktopSessionId - Desktop session ID
+   * @returns Root accessibility node with children
+   */
+  async getAccessibilityTree(desktopSessionId: string): Promise<AccessibilityNode> {
+    return this.request(`/desktop-sessions/${desktopSessionId}/accessibility-tree`);
+  }
+
+  /**
+   * Gets the latest screenshot URL for a desktop session.
+   *
+   * @param desktopSessionId - Desktop session ID
+   * @returns Screenshot as a Blob
+   */
+  async getDesktopScreenshot(desktopSessionId: string): Promise<Blob> {
+    const response = await fetch(
+      `${(this as any).baseUrl}/desktop-sessions/${desktopSessionId}/screenshot`,
+      {
+        headers: (this as any).headers,
+      },
+    );
+    if (!response.ok) {
+      throw new ApiClientError(
+        `Failed to get screenshot: ${response.statusText}`,
+        response.status,
+        await response.text(),
+      );
+    }
+    return response.blob();
+  }
+
+  // ===========================================================================
+  // Voice Channel Operations
+  // ===========================================================================
+
+  /**
+   * Gets the voice session for a given parent session.
+   *
+   * @param sessionId - Parent session ID
+   * @returns Voice session details
+   */
+  async getVoiceSession(sessionId: string): Promise<VoiceSession> {
+    return this.request(`/sessions/${sessionId}/voice`);
+  }
+
+  /**
+   * Gets the full transcript for a voice session.
+   *
+   * @param sessionId - Parent session ID
+   * @returns Voice transcript with segments
+   */
+  async getVoiceTranscript(sessionId: string): Promise<VoiceTranscript> {
+    return this.request(`/sessions/${sessionId}/voice/transcript`);
+  }
+
+  // ===========================================================================
+  // Configuration Management Operations
+  // ===========================================================================
+
+  /**
+   * Lists configuration entries, optionally filtered by scope.
+   *
+   * @param scope - Optional scope filter (e.g., "user", "repo")
+   * @returns Array of configuration entries
+   */
+  async listConfig(scope?: string): Promise<ConfigEntry[]> {
+    const params = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+    return this.request(`/config${params}`);
+  }
+
+  /**
+   * Updates a configuration value.
+   *
+   * @param data - Configuration update request
+   * @returns Updated configuration entry
+   */
+  async updateConfig(data: ConfigUpdateRequest): Promise<ConfigEntry> {
+    return this.request('/config', {
+      method: 'PUT',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Resets a configuration key to its default value.
+   *
+   * @param key - Configuration key to reset
+   */
+  async resetConfig(key: string): Promise<void> {
+    await this.request(`/config/${encodeURIComponent(key)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  // ===========================================================================
+  // Milestone Tracking Operations
+  // ===========================================================================
+
+  /**
+   * Gets the milestone tracker for a project.
+   *
+   * @param projectId - Project ID
+   * @returns Milestone tracker with all milestones and progress
+   */
+  async getMilestoneTracker(projectId: string): Promise<MilestoneTracker> {
+    return this.request(`/projects/${projectId}/milestones`);
   }
 }
 

@@ -179,6 +179,26 @@ export type {
   CredentialStatus,
   Credential,
   CreateCredentialRequest,
+  // Desktop session / computer use types
+  DesktopSessionStatus,
+  DesktopSession,
+  AccessibilityNode,
+  // Voice channel types
+  VoiceSessionStatus,
+  VoiceSpeaker,
+  VoiceSession,
+  VoiceTranscriptSegment,
+  VoiceTranscript,
+  // Configuration management types
+  ConfigSource,
+  ConfigType,
+  ConfigEntry,
+  ConfigUpdateRequest,
+  // Milestone tracking types
+  MilestoneStatus,
+  MilestoneDeliverable,
+  Milestone,
+  MilestoneTracker,
 } from './types.js';
 
 // Re-export type guards for session events

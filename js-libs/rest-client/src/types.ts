@@ -1815,3 +1815,199 @@ export interface CreateCredentialRequest {
   /** The credential data (API key, token, etc.) */
   credentialData: string;
 }
+
+// =============================================================================
+// Desktop Session / Computer Use Types
+// =============================================================================
+
+/**
+ * Status of a desktop automation session.
+ */
+export type DesktopSessionStatus = 'active' | 'paused' | 'completed';
+
+/**
+ * A desktop automation session used for computer use / desktop automation.
+ *
+ * Desktop sessions allow agents to interact with native GUI applications
+ * through OS-level accessibility APIs and screenshot-based verification.
+ */
+export interface DesktopSession {
+  /** Unique desktop session identifier */
+  id: string;
+  /** Parent session ID */
+  sessionId: string;
+  /** Operating system platform (e.g., "linux", "macos", "windows") */
+  platform: string;
+  /** Current session status */
+  status: DesktopSessionStatus;
+  /** URL to the latest screenshot of the desktop session */
+  screenshotUrl?: string;
+  /** Currently focused application name */
+  currentApp?: string;
+  /** ISO 8601 timestamp of when the session started */
+  startedAt: string;
+}
+
+/**
+ * A node in the OS accessibility tree.
+ *
+ * Represents a single UI element as exposed by platform accessibility APIs
+ * (AT-SPI on Linux, UI Automation on Windows, NSAccessibility on macOS).
+ */
+export interface AccessibilityNode {
+  /** Unique node identifier */
+  id: string;
+  /** Accessibility role (e.g., "button", "text-field", "window") */
+  role: string;
+  /** Human-readable name of the element */
+  name: string;
+  /** Current value (for inputs, sliders, etc.) */
+  value?: string;
+  /** Child nodes in the accessibility tree */
+  children?: AccessibilityNode[];
+  /** Bounding rectangle in screen coordinates */
+  bounds: { x: number; y: number; width: number; height: number };
+}
+
+// =============================================================================
+// Voice Channel Types
+// =============================================================================
+
+/**
+ * Status of a voice session.
+ */
+export type VoiceSessionStatus = 'idle' | 'listening' | 'processing' | 'speaking';
+
+/**
+ * Speaker identity in a voice transcript.
+ */
+export type VoiceSpeaker = 'user' | 'agent';
+
+/**
+ * A voice channel session for spoken interaction with Agent Harbor.
+ */
+export interface VoiceSession {
+  /** Unique voice session identifier */
+  id: string;
+  /** Parent session ID */
+  sessionId: string;
+  /** Current voice session status */
+  status: VoiceSessionStatus;
+  /** Latest transcription text */
+  transcription?: string;
+  /** Duration in seconds */
+  duration: number;
+}
+
+/**
+ * A segment of a voice transcript with speaker attribution.
+ */
+export interface VoiceTranscriptSegment {
+  /** Transcribed text */
+  text: string;
+  /** Who spoke this segment */
+  speaker: VoiceSpeaker;
+  /** Timestamp in seconds from session start */
+  timestamp: number;
+}
+
+/**
+ * Full transcript of a voice session.
+ */
+export interface VoiceTranscript {
+  /** Ordered list of transcript segments */
+  segments: VoiceTranscriptSegment[];
+}
+
+// =============================================================================
+// Configuration Management Types
+// =============================================================================
+
+/**
+ * Source scope of a configuration value.
+ */
+export type ConfigSource = 'default' | 'system' | 'user' | 'repo' | 'env';
+
+/**
+ * Data type of a configuration entry.
+ */
+export type ConfigType = 'string' | 'number' | 'boolean' | 'enum';
+
+/**
+ * A single configuration entry with metadata about its source and editability.
+ */
+export interface ConfigEntry {
+  /** Configuration key (e.g., "database.pool-size") */
+  key: string;
+  /** Current value as a string */
+  value: string;
+  /** Which configuration layer this value comes from */
+  source: ConfigSource;
+  /** Whether this value can be edited by the current user */
+  editable: boolean;
+  /** Human-readable description of what this key controls */
+  description?: string;
+  /** Data type for validation */
+  type: ConfigType;
+  /** Allowed values when type is 'enum' */
+  enumValues?: string[];
+}
+
+/**
+ * Request body for updating a configuration value.
+ */
+export interface ConfigUpdateRequest {
+  /** Configuration key to update */
+  key: string;
+  /** New value as a string */
+  value: string;
+}
+
+// =============================================================================
+// Milestone Tracking Types
+// =============================================================================
+
+/**
+ * Status of a milestone.
+ */
+export type MilestoneStatus = 'planned' | 'in_progress' | 'completed' | 'blocked';
+
+/**
+ * A deliverable item within a milestone.
+ */
+export interface MilestoneDeliverable {
+  /** Description of the deliverable */
+  text: string;
+  /** Whether the deliverable has been completed */
+  done: boolean;
+}
+
+/**
+ * A milestone in a project's implementation plan.
+ */
+export interface Milestone {
+  /** Unique milestone identifier */
+  id: string;
+  /** Milestone title */
+  title: string;
+  /** Current status */
+  status: MilestoneStatus;
+  /** ISO 8601 timestamp of completion (if completed) */
+  completedAt?: string;
+  /** List of deliverables for this milestone */
+  deliverables: MilestoneDeliverable[];
+  /** IDs of milestones this one depends on */
+  dependsOn?: string[];
+}
+
+/**
+ * Milestone tracker for a project, aggregating all milestones with progress.
+ */
+export interface MilestoneTracker {
+  /** All milestones in the project */
+  milestones: Milestone[];
+  /** ID of the currently active milestone */
+  currentMilestone?: string;
+  /** Overall progress as a percentage (0-100) */
+  progress: number;
+}
