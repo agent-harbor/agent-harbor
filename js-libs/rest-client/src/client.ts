@@ -47,6 +47,8 @@ import type {
   DraftTask,
   DraftUpdate,
   ExecutorUsageData,
+  FeedbackListResponse,
+  FeedbackResponse,
   Invitation,
   Invoice,
   InviteMembersRequest,
@@ -1099,6 +1101,51 @@ export class ApiClient {
     await this.request(`/orgs/${orgId}/executors/${executorId}/terminate`, {
       method: 'POST',
     });
+  }
+
+  // ===========================================================================
+  // Feedback Operations (Human-in-the-Loop)
+  // ===========================================================================
+
+  /**
+   * Lists feedback requests for a session.
+   *
+   * @param sessionId - Session ID
+   * @returns Feedback requests and pending count
+   */
+  async listFeedbackRequests(sessionId: string): Promise<FeedbackListResponse> {
+    return this.request(`/sessions/${sessionId}/feedback`);
+  }
+
+  /**
+   * Responds to a feedback request.
+   *
+   * @param sessionId - Session ID
+   * @param requestId - Feedback request ID
+   * @param data - Response data
+   */
+  async respondToFeedback(
+    sessionId: string,
+    requestId: string,
+    data: FeedbackResponse,
+  ): Promise<void> {
+    await this.request(`/sessions/${sessionId}/feedback/${requestId}/respond`, {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
+  }
+
+  /**
+   * Gets the number of pending feedback requests for a session.
+   *
+   * @param sessionId - Session ID
+   * @returns Number of pending feedback requests
+   */
+  async getPendingFeedbackCount(sessionId: string): Promise<number> {
+    const result = await this.request<{ count: number }>(
+      `/sessions/${sessionId}/feedback/pending-count`,
+    );
+    return result.count;
   }
 
   // ===========================================================================

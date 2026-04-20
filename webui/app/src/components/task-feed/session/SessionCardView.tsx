@@ -18,6 +18,7 @@ import { A } from '@solidjs/router';
 
 import type { SessionCardViewProps } from '../../../viewmodel/session-card-vm';
 import { getStatusDisplay } from './SessionStatusDisplay';
+import { FeedbackBadge } from './FeedbackBadge';
 import { Icon } from '../../common/Icon';
 
 /**
@@ -145,6 +146,12 @@ export const SessionCardView = (props: SessionCardViewProps) => {
             <Show when={isPaused()}>
               <span class="text-muted mx-1">·</span>
               <span class="text-brand text-xs font-bold animate-pulse">● Needs input</span>
+            </Show>
+
+            {/* Feedback badge for pending feedback requests */}
+            <Show when={props.pendingFeedbackCount && props.pendingFeedbackCount > 0}>
+              <span class="text-muted mx-1">·</span>
+              <FeedbackBadge pendingCount={props.pendingFeedbackCount!} />
             </Show>
           </div>
 

@@ -123,6 +123,46 @@ Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, nev
 - **Trigger**: Agent has requested feedback or is paused waiting for user input
 - **Behavior**: Draws attention to tasks requiring user action
 
+#### Human Feedback System
+
+When an agent requests human feedback during a long-running task, the WebUI provides
+a structured interaction flow:
+
+**Feedback Request Activity Card** (in the timeline):
+
+- Appears as a distinct activity card with type label "FEEDBACK REQUEST"
+- Shows the agent's question prominently in a bordered container with `border-brand-primary` accent
+- If predefined choices are provided, renders radio-style option buttons for selection
+- Includes a textarea for free-text responses (always available, even when choices exist)
+- "Submit Response" button triggers response submission to the server
+- Status badge indicates the request state: pending (pulsing accent), responded (green check), expired (muted)
+- Timestamp of when the request was created
+
+**Feedback Response in Timeline** (after submission):
+
+- Displayed as a UserCard-like entry showing "YOU RESPONDED" title
+- Contains the user's selected choice (if applicable) and/or free-text response
+- Timestamp of when the response was submitted
+
+**"Needs Follow-up" Badge** (on session cards in the task feed):
+
+- Small badge rendered next to the status indicator on SessionCardView
+- Text: "Needs Follow-up" (single pending) or "N pending" (multiple pending)
+- Uses `bg-brand-light` background with `text-brand-primary` text
+- Subtle CSS pulse animation draws attention to pending requests
+- Hidden when no feedback requests are pending
+
+**SSE Event**: The server emits a `feedback_request` event with payload:
+
+```json
+{
+  "id": "fb-uuid",
+  "question": "The agent's question text",
+  "choices": ["Option A", "Option B"],
+  "context": "Additional context for the user"
+}
+```
+
 Active tasks show live streaming of agent activity (3 fixed-height lines):
 
 - Thoughts: Single line with description

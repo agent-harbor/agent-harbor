@@ -976,6 +976,8 @@ export interface FeedbackOption {
 export interface FeedbackRequest {
   /** Unique request identifier */
   id: string;
+  /** Session this feedback request belongs to */
+  sessionId: string;
   /** Type of feedback requested */
   type: FeedbackType;
   /** The question or information to present */
@@ -986,10 +988,16 @@ export interface FeedbackRequest {
   priority: FeedbackPriority;
   /** Available options (for 'options' type) */
   options?: FeedbackOption[];
+  /** Optional predefined response choices (simplified string list) */
+  choices?: string[];
   /** Timeout in milliseconds */
   timeoutMs?: number;
   /** ISO 8601 creation timestamp */
   createdAt: string;
+  /** ISO 8601 timestamp when a response was provided (undefined if still pending) */
+  respondedAt?: string;
+  /** The response text (undefined if still pending) */
+  response?: string;
 }
 
 /**
@@ -999,11 +1007,23 @@ export interface FeedbackResponse {
   /** ID of the request being responded to */
   requestId: string;
   /** The response value */
-  value: string;
+  response: string;
+  /** If user picked from choices, the selected choice text */
+  selectedChoice?: string;
   /** Additional notes or explanation */
   notes?: string;
   /** ISO 8601 response timestamp */
   respondedAt: string;
+}
+
+/**
+ * Paginated list of feedback requests for a session.
+ */
+export interface FeedbackListResponse {
+  /** All feedback requests for the session */
+  requests: FeedbackRequest[];
+  /** Number of requests still awaiting a response */
+  pendingCount: number;
 }
 
 // =============================================================================

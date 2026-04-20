@@ -43,7 +43,8 @@ export type ActivityCardTypeLabel =
   | 'deleted'
   | 'plan'
   | 'user'
-  | 'completed';
+  | 'completed'
+  | 'feedback';
 
 /**
  * Props for the ActivityCard component.

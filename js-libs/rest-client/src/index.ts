@@ -108,6 +108,7 @@ export type {
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,
+  FeedbackListResponse,
   // Auth types
   SignUpRequest,
   SignInRequest,
