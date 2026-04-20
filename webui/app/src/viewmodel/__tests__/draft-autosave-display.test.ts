@@ -72,6 +72,19 @@ const defaultFactoryOptions: DraftCardVMFactoryOptions = {
   onAgentSelectionsChange: () => {},
   onSubmit: () => {},
   onRemove: () => {},
+  specSuggestions: {
+    items: [],
+    status: 'idle' as const,
+    error: '',
+    hasManualOverrides: false,
+    isPanelVisible: false,
+    isCollapsed: true,
+    selectedCount: 0,
+    totalCount: 0,
+    onToggleCollapse: () => {},
+    onCycleFileState: () => {},
+    onClearOverrides: () => {},
+  },
 };
 
 /**

@@ -41,6 +41,7 @@ async fn test_auth_mode_propagation_through_prepare_session() {
             h
         },
         auth_mode: AuthMode::OAuthSubscription,
+        browser_backend: None,
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -107,6 +108,7 @@ async fn test_auth_mode_in_provider_info_during_routing() {
             h
         },
         auth_mode: AuthMode::OAuthSubscription,
+        browser_backend: None,
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -182,6 +184,7 @@ async fn test_api_key_auth_mode_default() {
             h
         },
         auth_mode: AuthMode::ApiKey, // Explicit default
+        browser_backend: None,
     }];
 
     let model_mappings = vec![ModelMapping {
@@ -573,6 +576,7 @@ async fn test_session_cleanup() {
         base_url: "https://test.example.com".to_string(),
         headers: HashMap::new(),
         auth_mode: AuthMode::OAuthSubscription,
+        browser_backend: None,
     }];
 
     let api_key = "cleanup-test-key";
@@ -602,6 +606,7 @@ async fn test_session_config_deduplication() {
         base_url: "https://api.anthropic.com".to_string(),
         headers: HashMap::new(),
         auth_mode: AuthMode::OAuthSubscription,
+        browser_backend: None,
     }];
 
     let model_mappings = vec![ModelMapping {

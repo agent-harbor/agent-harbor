@@ -129,7 +129,10 @@ export type ActivityCardType =
   | 'deleted'
   | 'completed'
   | 'user'
-  | 'plan';
+  | 'plan'
+  | 'sub-agent'
+  | 'delegation'
+  | 'orchestration';
 
 /**
  * Exit status for 'ran' type cards.
@@ -302,6 +305,46 @@ export interface PlanContent {
 }
 
 /**
+ * Content for sub-agent lifecycle cards.
+ */
+export interface SubAgentContent {
+  /** Sub-agent identifier */
+  subAgentId: string;
+  /** Lifecycle kind */
+  kind: 'spawned' | 'progress' | 'completed' | 'failed' | 'report_received';
+  /** Task description if available */
+  task?: string;
+  /** Message if available */
+  message?: string;
+}
+
+/**
+ * Content for delegation lifecycle cards.
+ */
+export interface DelegationContent {
+  /** Delegation lifecycle kind */
+  kind: 'started' | 'step' | 'completed';
+  /** Description of the delegation step */
+  description?: string;
+  /** Number of active sub-agents */
+  activeSubAgents: number;
+  /** Total sub-agents in the delegation */
+  totalSubAgents: number;
+}
+
+/**
+ * Content for orchestration cards.
+ */
+export interface OrchestrationContent {
+  /** Orchestration event kind */
+  kind: 'milestone_updated' | 'session_orchestrated' | 'review_requested';
+  /** Target session if applicable */
+  targetSessionId?: string;
+  /** Description of the orchestration event */
+  description?: string;
+}
+
+/**
  * Union type for all card content types.
  */
 export type CardContent =
@@ -312,7 +355,10 @@ export type CardContent =
   | DeletedContent
   | CompletedContent
   | UserContent
-  | PlanContent;
+  | PlanContent
+  | SubAgentContent
+  | DelegationContent
+  | OrchestrationContent;
 
 // =============================================================================
 // Configuration
@@ -575,6 +621,21 @@ export function extractCopyableText(cardType: ActivityCardType, content: CardCon
     case 'plan': {
       const planContent = content as PlanContent;
       return planContent.entries.map(e => `[${e.status}] ${e.content}`).join('\n');
+    }
+
+    case 'sub-agent': {
+      const c = content as SubAgentContent;
+      return `Sub-agent ${c.kind}: ${c.task ?? c.message ?? c.subAgentId}`;
+    }
+
+    case 'delegation': {
+      const c = content as DelegationContent;
+      return `Delegation ${c.kind}: ${c.description ?? `${c.activeSubAgents}/${c.totalSubAgents} agents`}`;
+    }
+
+    case 'orchestration': {
+      const c = content as OrchestrationContent;
+      return `Orchestration ${c.kind}: ${c.description ?? ''}`;
     }
     default:
       return JSON.stringify(content, null, 2);

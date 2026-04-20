@@ -57,6 +57,21 @@ function createTestDraft(overrides?: Partial<DraftTask>): DraftTask {
   };
 }
 
+/** Default idle spec suggestions for config construction. */
+const defaultSpecSuggestions = {
+  items: [],
+  status: 'idle' as const,
+  error: '',
+  hasManualOverrides: false,
+  isPanelVisible: false,
+  isCollapsed: true,
+  selectedCount: 0,
+  totalCount: 0,
+  onToggleCollapse: () => {},
+  onCycleFileState: () => {},
+  onClearOverrides: () => {},
+};
+
 /** No-op callbacks for config construction. */
 const noopCallbacks = {
   onPromptInput: () => {},
@@ -89,6 +104,7 @@ function createTestConfig(overrides?: Partial<DraftCardVMConfig>): DraftCardVMCo
     canSubmit: true,
     isSubmitting: false,
     ...noopCallbacks,
+    specSuggestions: defaultSpecSuggestions,
     ...overrides,
   };
 }
@@ -593,6 +609,57 @@ describe('DraftCard ViewModel Tests', () => {
       expect(vm.totalAgentInstances).toBe(55);
       expect(vm.hasAgentsSelected).toBe(true);
       expect(vm.agentSummary).toBe('10 models, 55 instances');
+    });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Spec suggestions pass-through
+  // ---------------------------------------------------------------------------
+  describe('Spec Suggestions', () => {
+    it('test_vm_spec_suggestions_passes_through: viewProps includes specSuggestions from config', () => {
+      const specSuggestions = {
+        items: [
+          {
+            spec: {
+              path: 'specs/Public/Auth.md',
+              title: 'Auth Spec',
+              score: 0.85,
+              snippet: 'Authentication flow...',
+              matchType: 'hybrid',
+              docType: 'spec',
+            },
+            selectionState: 'auto' as const,
+            isSelected: true,
+            isAboveThreshold: true,
+            isManualOverride: false,
+          },
+        ],
+        status: 'results' as const,
+        error: '',
+        hasManualOverrides: false,
+        isPanelVisible: true,
+        isCollapsed: false,
+        selectedCount: 1,
+        totalCount: 1,
+        onToggleCollapse: () => {},
+        onCycleFileState: () => {},
+        onClearOverrides: () => {},
+      };
+      const vm = new DraftCardVM(createTestConfig({ specSuggestions }));
+      const props = vm.viewProps;
+      expect(props.specSuggestions).toBe(specSuggestions);
+      expect(props.specSuggestions.items).toHaveLength(1);
+      expect(props.specSuggestions.status).toBe('results');
+      expect(props.specSuggestions.isPanelVisible).toBe(true);
+      expect(props.specSuggestions.selectedCount).toBe(1);
+    });
+
+    it('test_vm_spec_suggestions_idle_default: default config has idle hidden panel', () => {
+      const vm = new DraftCardVM(createTestConfig());
+      const props = vm.viewProps;
+      expect(props.specSuggestions.status).toBe('idle');
+      expect(props.specSuggestions.isPanelVisible).toBe(false);
+      expect(props.specSuggestions.items).toHaveLength(0);
     });
   });
 });

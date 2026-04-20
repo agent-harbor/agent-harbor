@@ -371,6 +371,63 @@ where
                     }
                 }
             }
+            ah_rest_api_contract::SessionEvent::SubAgent(event) => {
+                let sub_agent_id = String::from_utf8_lossy(&event.sub_agent_id).to_string();
+                let parent_session_id =
+                    String::from_utf8_lossy(&event.parent_session_id).to_string();
+                let inner_json = String::from_utf8_lossy(&event.inner_event).to_string();
+                let inner_event: SessionEvent = match serde_json::from_str(&inner_json) {
+                    Ok(e) => e,
+                    Err(_) => {
+                        // If we can't deserialize, create a log event with the raw JSON
+                        SessionEvent::Log {
+                            level: ah_domain_types::LogLevel::Warn,
+                            message: format!("Undeserializable sub-agent event: {}", inner_json),
+                            tool_execution_id: None,
+                            ts: datetime_ts,
+                        }
+                    }
+                };
+                SessionEvent::SubAgent {
+                    sub_agent_id,
+                    parent_session_id,
+                    event: Box::new(inner_event),
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::Delegation(event) => {
+                let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+                let kind = crate::task_manager::DelegationKind::from_str_lossy(&kind_str);
+                let description =
+                    event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+                SessionEvent::Delegation {
+                    kind,
+                    description,
+                    active_sub_agents: event.active_sub_agents,
+                    total_sub_agents: event.total_sub_agents,
+                    payload,
+                    ts: datetime_ts,
+                }
+            }
+            ah_rest_api_contract::SessionEvent::Orchestration(event) => {
+                let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+                let kind = crate::task_manager::OrchestrationKind::from_str_lossy(&kind_str);
+                let target_session_id = event
+                    .target_session_id
+                    .as_ref()
+                    .map(|b| String::from_utf8_lossy(b).to_string());
+                let description =
+                    event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+                let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+                SessionEvent::Orchestration {
+                    kind,
+                    target_session_id,
+                    description,
+                    payload,
+                    ts: datetime_ts,
+                }
+            }
         }
     }
 }
@@ -479,8 +536,10 @@ where
             webhooks: vec![],
             fleet: None, // No fleet configuration
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            parent_session_id: None,
         };
 
         // Make the API call

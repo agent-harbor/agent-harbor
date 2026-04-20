@@ -7,7 +7,8 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::{
-    config::{AuthMode, ProviderConfig, ProxyConfig},
+    browser_backend::BrowserBackendPool,
+    config::{AuthMode, BrowserBackendConfig, ProviderConfig, ProxyConfig},
     converters::ApiFormat,
     error::{Error, Result},
     metrics::MetricsCollector,
@@ -34,6 +35,9 @@ pub struct ProviderDefinition {
     /// with special header injection and endpoint routing.
     #[serde(default)]
     pub auth_mode: AuthMode,
+    /// Browser backend configuration (required when auth_mode is BrowserBackend).
+    #[serde(default)]
+    pub browser_backend: Option<BrowserBackendConfig>,
 }
 
 /// Credential set for a specific account.
@@ -198,6 +202,7 @@ impl SessionManager {
                 rate_limit_rpm: None,
                 timeout_seconds: None,
                 auth_mode: provider_def.auth_mode,
+                browser_backend: provider_def.browser_backend,
             };
 
             // Store alternate credentials if any
@@ -353,6 +358,7 @@ pub struct LlmApiProxy {
     scenario_player: Option<Arc<RwLock<ScenarioPlayer>>>,
     session_manager: Arc<SessionManager>,
     http_client: reqwest::Client,
+    browser_backend_pool: Arc<BrowserBackendPool>,
 }
 
 impl LlmApiProxy {
@@ -378,6 +384,8 @@ impl LlmApiProxy {
             .timeout(std::time::Duration::from_secs(300))
             .build()?;
 
+        let browser_backend_pool = Arc::new(BrowserBackendPool::new());
+
         Ok(Self {
             config,
             router,
@@ -385,6 +393,7 @@ impl LlmApiProxy {
             scenario_player,
             session_manager,
             http_client,
+            browser_backend_pool,
         })
     }
 
@@ -558,12 +567,40 @@ impl LlmApiProxy {
         }
     }
 
+    /// Send request through browser backend (Electron automation).
+    ///
+    /// Uses the browser backend pool to reuse dispatchers across requests.
+    /// Each unique (provider_type, profile_path) combination gets at most one
+    /// dispatcher; concurrent requests to the same combination are serialized.
+    async fn send_browser_backend_request(
+        &self,
+        provider: &ProviderInfo,
+        request: serde_json::Value,
+    ) -> Result<ProviderResponse> {
+        let browser_config =
+            provider.browser_backend.as_ref().ok_or_else(|| Error::BrowserBackend {
+                message: "BrowserBackend provider missing browser_backend configuration"
+                    .to_string(),
+            })?;
+
+        let streaming = request.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+        self.browser_backend_pool
+            .dispatch(browser_config, &request, provider.api_format, streaming)
+            .await
+    }
+
     /// Send request to the provider
     async fn send_provider_request(
         &self,
         provider: &ProviderInfo,
         request: serde_json::Value,
     ) -> Result<ProviderResponse> {
+        // Handle browser backend mode
+        if provider.auth_mode == AuthMode::BrowserBackend {
+            return self.send_browser_backend_request(provider, request).await;
+        }
+
         // Special handling for OpenRouter provider
         if provider.name == "openrouter" {
             return self.send_openrouter_request(provider, request).await;
@@ -623,6 +660,7 @@ impl LlmApiProxy {
             status: status.as_u16(),
             body: serde_json::from_str(&body)?,
             headers: Default::default(), // TODO: capture headers
+            sse_data: None,
         })
     }
 
@@ -688,6 +726,7 @@ impl LlmApiProxy {
                     status: status.as_u16(),
                     body: serde_json::from_str(&body)?,
                     headers: Default::default(),
+                    sse_data: None,
                 })
             }
             ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
@@ -742,6 +781,7 @@ impl LlmApiProxy {
                     status: status.as_u16(),
                     body: serde_json::from_str(&body)?,
                     headers: Default::default(),
+                    sse_data: None,
                 })
             }
         }
@@ -786,6 +826,7 @@ impl LlmApiProxy {
             status: status.as_u16(),
             body: serde_json::from_str(&body)?,
             headers: Default::default(),
+            sse_data: None,
         })
     }
 
@@ -805,7 +846,7 @@ impl LlmApiProxy {
                     status: response.status,
                     payload: response.body,
                     headers: response.headers,
-                    sse_data: None,
+                    sse_data: response.sse_data,
                 })
             }
             ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
@@ -814,7 +855,7 @@ impl LlmApiProxy {
                     status: response.status,
                     payload: response.body,
                     headers: response.headers,
-                    sse_data: None,
+                    sse_data: response.sse_data,
                 })
             }
         }
@@ -1052,6 +1093,8 @@ pub struct ProviderInfo {
     /// When set to `OAuthSubscription`, enables subscription credential proxying
     /// with special header injection, User-Agent spoofing, and endpoint routing.
     pub auth_mode: AuthMode,
+    /// Browser backend configuration (when auth_mode is BrowserBackend).
+    pub browser_backend: Option<BrowserBackendConfig>,
 }
 
 /// Response from a provider
@@ -1063,6 +1106,8 @@ pub struct ProviderResponse {
     pub body: serde_json::Value,
     /// Response headers
     pub headers: std::collections::HashMap<String, String>,
+    /// SSE data for streaming responses (browser backend only)
+    pub sse_data: Option<String>,
 }
 
 // ============================================================================
@@ -1304,6 +1349,7 @@ mod tests {
                 h
             },
             auth_mode: AuthMode::default(),
+            browser_backend: None,
         };
 
         let alternate1 = CredentialSet {

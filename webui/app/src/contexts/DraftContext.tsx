@@ -18,9 +18,12 @@ import {
 import { isServer } from 'solid-js/web';
 
 import type { DraftTask, DraftCreate, DraftUpdate, CreateTaskRequest } from '../lib/api';
+import { apiClient } from '../lib/api';
 import { useFocus } from './FocusContext';
 import { useDraftPromptAutoSave } from '../components/task-feed/draft/useDraftPromptAutoSave';
 import type { AgentSelection } from '../components/task-feed/draft/ModelMultiSelect';
+import { SpecSuggestionsVM } from '~/viewmodel/spec-suggestions-vm';
+import type { SpecSuggestionsProps } from '~/viewmodel/draft-card-vm';
 import {
   agentToAgentSelection,
   buildBranchUpdate,
@@ -288,6 +291,7 @@ export type DraftCardState = {
   isSubmitting: () => boolean;
   submit: () => Promise<void>;
   removeDraft: () => Promise<void>;
+  specSuggestionsProps: () => SpecSuggestionsProps;
 };
 
 const DraftCardStateContext = createContext<DraftCardState>();
@@ -417,6 +421,12 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
         },
       };
 
+      // Include selected spec file paths as context files
+      const contextFiles = specSuggestionsVm.selectedFilePaths;
+      if (contextFiles.length > 0) {
+        taskData.contextFiles = contextFiles;
+      }
+
       const response = await createTaskFromDraft(draft().id, taskData);
       if (response) {
         await Promise.all(response.session_ids.map(id => handleDraftTaskCreated(draft(), id)));
@@ -436,6 +446,100 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
       }
     }
   };
+
+  // ===========================================================================
+  // Spec suggestions — debounced semantic search
+  // ===========================================================================
+
+  const specSuggestionsVm = new SpecSuggestionsVM({ threshold: 0.3 });
+  const [specVmVersion, setSpecVmVersion] = createSignal(0);
+  const bumpSpecVm = () => setSpecVmVersion(v => v + 1);
+  const [specCollapsed, setSpecCollapsed] = createSignal(true);
+  let specSearchTimer: ReturnType<typeof setTimeout> | undefined;
+
+  // Debounced spec search effect
+  createEffect(() => {
+    const promptText = autoSave.prompt();
+    const repo = selectedRepository();
+
+    // Clear previous timer
+    if (specSearchTimer !== undefined) {
+      clearTimeout(specSearchTimer);
+      specSearchTimer = undefined;
+    }
+
+    // Don't search if prompt too short or no repo
+    if (!promptText || promptText.trim().length < 10 || !repo?.url) {
+      if (specSuggestionsVm.status !== 'idle') {
+        specSuggestionsVm.setIdle();
+        bumpSpecVm();
+      }
+      return;
+    }
+
+    // Debounce 500ms
+    specSearchTimer = setTimeout(async () => {
+      specSuggestionsVm.setSearching();
+      bumpSpecVm();
+
+      try {
+        // TODO: workspace path derivation may need adjustment — using repo URL for now
+        const response = await apiClient.semanticSearch({
+          workspacePath: repo.url!,
+          query: promptText.trim(),
+          limit: 10,
+        });
+        specSuggestionsVm.setResults(response.results);
+        // Auto-expand when results arrive
+        if (response.results.length > 0) {
+          setSpecCollapsed(false);
+        }
+      } catch (err) {
+        specSuggestionsVm.setError(err instanceof Error ? err.message : 'Search failed');
+      }
+      bumpSpecVm();
+    }, 500);
+  });
+
+  // Clear results when repository changes
+  createEffect(() => {
+    selectedRepository(); // track dependency
+    specSuggestionsVm.clear();
+    bumpSpecVm();
+  });
+
+  // Cleanup timer
+  onCleanup(() => {
+    if (specSearchTimer !== undefined) {
+      clearTimeout(specSearchTimer);
+    }
+  });
+
+  // Build spec suggestions props (reactive via specVmVersion)
+  const specSuggestionsProps = createMemo((): SpecSuggestionsProps => {
+    specVmVersion(); // reactive dependency
+    return {
+      items: specSuggestionsVm.items,
+      status: specSuggestionsVm.status,
+      error: specSuggestionsVm.error,
+      hasManualOverrides: specSuggestionsVm.hasManualOverrides,
+      isPanelVisible: specSuggestionsVm.isPanelVisible,
+      isCollapsed: specCollapsed(),
+      selectedCount: specSuggestionsVm.selectedFilePaths.length,
+      totalCount: specSuggestionsVm.resultCount,
+      onToggleCollapse: () => setSpecCollapsed(prev => !prev),
+      onCycleFileState: (path: string) => {
+        specSuggestionsVm.cycleFileState(path);
+        bumpSpecVm();
+      },
+      onClearOverrides: () => {
+        specSuggestionsVm.clearOverrides();
+        bumpSpecVm();
+      },
+    };
+  });
+
+  // ===========================================================================
 
   const syncAgentSelectionsFromDraft = () => {
     const agents = draft().agents || [];
@@ -479,6 +583,7 @@ const createDraftCardState = (getDraft: () => DraftTask): DraftCardState => {
     isSubmitting,
     submit,
     removeDraft: remove,
+    specSuggestionsProps,
   };
 };
 

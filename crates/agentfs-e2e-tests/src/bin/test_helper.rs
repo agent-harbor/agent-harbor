@@ -12,6 +12,9 @@
 #[cfg(target_os = "macos")]
 use agentfs_e2e_tests::macos;
 
+#[cfg(unix)]
+use agentfs_e2e_tests::dirfd_tests;
+
 // Use filesystem-agnostic test commands from agentfs-test-helper (all platforms)
 use agentfs_test_helper::{attr_ops, dir_ops, file_ops, overlay_ops, special};
 
@@ -63,6 +66,12 @@ fn main() {
             // Try unix-specific commands first
             #[cfg(unix)]
             if handle_unix_command(command, test_args) {
+                return;
+            }
+
+            // Cross-platform dirfd tests (T25 series)
+            #[cfg(unix)]
+            if handle_dirfd_command(command, test_args) {
                 return;
             }
 
@@ -374,26 +383,35 @@ fn print_usage(program: &str) {
     }
 }
 
+/// Handle cross-platform dirfd resolution tests (T25 series).
+/// Returns true if command was handled.
+#[cfg(unix)]
+fn handle_dirfd_command(command: &str, test_args: &[String]) -> bool {
+    match command {
+        "--test-t25-1" => dirfd_tests::test_t25_1_basic_dirfd_mapping(test_args),
+        "--test-t25-2" => dirfd_tests::test_t25_2_at_fdcwd_special_case(test_args),
+        "--test-t25-3" => dirfd_tests::test_t25_3_file_descriptor_duplication(test_args),
+        "--test-t25-4" => dirfd_tests::test_t25_4_path_resolution_edge_cases(test_args),
+        "--test-t25-5" => dirfd_tests::test_t25_5_directory_operations_with_dirfd(test_args),
+        "--test-t25-6" => dirfd_tests::test_t25_6_rename_operations_with_dirfd(test_args),
+        "--test-t25-7" => dirfd_tests::test_t25_7_link_operations_with_dirfd(test_args),
+        "--test-t25-8" => dirfd_tests::test_t25_8_concurrent_access_thread_safety(test_args),
+        "--test-t25-9" => dirfd_tests::test_t25_9_invalid_dirfd_handling(test_args),
+        "--test-t25-10" => dirfd_tests::test_t25_10_performance_regression_tests(test_args),
+        "--test-t25-11" => dirfd_tests::test_t25_11_overlay_filesystem_semantics(test_args),
+        "--test-t25-12" => dirfd_tests::test_t25_12_process_isolation(test_args),
+        "--test-t25-13" => dirfd_tests::test_t25_13_cross_process_fd_sharing(test_args),
+        "--test-t25-14" => dirfd_tests::test_t25_14_memory_leak_prevention(test_args),
+        "--test-t25-15" => dirfd_tests::test_t25_15_error_code_consistency(test_args),
+        _ => return false,
+    }
+    true
+}
+
 /// Handle macOS-specific commands. Returns true if command was handled.
 #[cfg(target_os = "macos")]
 fn handle_macos_command(command: &str, test_args: &[String]) -> bool {
     match command {
-        // Dirfd resolution tests (macOS-specific)
-        "--test-t25-1" => macos::tests::test_t25_1_basic_dirfd_mapping(test_args),
-        "--test-t25-2" => macos::tests::test_t25_2_at_fdcwd_special_case(test_args),
-        "--test-t25-3" => macos::tests::test_t25_3_file_descriptor_duplication(test_args),
-        "--test-t25-4" => macos::tests::test_t25_4_path_resolution_edge_cases(test_args),
-        "--test-t25-5" => macos::tests::test_t25_5_directory_operations_with_dirfd(test_args),
-        "--test-t25-6" => macos::tests::test_t25_6_rename_operations_with_dirfd(test_args),
-        "--test-t25-7" => macos::tests::test_t25_7_link_operations_with_dirfd(test_args),
-        "--test-t25-8" => macos::tests::test_t25_8_concurrent_access_thread_safety(test_args),
-        "--test-t25-9" => macos::tests::test_t25_9_invalid_dirfd_handling(test_args),
-        "--test-t25-10" => macos::tests::test_t25_10_performance_regression_tests(test_args),
-        "--test-t25-11" => macos::tests::test_t25_11_overlay_filesystem_semantics(test_args),
-        "--test-t25-12" => macos::tests::test_t25_12_process_isolation(test_args),
-        "--test-t25-13" => macos::tests::test_t25_13_cross_process_fd_sharing(test_args),
-        "--test-t25-14" => macos::tests::test_t25_14_memory_leak_prevention(test_args),
-        "--test-t25-15" => macos::tests::test_t25_15_error_code_consistency(test_args),
         // M24.g - Extended attributes, ACLs, and flags tests
         "test-xattr-roundtrip" => macos::tests::test_xattr_roundtrip(test_args),
         "test-acl-operations" => macos::tests::test_acl_operations(test_args),

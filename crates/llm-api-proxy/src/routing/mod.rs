@@ -224,6 +224,7 @@ impl DynamicRouter {
             api_key: config.api_key.clone(),
             headers: config.headers.clone(),
             auth_mode: config.auth_mode,
+            browser_backend: config.browser_backend.clone(),
         }
     }
 

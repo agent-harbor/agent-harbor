@@ -13,15 +13,16 @@
  * monolithic component.
  */
 
-import { createMemo } from 'solid-js';
+import { createMemo, createResource } from 'solid-js';
 
-import { Session } from '../../../lib/api.js';
+import { Session, apiClient } from '../../../lib/api.js';
 import { useSession } from '../../../contexts/SessionContext';
 import { useDrafts } from '../../../contexts/DraftContext';
 import { useFocus } from '../../../contexts/FocusContext';
 import { useSessionLiveActivity } from './useSessionLiveActivity';
 import { SessionCardView } from './SessionCardView';
 import { SessionCardVM } from '../../../viewmodel/session-card-vm';
+import { formatDiffSummary } from '../../../viewmodel/task-diff-summary-vm';
 
 type SessionCardProps = {
   session: Session;
@@ -75,6 +76,32 @@ export const SessionCard = (props: SessionCardProps) => {
     cancelSession(session().id);
   };
 
+  // Terminal statuses for which we fetch diff data
+  const TERMINAL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'stopped']);
+
+  const isTerminal = createMemo(() => TERMINAL_STATUSES.has(sessionStatus()));
+
+  // Fetch diff data for terminal sessions to populate changeSummary
+  const [diffData] = createResource(
+    () => (isTerminal() ? session().id : null),
+    async (id: string) => {
+      try {
+        return await apiClient.getTaskDiff(id);
+      } catch {
+        return null;
+      }
+    },
+  );
+
+  const changeSummary = createMemo((): string | undefined => {
+    const data = diffData();
+    if (!data || !isTerminal()) return undefined;
+    if (data.filesChanged === 0 && data.linesAdded === 0 && data.linesRemoved === 0) {
+      return undefined;
+    }
+    return formatDiffSummary(data.filesChanged, data.linesAdded, data.linesRemoved);
+  });
+
   // Build the VM reactively — SolidJS will re-run this memo when any
   // upstream signal changes, producing fresh view props.
   const viewProps = createMemo(() => {
@@ -85,6 +112,7 @@ export const SessionCard = (props: SessionCardProps) => {
       activityLines: liveActivityLines(),
       canStop: canStop(),
       canCancel: canCancel(),
+      changeSummary: changeSummary(),
       onSelect: handleSelect,
       onStop: handleStop,
       onCancel: handleCancel,

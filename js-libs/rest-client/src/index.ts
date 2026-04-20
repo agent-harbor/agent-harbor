@@ -87,6 +87,9 @@ export type {
   SessionTurnCompleteEvent,
   SessionDiffEvent,
   SessionErrorEvent,
+  SubAgentEvent,
+  DelegationEvent,
+  OrchestrationEvent,
   OutputMetrics,
   PipelineStage,
   SessionEventHandler,
@@ -147,6 +150,13 @@ export type {
   MachineClass,
   ManagedExecutor,
   ProvisionExecutorRequest,
+  // Executor types (M12)
+  OsExecutorCount,
+  ExecutorSummaryResponse,
+  // Fleet availability types (M12.3)
+  OsAvailability,
+  FleetAvailabilityQuery,
+  FleetAvailabilityResponse,
   // Workspace types
   Workspace,
   WorkspaceDetail,
@@ -160,11 +170,33 @@ export type {
   SearchResultType,
   SearchResult,
   SearchResponse,
+  SemanticSearchStatusResponse,
+  SemanticSearchRequest,
+  SemanticSearchResponse,
+  DocumentMeta,
+  MatchType,
+  RankedResult,
   // Admin panel types (M12)
   AdminCustomer,
   AdminCustomerDetail,
   AdminExecutorFleetItem,
   RevenueMetrics,
+  // Milestone progress types (M13)
+  DeliverableCounts,
+  VerificationCounts,
+  MilestoneDetail,
+  MilestoneSummary,
+  MilestoneFileProgress,
+  PendingFeedbackItem,
+  MilestoneProgressResponse,
+  // Feedback list/respond types (REST API)
+  FeedbackStatus,
+  FeedbackLinks,
+  FeedbackResponseItem,
+  RespondToFeedbackRequest,
+  RespondToFeedbackResponse,
+  // Task diff types
+  TaskDiffResponse,
   // Manager notification types
   ManagerNotificationType,
   ManagerNotification,
@@ -239,4 +271,7 @@ export {
   isTurnCompleteEvent,
   isDiffEvent,
   isErrorEvent,
+  isSubAgentEvent,
+  isDelegationEvent,
+  isOrchestrationEvent,
 } from './types.js';

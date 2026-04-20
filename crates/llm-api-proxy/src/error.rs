@@ -74,6 +74,10 @@ pub enum Error {
     #[error("Timeout error: {message}")]
     Timeout { message: String },
 
+    /// Browser backend errors
+    #[error("Browser backend error: {message}")]
+    BrowserBackend { message: String },
+
     #[error("Unknown error: {message}")]
     Unknown { message: String },
 }

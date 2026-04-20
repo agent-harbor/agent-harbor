@@ -3786,8 +3786,13 @@ fn send_response(stream: &mut impl Write, response: &Response) {
     let encoded = encode_ssz_message(&response);
     let len_bytes = (encoded.len() as u32).to_le_bytes();
 
-    let _ = stream.write_all(&len_bytes);
-    let _ = stream.write_all(&encoded);
+    // Combine length prefix and message into a single write to ensure
+    // atomicity when the reader uses recvmsg() (e.g. the interpose shim's
+    // receive_fd_response reads the whole message in one recvmsg call).
+    let mut buf = Vec::with_capacity(4 + encoded.len());
+    buf.extend_from_slice(&len_bytes);
+    buf.extend_from_slice(&encoded);
+    let _ = stream.write_all(&buf);
     let _ = stream.flush();
 }
 

@@ -6,6 +6,9 @@
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(unix)]
+pub mod dirfd_tests;
+
 use ssz::{Decode, Encode};
 
 // Common functions available on all platforms
@@ -2467,6 +2470,7 @@ mod tests {
 
     /// Verifies that FSEvents streams are correctly interposed via CFMessagePort and receive filesystem change events.
     #[test]
+    #[cfg(target_os = "macos")]
     fn test_milestone_6_fsevents_interposition() {
         use std::process::{Command, Stdio};
         use std::sync::mpsc;
@@ -2504,6 +2508,11 @@ mod tests {
         fs::create_dir_all(&lower_dir).expect("Failed to create lower dir");
         fs::create_dir_all(&upper_dir).expect("Failed to create upper dir");
         fs::create_dir_all(&work_dir).expect("Failed to create work dir");
+
+        // The test helper operates under lower_dir (the workspace root) since the
+        // daemon's FsCore validates paths against lower_root. The upper_dir is the
+        // overlay's internal storage and is not part of the user-facing workspace.
+        let test_work_dir = lower_dir.join("fsevents_test");
 
         let mut daemon_cmd = Command::new(&daemon_path)
             .arg(socket_path)
@@ -2552,10 +2561,11 @@ mod tests {
             let _ = tx_thread1.send("THREAD_STARTED".to_string());
 
             // Create the test helper with FSEvents test command
-            // Pass the overlay upper directory as an argument so the test operates on the monitored filesystem
+            // Pass a subdirectory of upper_dir so the test helper's cleanup won't
+            // destroy the daemon's overlay directory.
             let mut test_cmd = Command::new(&test_helper_path_clone)
                 .arg("fsevents-test")
-                .arg(&upper_dir)
+                .arg(&test_work_dir)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .env(
@@ -3641,6 +3651,7 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
     fn get_process_stack_trace(pid: u32) -> String {
         tracing::info!("🔍 Getting stack trace for PID {}", pid);
 

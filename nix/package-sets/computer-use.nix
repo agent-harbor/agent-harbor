@@ -38,9 +38,9 @@
           pkgs.electron # Electron shell (pinned by nixpkgs)
           appium # Appium 3 automation server (3.3.0, via npx)
           pkgs.ffmpeg-full # Video recording / streaming
-          pkgs.rustdesk # Remote desktop (pinned by nixpkgs)
         ]
         ++ pkgs.lib.optionals isLinux [
+          pkgs.rustdesk # Remote desktop (pinned by nixpkgs; badPlatforms on darwin)
           pkgs.at-spi2-core # AT-SPI2 accessibility bus (Linux)
           pkgs.at-spi2-atk # ATK bridge for AT-SPI2 (Linux)
           pkgs.tesseract # OCR engine (Linux)

@@ -199,6 +199,19 @@ function setupMocks(
     submit: vi.fn(),
     isSelected: () => (focusedDraftId ? focusedDraftId === drafts[0]?.id : false),
     saveStatus: () => 'saved' as const,
+    specSuggestionsProps: () => ({
+      items: [],
+      status: 'idle' as const,
+      error: '',
+      hasManualOverrides: false,
+      isPanelVisible: false,
+      isCollapsed: true,
+      selectedCount: 0,
+      totalCount: 0,
+      onToggleCollapse: vi.fn(),
+      onCycleFileState: vi.fn(),
+      onClearOverrides: vi.fn(),
+    }),
   };
 }
 

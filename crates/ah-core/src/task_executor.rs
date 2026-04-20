@@ -187,6 +187,11 @@ pub struct ExecutorConfig {
     /// the loop driver via `--startup-decision <path>`.
     pub startup_decision_json: Option<String>,
 
+    /// Parent session ID for event fan-out. When set, the loop driver / manager
+    /// harness passes this to all sub-session creation requests so child events
+    /// are automatically broadcast to the parent session.
+    pub parent_session_id: Option<String>,
+
     /// Additional environment variables to pass to the executor.
     pub env_vars: Vec<(String, String)>,
 }
@@ -214,6 +219,7 @@ pub struct ExecutorConfigBuilder {
     acp_agent_cmd: Option<String>,
     skip_startup: bool,
     startup_decision_json: Option<String>,
+    parent_session_id: Option<String>,
     env_vars: Vec<(String, String)>,
 }
 
@@ -301,6 +307,12 @@ impl ExecutorConfigBuilder {
         self
     }
 
+    /// Set the parent session ID for event fan-out.
+    pub fn parent_session_id(mut self, id: String) -> Self {
+        self.parent_session_id = Some(id);
+        self
+    }
+
     /// Add an environment variable.
     pub fn env_var(mut self, key: String, value: String) -> Self {
         self.env_vars.push((key, value));
@@ -343,6 +355,7 @@ impl ExecutorConfigBuilder {
             acp_agent_cmd: self.acp_agent_cmd,
             skip_startup: self.skip_startup,
             startup_decision_json: self.startup_decision_json,
+            parent_session_id: self.parent_session_id,
             env_vars: self.env_vars,
         })
     }
@@ -801,6 +814,11 @@ impl TaskExecutor for AgentHarborExecutor {
             }
         }
 
+        // Add parent session ID for event fan-out
+        if let Some(ref parent_id) = config.parent_session_id {
+            cmd.arg("--parent-session-id").arg(parent_id);
+        }
+
         // Set working directory
         cmd.current_dir(&config.working_dir);
 
@@ -863,6 +881,225 @@ impl TaskExecutor for AgentHarborExecutor {
 }
 
 // =============================================================================
+// ManagerHarnessExecutor
+// =============================================================================
+
+/// Path to the manager harness CLI script relative to the installation root.
+const MANAGER_HARNESS_SCRIPT: &str = "packages/manager-harness/dist/cli.js";
+
+/// Executor that runs the TypeScript manager harness.
+///
+/// The manager harness gives an LLM programmatic access to Agent Harbor's
+/// REST API via code generation. It creates sessions, subscribes to events,
+/// manages milestones, etc. — all driven by LLM-generated JavaScript.
+///
+/// This is an alternative to `AgentHarborExecutor` (the loop driver).
+/// Both coexist — users choose via `taskExecutor.engine`.
+#[derive(Debug, Clone)]
+pub struct ManagerHarnessExecutor {
+    /// The resolved Node.js command for spawning the manager harness.
+    nodejs_command: NodejsCommand,
+
+    /// Optional server port override.
+    server_port: Option<u16>,
+}
+
+impl ManagerHarnessExecutor {
+    /// Create a new ManagerHarnessExecutor.
+    ///
+    /// # Arguments
+    ///
+    /// * `interpreter` - The Node.js interpreter configuration to use.
+    /// * `server_port` - Optional port for the REST server.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Node.js interpreter cannot be found or validated.
+    pub fn new(interpreter: &NodejsInterpreter, server_port: Option<u16>) -> ExecutorResult<Self> {
+        let nodejs_command = find_nodejs_interpreter(interpreter)?;
+
+        debug!(
+            "ManagerHarnessExecutor: using Node.js interpreter at {}{}",
+            nodejs_command.path.display(),
+            if nodejs_command.is_electron {
+                " (Electron)"
+            } else {
+                ""
+            }
+        );
+
+        Ok(Self {
+            nodejs_command,
+            server_port,
+        })
+    }
+
+    /// Get the resolved Node.js command.
+    pub fn nodejs_command(&self) -> &NodejsCommand {
+        &self.nodejs_command
+    }
+
+    /// Get the configured server port.
+    pub fn server_port(&self) -> Option<u16> {
+        self.server_port
+    }
+
+    /// Resolve the path to the manager harness CLI JavaScript entry point.
+    ///
+    /// Resolution order:
+    /// 1. `AH_MANAGER_HARNESS_SCRIPT` environment variable (for dev/test overrides)
+    /// 2. Default path `packages/manager-harness/dist/cli.js` (development)
+    fn resolve_harness_script_path(&self) -> ExecutorResult<PathBuf> {
+        if let Ok(path) = std::env::var("AH_MANAGER_HARNESS_SCRIPT") {
+            let path = PathBuf::from(path);
+            if path.exists() {
+                tracing::debug!(path = %path.display(), "Using manager harness from AH_MANAGER_HARNESS_SCRIPT");
+                return Ok(path);
+            }
+            tracing::warn!(
+                path = %path.display(),
+                "AH_MANAGER_HARNESS_SCRIPT set but file not found, falling back to default"
+            );
+        }
+
+        let path = PathBuf::from(MANAGER_HARNESS_SCRIPT);
+        Ok(path)
+    }
+}
+
+#[async_trait]
+impl TaskExecutor for ManagerHarnessExecutor {
+    async fn execute(&self, config: ExecutorConfig) -> ExecutorResult<ExecutorOutput> {
+        info!(
+            "ManagerHarnessExecutor: executing task for agent {:?} in {}",
+            config.agent,
+            config.working_dir.display()
+        );
+
+        // Step 1: Ensure the REST server is running
+        let server_port = if let Ok(port_str) = std::env::var("AH_SERVER_PORT") {
+            let port: u16 = port_str.parse().map_err(|e| {
+                TaskExecutorError::ConfigError(format!("Invalid AH_SERVER_PORT: {e}"))
+            })?;
+            info!(
+                port,
+                "Using server port from AH_SERVER_PORT (skipping ensure_server_running)"
+            );
+            port
+        } else if let Some(port) = config.server_port.or(self.server_port) {
+            let lifecycle = ServerLifecycle::with_port(port);
+            ensure_server_running(Some(&lifecycle))
+                .await
+                .map_err(|e| TaskExecutorError::ServerError(e.to_string()))?
+        } else {
+            ensure_server_running(None)
+                .await
+                .map_err(|e| TaskExecutorError::ServerError(e.to_string()))?
+        };
+
+        info!(
+            "ManagerHarnessExecutor: REST server running on port {}",
+            server_port
+        );
+
+        // Step 2: Resolve the manager harness script path
+        let harness_script_path = self.resolve_harness_script_path()?;
+
+        debug!(
+            "ManagerHarnessExecutor: using harness script at {}",
+            harness_script_path.display()
+        );
+
+        // Step 3: Build the command
+        let mut cmd = Command::new(&self.nodejs_command.path);
+
+        cmd.arg(&harness_script_path);
+
+        // Add task configuration as command-line arguments.
+        cmd.arg("--task");
+        cmd.arg(&config.task_prompt);
+
+        cmd.arg("--workspace");
+        cmd.arg(&config.working_dir);
+
+        // Tell the manager harness where the REST API is.
+        cmd.arg("--api-url");
+        cmd.arg(format!("http://127.0.0.1:{}/api/v1", server_port));
+
+        // Add LLM provider configuration if specified
+        if let Some(ref llm) = config.llm_provider {
+            cmd.arg("--llm-endpoint").arg(llm.base_url.as_str());
+        }
+
+        // Add max turns (use default if not specified)
+        // The CLI defaults to 50, so only pass if we want to override.
+
+        // Add parent session ID for event fan-out
+        if let Some(ref parent_id) = config.parent_session_id {
+            cmd.arg("--parent-session-id").arg(parent_id);
+        }
+
+        // Set working directory
+        cmd.current_dir(&config.working_dir);
+
+        // Add environment variables from the Node.js command (e.g., ELECTRON_RUN_AS_NODE)
+        for (key, value) in &self.nodejs_command.env_vars {
+            cmd.env(key, value);
+        }
+
+        // Add environment variables from the config
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+
+        // Set up stdio
+        cmd.stdin(Stdio::inherit());
+        cmd.stdout(Stdio::inherit());
+        cmd.stderr(Stdio::inherit());
+
+        debug!(
+            "ManagerHarnessExecutor: spawning {} {}",
+            self.nodejs_command.path.display(),
+            harness_script_path.display()
+        );
+
+        // Step 4: Spawn and wait for the process
+        let status = cmd.status().await.map_err(|e| {
+            TaskExecutorError::SpawnError(format!(
+                "Failed to spawn manager harness '{}' with interpreter '{}': {}",
+                harness_script_path.display(),
+                self.nodejs_command.path.display(),
+                e
+            ))
+        })?;
+
+        let exit_code = status.code().unwrap_or(-1);
+
+        if status.success() {
+            info!("ManagerHarnessExecutor: task completed successfully");
+            Ok(ExecutorOutput::success()
+                .with_session_id(config.session_id.unwrap_or_default())
+                .with_status_message("Task completed successfully via manager harness".to_string()))
+        } else {
+            warn!(
+                "ManagerHarnessExecutor: task failed with exit code {}",
+                exit_code
+            );
+            Ok(ExecutorOutput::with_exit_code(exit_code)
+                .with_status_message(format!("Manager harness exited with code {}", exit_code)))
+        }
+    }
+
+    fn executor_type(&self) -> TaskExecutorEngine {
+        TaskExecutorEngine::ManagerHarness
+    }
+
+    fn description(&self) -> &'static str {
+        "Orchestrated execution via the manager harness"
+    }
+}
+
+// =============================================================================
 // Factory Function
 // =============================================================================
 
@@ -911,6 +1148,11 @@ pub fn create_executor(
             let executor = AgentHarborExecutor::new(nodejs_interpreter, None)?;
             Ok(Box::new(executor))
         }
+        TaskExecutorEngine::ManagerHarness => {
+            debug!("Creating ManagerHarnessExecutor");
+            let executor = ManagerHarnessExecutor::new(nodejs_interpreter, None)?;
+            Ok(Box::new(executor))
+        }
     }
 }
 
@@ -944,6 +1186,14 @@ pub fn create_executor_with_options(
                 server_port
             );
             let executor = AgentHarborExecutor::new(nodejs_interpreter, server_port)?;
+            Ok(Box::new(executor))
+        }
+        TaskExecutorEngine::ManagerHarness => {
+            debug!(
+                "Creating ManagerHarnessExecutor with server_port {:?}",
+                server_port
+            );
+            let executor = ManagerHarnessExecutor::new(nodejs_interpreter, server_port)?;
             Ok(Box::new(executor))
         }
     }

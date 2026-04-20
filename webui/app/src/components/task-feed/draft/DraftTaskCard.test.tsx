@@ -202,6 +202,19 @@ describe('M8: Draft Card Component Tests', () => {
       isSubmitting: () => false,
       submit,
       removeDraft,
+      specSuggestionsProps: () => ({
+        items: [],
+        status: 'idle' as const,
+        error: '',
+        hasManualOverrides: false,
+        isPanelVisible: false,
+        isCollapsed: true,
+        selectedCount: 0,
+        totalCount: 0,
+        onToggleCollapse: vi.fn(),
+        onCycleFileState: vi.fn(),
+        onClearOverrides: vi.fn(),
+      }),
     };
 
     return {

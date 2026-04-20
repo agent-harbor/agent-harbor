@@ -37,6 +37,10 @@ export type {
   ToolExecutionEvent,
   FileEditEvent,
   SessionEventHandler,
+  // Harness event types
+  SubAgentEvent,
+  DelegationEvent,
+  OrchestrationEvent,
   // Log types
   LogEntry,
   LogsResponse,
@@ -55,6 +59,37 @@ export type {
   FeedbackOption,
   FeedbackRequest,
   FeedbackResponse,
+  // Executor types (M12)
+  OsExecutorCount,
+  ExecutorSummaryResponse,
+  // Fleet availability types (M12.3)
+  OsAvailability,
+  FleetAvailabilityQuery,
+  FleetAvailabilityResponse,
+  // Milestone progress types (M13)
+  DeliverableCounts,
+  VerificationCounts,
+  MilestoneDetail,
+  MilestoneSummary,
+  MilestoneFileProgress,
+  PendingFeedbackItem,
+  MilestoneProgressResponse,
+  // Feedback list/respond types (REST API)
+  FeedbackStatus,
+  FeedbackLinks,
+  FeedbackResponseItem,
+  FeedbackListResponse,
+  RespondToFeedbackRequest,
+  RespondToFeedbackResponse,
+  // Semantic search types
+  SemanticSearchStatusResponse,
+  SemanticSearchRequest,
+  SemanticSearchResponse,
+  DocumentMeta,
+  MatchType,
+  RankedResult,
+  // Task diff types
+  TaskDiffResponse,
   // Error type
   ApiError,
 } from '@agent-harbor/rest-client';
@@ -76,6 +111,9 @@ export {
   isTurnCompleteEvent,
   isDiffEvent,
   isErrorEvent,
+  isSubAgentEvent,
+  isDelegationEvent,
+  isOrchestrationEvent,
 } from '@agent-harbor/rest-client';
 
 // Re-export additional event types for M0.5

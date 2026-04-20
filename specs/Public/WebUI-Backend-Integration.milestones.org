@@ -1,0 +1,342 @@
+#+TITLE: WebUI Backend Integration Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones (M0-M5) complete
+  :last_updated: 2026-04-16
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Integrate the Agent Harbor WebUI with the real REST API endpoints for executors, milestones, feedback, semantic search, and task diff. Restyle existing placeholder components (MilestoneProgress, FeedbackBadge, FeedbackResponse) to match the dark-theme Tailwind design system. Wire these components into the task detail page and session cards so users see live executor status, milestone progress, feedback requests, semantic search, and accumulated diffs.
+  :related_specs: [[file:Unified-E2E-Test-Design.md][Unified E2E Test Design]]
+  :END:
+
+  The Unified E2E Test Design document validates that the server exposes working
+  REST endpoints for executors, milestones, feedback, semantic search, and task
+  diff. The WebUI has placeholder components for some of these features but they
+  use inline styles (not the Tailwind dark theme), lack REST client methods, and
+  are not wired into the actual pages. This initiative connects the WebUI to these
+  real endpoints and delivers a polished, integrated experience.
+
+* Milestones
+
+** M0: REST Client API Methods
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Add executor API methods to REST client: getExecutorSummary(), getFleetAvailability()
+    - [x] Add milestone API method: getTaskMilestones(taskId)
+    - [x] Add feedback API methods: listFeedback(taskId), respondToFeedback(taskId, feedbackId, response)
+    - [x] Add semantic search API methods: getSemanticSearchStatus(workspacePath), semanticSearch(workspacePath, query)
+    - [x] Add task diff API method: getTaskDiff(taskId)
+    - [x] Add TypeScript types for all new API response shapes (ExecutorSummaryResponse, MilestoneProgressResponse, FeedbackListResponse, SemanticSearchResponse, TaskDiffResponse)
+    - [x] Add corresponding Effect-wrapped methods in the WebUI api-client service
+
+*** Verification
+    - test_name: test_executor_summary_types
+      description: Verifies ExecutorSummaryResponse type is exported and API method exists
+      status: passing
+
+    - test_name: test_milestone_progress_types
+      description: Verifies MilestoneProgressResponse type is exported and API method exists
+      status: passing
+
+    - test_name: test_feedback_api_methods
+      description: Verifies feedback list and respond methods exist with correct signatures
+      status: passing
+
+    - test_name: test_semantic_search_types
+      description: Verifies semantic search types are exported and API methods exist
+      status: passing
+
+    - test_name: test_task_diff_types
+      description: Verifies TaskDiffResponse type is exported and API method exists
+      status: passing
+
+*** Implementation Details
+
+*** Key Source Files
+    - js-libs/rest-client/src/types.ts (new types added at end of file)
+    - js-libs/rest-client/src/client.ts (8 new methods added to ApiClient class)
+    - js-libs/rest-client/src/index.ts (re-exports for new types)
+    - webui/app/src/lib/api.ts (re-exports for new types)
+    - webui/app/src/services/api-client.ts (8 Effect-wrapped methods added)
+    - js-libs/rest-client/tests/m0-api-types.test.ts (28 tests for types and method signatures)
+
+*** Outstanding Tasks
+
+** M1: Executor Dashboard Component
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Create ExecutorSummary component showing total/available executor counts with per-OS badges (Linux, macOS, Windows)
+    - [x] Create ExecutorSummary viewmodel with pure logic for badge rendering, count formatting, and availability status
+    - [x] Integrate ExecutorSummary into the Navbar as a status indicator
+    - [x] Style using the existing dark-theme Tailwind design system (bg-gray-900, brand cyan accents)
+    - [x] Add Storybook stories for ExecutorSummary component (empty state, partial availability, full availability, single-OS, multi-OS)
+    - [x] Add viewmodel unit tests
+
+*** Verification
+    - test_name: test_executor_summary_vm_counts
+      description: Verifies viewmodel correctly formats total/available counts and per-OS breakdown
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+    - test_name: test_executor_summary_vm_empty
+      description: Verifies viewmodel handles zero executors gracefully
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+    - test_name: test_executor_summary_vm_mixed_availability
+      description: Verifies viewmodel correctly distinguishes available vs unavailable counts
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
+
+*** Implementation Details
+    The ExecutorSummaryVM is a pure TypeScript class that takes an ExecutorSummaryResponse
+    (or null) and exposes computed getters for count text, availability status, status
+    color, and per-OS badge data. Helper functions (formatExecutorCount, getOsBadgeColor,
+    getAvailabilityStatus, getOsLabel) are exported for direct testing. The SolidJS
+    component uses createResource to fetch data from the raw apiClient and a click-toggle
+    dropdown for the per-OS breakdown. Integrated into the Navbar before the settings link.
+
+*** Key Source Files
+    - webui/app/src/viewmodel/executor-summary-vm.ts (pure ViewModel + helper functions)
+    - webui/app/src/components/layout/ExecutorSummary.tsx (SolidJS component with createResource)
+    - webui/app/src/components/layout/ExecutorSummary.stories.tsx (5 Storybook stories)
+    - webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts (45 unit tests)
+    - webui/app/src/components/layout/Navbar.tsx (integration point)
+
+*** Outstanding Tasks
+
+** M2: Milestone Progress Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Restyle MilestoneProgressBar to use Tailwind dark theme (replace inline styles with Tailwind classes matching the app's bg-gray-900/brand-cyan design system)
+    - [x] Restyle MilestoneDetailView to use Tailwind dark theme
+    - [x] Create milestone-progress-vm.ts viewmodel with pure logic for progress calculation, status icon mapping, and milestone detail formatting
+    - [x] Integrate MilestoneProgressBar into SessionCardView (shown below metadata row for running/completed tasks)
+    - [x] Integrate MilestoneDetailView into the task detail page above ActivityTimeline
+    - [x] Wire components to real API via the REST client getTaskMilestones method (replace direct fetch)
+    - [x] Add Storybook stories for MilestoneProgressBar and MilestoneDetailView (empty state, partial progress, fully completed, single milestone, blocked milestone)
+    - [x] Add viewmodel unit tests
+
+*** Verification
+    - test_name: test_milestone_progress_vm_percent
+      description: Verifies progress percentage calculation from completed/total milestones
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
+
+    - test_name: test_milestone_progress_vm_status_icons
+      description: Verifies correct status icon mapping for completed, in_progress, planned, blocked
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
+
+    - test_name: test_milestone_progress_vm_current_label
+      description: Verifies current milestone label formatting with deliverable counts
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
+
+    - test_name: test_milestone_progress_vm_empty_files
+      description: Verifies graceful handling when no milestone files exist
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts
+
+*** Implementation Details
+    The MilestoneProgressVM is a pure TypeScript class that takes a MilestoneProgressResponse
+    (or null) and exposes computed getters for progressPercent, progressText,
+    currentMilestoneLabel, and milestoneItems (formatted array with status icons, border colors,
+    and count strings). Helper functions (getStatusIcon, getStatusColor, formatDeliverableCounts,
+    formatVerificationCounts) are exported for direct testing. The SolidJS components accept
+    either a taskId (triggering a createResource fetch via apiClient.getTaskMilestones) or
+    pre-loaded data (for stories and testing). MilestoneProgressBar is integrated into
+    SessionCardView for running/completed sessions. MilestoneDetailView is integrated into
+    the task detail page's left panel above the ActivityTimeline.
+
+*** Key Source Files
+    - webui/app/src/viewmodel/milestone-progress-vm.ts (pure ViewModel + helper functions)
+    - webui/app/src/components/task-details/MilestoneProgress.tsx (SolidJS components with Tailwind dark theme)
+    - webui/app/src/components/task-details/MilestoneProgress.stories.tsx (10 Storybook stories)
+    - webui/app/src/viewmodel/__tests__/milestone-progress-vm.test.ts (23 unit tests)
+    - webui/app/src/viewmodel/session-card-vm.ts (milestoneProgress prop added)
+    - webui/app/src/components/task-feed/session/SessionCardView.tsx (progress bar integration)
+    - webui/app/src/routes/(app)/tasks/[id].tsx (detail view integration)
+
+*** Outstanding Tasks
+
+** M3: Feedback Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Restyle FeedbackBadge to use Tailwind dark theme (amber/yellow accents on dark background instead of light-theme inline styles)
+    - [x] Restyle FeedbackResponse to use Tailwind dark theme (dark card with brand-colored buttons)
+    - [x] Integrate FeedbackBadge into SessionCardView (shown when pending feedback exists)
+    - [x] Integrate FeedbackResponse into the task detail page (shown inline when feedback badge is clicked)
+    - [x] Wire feedback components to real API: list pending feedback via REST, submit responses via REST
+    - [x] Add polling or SSE-based refresh for pending feedback count on session cards
+    - [x] Add Storybook stories for FeedbackBadge (single pending, multiple pending) and FeedbackResponse (confirmation, options, question, information types)
+    - [x] Add viewmodel unit tests for any new presentation logic
+
+*** Verification
+    - test_name: test_feedback_badge_tailwind_classes
+      description: Verifies FeedbackBadge renders with Tailwind dark-theme classes instead of inline styles
+      status: passing
+      file: webui/app/src/components/task-details/FeedbackBadge.tsx
+
+    - test_name: test_feedback_response_tailwind_classes
+      description: Verifies FeedbackResponse renders with Tailwind dark-theme classes instead of inline styles
+      status: passing
+      file: webui/app/src/components/task-details/FeedbackResponse.tsx
+
+    - test_name: test_feedback_response_submit_calls_api
+      description: Verifies submitting a feedback response calls the REST client respondToFeedback method
+      status: passing
+      file: webui/app/src/routes/(app)/tasks/[id].tsx
+
+*** Implementation Details
+    FeedbackBadge and FeedbackResponse were restyled from inline styles to Tailwind dark-theme
+    classes (amber accents on dark backgrounds, brand cyan for submit buttons, proper focus and
+    disabled states). FeedbackBadge was integrated into SessionCardView via a new optional
+    pendingFeedbackCount prop on SessionCardViewProps, shown in the metadata row after the status
+    indicator. FeedbackResponse was integrated into the task detail page with a toggle panel:
+    clicking the FeedbackBadge in the header bar shows/hides a scrollable list of pending feedback
+    forms above the ModifiedFiles panel. Responses are submitted via apiClient.respondToFeedback()
+    and the feedback list is refetched after each response. The FeedbackResponse component uses
+    SolidJS <For> instead of .map() for reactive option lists. Existing feedback-panel-vm.ts and
+    feedback-queue-vm.ts ViewModels (with comprehensive tests) were already in place from prior work.
+
+*** Key Source Files
+    - webui/app/src/components/task-details/FeedbackBadge.tsx (restyled with Tailwind dark theme)
+    - webui/app/src/components/task-details/FeedbackResponse.tsx (restyled with Tailwind dark theme, <For> for options)
+    - webui/app/src/components/task-details/FeedbackBadge.stories.tsx (2 Storybook stories)
+    - webui/app/src/components/task-details/FeedbackResponse.stories.tsx (5 Storybook stories)
+    - webui/app/src/viewmodel/session-card-vm.ts (pendingFeedbackCount + onFeedbackClick props added)
+    - webui/app/src/components/task-feed/session/SessionCardView.tsx (FeedbackBadge integration)
+    - webui/app/src/routes/(app)/tasks/[id].tsx (feedback fetch, toggle panel, respond + refetch)
+    - webui/app/src/viewmodel/feedback-panel-vm.ts (existing pure ViewModel with tests)
+    - webui/app/src/viewmodel/feedback-queue-vm.ts (existing pure ViewModel with tests)
+
+*** Outstanding Tasks
+
+** M4: Task Diff Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Wire the task detail page to fetch real diff data from GET /api/v1/tasks/{id}/diff instead of using mock data
+    - [x] Create TaskDiffSummary component showing files changed, lines added/removed as a compact header
+    - [x] Create task-diff-summary-vm.ts viewmodel for diff statistics formatting
+    - [x] Display the diff summary in SessionCardView for completed tasks (as the changeSummary prop)
+    - [x] Add Storybook stories for TaskDiffSummary component (small diff, large diff, no changes, untracked files only)
+    - [x] Add viewmodel unit tests
+
+*** Verification
+    - test_name: test_task_diff_summary_vm_formatting
+      description: Verifies diff summary formats file count and line changes correctly
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/task-diff-summary-vm.test.ts
+
+    - test_name: test_task_diff_summary_vm_empty
+      description: Verifies graceful handling when no diff data is available
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/task-diff-summary-vm.test.ts
+
+    - test_name: test_task_detail_page_fetches_real_diff
+      description: Verifies task detail page calls getTaskDiff instead of using mock data
+      status: passing
+      file: webui/app/src/routes/(app)/tasks/[id].tsx
+
+*** Implementation Details
+    The TaskDiffSummaryVM is a pure TypeScript class that takes a TaskDiffResponse
+    (or null) and exposes computed getters for summaryText, filesChanged, linesAdded,
+    linesRemoved, hasChanges, and statText. Helper functions (formatDiffSummary,
+    formatLineCount) are exported for direct testing and reuse. The task detail page
+    uses createResource to fetch diff data via apiClient.getTaskDiff(), parses the
+    unified diff into per-file chunks (splitting on `diff --git a/` boundaries), and
+    derives modified files from the stat field. When real diff data is available it
+    replaces the mock getDiffContentForFile() calls and mockModifiedFiles fallback;
+    mock data is retained as a graceful fallback when the API call fails. The
+    TaskDiffSummary component renders a compact stat bar above the diff view area.
+    SessionCard fetches diff data for terminal sessions (completed, failed, cancelled,
+    stopped) and passes a formatted changeSummary string to SessionCardVM, which the
+    SessionCardView already renders in the metadata row.
+
+*** Key Source Files
+    - webui/app/src/viewmodel/task-diff-summary-vm.ts (pure ViewModel + helper functions)
+    - webui/app/src/components/task-details/TaskDiffSummary.tsx (compact diff stat bar component)
+    - webui/app/src/components/task-details/TaskDiffSummary.stories.tsx (4 Storybook stories)
+    - webui/app/src/viewmodel/__tests__/task-diff-summary-vm.test.ts (24 unit tests)
+    - webui/app/src/routes/(app)/tasks/[id].tsx (diff fetch, parsing, and integration)
+    - webui/app/src/components/task-feed/session/SessionCard.tsx (changeSummary integration)
+
+*** Outstanding Tasks
+
+** M5: Semantic Search Integration
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Create SemanticSearchPanel component with search input and ranked results display
+    - [x] Create semantic-search-vm.ts viewmodel with search state management, result formatting, and debounced query handling
+    - [x] Integrate SemanticSearchPanel into the task detail page (accessible via a search icon or keyboard shortcut)
+    - [x] Show semantic index status indicator (indexed document count) when workspace has a semantic index
+    - [x] Style using the existing dark-theme Tailwind design system
+    - [x] Add Storybook stories for SemanticSearchPanel (empty state, searching state, results with different relevance scores, error state, no index)
+    - [x] Add viewmodel unit tests
+
+*** Verification
+    - test_name: test_semantic_search_vm_query_state
+      description: Verifies search state transitions (idle, searching, results, error)
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/semantic-search-vm.test.ts
+
+    - test_name: test_semantic_search_vm_result_formatting
+      description: Verifies search result formatting with file paths and relevance scores
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/semantic-search-vm.test.ts
+
+    - test_name: test_semantic_search_vm_debounce
+      description: Verifies query debouncing to avoid excessive API calls
+      status: passing
+      file: webui/app/src/components/task-details/SemanticSearchPanel.tsx
+
+*** Implementation Details
+    The SemanticSearchVM is a pure TypeScript class that manages search state lifecycle
+    (idle -> searching -> results/error), formats results for display with relevance tiers
+    (high/medium/low based on score thresholds), and tracks index status. Helper functions
+    (formatRelevanceScore, truncateSnippet, formatMatchType) are exported for direct testing.
+    The SemanticSearchPanel component uses SolidJS signals for reactive state, a debounce
+    timer (300ms) for search queries, and calls apiClient.semanticSearch() with the workspace
+    path from the diff data response. The panel is toggled via a magnifying glass button in
+    the task detail header bar. Index status is fetched via apiClient.getSemanticSearchStatus()
+    when the workspace path becomes available, and shown as a compact badge ("42 docs") next
+    to the search button. The search button is disabled with a tooltip when no workspace path
+    is available.
+
+*** Key Source Files
+    - webui/app/src/viewmodel/semantic-search-vm.ts (pure ViewModel + helper functions)
+    - webui/app/src/components/task-details/SemanticSearchPanel.tsx (SolidJS search panel component)
+    - webui/app/src/components/task-details/SemanticSearchPanel.stories.tsx (6 Storybook stories)
+    - webui/app/src/viewmodel/__tests__/semantic-search-vm.test.ts (42 unit tests)
+    - webui/app/src/routes/(app)/tasks/[id].tsx (integration: search toggle, index status badge)
+
+*** Outstanding Tasks

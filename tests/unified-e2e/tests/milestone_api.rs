@@ -164,9 +164,11 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         labels: std::collections::HashMap::new(),
         with_desktop: None,
         allow_desktop_sharing: false,
+        parent_session_id: None,
         webhooks: vec![],
         fleet: None,
         from_snapshot: None,
+        context_files: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");

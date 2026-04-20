@@ -151,8 +151,10 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         webhooks: Vec::new(),
         fleet: None,
         from_snapshot: None,
+        context_files: None,
         with_desktop: None,
         allow_desktop_sharing: false,
+        parent_session_id: None,
     }
 }
 
@@ -306,6 +308,9 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::Plan(_) => "Plan",
         SessionEvent::TurnComplete(_) => "TurnComplete",
         SessionEvent::Workspace(_) => "Workspace",
+        SessionEvent::SubAgent(_) => "SubAgent",
+        SessionEvent::Delegation(_) => "Delegation",
+        SessionEvent::Orchestration(_) => "Orchestration",
     }
 }
 

@@ -15,9 +15,25 @@
  * - `useActivityTimeline` -> powers the AgentActivity panel
  * - `useModifiedFiles` -> powers the ModifiedFiles panel and file diffs
  *
+ * **M3 Integration**: Feedback badge and inline response panel. Pending
+ * feedback is fetched via the REST client and shown as an amber badge in
+ * the header area. Clicking the badge toggles an inline FeedbackResponse
+ * form above the ModifiedFiles panel.
+ *
+ * **M4 Integration**: The task diff is fetched via `apiClient.getTaskDiff()`
+ * and parsed into per-file chunks. When the API call succeeds, real diff
+ * data replaces the mock `getDiffContentForFile()` calls and the mock
+ * `mockModifiedFiles` fallback. A `TaskDiffSummary` component shows a
+ * compact stat bar above the diff view area.
+ *
  * **M5 Integration**: The `useTokenUsage` hook subscribes to TurnComplete
  * SSE events, accumulates token counts, and publishes snapshots to the
  * TokenUsageContext so the Footer can display context window usage.
+ *
+ * **M5 Semantic Search**: A search toggle button in the header bar opens
+ * the SemanticSearchPanel overlay. The panel fetches index status on mount
+ * and performs debounced semantic search against the workspace path derived
+ * from the diff data response.
  *
  * The SSE manager deduplicates connections, so all hooks share a single
  * EventSource per session.
@@ -46,9 +62,15 @@ import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
 import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../../components/task-details/FileDiff';
+import { TaskDiffSummary } from '../../../components/task-details/TaskDiffSummary';
+import { MilestoneDetailView } from '../../../components/task-details/MilestoneProgress';
+import { FeedbackBadge } from '../../../components/task-details/FeedbackBadge';
+import { FeedbackResponse } from '../../../components/task-details/FeedbackResponse';
+import { SemanticSearchPanel } from '../../../components/task-details/SemanticSearchPanel';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
+import type { FeedbackResponseItem, SemanticSearchStatusResponse } from '../../../lib/api';
 
 export default function TaskDetailsPage() {
   const params = useParams();
@@ -58,6 +80,10 @@ export default function TaskDetailsPage() {
   const taskId = createMemo(() => params['id']);
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
+  const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(false);
+  const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
+  const [semanticIndexStatus, setSemanticIndexStatus] =
+    createSignal<SemanticSearchStatusResponse | null>(null);
 
   // Fetch session metadata from the REST API
   const [taskData] = createResource(taskId, async id => {
@@ -70,6 +96,140 @@ export default function TaskDetailsPage() {
     }
   });
   const task = () => taskData();
+
+  // Fetch milestone progress from the REST API
+  const [milestoneData] = createResource(taskId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.getTaskMilestones(id);
+    } catch {
+      return null;
+    }
+  });
+
+  // Fetch pending feedback from the REST API
+  const [feedbackData, { refetch: refetchFeedback }] = createResource(taskId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.listFeedback(id, { status: 'pending' });
+    } catch {
+      return null;
+    }
+  });
+
+  // Fetch task diff from the REST API
+  const [diffData] = createResource(taskId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.getTaskDiff(id);
+    } catch {
+      return null;
+    }
+  });
+
+  // Derive workspace path from diff data (returned by the API)
+  const workspacePath = createMemo(() => diffData()?.workspacePath ?? '');
+
+  // Fetch semantic index status when workspace path is available
+  createEffect(() => {
+    const wp = workspacePath();
+    if (!wp) return;
+    apiClient
+      .getSemanticSearchStatus(wp)
+      .then(s => setSemanticIndexStatus(s))
+      .catch(() => setSemanticIndexStatus(null));
+  });
+
+  /**
+   * Parse a unified diff string into a map of file path -> diff content.
+   * Splits on `diff --git a/` boundaries and extracts the file path from
+   * each chunk header.
+   */
+  const parsedDiffs = createMemo((): Map<string, string> => {
+    const data = diffData();
+    if (!data?.diff) return new Map();
+
+    const chunks = data.diff.split(/^diff --git a\//m).filter(Boolean);
+    const result = new Map<string, string>();
+
+    for (const chunk of chunks) {
+      // First line has: <path> b/<path>\n
+      const firstNewline = chunk.indexOf('\n');
+      if (firstNewline < 0) continue;
+      const header = chunk.slice(0, firstNewline);
+      // Extract file path from "path b/path" pattern
+      const spaceB = header.indexOf(' b/');
+      const filePath = spaceB >= 0 ? header.slice(0, spaceB) : header.trim();
+      if (!filePath) continue;
+
+      // The diff content is everything after the header line
+      // Find the first hunk header (@@ ... @@)
+      const hunkStart = chunk.indexOf('@@');
+      if (hunkStart >= 0) {
+        result.set(filePath, chunk.slice(hunkStart));
+      }
+    }
+
+    return result;
+  });
+
+  /**
+   * Parse the stat field to build a list of modified files.
+   * Stat lines look like: " src/foo.rs | 5 +++--"
+   */
+  const diffModifiedFiles = createMemo((): ModifiedFile[] | null => {
+    const data = diffData();
+    if (!data?.stat) return null;
+
+    const files: ModifiedFile[] = [];
+    const lines = data.stat.split('\n');
+
+    for (const line of lines) {
+      const match = line.match(/^\s*(.+?)\s+\|\s+(\d+)\s+(\+*)(-*)\s*$/);
+      if (!match) continue;
+
+      const path = match[1]!.trim();
+      const plusCount = match[3]?.length ?? 0;
+      const minusCount = match[4]?.length ?? 0;
+
+      let status = 'modified';
+      if (minusCount === 0 && plusCount > 0) status = 'added';
+      if (plusCount === 0 && minusCount > 0) status = 'deleted';
+
+      files.push({ path, status, linesAdded: plusCount, linesRemoved: minusCount });
+    }
+
+    return files.length > 0 ? files : null;
+  });
+
+  /**
+   * Get diff content for a file path, preferring real API data over mock.
+   */
+  const getDiffForFile = (filePath: string): string => {
+    const diffs = parsedDiffs();
+    const realDiff = diffs.get(filePath);
+    if (realDiff) return realDiff;
+    return getDiffContentForFile(filePath);
+  };
+
+  const pendingFeedbackItems = createMemo((): FeedbackResponseItem[] => {
+    const data = feedbackData();
+    if (!data) return [];
+    return data.items.filter(item => item.status === 'pending');
+  });
+
+  const pendingFeedbackCount = createMemo(() => pendingFeedbackItems().length);
+
+  const handleFeedbackRespond = async (feedbackId: string, response: Record<string, unknown>) => {
+    const id = taskId();
+    if (!id) return;
+    try {
+      await apiClient.respondToFeedback(id, feedbackId, { response });
+      refetchFeedback();
+    } catch (error) {
+      console.error('Failed to respond to feedback:', error);
+    }
+  };
 
   // SSE-driven state: subscribes to live session events for both
   // the activity timeline and modified files panels.
@@ -157,11 +317,12 @@ export default function TaskDetailsPage() {
       return sessionDetails.modifiedFiles().filteredFiles;
     }
 
-    // Fallback: use mock data with manual filtering
+    // Fallback: prefer diff-derived files, then mock data
+    const baseFiles = diffModifiedFiles() ?? mockModifiedFiles;
     const query = searchQuery().toLowerCase();
     const status = statusFilter();
 
-    return mockModifiedFiles.filter(file => {
+    return baseFiles.filter(file => {
       const matchesSearch = query === '' || file.path.toLowerCase().includes(query);
       const matchesStatus = status === 'all' || file.status === status;
       return matchesSearch && matchesStatus;
@@ -216,8 +377,91 @@ export default function TaskDetailsPage() {
       }
     >
       <div class="min-h-screen bg-surface-page" data-testid="task-details">
+        {/* Task detail header with feedback badge and semantic search */}
+        <div class="flex items-center gap-3 px-4 py-2 border-b border-default bg-surface-card">
+          <Show when={pendingFeedbackCount() > 0}>
+            <FeedbackBadge
+              pendingCount={pendingFeedbackCount()}
+              onClick={() => setShowFeedbackPanel(prev => !prev)}
+            />
+            <span class="text-muted text-xs">
+              {pendingFeedbackCount()} pending feedback request
+              {pendingFeedbackCount() > 1 ? 's' : ''}
+            </span>
+          </Show>
+
+          {/* Spacer */}
+          <div class="flex-1" />
+
+          {/* Semantic index status badge */}
+          <Show when={semanticIndexStatus()?.exists}>
+            <span class="text-muted text-xs" data-testid="semantic-index-badge">
+              {semanticIndexStatus()!.documentCount ?? 0} docs
+            </span>
+          </Show>
+
+          {/* Semantic search toggle button */}
+          <button
+            onClick={() => setShowSemanticSearch(prev => !prev)}
+            disabled={!workspacePath()}
+            class={`p-1.5 rounded transition-colors duration-200 ${
+              workspacePath()
+                ? 'text-secondary hover:text-brand hover:bg-surface-hover cursor-pointer'
+                : 'text-muted cursor-not-allowed'
+            }`}
+            title={workspacePath() ? 'Semantic search' : 'No workspace path available'}
+            aria-label="Toggle semantic search"
+            data-testid="semantic-search-toggle"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+              />
+            </svg>
+          </button>
+        </div>
+
+        {/* Semantic search panel overlay */}
+        <SemanticSearchPanel
+          isOpen={showSemanticSearch()}
+          onClose={() => setShowSemanticSearch(false)}
+          workspacePath={workspacePath()}
+          indexStatus={semanticIndexStatus()}
+        />
         <div class="flex h-[calc(100vh-80px)]">
           <div class="flex w-3/10 flex-col border-r border-default bg-surface-card">
+            {/* Inline feedback response panel */}
+            <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
+              <div class="border-b border-default px-3 py-3 space-y-3 max-h-[40vh] overflow-y-auto">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-xs font-semibold text-amber-300 uppercase tracking-wider">
+                    Pending Feedback
+                  </h3>
+                  <button
+                    onClick={() => setShowFeedbackPanel(false)}
+                    class="text-muted hover:text-primary text-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                  >
+                    Close
+                  </button>
+                </div>
+                <For each={pendingFeedbackItems()}>
+                  {item => (
+                    <FeedbackResponse
+                      feedbackId={item.id}
+                      feedbackType={item.type}
+                      question={item.question}
+                      {...(item.options != null ? { options: item.options } : {})}
+                      {...(item.links?.content != null ? { contentUrl: item.links.content } : {})}
+                      onRespond={handleFeedbackRespond}
+                    />
+                  )}
+                </For>
+              </div>
+            </Show>
+
             <ModifiedFiles
               files={filteredModifiedFiles()}
               searchQuery={searchQuery()}
@@ -226,6 +470,14 @@ export default function TaskDetailsPage() {
               onStatusFilterChange={setStatusFilter}
               onFileSelect={file => handleFileClick(file.path)}
             />
+            <Show when={milestoneData()}>
+              <div class="border-b border-gray-800 px-3 py-3">
+                <h3 class="text-xs font-semibold text-gray-300 uppercase tracking-wider mb-2">
+                  Milestone Progress
+                </h3>
+                <MilestoneDetailView data={milestoneData() ?? null} />
+              </div>
+            </Show>
             <ActivityTimeline sessionId={taskId() ?? ''} class="flex-1 min-h-0" />
             <div class="border-t border-default">
               <InstructionsCard
@@ -242,6 +494,9 @@ export default function TaskDetailsPage() {
             </div>
           </div>
           <div class="w-7/10 bg-surface-card">
+            <Show when={diffData()}>
+              <TaskDiffSummary data={diffData()!} />
+            </Show>
             <div class="h-full overflow-y-auto">
               <For each={filteredModifiedFiles()}>
                 {(file, index) => (
@@ -250,7 +505,7 @@ export default function TaskDetailsPage() {
                     index={index()}
                     totalFiles={filteredModifiedFiles().length}
                     onNavigate={handleNavigateToFile}
-                    diffContent={getDiffContentForFile(file.path)}
+                    diffContent={getDiffForFile(file.path)}
                   />
                 )}
               </For>

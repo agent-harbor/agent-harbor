@@ -27,7 +27,7 @@ pub async fn probe_agent_models(
 ) -> Result<(Vec<ModelInfo>, Option<String>)> {
     // Master timeout to ensure the entire probe operation completes in a bounded time.
     // This is a safety net in case any internal operation hangs unexpectedly.
-    const MASTER_TIMEOUT: Duration = Duration::from_secs(30);
+    const MASTER_TIMEOUT: Duration = Duration::from_secs(45);
 
     match timeout(MASTER_TIMEOUT, probe_agent_models_inner(cmd, prefix)).await {
         Ok(result) => result,
@@ -47,8 +47,8 @@ async fn probe_agent_models_inner(
     cmd: &AcpLaunchCommand,
     prefix: &str,
 ) -> Result<(Vec<ModelInfo>, Option<String>)> {
-    const INIT_TIMEOUT: Duration = Duration::from_secs(5);
-    const SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+    const INIT_TIMEOUT: Duration = Duration::from_secs(10);
+    const SESSION_TIMEOUT: Duration = Duration::from_secs(20);
 
     let mut child = Command::new(&cmd.binary);
     child

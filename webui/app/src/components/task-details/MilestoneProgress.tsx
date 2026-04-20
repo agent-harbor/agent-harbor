@@ -3,181 +3,123 @@
 
 import { Component, For, Show, createResource } from 'solid-js';
 
-interface MilestoneProgressProps {
-  taskId: string;
-  baseUrl: string;
+import { apiClient } from '~/lib/api';
+import type { MilestoneProgressResponse } from '~/lib/api';
+import { MilestoneProgressVM } from '../../viewmodel/milestone-progress-vm';
+
+// =============================================================================
+// Props Interfaces
+// =============================================================================
+
+/** Props for the compact progress bar (used in session cards). */
+interface MilestoneProgressBarProps {
+  /** Task ID to fetch milestone progress for. When provided, fetches from API. */
+  taskId?: string;
+  /** Pre-loaded milestone data (skips API fetch when provided). */
+  data?: MilestoneProgressResponse | null;
 }
 
-interface MilestoneFileProgress {
-  path: string;
-  title: string;
-  currentMilestone: string | null;
-  status: string;
-  milestones: Array<{
-    id: string;
-    title: string;
-    status: string;
-    deliverables: { done: number; total: number };
-    verifications: { passing: number; failing: number; pending: number };
-  }>;
-  summary: {
-    totalMilestones: number;
-    completedMilestones: number;
-    progressPercent: number;
-    currentMilestoneTitle: string | null;
-  };
+/** Props for the expanded milestone detail view. */
+interface MilestoneDetailViewProps {
+  /** Task ID to fetch milestone progress for. When provided, fetches from API. */
+  taskId?: string;
+  /** Pre-loaded milestone data (skips API fetch when provided). */
+  data?: MilestoneProgressResponse | null;
 }
 
-interface MilestoneProgressResponse {
-  taskId: string;
-  files: MilestoneFileProgress[];
-  pendingFeedback: Array<{
-    feedbackId: string;
-    feedbackType: string;
-    question: string;
-    status: string;
-  }>;
-}
-
-const fetchMilestoneProgress = async (
-  baseUrl: string,
-  taskId: string,
-): Promise<MilestoneProgressResponse> => {
-  const resp = await fetch(`${baseUrl}/api/v1/tasks/${taskId}/milestones`);
-  if (!resp.ok) throw new Error(`Failed to fetch milestone progress: ${resp.status}`);
-  return resp.json();
-};
-
-const statusIcon = (status: string): string => {
-  switch (status) {
-    case 'completed':
-      return '\u2705';
-    case 'in_progress':
-      return '\uD83D\uDD04';
-    case 'planned':
-      return '\u2B1C';
-    case 'blocked':
-      return '\uD83D\uDEAB';
-    default:
-      return '\u2B1C';
-  }
-};
-
-const statusColor = (status: string): string => {
-  switch (status) {
-    case 'completed':
-      return '#28a745';
-    case 'in_progress':
-      return '#007bff';
-    case 'planned':
-      return '#6c757d';
-    case 'blocked':
-      return '#dc3545';
-    default:
-      return '#6c757d';
-  }
-};
+// =============================================================================
+// Components
+// =============================================================================
 
 /** Compact progress bar for task cards */
-export const MilestoneProgressBar: Component<MilestoneProgressProps> = props => {
-  const [progress] = createResource(
-    () => ({ baseUrl: props.baseUrl, taskId: props.taskId }),
-    params => fetchMilestoneProgress(params.baseUrl, params.taskId),
+export const MilestoneProgressBar: Component<MilestoneProgressBarProps> = props => {
+  const [fetched] = createResource(
+    () => (props.data === undefined ? props.taskId : undefined),
+    async (taskId: string) => {
+      try {
+        return await apiClient.getTaskMilestones(taskId);
+      } catch {
+        return null;
+      }
+    },
   );
 
-  return (
-    <Show when={progress()} fallback={null}>
-      {data => {
-        const file = data().files[0]; // Primary milestone file
-        if (!file) return null;
+  const resolvedData = () => (props.data !== undefined ? props.data : (fetched() ?? null));
 
-        return (
-          <div class="milestone-progress-bar">
-            {/* Progress bar */}
-            <div
-              style={{
-                width: '100%',
-                height: '4px',
-                'background-color': '#e9ecef',
-                'border-radius': '2px',
-                overflow: 'hidden',
-              }}
-            >
-              <div
-                style={{
-                  width: `${file.summary.progressPercent}%`,
-                  height: '100%',
-                  'background-color': '#007bff',
-                  transition: 'width 0.3s ease',
-                }}
-              />
-            </div>
-            {/* Label */}
-            <div
-              style={{
-                'font-size': '12px',
-                color: '#6c757d',
-                'margin-top': '2px',
-              }}
-            >
-              {file.summary.currentMilestoneTitle
-                ? `${file.currentMilestone}: ${file.summary.currentMilestoneTitle}`
-                : `${file.summary.completedMilestones}/${file.summary.totalMilestones} milestones`}
-            </div>
-          </div>
-        );
-      }}
+  const vm = () => new MilestoneProgressVM(resolvedData());
+
+  return (
+    <Show when={vm().hasData}>
+      <div class="milestone-progress-bar">
+        {/* Progress bar track */}
+        <div class="w-full h-1 bg-gray-800 rounded-sm overflow-hidden">
+          {/* Progress bar fill */}
+          <div
+            class="h-full bg-cyan-400 transition-all duration-300"
+            style={{ width: `${vm().progressPercent}%` }}
+          />
+        </div>
+        {/* Label */}
+        <div class="text-xs text-gray-400 mt-1">
+          {vm().currentMilestoneLabel ?? vm().progressText}
+        </div>
+      </div>
     </Show>
   );
 };
 
 /** Expanded milestone detail view */
-export const MilestoneDetailView: Component<MilestoneProgressProps> = props => {
-  const [progress] = createResource(
-    () => ({ baseUrl: props.baseUrl, taskId: props.taskId }),
-    params => fetchMilestoneProgress(params.baseUrl, params.taskId),
+export const MilestoneDetailView: Component<MilestoneDetailViewProps> = props => {
+  const [fetched] = createResource(
+    () => (props.data === undefined ? props.taskId : undefined),
+    async (taskId: string) => {
+      try {
+        return await apiClient.getTaskMilestones(taskId);
+      } catch {
+        return null;
+      }
+    },
   );
 
+  const resolvedData = () => (props.data !== undefined ? props.data : (fetched() ?? null));
+
+  const vm = () => new MilestoneProgressVM(resolvedData());
+
   return (
-    <Show when={progress()} fallback={<div>Loading milestones...</div>}>
-      {data => (
-        <div class="milestone-detail-view">
-          <For each={data().files}>
-            {file => (
-              <div class="milestone-file">
-                <h4>{file.title}</h4>
-                <div style={{ 'margin-bottom': '8px' }}>
+    <Show
+      when={vm().hasData}
+      fallback={<div class="text-xs text-gray-500 px-3 py-2">No milestone data available.</div>}
+    >
+      <div class="milestone-detail-view space-y-3">
+        <For each={vm().files}>
+          {file => {
+            const fileVM = () =>
+              new MilestoneProgressVM({ taskId: '', files: [file], pendingFeedback: [] });
+            return (
+              <div class="space-y-2">
+                <h4 class="text-sm font-semibold text-gray-200">{file.title}</h4>
+                <div class="text-xs text-gray-400 mb-2">
                   Progress: {file.summary.progressPercent}% ({file.summary.completedMilestones}/
                   {file.summary.totalMilestones} milestones)
                 </div>
-                <For each={file.milestones}>
-                  {milestone => (
-                    <div
-                      style={{
-                        padding: '8px',
-                        'margin-bottom': '4px',
-                        'border-left': `3px solid ${statusColor(milestone.status)}`,
-                        'background-color': '#f8f9fa',
-                      }}
-                    >
-                      <div>
-                        {statusIcon(milestone.status)} <strong>{milestone.id}</strong>:{' '}
-                        {milestone.title}
+                <For each={fileVM().milestoneItems}>
+                  {item => (
+                    <div class={`p-2 bg-gray-900 border-l-2 ${item.statusColor} rounded-r`}>
+                      <div class="text-sm text-gray-200">
+                        <span class="mr-1.5">{item.statusIcon}</span>
+                        <span class="font-semibold">{item.id}</span>: {item.title}
                       </div>
-                      <div style={{ 'font-size': '12px', color: '#6c757d' }}>
-                        Deliverables: {milestone.deliverables.done}/{milestone.deliverables.total} |
-                        Tests: {milestone.verifications.passing} passing,{' '}
-                        {milestone.verifications.failing} failing, {milestone.verifications.pending}{' '}
-                        pending
+                      <div class="text-xs text-gray-400 mt-0.5 pl-5">
+                        {item.deliverableText} | Tests: {item.verificationText}
                       </div>
                     </div>
                   )}
                 </For>
               </div>
-            )}
-          </For>
-        </div>
-      )}
+            );
+          }}
+        </For>
+      </div>
     </Show>
   );
 };

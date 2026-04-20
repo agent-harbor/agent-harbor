@@ -357,6 +357,16 @@
             # equivalents that don't have this limitation.
             export AH_SANDBOX_TOOLS_DIR="${self'.packages.sandbox-tools}"
 
+            # Point CMake at the Nix-provided Apple SDK so FindThreads and other
+            # platform checks link against the same SDK the Nix clang uses.
+            # Without this, CMake auto-detects the Xcode SDK (e.g. MacOSX26.4.sdk)
+            # but the Nix linker only knows the Nix SDK paths, causing "Could NOT
+            # find Threads" and similar link failures in crates like whisper-rs-sys.
+            NIX_SYSROOT=$(clang -### -x c /dev/null 2>&1 | tr ' ' '\n' | grep -A1 '^"-isysroot"$' | tail -1 | tr -d '"')
+            if [ -n "$NIX_SYSROOT" ] && [ -d "$NIX_SYSROOT" ]; then
+              export CMAKE_OSX_SYSROOT="$NIX_SYSROOT"
+            fi
+
             # Include macFUSE's pkg-config path for FUSE host builds
             # macFUSE is an external dependency (kernel extension) that can't be nix-managed
             # Note: nix's pkg-config wrapper uses PKG_CONFIG_PATH_FOR_TARGET, not PKG_CONFIG_PATH

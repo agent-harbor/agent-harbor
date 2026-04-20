@@ -2251,6 +2251,52 @@ fn convert_core_event_to_api_event(
                 ts.timestamp_millis() as u64,
             ))
         }
+        // Convert SubAgent events to REST API format.
+        // Serialize the inner Box<SessionEvent> to JSON for the wire type.
+        CoreEvent::SubAgent {
+            sub_agent_id,
+            parent_session_id,
+            event,
+            ts,
+        } => {
+            let inner_json = serde_json::to_string(event.as_ref()).unwrap_or_default();
+            Some(SessionEvent::sub_agent(
+                sub_agent_id.clone(),
+                parent_session_id.clone(),
+                inner_json,
+                ts.timestamp_millis() as u64,
+            ))
+        }
+        // Convert Delegation events to REST API format.
+        CoreEvent::Delegation {
+            kind,
+            description,
+            active_sub_agents,
+            total_sub_agents,
+            payload,
+            ts,
+        } => Some(SessionEvent::delegation(
+            kind.to_string(),
+            description.clone(),
+            *active_sub_agents,
+            *total_sub_agents,
+            payload.as_ref().map(|v| v.to_string()),
+            ts.timestamp_millis() as u64,
+        )),
+        // Convert Orchestration events to REST API format.
+        CoreEvent::Orchestration {
+            kind,
+            target_session_id,
+            description,
+            payload,
+            ts,
+        } => Some(SessionEvent::orchestration(
+            kind.to_string(),
+            target_session_id.clone(),
+            description.clone(),
+            payload.as_ref().map(|v| v.to_string()),
+            ts.timestamp_millis() as u64,
+        )),
         // Other core events are not relevant for command tracing or don't have
         // a direct REST API counterpart (e.g., SandboxCommandStarted/Completed
         // are handled through ToolUse/ToolResult events).
@@ -2427,8 +2473,10 @@ mod tests {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            parent_session_id: None,
         };
         let session_id = store.create_session(&request).await?.pop().unwrap();
 
@@ -2517,8 +2565,10 @@ mod tests {
             webhooks: Vec::new(),
             fleet: None,
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            parent_session_id: None,
         }
     }
 
@@ -4002,9 +4052,11 @@ mod tests {
             labels: HashMap::new(),
             webhooks: vec![],
             from_snapshot: None,
+            context_files: None,
             fleet: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            parent_session_id: None,
         };
 
         // Create a session (mimicking what the REST handler does).

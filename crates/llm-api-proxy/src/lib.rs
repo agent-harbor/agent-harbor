@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 pub mod anti_halting;
+pub mod browser_backend;
 pub mod config;
 pub mod converters;
 pub mod error;
@@ -13,6 +14,7 @@ pub mod proxy;
 pub mod routing;
 pub mod scenario;
 pub mod subscription_mode;
+pub(crate) mod tool_calling;
 pub mod translation_common;
 
 pub use config::{AuthMode, ProxyConfig};
@@ -30,7 +32,8 @@ pub use subscription_mode::{
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub use ah_scenario_format::Scenario;
-pub use config::ProviderConfig;
+pub use browser_backend::{BrowserBackendDispatcher, BrowserBackendPool};
+pub use config::{BrowserBackendConfig, ProviderConfig};
 /// Re-export commonly used types
 pub use converters::{ApiFormat, ConversionRequest, ConversionResponse};
 pub use scenario::ScenarioPlayer;

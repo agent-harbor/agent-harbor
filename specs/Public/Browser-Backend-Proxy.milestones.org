@@ -1,0 +1,440 @@
+#+TITLE: Browser Backend Proxy Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: All milestones (M0–M6) are complete. The Browser Backend Proxy feature is fully implemented with tool calling and session-aware delta dispatching.
+  :last_updated: 2026-04-16
+  :current_milestone: M6
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Add a browser-backend mode to the LLM API Proxy where incoming OpenAI/Anthropic API requests are fulfilled by forwarding them through the existing browser automation infrastructure (Electron + Playwright chat service adapters) instead of direct API calls
+  :related_specs: [[file:Milestone-Files.md][Milestone-Files.md]]
+  :END:
+
+  The LLM API Proxy currently supports two dispatch paths: Live mode (HTTP to
+  upstream LLM APIs) and Scenario mode (deterministic playback from YAML files).
+  This initiative adds a third path — Browser Backend mode — that routes
+  incoming API requests through the Electron-based browser automation system
+  powering =ah ask=.
+
+  *Why this matters:* Browser-based access enables the proxy to serve LLM
+  requests using web-UI subscriptions (Claude Pro, ChatGPT Plus, Gemini
+  Advanced) that have no API key, or to act as a transparent API facade for
+  services that only expose a chat web UI. Clients (Codex, Copilot, etc.)
+  talk standard OpenAI/Anthropic wire format; the proxy handles the browser
+  session lifecycle invisibly.
+
+  *Approach:* We add a new =AuthMode::BrowserBackend= variant that tells the
+  proxy to dispatch a request through the Electron RPC =submitResearchBrief=
+  method. A =BrowserBackendPool= manages a pool of Electron sessions
+  (one per provider × profile combination) so that concurrent requests
+  can be queued rather than spawning a new browser per request. Streaming
+  events from the chat adapters are translated back into the SSE format
+  expected by the caller.
+
+* Milestones
+
+** M0: BrowserBackend AuthMode & Configuration
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Add =AuthMode::BrowserBackend= variant to =config.rs=
+    - [x] Add =BrowserBackendConfig= struct (=browser_profile_path=, =browser_executable=, =provider_type=, =timeout_seconds=)
+    - [x] Extend =ProviderConfig= serde to accept the new auth mode and nested browser config
+    - [x] Add unit tests validating config round-trip serialization and validation
+    - [x] Wire the new variant through =ProviderDefinition= / =SessionConfig= without changing dispatch logic yet
+
+*** Verification
+    - test_name: test_browser_backend_config_roundtrip
+      description: Serialize and deserialize a ProxyConfig containing a BrowserBackend provider; assert fields survive the round-trip
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_config_validation
+      description: Validate that BrowserBackend providers require browser_profile_path and provider_type; missing fields produce errors
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_provider_in_session
+      description: Prepare a session with a BrowserBackend provider and verify the SessionConfig stores the auth_mode correctly
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+*** Implementation Details
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/config.rs= — AuthMode::BrowserBackend variant, BrowserBackendConfig struct, validation logic
+    - =crates/llm-api-proxy/src/proxy.rs= — ProviderDefinition with browser_backend field, session wiring
+    - =crates/llm-api-proxy/src/lib.rs= — Re-exports BrowserBackendConfig
+    - =crates/llm-api-proxy/tests/basic_test.rs= — M0 verification tests
+
+*** Outstanding Tasks
+
+** M1: Browser Backend Dispatcher
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] Create =browser_backend.rs= module in =llm-api-proxy/src/=
+    - [x] Implement =BrowserBackendDispatcher= struct that spawns an Electron process and communicates via JSON-RPC over stdio
+    - [x] Implement =dispatch_request= method that translates a =ProxyRequest= payload into a =submitResearchBrief= RPC call
+    - [x] Implement response collection — accumulate =text_delta= events into a complete response body
+    - [x] Return a =ProviderResponse= with the accumulated content formatted as an OpenAI or Anthropic chat completion response
+    - [x] Integrate into =handle_live_request= — when =auth_mode == BrowserBackend=, route through the new dispatcher instead of HTTP
+    - [x] Add unit tests with a mock Electron process (simple stdin/stdout JSON-RPC echo)
+
+*** Verification
+    - test_name: test_browser_backend_dispatch_mock_rpc
+      description: Dispatch a request through a mock Electron process that returns a canned JSON-RPC response; verify the proxy returns a correctly formatted OpenAI chat completion
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_dispatch_anthropic_format
+      description: Same as above but verify Anthropic-format response when client_format is Anthropic
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_dispatch_error_handling
+      description: Mock Electron returns a JSON-RPC error; verify the proxy returns an appropriate Error::BrowserBackend
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+*** Implementation Details
+    The =BrowserBackendDispatcher= spawns an Electron (or mock) child process with
+    stdin/stdout piped. It sends a single =submitResearchBrief= JSON-RPC 2.0 request
+    as NDJSON over stdin, then reads lines from stdout. Lines are parsed as either
+    JSON-RPC notifications (streaming events: =textDelta=, =started=, =failed=) or a
+    final JSON-RPC response (with =id= field). Text deltas are accumulated; the final
+    response is used for content/model if no deltas were received. A configurable
+    timeout kills the child process if it exceeds the deadline. The accumulated content
+    is formatted into either OpenAI chat completion or Anthropic message format via
+    =build_response_body()=. The dispatcher is integrated into =send_provider_request()=
+    which checks =auth_mode == BrowserBackend= before HTTP dispatch.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — BrowserBackendDispatcher, JSON-RPC types, prompt extraction, response formatting
+    - =crates/llm-api-proxy/src/proxy.rs= — send_browser_backend_request(), dispatch routing in send_provider_request()
+    - =crates/llm-api-proxy/src/routing/mod.rs= — provider_config_to_info copies browser_backend field
+    - =crates/llm-api-proxy/src/error.rs= — Error::BrowserBackend variant
+    - =crates/llm-api-proxy/src/lib.rs= — Module registration and BrowserBackendDispatcher re-export
+    - =crates/llm-api-proxy/tests/basic_test.rs= — M1 verification tests
+
+*** Outstanding Tasks
+
+** M2: Streaming Support
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] Extend =BrowserBackendDispatcher= to yield streaming SSE chunks as =researchBriefEvent= notifications arrive
+    - [x] Translate =text_delta= events to OpenAI streaming chunk format (=delta.content=) or Anthropic streaming format (=content_block_delta=)
+    - [x] Translate =thinking_delta= events to extended thinking chunks (Anthropic format)
+    - [x] Return =ProxyResponse= with populated =sse_data= field for streaming requests
+    - [x] Add integration test with a mock Electron that emits a sequence of streaming events
+
+*** Verification
+    - test_name: test_browser_backend_streaming_openai_format
+      description: Mock Electron emits text_delta events; verify proxy produces correctly formatted OpenAI SSE chunks with delta.content
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_streaming_anthropic_format
+      description: Mock Electron emits text_delta events; verify proxy produces Anthropic content_block_delta SSE events
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_streaming_thinking_events
+      description: Mock Electron emits thinking_delta then text_delta events; verify correct Anthropic extended thinking streaming format
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+*** Implementation Details
+    The =dispatch_streaming= method on =BrowserBackendDispatcher= mirrors the
+    non-streaming =dispatch= but additionally builds an SSE string from streaming
+    events. For OpenAI format, each =textDelta= notification becomes a
+    =chat.completion.chunk= SSE data line with =delta.content=; the stream ends
+    with a =finish_reason: "stop"= chunk and =data: [DONE]=. For Anthropic format,
+    the method emits the full event sequence: =message_start=,
+    =content_block_start=, =content_block_delta= (with =text_delta= or
+    =thinking_delta= payloads), =content_block_stop=, =message_delta=, and
+    =message_stop=. Thinking blocks (=thinkingDelta= events) are emitted as a
+    separate content block at index 0 with type =thinking=, automatically closed
+    before the text content block begins. The =send_browser_backend_request=
+    method in =proxy.rs= checks for =stream: true= in the request payload and
+    dispatches to =dispatch_streaming= accordingly. The =ProviderResponse= struct
+    carries an =sse_data: Option<String>= field that is propagated through
+    =convert_response_for_client= into the =ProxyResponse=.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — dispatch_streaming(), SSE chunk builders (build_openai_sse_chunk, build_anthropic_message_start, build_anthropic_text_delta, build_anthropic_thinking_delta, etc.)
+    - =crates/llm-api-proxy/src/proxy.rs= — ProviderResponse.sse_data field, send_browser_backend_request() stream detection, convert_response_for_client() SSE propagation
+    - =crates/llm-api-proxy/tests/basic_test.rs= — M2 verification tests
+
+*** Outstanding Tasks
+
+** M3: Session Pool & Lifecycle Management
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] Implement =BrowserBackendPool= that manages a map of =ProviderType × ProfilePath → BrowserBackendDispatcher=
+    - [x] Pool lazily spawns Electron processes on first request to a given provider/profile combination
+    - [x] Pool queues concurrent requests to the same provider/profile (browser sessions are single-threaded)
+    - [x] Add idle timeout — shut down Electron processes after configurable idle period (default 5 minutes)
+    - [x] Add health checking — detect when an Electron process has died and remove it from the pool
+    - [x] Integrate pool with =LlmApiProxy= — replace per-request dispatcher spawning with pool-based dispatch
+    - [x] Add tests for pool lifecycle: lazy spawn, request queuing, idle cleanup, dead process detection
+
+*** Verification
+    - test_name: test_browser_backend_pool_lazy_spawn
+      description: First request to a provider/profile spawns a new dispatcher; second request reuses it
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_pool_request_queuing
+      description: Two concurrent requests to the same provider/profile are serialized (second waits for first to complete)
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_pool_idle_cleanup
+      description: After idle timeout, the dispatcher is shut down and removed from the pool
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+    - test_name: test_browser_backend_pool_dead_process_recovery
+      description: When an Electron process dies, the pool detects it and spawns a fresh one on next request
+      status: passing
+      file: crates/llm-api-proxy/tests/basic_test.rs
+
+*** Implementation Details
+    The =BrowserBackendPool= manages a =HashMap<(String, String), Arc<Mutex<PoolEntry>>>=
+    keyed by =(provider_type, profile_path)= tuples, protected by an =RwLock=. Each
+    =PoolEntry= wraps a =BrowserBackendDispatcher= with =last_used= timestamp and =busy=
+    flag. The =dispatch()= method acquires the outer =RwLock= to get-or-create the entry
+    (lazy spawn), then acquires the inner per-entry =Mutex= to serialize concurrent
+    requests to the same provider/profile combination. On dispatch failure, the entry is
+    automatically removed from the pool so a fresh dispatcher is created on the next
+    request (dead process recovery). The =cleanup_idle()= method uses =retain()= with
+    =try_lock= to skip busy entries and remove those whose =last_used= exceeds the
+    configurable idle timeout (default 300s). The =remove()= method allows manual entry
+    removal for external health-check integration. The pool is integrated into
+    =LlmApiProxy= as an =Arc<BrowserBackendPool>= field, initialized in =new()=, and
+    used by =send_browser_backend_request()= which delegates all dispatch to the pool
+    instead of creating per-request dispatchers. A =with_command_override()= constructor
+    enables testing with mock processes.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — BrowserBackendPool, PoolEntry, PoolKey type alias, pool dispatch/cleanup/remove logic
+    - =crates/llm-api-proxy/src/proxy.rs= — LlmApiProxy.browser_backend_pool field, pool initialization in new(), send_browser_backend_request() pool delegation
+    - =crates/llm-api-proxy/src/lib.rs= — BrowserBackendPool re-export
+    - =crates/llm-api-proxy/tests/basic_test.rs= — M3 verification tests (pool_test_config, mock_rpc_command helpers)
+
+*** Outstanding Tasks
+
+** M4: End-to-End Integration Tests
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] Create mock Electron RPC processes via bash scripts that implement the =submitResearchBrief= JSON-RPC protocol with canned responses
+    - [x] Add E2E test: dispatch through BrowserBackendPool with mock process, send an OpenAI chat completion request, verify correct response format
+    - [x] Add E2E test: same as above but with streaming enabled, verify SSE event sequence with chat.completion.chunk objects and [DONE] marker
+    - [x] Add E2E test: verify session preparation with BrowserBackend providers stores config correctly (auth_mode, browser_backend fields)
+    - [x] Add E2E test: verify error propagation when browser backend returns JSON-RPC auth failure (-32002)
+    - [x] Verify no regressions in existing proxy tests (249 tests pass, 0 skipped)
+
+*** Verification
+    - test_name: e2e_browser_backend_non_streaming
+      description: Full round-trip through BrowserBackendPool with mock Electron backend, non-streaming OpenAI format; verifies object, model, choices, message content, finish_reason, and usage fields
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+
+    - test_name: e2e_browser_backend_streaming
+      description: Full round-trip through BrowserBackendPool with mock Electron backend emitting textDelta events; verifies SSE data lines, chat.completion.chunk objects with delta.content, and [DONE] marker
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+
+    - test_name: e2e_browser_backend_session_preparation
+      description: Prepare a session with BrowserBackend provider via prepare_session; verify session config stores auth_mode, browser_backend config with provider_type, profile_path, and timeout
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+
+    - test_name: e2e_browser_backend_auth_failure
+      description: Mock Electron returns JSON-RPC error code -32002 (auth failure); verify dispatch returns Err with "Not authenticated" and provider name in error message
+      status: passing
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+
+*** Implementation Details
+    The E2E tests use =BrowserBackendPool::with_command_override()= to inject mock
+    Electron processes implemented as inline bash scripts. Each mock reads one line
+    from stdin (the JSON-RPC request) and writes canned JSON-RPC responses to stdout.
+    The non-streaming mock returns a single JSON-RPC result with content, model, and
+    durationMs. The streaming mock emits a sequence of =researchBriefEvent=
+    notifications (started, textDelta x2, completed) followed by a final result. The
+    auth failure mock returns a JSON-RPC error with code -32002. Session preparation
+    tests exercise the full =LlmApiProxy::prepare_session()= / =get_session_config()=
+    round-trip to verify BrowserBackend provider configuration is stored correctly.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs= — All four M4 E2E tests
+    - =crates/llm-api-proxy/src/browser_backend.rs= — BrowserBackendPool, BrowserBackendDispatcher
+    - =crates/llm-api-proxy/src/proxy.rs= — LlmApiProxy, prepare_session, session management
+    - =crates/llm-api-proxy/src/config.rs= — AuthMode::BrowserBackend, BrowserBackendConfig
+
+** M5: Prompt-Engineered Tool Calling
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+*** Deliverables
+    - [x] Create =tool_calling.rs= module with prompt construction, XML parsing, and response formatting
+    - [x] Inject tool definitions as structured XML into browser prompts with clear calling instructions
+    - [x] Parse XML =<tool_call>= blocks from model responses with defensive handling of malformed output
+    - [x] Support fallback parsing for =<function_call>= variant and bare JSON tool calls
+    - [x] Handle markdown code block wrapping, malformed JSON arguments, trailing commas, single quotes
+    - [x] Format parsed tool calls into OpenAI =tool_calls= and Anthropic =tool_use= response formats
+    - [x] Reconstruct conversation history including prior tool calls and results in XML format
+    - [x] Integrate with both =dispatch= and =dispatch_streaming= methods
+    - [x] Add unit tests for parsing, formatting, and prompt construction
+    - [x] Add E2E tests for tool calling through the full dispatcher pipeline
+
+*** Verification
+    - test_name: test_parse_clean_tool_call
+      description: Parse a well-formed XML tool call block with JSON arguments
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_multiple_tool_calls
+      description: Parse multiple tool call blocks from a single response
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_malformed_json_arguments
+      description: Parse tool calls with malformed JSON (single quotes, trailing commas)
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_markdown_wrapped_tool_call
+      description: Parse tool calls wrapped in markdown code fences
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_parse_fallback_function_call_format
+      description: Parse the alternative function_call XML format
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_build_tool_call_response_openai
+      description: Build OpenAI-format tool_calls response from parsed calls
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: test_build_tool_call_response_anthropic
+      description: Build Anthropic-format tool_use response from parsed calls
+      file: crates/llm-api-proxy/src/tool_calling.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_openai
+      description: Full E2E tool call through dispatcher with OpenAI format
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_anthropic
+      description: Full E2E tool call with Anthropic format
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_text_fallback
+      description: Normal text response when model doesn't use tools
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_tool_call_with_history
+      description: Multi-turn tool calling with prior tool results in history
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+*** Implementation Details
+    Tool calling through the browser backend uses a prompt-engineering approach since
+    web UIs have no native function-calling API. The =tool_calling= module injects tool
+    definitions as structured XML within =<available_tools>= tags, instructs the model to
+    respond with =<tool_call>= XML blocks, defensively parses tool calls from the response
+    text (handling markdown wrapping, malformed JSON, alternative XML formats), and formats
+    them into proper OpenAI =tool_calls= or Anthropic =tool_use= API responses.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/tool_calling.rs= — Prompt construction, XML parsing, response formatting
+    - =crates/llm-api-proxy/src/browser_backend.rs= — Integration in dispatch() and dispatch_streaming()
+    - =crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs= — E2E tool calling tests
+
+** M6: Session-Aware Delta Dispatching
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M5
+   :END:
+
+*** Deliverables
+    - [x] Add =keepAlive= option to =submitResearchBrief= RPC — keeps browser session open after response
+    - [x] Add =continueResearchBrief= RPC method — sends follow-up prompt to existing conversation
+    - [x] Refactor =BrowserBackendDispatcher= to hold persistent process state (=ConversationState=)
+    - [x] Implement conversation delta computation — compare incoming message count against sent count
+    - [x] Route follow-ups through =continueResearchBrief=, new conversations through =submitResearchBrief=
+    - [x] Handle errors gracefully — reset conversation and retry as new on continuation failure
+    - [x] Extract shared RPC I/O helpers (=send_rpc_request=, =read_rpc_response=)
+    - [x] Apply delta logic to both =dispatch= and =dispatch_streaming= paths
+    - [x] All 266 existing tests pass unchanged (mock processes don't return sessionId, so continuation is never triggered)
+
+*** Verification
+    - test_name: test_browser_backend_dispatch_mock_rpc
+      description: Existing test still passes — mock process exits after one response, no continuation triggered
+      file: crates/llm-api-proxy/tests/basic_test.rs
+      status: passing
+
+    - test_name: e2e_browser_backend_non_streaming
+      description: Existing E2E test still passes — single-shot dispatch through pool
+      file: crates/llm-api-proxy/tests/browser_backend_e2e_tests.rs
+      status: passing
+
+*** Implementation Details
+    The dispatcher now maintains an =Option<ConversationState>= that stores the
+    Electron child process handles (=child=, =writer=, =reader=), the browser
+    =session_id=, the =sent_message_count=, and an RPC ID counter. On each
+    =dispatch()= call:
+
+    1. If =is_continuation(payload)= returns true (active session + message count grew),
+       compute the delta via =extract_delta= and send =continueResearchBrief= to the
+       existing process.
+
+    2. Otherwise, kill any old process via =reset_conversation= and start a new one
+       via =dispatch_new_conversation=, which sends =submitResearchBrief= with
+       =keepAlive: true=.
+
+    3. If the response includes a =sessionId=, store it in =ConversationState=. Mock
+       processes that exit after one response don't return a =sessionId=, so
+       continuation is never triggered in tests.
+
+    4. If a continuation fails, the dispatcher resets and retries as a new conversation.
+
+    The TypeScript RPC layer now has =handleContinueResearchBrief= which reuses the
+    existing =AutomationSession= (adapter, frame, browser context) and calls
+    =adapter.submitPrompt= on the same page — the cloud LLM already has the full
+    conversation context from previous turns, so only the new message is needed.
+
+*** Key Source Files
+    - =crates/llm-api-proxy/src/browser_backend.rs= — ConversationState, dispatch_new_conversation, dispatch_continuation, delta computation
+    - =electron-app/src/main/automation-rpc.ts= — continueResearchBrief RPC, keepAlive option
+    - =crates/llm-api-proxy/src/tool_calling.rs= — extract_single_message_content (used for delta formatting)

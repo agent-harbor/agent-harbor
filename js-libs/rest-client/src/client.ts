@@ -47,15 +47,19 @@ import type {
   DraftCreate,
   DraftTask,
   DraftUpdate,
+  ExecutorSummaryResponse,
   ExecutorUsageData,
   FeedbackListResponse,
   FeedbackResponse,
+  FleetAvailabilityQuery,
+  FleetAvailabilityResponse,
   Invitation,
   Invoice,
   InviteMembersRequest,
   LogsResponse,
   MachineClass,
   ManagedExecutor,
+  MilestoneProgressResponse,
   OrgMember,
   OrgResponse,
   OrgSettings,
@@ -67,9 +71,14 @@ import type {
   RepositoryItem,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
+  RespondToFeedbackRequest,
+  RespondToFeedbackResponse,
   RevenueMetrics,
   RuntimeType,
   SeatUsageData,
+  SemanticSearchRequest,
+  SemanticSearchResponse,
+  SemanticSearchStatusResponse,
   SendInvitationRequest,
   Session,
   SessionEventHandler,
@@ -78,6 +87,7 @@ import type {
   SignInResponse,
   SignUpRequest,
   SubscriptionInfo,
+  TaskDiffResponse,
   TaskExecutorRequest,
   UpdateOrgRequest,
   UsageExportParams,
@@ -1135,6 +1145,39 @@ export class ApiClient {
   }
 
   // ===========================================================================
+  // Executor Operations (origin/main)
+  // ===========================================================================
+
+  /**
+   * Gets executor summary for dashboard badge.
+   *
+   * Returns per-OS counts and totals for the WebUI executor badge.
+   *
+   * @returns Executor summary with total/available counts and per-OS breakdown
+   */
+  async getExecutorSummary(): Promise<ExecutorSummaryResponse> {
+    return this.request('/executors/summary');
+  }
+
+  /**
+   * Gets current executor fleet availability.
+   *
+   * Returns executor availability grouped by operating system.
+   *
+   * @param params - Optional filter parameters (os, status, tag)
+   * @returns Fleet availability response with per-OS breakdown
+   */
+  async getFleetAvailability(params?: FleetAvailabilityQuery): Promise<FleetAvailabilityResponse> {
+    const searchParams = new URLSearchParams();
+    if (params?.os) searchParams.set('os', params.os);
+    if (params?.status) searchParams.set('status', params.status);
+    if (params?.tag) searchParams.set('tag', params.tag);
+
+    const query = searchParams.toString();
+    return this.request(`/executors/fleet-availability${query ? `?${query}` : ''}`);
+  }
+
+  // ===========================================================================
   // Feedback Operations (Human-in-the-Loop)
   // ===========================================================================
 
@@ -1149,13 +1192,13 @@ export class ApiClient {
   }
 
   /**
-   * Responds to a feedback request.
+   * Responds to a feedback request (session-scoped).
    *
    * @param sessionId - Session ID
    * @param requestId - Feedback request ID
    * @param data - Response data
    */
-  async respondToFeedback(
+  async respondToSessionFeedback(
     sessionId: string,
     requestId: string,
     data: FeedbackResponse,
@@ -1177,6 +1220,50 @@ export class ApiClient {
       `/sessions/${sessionId}/feedback/pending-count`,
     );
     return result.count;
+  }
+
+  // ===========================================================================
+  // Feedback Operations (REST API - Task-scoped)
+  // ===========================================================================
+
+  /**
+   * Lists feedback requests for a task.
+   *
+   * @param taskId - Task ID
+   * @param params - Optional filter parameters
+   * @returns Feedback list response
+   */
+  async listFeedback(
+    taskId: string,
+    params?: { status?: string; type?: string; limit?: number; offset?: number },
+  ): Promise<FeedbackListResponse> {
+    const searchParams = new URLSearchParams();
+    if (params?.status) searchParams.set('status', params.status);
+    if (params?.type) searchParams.set('type', params.type);
+    if (params?.limit) searchParams.set('limit', params.limit.toString());
+    if (params?.offset) searchParams.set('offset', params.offset.toString());
+
+    const query = searchParams.toString();
+    return this.request(`/tasks/${taskId}/feedback${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Responds to a feedback request (task-scoped).
+   *
+   * @param taskId - Task ID
+   * @param feedbackId - Feedback request ID
+   * @param request - Response data
+   * @returns Response confirmation
+   */
+  async respondToFeedback(
+    taskId: string,
+    feedbackId: string,
+    request: RespondToFeedbackRequest,
+  ): Promise<RespondToFeedbackResponse> {
+    return this.request(`/tasks/${taskId}/feedback/${feedbackId}/respond`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   // ===========================================================================
@@ -1286,6 +1373,31 @@ export class ApiClient {
     return this.request(`/search?${searchParams.toString()}`);
   }
 
+  /**
+   * Gets the status of a workspace's semantic index.
+   *
+   * @param workspacePath - Path to the workspace directory
+   * @returns Semantic search status response
+   */
+  async getSemanticSearchStatus(workspacePath: string): Promise<SemanticSearchStatusResponse> {
+    const searchParams = new URLSearchParams();
+    searchParams.set('workspace_path', workspacePath);
+    return this.request(`/semantic-search/status?${searchParams.toString()}`);
+  }
+
+  /**
+   * Performs a semantic search against a workspace's index.
+   *
+   * @param request - Search request with workspace path, query, and options
+   * @returns Search results with relevance scoring
+   */
+  async semanticSearch(request: SemanticSearchRequest): Promise<SemanticSearchResponse> {
+    return this.request('/semantic-search', {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
   // ===========================================================================
   // Admin Panel Operations (M12)
   // ===========================================================================
@@ -1331,6 +1443,47 @@ export class ApiClient {
    */
   async getRevenueMetrics(): Promise<RevenueMetrics> {
     return this.request('/admin/revenue');
+  }
+
+  // ===========================================================================
+  // Milestone Operations
+  // ===========================================================================
+
+  /**
+   * Gets the milestone tracker for a project.
+   *
+   * @param projectId - Project ID
+   * @returns Milestone tracker with all milestones and progress
+   */
+  async getMilestoneTracker(projectId: string): Promise<MilestoneTracker> {
+    return this.request(`/projects/${projectId}/milestones`);
+  }
+
+  /**
+   * Gets milestone progress for a task.
+   *
+   * Returns structured progress parsed from `.milestones.org` files
+   * in the task's workspace.
+   *
+   * @param taskId - Task ID
+   * @returns Milestone progress response
+   */
+  async getTaskMilestones(taskId: string): Promise<MilestoneProgressResponse> {
+    return this.request(`/tasks/${taskId}/milestones`);
+  }
+
+  // ===========================================================================
+  // Task Diff Operations
+  // ===========================================================================
+
+  /**
+   * Gets the accumulated git diff for a task's workspace.
+   *
+   * @param taskId - Task ID
+   * @returns Task diff response with diff content and statistics
+   */
+  async getTaskDiff(taskId: string): Promise<TaskDiffResponse> {
+    return this.request(`/tasks/${taskId}/diff`);
   }
 
   // ===========================================================================
@@ -1579,20 +1732,6 @@ export class ApiClient {
     await this.request(`/config/${encodeURIComponent(key)}`, {
       method: 'DELETE',
     });
-  }
-
-  // ===========================================================================
-  // Milestone Tracking Operations
-  // ===========================================================================
-
-  /**
-   * Gets the milestone tracker for a project.
-   *
-   * @param projectId - Project ID
-   * @returns Milestone tracker with all milestones and progress
-   */
-  async getMilestoneTracker(projectId: string): Promise<MilestoneTracker> {
-    return this.request(`/projects/${projectId}/milestones`);
   }
 
   // ===========================================================================

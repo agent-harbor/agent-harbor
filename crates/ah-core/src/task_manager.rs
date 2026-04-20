@@ -915,6 +915,101 @@ pub enum PlanEntryStatus {
     Completed,
 }
 
+/// Delegation lifecycle kind
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DelegationKind {
+    Started,
+    Step,
+    Completed,
+}
+
+impl fmt::Display for DelegationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DelegationKind::Started => write!(f, "started"),
+            DelegationKind::Step => write!(f, "step"),
+            DelegationKind::Completed => write!(f, "completed"),
+        }
+    }
+}
+
+impl DelegationKind {
+    /// Parse from string, returning the kind or falling back to `Step` for unknown values.
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "started" => DelegationKind::Started,
+            "step" => DelegationKind::Step,
+            "completed" => DelegationKind::Completed,
+            _ => DelegationKind::Step,
+        }
+    }
+}
+
+/// Orchestration event kind
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Each variant maps to a specific action the manager harness can take
+/// through Agent Harbor's REST API. The UI surfaces these distinctly.
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationKind {
+    /// Created a new task via POST /api/v1/tasks
+    TaskCreated,
+    /// Created a new agent session via POST /api/v1/sessions
+    SessionCreated,
+    /// Sent a follow-up prompt to a session
+    PromptSent,
+    /// Cancelled a running session
+    SessionCancelled,
+    /// Created a filesystem snapshot
+    SnapshotCreated,
+    /// Created a branch from a snapshot (forked session)
+    BranchCreated,
+    /// Updated a milestone in a status/milestones file
+    MilestoneUpdated,
+    /// Requested a code review for a session's work
+    ReviewRequested,
+    /// Wrote to agent memory files
+    MemoryUpdated,
+    /// Queried the semantic index for specs
+    SpecsSearched,
+}
+
+impl fmt::Display for OrchestrationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OrchestrationKind::TaskCreated => write!(f, "task_created"),
+            OrchestrationKind::SessionCreated => write!(f, "session_created"),
+            OrchestrationKind::PromptSent => write!(f, "prompt_sent"),
+            OrchestrationKind::SessionCancelled => write!(f, "session_cancelled"),
+            OrchestrationKind::SnapshotCreated => write!(f, "snapshot_created"),
+            OrchestrationKind::BranchCreated => write!(f, "branch_created"),
+            OrchestrationKind::MilestoneUpdated => write!(f, "milestone_updated"),
+            OrchestrationKind::ReviewRequested => write!(f, "review_requested"),
+            OrchestrationKind::MemoryUpdated => write!(f, "memory_updated"),
+            OrchestrationKind::SpecsSearched => write!(f, "specs_searched"),
+        }
+    }
+}
+
+impl OrchestrationKind {
+    /// Parse from string, returning the kind or falling back to `TaskCreated` for unknown values.
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s {
+            "task_created" => OrchestrationKind::TaskCreated,
+            "session_created" => OrchestrationKind::SessionCreated,
+            "prompt_sent" => OrchestrationKind::PromptSent,
+            "session_cancelled" => OrchestrationKind::SessionCancelled,
+            "snapshot_created" => OrchestrationKind::SnapshotCreated,
+            "branch_created" => OrchestrationKind::BranchCreated,
+            "milestone_updated" => OrchestrationKind::MilestoneUpdated,
+            "review_requested" => OrchestrationKind::ReviewRequested,
+            "memory_updated" => OrchestrationKind::MemoryUpdated,
+            "specs_searched" => OrchestrationKind::SpecsSearched,
+            _ => OrchestrationKind::TaskCreated,
+        }
+    }
+}
+
 /// Statistics about command output for tracking context budget and resource usage
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OutputStats {
@@ -1058,6 +1153,32 @@ pub enum SessionEvent {
         stats: OutputStats,
         /// Per-pipeline-segment status for commands with pipes (e.g., `cmd1 | cmd2`)
         pipeline_status: Option<Vec<PipelineSegmentStatus>>,
+        ts: DateTime<Utc>,
+    },
+    /// Event from a sub-agent session, wrapping a regular SessionEvent.
+    /// This enables recursive event nesting — a sub-agent of a sub-agent works naturally.
+    SubAgent {
+        sub_agent_id: String,
+        parent_session_id: String,
+        /// The actual event from the sub-agent
+        event: Box<SessionEvent>,
+        ts: DateTime<Utc>,
+    },
+    /// Delegation lifecycle event
+    Delegation {
+        kind: DelegationKind,
+        description: Option<String>,
+        active_sub_agents: u32,
+        total_sub_agents: u32,
+        payload: Option<serde_json::Value>,
+        ts: DateTime<Utc>,
+    },
+    /// Manager orchestration event
+    Orchestration {
+        kind: OrchestrationKind,
+        target_session_id: Option<String>,
+        description: Option<String>,
+        payload: Option<serde_json::Value>,
         ts: DateTime<Utc>,
     },
     /// Raw ACP message for passthrough in access point mode

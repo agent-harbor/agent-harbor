@@ -26,6 +26,7 @@ import {
   DEFAULT_MODEL_OPTIONS,
 } from './DraftExecutionControls';
 import { LaunchOptionsModal } from './LaunchOptionsModal';
+import { SpecSuggestionsPanel } from './SpecSuggestionsPanel';
 
 /**
  * Pure presentational view for a draft task card.
@@ -109,6 +110,11 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           <SaveStatus status={props.saveStatus} />
         </div>
       </div>
+
+      {/* Spec suggestions panel */}
+      <Show when={props.specSuggestions.isPanelVisible}>
+        <SpecSuggestionsPanel {...props.specSuggestions} />
+      </Show>
 
       {/* Execution controls - badge-style layout */}
       <div class="flex flex-wrap items-center gap-1.5 text-[10px]">

@@ -10,6 +10,7 @@ import agentHarborLogo from '../../assets/agent-harbor-logo.svg';
 import { Breadcrumbs } from './Breadcrumbs';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import type { Workspace } from '@agent-harbor/rest-client';
+import { ExecutorSummary } from './ExecutorSummary';
 
 /** Default workspace shown when no workspace data is loaded yet. */
 const defaultWorkspace: Workspace = {
@@ -92,6 +93,7 @@ export const Navbar = (props: NavbarProps) => {
             </Show>
           </button>
 
+          <ExecutorSummary />
           <A
             href="/settings"
             class={`

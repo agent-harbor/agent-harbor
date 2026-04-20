@@ -618,6 +618,34 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
                 stop_reason, input_tokens, output_tokens
             ),
         }],
+        SessionEvent::SubAgent {
+            sub_agent_id,
+            event,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!("[sub-agent {}] event: {:?}", sub_agent_id, event,),
+        }],
+        SessionEvent::Delegation {
+            kind, description, ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[delegation] {}: {}",
+                kind,
+                description.as_deref().unwrap_or("")
+            ),
+        }],
+        SessionEvent::Orchestration {
+            kind, description, ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[orchestration] {}: {}",
+                kind,
+                description.as_deref().unwrap_or("")
+            ),
+        }],
     }
 }
 

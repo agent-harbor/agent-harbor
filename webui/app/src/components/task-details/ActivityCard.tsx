@@ -44,7 +44,10 @@ export type ActivityCardTypeLabel =
   | 'plan'
   | 'user'
   | 'completed'
-  | 'feedback';
+  | 'feedback'
+  | 'sub-agent'
+  | 'delegation'
+  | 'orchestration';
 
 /**
  * Props for the ActivityCard component.
@@ -87,6 +90,9 @@ function getCardIcon(type: ActivityCardTypeLabel): string {
     user: '👤',
     completed: '✅',
     feedback: '💬',
+    'sub-agent': '🤖',
+    delegation: '📡',
+    orchestration: '🎯',
   };
   return icons[type] ?? '📝';
 }
@@ -108,6 +114,9 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
     user: 'text-orange-400 border-orange-400/30',
     completed: 'text-emerald-400 border-emerald-400/30',
     feedback: 'text-teal-400 border-teal-400/30',
+    'sub-agent': 'text-indigo-400 border-indigo-400/30',
+    delegation: 'text-teal-400 border-teal-400/30',
+    orchestration: 'text-amber-400 border-amber-400/30',
   };
   return colors[type] ?? 'text-secondary border-gray-400/30';
 }
@@ -129,6 +138,9 @@ function getCardGlowColor(type: ActivityCardTypeLabel): string {
     user: 'hover:shadow-orange-500/10',
     completed: 'hover:shadow-emerald-500/10',
     feedback: 'hover:shadow-teal-500/10',
+    'sub-agent': 'hover:shadow-indigo-500/10',
+    delegation: 'hover:shadow-teal-500/10',
+    orchestration: 'hover:shadow-amber-500/10',
   };
   return colors[type] ?? 'hover:shadow-gray-500/10';
 }

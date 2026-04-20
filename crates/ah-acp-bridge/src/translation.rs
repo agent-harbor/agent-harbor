@@ -102,6 +102,90 @@ pub fn acp_message_to_session_events(msg: &AcpMessage) -> Vec<SessionEvent> {
                 });
             }
 
+            // Parse harbor/* custom notifications into typed events
+            match method.as_str() {
+                m if m.starts_with("harbor/sub_agent_") => {
+                    let kind = m.strip_prefix("harbor/sub_agent_").unwrap_or("unknown");
+                    let sub_agent_id =
+                        params.get("subAgentId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    let parent_session_id = params
+                        .get("parentSessionId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let message =
+                        params.get("message").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    // Build an inner event: map sub_agent notification kinds to appropriate
+                    // SessionEvents. For spawned/completed, use Status; for others, use Log.
+                    let now = Utc::now();
+                    let inner_event: SessionEvent = match kind {
+                        "spawned" => SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Running,
+                            ts: now,
+                        },
+                        "completed" => SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Completed,
+                            ts: now,
+                        },
+                        "failed" => SessionEvent::Status {
+                            status: ah_domain_types::TaskState::Failed,
+                            ts: now,
+                        },
+                        _ => SessionEvent::Log {
+                            level: ah_domain_types::LogLevel::Info,
+                            message: message.clone().unwrap_or_else(|| kind.to_string()),
+                            tool_execution_id: None,
+                            ts: now,
+                        },
+                    };
+                    events.push(SessionEvent::SubAgent {
+                        sub_agent_id,
+                        parent_session_id,
+                        event: Box::new(inner_event),
+                        ts: now,
+                    });
+                }
+                m if m.starts_with("harbor/delegation_") => {
+                    let kind_str = m.strip_prefix("harbor/delegation_").unwrap_or("unknown");
+                    let kind = ah_core::DelegationKind::from_str_lossy(kind_str);
+                    let description =
+                        params.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let active =
+                        params.get("activeSubAgents").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let total =
+                        params.get("totalSubAgents").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let payload = params.get("payload").cloned();
+                    events.push(SessionEvent::Delegation {
+                        kind,
+                        description,
+                        active_sub_agents: active,
+                        total_sub_agents: total,
+                        payload,
+                        ts: Utc::now(),
+                    });
+                }
+                m if m.starts_with("harbor/orchestration_") => {
+                    let kind_str = m.strip_prefix("harbor/orchestration_").unwrap_or("unknown");
+                    let kind = ah_core::OrchestrationKind::from_str_lossy(kind_str);
+                    let target_session_id = params
+                        .get("targetSessionId")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let description =
+                        params.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let payload = params.get("payload").cloned();
+                    events.push(SessionEvent::Orchestration {
+                        kind,
+                        target_session_id,
+                        description,
+                        payload,
+                        ts: Utc::now(),
+                    });
+                }
+                _ => {}
+            }
+
+            // Always preserve RawAcpMessage for passthrough
             events.push(SessionEvent::RawAcpMessage {
                 raw_json: serde_json::to_string(params).unwrap_or_default(),
                 method: Some(format!("_{}", method)),
@@ -748,6 +832,135 @@ mod tests {
                 assert_eq!(session_id, &Some("sess-123".to_string()));
             }
             _ => panic!("Expected RawAcpMessage event, got {:?}", events[0]),
+        }
+    }
+
+    /// Verifies that harbor/sub_agent_spawned ExtNotification produces a typed SubAgent event.
+    #[test]
+    fn test_translate_harbor_sub_agent_spawned() {
+        let params = json!({
+            "subAgentId": "sub-agent-1",
+            "parentSessionId": "parent-sess-1",
+            "task": "Implement feature X",
+            "message": "Spawning sub-agent for feature X"
+        });
+
+        let msg = AcpMessage::ExtNotification {
+            method: "harbor/sub_agent_spawned".to_string(),
+            params,
+        };
+        let events = acp_message_to_session_events(&msg);
+
+        // Should have at least a SubAgent event and a RawAcpMessage
+        assert!(
+            events.len() >= 2,
+            "Expected at least 2 events, got {}",
+            events.len()
+        );
+
+        // Find the SubAgent event
+        let sub_agent_event = events.iter().find(|e| matches!(e, SessionEvent::SubAgent { .. }));
+        assert!(
+            sub_agent_event.is_some(),
+            "Expected a SubAgent event, got: {:?}",
+            events
+        );
+
+        match sub_agent_event.unwrap() {
+            SessionEvent::SubAgent {
+                sub_agent_id,
+                parent_session_id,
+                event,
+                ..
+            } => {
+                assert_eq!(sub_agent_id, "sub-agent-1");
+                assert_eq!(parent_session_id, "parent-sess-1");
+                // "spawned" maps to a Status(Running) inner event
+                match event.as_ref() {
+                    SessionEvent::Status { status, .. } => {
+                        assert_eq!(*status, ah_domain_types::TaskState::Running);
+                    }
+                    other => panic!("Expected Status inner event, got {:?}", other),
+                }
+            }
+            _ => unreachable!(),
+        }
+
+        // Should also have a RawAcpMessage for passthrough
+        let raw_event = events.iter().find(|e| matches!(e, SessionEvent::RawAcpMessage { .. }));
+        assert!(
+            raw_event.is_some(),
+            "Expected a RawAcpMessage passthrough event"
+        );
+    }
+
+    /// Verifies that harbor/delegation_started ExtNotification produces a typed Delegation event.
+    #[test]
+    fn test_translate_harbor_delegation_started() {
+        let params = json!({
+            "description": "Starting delegation to 3 agents",
+            "activeSubAgents": 3,
+            "totalSubAgents": 3
+        });
+
+        let msg = AcpMessage::ExtNotification {
+            method: "harbor/delegation_started".to_string(),
+            params,
+        };
+        let events = acp_message_to_session_events(&msg);
+
+        let delegation_event = events.iter().find(|e| matches!(e, SessionEvent::Delegation { .. }));
+        assert!(delegation_event.is_some(), "Expected a Delegation event");
+
+        match delegation_event.unwrap() {
+            SessionEvent::Delegation {
+                kind,
+                description,
+                active_sub_agents,
+                total_sub_agents,
+                ..
+            } => {
+                assert_eq!(*kind, ah_core::DelegationKind::Started);
+                assert_eq!(
+                    description,
+                    &Some("Starting delegation to 3 agents".to_string())
+                );
+                assert_eq!(*active_sub_agents, 3);
+                assert_eq!(*total_sub_agents, 3);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Verifies that harbor/orchestration_milestone_updated ExtNotification produces a typed Orchestration event.
+    #[test]
+    fn test_translate_harbor_orchestration_milestone_updated() {
+        let params = json!({
+            "targetSessionId": "sess-42",
+            "description": "M1 completed"
+        });
+
+        let msg = AcpMessage::ExtNotification {
+            method: "harbor/orchestration_milestone_updated".to_string(),
+            params,
+        };
+        let events = acp_message_to_session_events(&msg);
+
+        let orch_event = events.iter().find(|e| matches!(e, SessionEvent::Orchestration { .. }));
+        assert!(orch_event.is_some(), "Expected an Orchestration event");
+
+        match orch_event.unwrap() {
+            SessionEvent::Orchestration {
+                kind,
+                target_session_id,
+                description,
+                ..
+            } => {
+                assert_eq!(*kind, ah_core::OrchestrationKind::MilestoneUpdated);
+                assert_eq!(target_session_id, &Some("sess-42".to_string()));
+                assert_eq!(description, &Some("M1 completed".to_string()));
+            }
+            _ => unreachable!(),
         }
     }
 

@@ -602,8 +602,10 @@ impl RestTaskHarness {
             webhooks: vec![],
             fleet: None,
             from_snapshot: None,
+            context_files: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            parent_session_id: None,
         };
 
         // Create task via REST API
@@ -889,6 +891,9 @@ impl RestTaskHarness {
             SessionEvent::SandboxCommandStarted { .. } => None,
             SessionEvent::SandboxCommandCompleted { .. } => None,
             SessionEvent::RawAcpMessage { .. } => None,
+            SessionEvent::SubAgent { .. }
+            | SessionEvent::Delegation { .. }
+            | SessionEvent::Orchestration { .. } => None,
 
             // Workspace lifecycle events - convert to TestEvent::Workspace
             // The core SessionEvent has WorkspacePrepared which represents a "ready" state.

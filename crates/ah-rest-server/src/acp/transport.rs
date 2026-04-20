@@ -2845,8 +2845,10 @@ fn translate_create_request(params: Value) -> ServerResult<CreateTaskRequest> {
         webhooks: Vec::new(),
         fleet: None, // ACP transport doesn't support fleet configuration yet
         from_snapshot: None,
+        context_files: None,
         with_desktop: None,
         allow_desktop_sharing: false,
+        parent_session_id: None,
     })
 }
 

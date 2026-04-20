@@ -231,6 +231,20 @@ export interface CreateTaskRequest {
    * Omit this field to let the system choose automatically.
    */
   fromSnapshot?: string;
+  /**
+   * Client-selected context files (spec documents) to include in the
+   * manager agent's prompt context. When provided, the server merges
+   * these with its own semantic search results, giving client selections
+   * priority (score 1.0).
+   *
+   * Each entry is a workspace-relative file path (e.g., "specs/Public/Auth.md").
+   */
+  contextFiles?: string[];
+  /**
+   * Parent session ID for event fan-out. Child session events are
+   * automatically wrapped in SubAgent events and broadcast to the parent.
+   */
+  parentSessionId?: string;
 }
 
 /**
@@ -432,6 +446,50 @@ export interface SessionErrorEvent {
   ts: string;
 }
 
+/** Sub-agent event wrapping a regular SessionEvent with sub-agent identity */
+export interface SubAgentEvent {
+  type: 'sub_agent';
+  subAgentId: string;
+  parentSessionId: string;
+  /** The inner event from the sub-agent, same type as any SessionEvent */
+  innerEvent: SessionEvent;
+  timestamp: number;
+}
+
+/** Delegation lifecycle event */
+export interface DelegationEvent {
+  type: 'delegation';
+  kind: 'started' | 'step' | 'completed';
+  description?: string;
+  activeSubAgents: number;
+  totalSubAgents: number;
+  payload?: Record<string, unknown>;
+  timestamp: number;
+}
+
+/**
+ * Manager orchestration event.
+ * Each `kind` maps to a specific REST API action the manager harness took.
+ */
+export interface OrchestrationEvent {
+  type: 'orchestration';
+  kind:
+    | 'task_created'
+    | 'session_created'
+    | 'prompt_sent'
+    | 'session_cancelled'
+    | 'snapshot_created'
+    | 'branch_created'
+    | 'milestone_updated'
+    | 'review_requested'
+    | 'memory_updated'
+    | 'specs_searched';
+  targetSessionId?: string;
+  description?: string;
+  payload?: Record<string, unknown>;
+  timestamp: number;
+}
+
 /**
  * Discriminated union for all session event types.
  *
@@ -451,7 +509,10 @@ export type SessionEvent =
   | SessionPlanEvent
   | SessionTurnCompleteEvent
   | SessionDiffEvent
-  | SessionErrorEvent;
+  | SessionErrorEvent
+  | SubAgentEvent
+  | DelegationEvent
+  | OrchestrationEvent;
 
 /**
  * Event indicating a session status change.
@@ -800,6 +861,22 @@ export const isDiffEvent = (e: SessionEvent): e is SessionDiffEvent => e.type ==
  */
 export const isErrorEvent = (e: SessionEvent): e is SessionErrorEvent => e.type === 'error';
 
+/**
+ * Type guard for SubAgentEvent.
+ */
+export const isSubAgentEvent = (e: SessionEvent): e is SubAgentEvent => e.type === 'sub_agent';
+
+/**
+ * Type guard for DelegationEvent.
+ */
+export const isDelegationEvent = (e: SessionEvent): e is DelegationEvent => e.type === 'delegation';
+
+/**
+ * Type guard for OrchestrationEvent.
+ */
+export const isOrchestrationEvent = (e: SessionEvent): e is OrchestrationEvent =>
+  e.type === 'orchestration';
+
 // =============================================================================
 // Log Types
 // =============================================================================
@@ -1014,16 +1091,6 @@ export interface FeedbackResponse {
   notes?: string;
   /** ISO 8601 response timestamp */
   respondedAt: string;
-}
-
-/**
- * Paginated list of feedback requests for a session.
- */
-export interface FeedbackListResponse {
-  /** All feedback requests for the session */
-  requests: FeedbackRequest[];
-  /** Number of requests still awaiting a response */
-  pendingCount: number;
 }
 
 // =============================================================================
@@ -2303,4 +2370,385 @@ export interface LeaderboardFilters {
   language?: string;
   /** Time range filter */
   timeRange?: '7d' | '30d' | 'all';
+}
+
+// =============================================================================
+// Executor Summary Types (M12)
+// =============================================================================
+
+/**
+ * Per-OS executor count for the summary badge.
+ */
+export interface OsExecutorCount {
+  /** Total executors registered for this OS */
+  total: number;
+  /** Executors currently available for this OS */
+  available: number;
+}
+
+/**
+ * Compact executor summary for dashboard badge display.
+ *
+ * Returned by `GET /api/v1/executors/summary`.
+ */
+export interface ExecutorSummaryResponse {
+  /** Total number of registered executors */
+  total: number;
+  /** Number of executors currently available for task assignment */
+  available: number;
+  /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
+  byOs: Record<string, OsExecutorCount>;
+}
+
+// =============================================================================
+// Fleet Availability Types (M12.3)
+// =============================================================================
+
+/**
+ * Availability information for a single operating system.
+ */
+export interface OsAvailability {
+  /** Operating system identifier (e.g., "linux", "macos", "windows") */
+  os: string;
+  /** Total number of registered hosts for this OS */
+  total: number;
+  /** Number of hosts currently available for assignment */
+  available: number;
+  /** List of available host names for this OS */
+  hosts?: string[];
+}
+
+/**
+ * Query parameters for filtering fleet availability.
+ */
+export interface FleetAvailabilityQuery {
+  /** Filter by operating system (linux, macos, windows) */
+  os?: string;
+  /** Filter by host status (available, unavailable) */
+  status?: string;
+  /** Filter by host tag (for future use) */
+  tag?: string;
+}
+
+/**
+ * Response from the fleet availability endpoint.
+ *
+ * Returned by `GET /api/v1/executors/fleet-availability`.
+ */
+export interface FleetAvailabilityResponse {
+  /** Total number of registered hosts across all OSes */
+  totalHosts: number;
+  /** Total number of hosts currently available for assignment */
+  availableHosts: number;
+  /** Per-OS availability breakdown */
+  byOs: OsAvailability[];
+}
+
+// =============================================================================
+// Milestone Progress Types (M13)
+// =============================================================================
+
+/**
+ * Counts of done vs total deliverables.
+ */
+export interface DeliverableCounts {
+  /** Number of completed deliverables */
+  done: number;
+  /** Total number of deliverables */
+  total: number;
+}
+
+/**
+ * Counts of verification test results.
+ */
+export interface VerificationCounts {
+  /** Tests with status: passing */
+  passing: number;
+  /** Tests with status: failing */
+  failing: number;
+  /** Tests with status: pending */
+  pending: number;
+}
+
+/**
+ * Progress for a single milestone.
+ */
+export interface MilestoneDetail {
+  /** Milestone identifier (e.g., "M0", "M1") */
+  id: string;
+  /** Milestone title */
+  title: string;
+  /** Milestone status (e.g., "completed", "planned", "in_progress") */
+  status: string;
+  /** Deliverable checkbox counts */
+  deliverables: DeliverableCounts;
+  /** Verification test result counts */
+  verifications: VerificationCounts;
+}
+
+/**
+ * Aggregated summary for a milestone file's progress.
+ */
+export interface MilestoneSummary {
+  /** Total number of milestones in the file */
+  totalMilestones: number;
+  /** Number of milestones with status: completed */
+  completedMilestones: number;
+  /** Overall progress percentage (0-100) */
+  progressPercent: number;
+  /** Title of the current milestone (if any) */
+  currentMilestoneTitle?: string;
+}
+
+/**
+ * Parsed progress from a single `.milestones.org` file.
+ */
+export interface MilestoneFileProgress {
+  /** Relative path of the file within the workspace */
+  path: string;
+  /** Document title */
+  title: string;
+  /** Current milestone ID */
+  currentMilestone?: string;
+  /** Document status */
+  status: string;
+  /** Last updated date */
+  lastUpdated?: string;
+  /** Individual milestone entries */
+  milestones: MilestoneDetail[];
+  /** Aggregated summary */
+  summary: MilestoneSummary;
+}
+
+/**
+ * Summary of a pending feedback request (for the "Feedback Required" badge).
+ */
+export interface PendingFeedbackItem {
+  /** Feedback request ID */
+  feedbackId: string;
+  /** Type of feedback */
+  feedbackType: string;
+  /** The question or prompt */
+  question: string;
+  /** When the feedback was requested (ISO 8601) */
+  createdAt: string;
+  /** Feedback status */
+  status: string;
+}
+
+/**
+ * Response for `GET /api/v1/tasks/{id}/milestones`.
+ */
+export interface MilestoneProgressResponse {
+  /** The task ID this progress belongs to */
+  taskId: string;
+  /** Progress parsed from each `.milestones.org` file */
+  files: MilestoneFileProgress[];
+  /** Pending feedback requests for this task */
+  pendingFeedback: PendingFeedbackItem[];
+}
+
+// =============================================================================
+// Feedback List/Respond Types (REST API)
+// =============================================================================
+
+/**
+ * Status of a feedback request in its lifecycle.
+ */
+export type FeedbackStatus = 'pending' | 'answered' | 'expired' | 'withdrawn';
+
+/**
+ * Links for feedback request resources.
+ */
+export interface FeedbackLinks {
+  /** Link to this feedback request resource */
+  self: string;
+  /** Link to respond to this feedback request */
+  respond: string;
+  /** Link to HTML content (if content_dir is set) */
+  content?: string;
+}
+
+/**
+ * Feedback request details as returned by the REST API list/get endpoints.
+ *
+ * This is distinct from the existing `FeedbackRequest` type which represents
+ * the in-session feedback request structure.
+ */
+export interface FeedbackResponseItem {
+  /** Unique identifier */
+  id: string;
+  /** Task ID that owns this feedback request */
+  taskId: string;
+  /** Session ID that created this request */
+  sessionId?: string;
+  /** Type of feedback being requested */
+  type: FeedbackType;
+  /** The question or message */
+  question: string;
+  /** Options for multiple choice */
+  options?: FeedbackOption[];
+  /** Path to content directory */
+  contentDir?: string;
+  /** Current status */
+  status: FeedbackStatus;
+  /** User's response (if answered) */
+  response?: unknown;
+  /** ISO 8601 creation timestamp */
+  createdAt: string;
+  /** ISO 8601 last update timestamp */
+  updatedAt: string;
+  /** Optional expiration timestamp */
+  expiresAt?: string;
+  /** Links to related resources */
+  links: FeedbackLinks;
+}
+
+/**
+ * Response from listing feedback requests for a task.
+ *
+ * Returned by `GET /api/v1/tasks/{id}/feedback`.
+ */
+export interface FeedbackListResponse {
+  /** Task ID that owns these feedback requests */
+  taskId: string;
+  /** List of feedback requests */
+  items: FeedbackResponseItem[];
+  /** Total number of feedback requests for this task */
+  total: number;
+}
+
+/**
+ * Request body for submitting a response to a feedback request.
+ */
+export interface RespondToFeedbackRequest {
+  /** The user's response value */
+  response: unknown;
+}
+
+/**
+ * Response from submitting a feedback response.
+ *
+ * Returned by `POST /api/v1/tasks/{id}/feedback/{fid}/respond`.
+ */
+export interface RespondToFeedbackResponse {
+  /** Feedback request ID */
+  id: string;
+  /** Task ID */
+  taskId: string;
+  /** New status (should be "answered") */
+  status: FeedbackStatus;
+  /** Human-readable message */
+  message?: string;
+}
+
+// =============================================================================
+// Semantic Search Types
+// =============================================================================
+
+/**
+ * Status of a workspace's semantic index.
+ *
+ * Returned by `GET /api/v1/semantic-search/status`.
+ */
+export interface SemanticSearchStatusResponse {
+  /** Whether the semantic index exists */
+  exists: boolean;
+  /** Number of indexed documents (if index exists) */
+  documentCount?: number;
+  /** Path to the database file */
+  dbPath: string;
+}
+
+/**
+ * Request body for semantic search.
+ */
+export interface SemanticSearchRequest {
+  /** Path to the workspace directory */
+  workspacePath: string;
+  /** Search query string */
+  query: string;
+  /** Optional document type filters */
+  docTypes?: string[];
+  /** Maximum number of results */
+  limit?: number;
+}
+
+/**
+ * Metadata about an indexed document.
+ */
+export interface DocumentMeta {
+  /** Unique identifier (typically the relative file path) */
+  id: string;
+  /** Path to the source file */
+  sourcePath: string;
+  /** Document type */
+  docType: string;
+  /** Human-readable title */
+  title: string;
+  /** ISO 8601 timestamp of last modification */
+  lastModified: string;
+  /** Optional tags */
+  tags: string[];
+}
+
+/**
+ * How a search result was matched.
+ */
+export type MatchType = 'keyword' | 'semantic' | 'hybrid';
+
+/**
+ * A search result with relevance scoring.
+ */
+export interface RankedResult {
+  /** The matched document's metadata */
+  document: DocumentMeta;
+  /** Fused relevance score (0.0-1.0) */
+  score: number;
+  /** Best-matching text excerpt */
+  snippet: string;
+  /** How this result was matched */
+  matchType: MatchType;
+}
+
+/**
+ * Response from semantic search.
+ *
+ * Returned by `POST /api/v1/semantic-search`.
+ */
+export interface SemanticSearchResponse {
+  /** Ranked search results */
+  results: RankedResult[];
+  /** The query that was searched */
+  query: string;
+  /** Total number of indexed documents */
+  documentCount: number;
+}
+
+// =============================================================================
+// Task Diff Types
+// =============================================================================
+
+/**
+ * Response for `GET /api/v1/tasks/{id}/diff`.
+ *
+ * Returns the accumulated git diff for a task's workspace.
+ */
+export interface TaskDiffResponse {
+  /** The task ID */
+  taskId: string;
+  /** Absolute path to the workspace directory */
+  workspacePath: string;
+  /** Full unified diff */
+  diff: string;
+  /** Short stat summary */
+  stat: string;
+  /** Number of files changed */
+  filesChanged: number;
+  /** Total lines added */
+  linesAdded: number;
+  /** Total lines removed */
+  linesRemoved: number;
+  /** List of untracked files */
+  untrackedFiles: string[];
 }

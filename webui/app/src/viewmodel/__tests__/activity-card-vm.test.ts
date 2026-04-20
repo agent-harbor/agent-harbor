@@ -179,6 +179,9 @@ function createCardConfig(
     completed: createCompletedContent(),
     user: createUserContent(),
     plan: createPlanContent(),
+    'sub-agent': { subAgentId: 'sa-1', kind: 'spawned', task: 'Test task' },
+    delegation: { kind: 'started', activeSubAgents: 1, totalSubAgents: 2 },
+    orchestration: { kind: 'milestone_updated', description: 'Test orchestration' },
   };
 
   return {

@@ -14,35 +14,11 @@ export const FeedbackBadge: Component<FeedbackBadgeProps> = props => {
     <Show when={props.pendingCount > 0}>
       <button
         onClick={props.onClick}
-        style={{
-          display: 'inline-flex',
-          'align-items': 'center',
-          gap: '4px',
-          padding: '2px 8px',
-          'background-color': '#fff3cd',
-          color: '#856404',
-          border: '1px solid #ffc107',
-          'border-radius': '12px',
-          'font-size': '12px',
-          'font-weight': '600',
-          cursor: 'pointer',
-        }}
+        class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 bg-amber-900/30 border border-amber-500/50 text-amber-300 text-xs font-semibold cursor-pointer hover:bg-amber-900/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400 transition-colors"
       >
         {'\u26A0'} Feedback Required
         <Show when={props.pendingCount > 1}>
-          <span
-            style={{
-              'background-color': '#ffc107',
-              color: '#000',
-              'border-radius': '50%',
-              width: '18px',
-              height: '18px',
-              display: 'inline-flex',
-              'align-items': 'center',
-              'justify-content': 'center',
-              'font-size': '11px',
-            }}
-          >
+          <span class="inline-flex items-center justify-center w-[18px] h-[18px] rounded-full bg-amber-500 text-gray-950 text-[10px]">
             {props.pendingCount}
           </span>
         </Show>

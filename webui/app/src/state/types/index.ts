@@ -3,7 +3,13 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import type { Session, SessionEvent } from '~/lib/api';
+import type {
+  Session,
+  SessionEvent,
+  SubAgentEvent,
+  DelegationEvent,
+  OrchestrationEvent,
+} from '~/lib/api';
 
 export type DraftSaveStatus = 'unsaved' | 'saving' | 'saved' | 'error';
 
@@ -190,6 +196,22 @@ export const applyEventToActivity = (
         linesRemoved: ((event as any).lines_removed as number) || 0,
       },
     ].slice(-3);
+  } else if (event.type === 'sub_agent') {
+    // Sub-agent lifecycle event: display inner event type with sub-agent context
+    const e = event as SubAgentEvent;
+    const innerType = e.innerEvent?.type ?? 'unknown';
+    const label = `[Sub-agent ${e.subAgentId}] ${innerType}`;
+    next.rows = [...current.rows, { type: 'tool' as const, name: label }].slice(-3);
+  } else if (event.type === 'delegation') {
+    // Delegation lifecycle event: display as thinking row
+    const e = event as DelegationEvent;
+    const label = `Delegation ${e.kind}: ${e.description ?? `${e.activeSubAgents}/${e.totalSubAgents} agents`}`;
+    next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
+  } else if (event.type === 'orchestration') {
+    // Orchestration event: display as thinking row
+    const e = event as OrchestrationEvent;
+    const label = `Orchestration ${e.kind}: ${e.description ?? ''}`;
+    next.rows = [...current.rows, { type: 'thinking' as const, text: label }].slice(-3);
   }
 
   return next;

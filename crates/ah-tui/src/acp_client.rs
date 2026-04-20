@@ -351,6 +351,25 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             // Skip in basic-text mode
             None
         }
+        CoreSessionEvent::SubAgent {
+            sub_agent_id,
+            event,
+            ..
+        } => Some(format!("[sub-agent {}] event: {:?}", sub_agent_id, event,)),
+        CoreSessionEvent::Delegation {
+            kind, description, ..
+        } => Some(format!(
+            "[delegation] {}: {}",
+            kind,
+            description.as_deref().unwrap_or("")
+        )),
+        CoreSessionEvent::Orchestration {
+            kind, description, ..
+        } => Some(format!(
+            "[orchestration] {}: {}",
+            kind,
+            description.as_deref().unwrap_or("")
+        )),
         CoreSessionEvent::CommandStart {
             executable,
             args,
@@ -883,7 +902,10 @@ fn task_event_to_activity_row(
         }
         | CoreSessionEvent::FileRead { .. }
         | CoreSessionEvent::RawAcpMessage { .. }
-        | CoreSessionEvent::WorkspacePrepared { .. } => None,
+        | CoreSessionEvent::WorkspacePrepared { .. }
+        | CoreSessionEvent::SubAgent { .. }
+        | CoreSessionEvent::Delegation { .. }
+        | CoreSessionEvent::Orchestration { .. } => None,
         // Fine-grained command trace events are mapped to activity rows
         CoreSessionEvent::CommandStart {
             execution_id,
@@ -1048,6 +1070,10 @@ fn task_event_to_session_event(
         } => raw_acp_terminal_session_status(raw_json, method.as_deref())
             .map(|status| SessionEvent::status(status, ts.timestamp_millis() as u64)),
         CoreSessionEvent::WorkspacePrepared { .. } => None,
+        // Harness events are handled by the REST API conversion in executor.rs
+        CoreSessionEvent::SubAgent { .. }
+        | CoreSessionEvent::Delegation { .. }
+        | CoreSessionEvent::Orchestration { .. } => None,
         // Fine-grained command trace events are not mapped to REST SessionEvents
         // They are internal events for local display only
         CoreSessionEvent::CommandStart { .. }

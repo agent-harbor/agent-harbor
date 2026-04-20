@@ -5731,6 +5731,9 @@ impl ViewModel {
                                                 "Agent Harbor" => {
                                                     ah_domain_types::TaskExecutorEngine::AgentHarbor
                                                 }
+                                                "Manager Harness" => {
+                                                    ah_domain_types::TaskExecutorEngine::ManagerHarness
+                                                }
                                                 _ => ah_domain_types::TaskExecutorEngine::Native,
                                             }
                                         }
@@ -5935,10 +5938,12 @@ impl ViewModel {
                                             options: vec![
                                                 "Native".to_string(),
                                                 "Agent Harbor".to_string(),
+                                                "Manager Harness".to_string(),
                                             ],
                                             selected_index: match view_model.config.task_executor {
                                                 ah_domain_types::TaskExecutorEngine::Native => 0,
                                                 ah_domain_types::TaskExecutorEngine::AgentHarbor => 1,
+                                                ah_domain_types::TaskExecutorEngine::ManagerHarness => 2,
                                             },
                                             option_index: view_model.selected_option_index,
                                         });
@@ -6077,6 +6082,9 @@ impl ViewModel {
                                                 }
                                                 "Agent Harbor" => {
                                                     ah_domain_types::TaskExecutorEngine::AgentHarbor
+                                                }
+                                                "Manager Harness" => {
+                                                    ah_domain_types::TaskExecutorEngine::ManagerHarness
                                                 }
                                                 _ => ah_domain_types::TaskExecutorEngine::Native,
                                             }

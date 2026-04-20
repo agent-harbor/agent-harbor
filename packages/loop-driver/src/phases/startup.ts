@@ -345,6 +345,7 @@ export class StartupAgent {
             },
           }
         : {}),
+      ...(this.config.parentSessionId ? { parentSessionId: this.config.parentSessionId } : {}),
       labels: {
         'loop-driver': 'true',
         role: 'startup',

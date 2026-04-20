@@ -245,6 +245,7 @@ export class OneOffStrategy implements ExecutionStrategy {
             },
           }
         : {}),
+      ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
       labels: {
         'loop-driver': 'true',
         'loop-id': state.loopId,

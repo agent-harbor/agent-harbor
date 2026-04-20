@@ -3035,6 +3035,9 @@ fn task_event_to_session_event(
         // status transitions (e.g. marking a session as Failed when a content block merely
         // contains the word "failed" as data).
         CoreSessionEvent::RawAcpMessage { .. } => None,
+        CoreSessionEvent::SubAgent { .. }
+        | CoreSessionEvent::Delegation { .. }
+        | CoreSessionEvent::Orchestration { .. } => None,
         CoreSessionEvent::WorkspacePrepared {
             working_dir,
             working_copy,

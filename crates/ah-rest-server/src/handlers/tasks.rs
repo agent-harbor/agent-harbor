@@ -353,9 +353,20 @@ pub async fn create_task(
             let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
 
             // Step 1: Query semantic index for relevant specs
-            let semantic_results =
+            let mut semantic_results =
                 super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
                     .await;
+
+            // Step 1b: Merge client-provided context_files with semantic results
+            if let Some(ref context_files) = request.context_files {
+                let ws_path = std::path::Path::new(&workspace_path);
+                let merged = merge_context_files(context_files, &semantic_results, ws_path)
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "context_files validation failed");
+                        ServerError::BadRequest(e)
+                    })?;
+                semantic_results = merged;
+            }
 
             // Step 2: Load agent memory files
             let memory_files =
@@ -389,6 +400,18 @@ pub async fn create_task(
             // strategy decision, then launch loop driver with --skip-startup.
             let _ = &manager_prompt; // suppress unused warning
 
+            // Create a startup session in the session store so SSE subscribers can
+            // connect immediately. Use in_place mode to avoid workspace provisioning
+            // (the AgentHarbor executor manages its own workspace).
+            // We create it BEFORE spawning the executor so we can pass the session ID
+            // as --parent-session-id for event fan-out.
+            let mut startup_request = request.clone();
+            startup_request.working_copy_mode = Some("in_place".to_string());
+            let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
+                ServerError::Internal(format!("Failed to create startup session: {}", e))
+            })?;
+
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
                 .working_dir(PathBuf::from(&workspace_path))
                 .task_prompt(request.prompt.clone())
@@ -408,6 +431,12 @@ pub async fn create_task(
                 request.agents.first().and_then(|a| a.acp_stdio_launch_command.as_ref())
             {
                 executor_config = executor_config.acp_agent_cmd(acp_cmd.to_command_string());
+            }
+
+            // Pass the startup session ID so the loop driver includes it as
+            // parentSessionId in all sub-session creation requests.
+            if let Some(parent_id) = startup_session_ids.first() {
+                executor_config = executor_config.parent_session_id(parent_id.clone());
             }
 
             let executor_config = executor_config.build().map_err(|e| {
@@ -440,15 +469,120 @@ pub async fn create_task(
                 }
             });
 
-            // Create a startup session in the session store so SSE subscribers can
-            // connect immediately. Use in_place mode to avoid workspace provisioning
-            // (the AgentHarbor executor manages its own workspace).
+            startup_session_ids
+        }
+        TaskExecutorEngineConfig::ManagerHarness => {
+            // Manager-harness executor: Enrich the prompt with semantic search results
+            // and agent memory, then spawn the manager harness in a background task.
+            // The manager harness will create its own sessions via the REST API, so
+            // we return an empty session_ids list — the client should use the task_id
+            // to discover sessions as they are created.
+
+            let workspace_path = request.workspace_path.clone().unwrap_or_else(|| ".".to_string());
+
+            // Step 1: Query semantic index for relevant specs
+            let mut semantic_results =
+                super::manager_agent::query_semantic_index(&workspace_path, &request.prompt, 5)
+                    .await;
+
+            // Step 1b: Merge client-provided context_files with semantic results
+            if let Some(ref context_files) = request.context_files {
+                let ws_path = std::path::Path::new(&workspace_path);
+                let merged = merge_context_files(context_files, &semantic_results, ws_path)
+                    .map_err(|e| {
+                        tracing::warn!(error = %e, "context_files validation failed");
+                        ServerError::BadRequest(e)
+                    })?;
+                semantic_results = merged;
+            }
+
+            // Step 2: Load agent memory files
+            let memory_files =
+                super::manager_agent::load_memory_files(std::path::Path::new(&workspace_path));
+
+            // Step 3: Build enriched manager agent prompt
+            let manager_prompt = super::manager_agent::build_manager_prompt(
+                &workspace_path,
+                &request.prompt,
+                &semantic_results,
+                &memory_files,
+            );
+
+            tracing::info!(
+                semantic_hits = semantic_results.len(),
+                memory_files = memory_files.len(),
+                prompt_len = manager_prompt.len(),
+                "Built enriched manager prompt for ManagerHarness executor"
+            );
+
+            // Determine server port
+            let server_port: Option<u16> = state
+                .server_port
+                .or_else(|| std::env::var("AH_SERVER_PORT").ok().and_then(|s| s.parse().ok()));
+
+            let _ = &manager_prompt; // suppress unused warning
+
+            // Create a startup session so SSE subscribers can connect immediately.
+            // We create it BEFORE spawning the executor so we can pass the session ID
+            // as --parent-session-id for event fan-out.
             let mut startup_request = request.clone();
             startup_request.working_copy_mode = Some("in_place".to_string());
-            state.session_store.create_session(&startup_request).await.map_err(|e| {
+            let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
                 tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
                 ServerError::Internal(format!("Failed to create startup session: {}", e))
-            })?
+            })?;
+
+            let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
+                .working_dir(PathBuf::from(&workspace_path))
+                .task_prompt(request.prompt.clone())
+                .agent(AgentSoftware::Acp)
+                .non_interactive(true);
+
+            if let Some(port) = server_port {
+                executor_config = executor_config.server_port(port);
+            }
+
+            if let Some(ref llm) = request.llm_provider {
+                executor_config = executor_config.llm_provider(llm.clone());
+            }
+
+            // Pass the startup session ID so the manager harness includes it as
+            // parentSessionId in all sub-session creation requests.
+            if let Some(parent_id) = startup_session_ids.first() {
+                executor_config = executor_config.parent_session_id(parent_id.clone());
+            }
+
+            let executor_config = executor_config.build().map_err(|e| {
+                ServerError::Internal(format!("Failed to build executor config: {e}"))
+            })?;
+
+            let executor = ah_core::task_executor::ManagerHarnessExecutor::new(
+                &ah_domain_types::NodejsInterpreter::Auto,
+                server_port,
+            )
+            .map_err(|e| ServerError::Internal(format!("Failed to create executor: {e}")))?;
+
+            let task_id_for_bg = task_id.clone();
+            tokio::spawn(async move {
+                match executor.execute(executor_config).await {
+                    Ok(output) => {
+                        tracing::info!(
+                            task_id = %task_id_for_bg,
+                            exit_code = output.exit_code,
+                            "ManagerHarness executor completed"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            task_id = %task_id_for_bg,
+                            error = %e,
+                            "ManagerHarness executor failed"
+                        );
+                    }
+                }
+            });
+
+            startup_session_ids
         }
     };
 
@@ -521,6 +655,31 @@ pub async fn create_task(
                 tracing::error!(error = %e, session_id = %session_id, "Failed to create task launch params");
                 ServerError::Internal(format!("Failed to create task launch params: {}", e))
             })?;
+    }
+
+    // Register parent-child relationship for event fan-out if parent_session_id is provided
+    if let Some(ref parent_id) = request.parent_session_id {
+        for session_id in &session_ids {
+            state
+                .session_store
+                .register_parent_session(session_id, parent_id)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        error = %e,
+                        session_id = %session_id,
+                        parent_id = %parent_id,
+                        "Failed to register parent session"
+                    );
+                    ServerError::Internal(format!("Failed to register parent session: {}", e))
+                })?;
+        }
+        tracing::info!(
+            task_id = %task_id,
+            parent_session_id = %parent_id,
+            session_count = session_ids.len(),
+            "Registered parent-child session relationships for event fan-out"
+        );
     }
 
     let first_session_id = session_ids.first().cloned().unwrap_or_default();
@@ -758,4 +917,227 @@ pub async fn get_task_diff(
         lines_removed,
         untracked_files,
     }))
+}
+
+// =============================================================================
+// Context Files Merge
+// =============================================================================
+
+use ah_semantic_index::{DocType, DocumentMeta, MatchType, RankedResult};
+
+/// Validate a single context file path for safety.
+///
+/// Rejects paths that contain directory traversal (`..`), are absolute
+/// (start with `/`), or resolve outside the workspace root.
+fn validate_context_file_path(
+    file_path: &str,
+    workspace_path: &std::path::Path,
+) -> Result<(), String> {
+    if file_path.contains("..") {
+        return Err(format!(
+            "context_files path '{}' contains '..' (directory traversal not allowed)",
+            file_path
+        ));
+    }
+    if file_path.starts_with('/') {
+        return Err(format!(
+            "context_files path '{}' must be relative (starts with '/')",
+            file_path
+        ));
+    }
+    // Verify the joined path stays under workspace_path
+    let joined = workspace_path.join(file_path);
+    // Use lexical check: canonicalize may fail if file doesn't exist yet
+    let canonical_ws =
+        dunce::canonicalize(workspace_path).unwrap_or_else(|_| workspace_path.to_path_buf());
+    let canonical_joined = dunce::canonicalize(&joined).unwrap_or_else(|_| joined.clone());
+    if !canonical_joined.starts_with(&canonical_ws) {
+        return Err(format!(
+            "context_files path '{}' resolves outside the workspace",
+            file_path
+        ));
+    }
+    Ok(())
+}
+
+/// Merge client-provided context files with automatic semantic search results.
+///
+/// Client files are given priority (score 1.0) and prepended before automatic
+/// results. Duplicates (same `source_path`) are removed from the automatic set.
+fn merge_context_files(
+    context_files: &[String],
+    semantic_results: &[RankedResult],
+    workspace_path: &std::path::Path,
+) -> Result<Vec<RankedResult>, String> {
+    let mut client_results = Vec::new();
+
+    for file_path in context_files {
+        validate_context_file_path(file_path, workspace_path)?;
+
+        // Read a snippet from the file (first 500 chars) for the prompt context
+        let full_path = workspace_path.join(file_path);
+        let snippet = std::fs::read_to_string(&full_path)
+            .map(|content| {
+                let truncated: String = content.chars().take(500).collect();
+                if content.len() > 500 {
+                    format!("{}...", truncated)
+                } else {
+                    truncated
+                }
+            })
+            .unwrap_or_else(|_| "(file not readable)".to_string());
+
+        // Derive title from filename
+        let title = std::path::Path::new(file_path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| file_path.to_string());
+
+        client_results.push(RankedResult {
+            document: DocumentMeta {
+                id: file_path.to_string(),
+                source_path: file_path.to_string(),
+                doc_type: DocType::Spec,
+                title,
+                last_modified: String::new(),
+                tags: vec![],
+            },
+            score: 1.0,
+            snippet,
+            match_type: MatchType::Keyword,
+        });
+    }
+
+    // Collect client source paths for deduplication
+    let client_paths: std::collections::HashSet<String> =
+        client_results.iter().map(|r| r.document.source_path.clone()).collect();
+
+    // Append automatic results, skipping duplicates
+    let mut merged = client_results;
+    for result in semantic_results {
+        if !client_paths.contains(&result.document.source_path) {
+            merged.push(result.clone());
+        }
+    }
+
+    Ok(merged)
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_context_files_deserializes_from_json() {
+        let json = serde_json::json!({
+            "prompt": "Fix the login bug",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "disabled" },
+            "agents": [{ "type": "claude-code", "version": "latest", "settings": { "model": "sonnet" } }],
+            "output": { "format": "text", "flavor": "native" },
+            "contextFiles": ["specs/Public/Auth.md", "specs/Public/Login.md"]
+        });
+
+        let request: CreateTaskRequest = serde_json::from_value(json).expect("should deserialize");
+        assert_eq!(
+            request.context_files,
+            Some(vec![
+                "specs/Public/Auth.md".to_string(),
+                "specs/Public/Login.md".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn test_context_files_none_when_absent() {
+        let json = serde_json::json!({
+            "prompt": "Fix the login bug",
+            "repo": { "mode": "none" },
+            "runtime": { "type": "disabled" },
+            "agents": [{ "type": "claude-code", "version": "latest", "settings": { "model": "sonnet" } }],
+            "output": { "format": "text", "flavor": "native" }
+        });
+
+        let request: CreateTaskRequest = serde_json::from_value(json).expect("should deserialize");
+        assert_eq!(request.context_files, None);
+    }
+
+    #[test]
+    fn test_merge_context_files_prepends_and_deduplicates() {
+        // Create a temp dir so path validation passes
+        let tmp = std::env::temp_dir().join("ah_test_merge_ctx");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // Create a test file so read works
+        let spec_dir = tmp.join("specs");
+        let _ = std::fs::create_dir_all(&spec_dir);
+        std::fs::write(spec_dir.join("Auth.md"), "# Auth spec content").unwrap();
+        std::fs::write(spec_dir.join("Other.md"), "# Other spec content").unwrap();
+
+        // Simulate existing semantic results
+        let existing = vec![
+            RankedResult {
+                document: DocumentMeta {
+                    id: "specs/Auth.md".to_string(),
+                    source_path: "specs/Auth.md".to_string(),
+                    doc_type: DocType::Spec,
+                    title: "Auth".to_string(),
+                    last_modified: String::new(),
+                    tags: vec![],
+                },
+                score: 0.8,
+                snippet: "Auth snippet".to_string(),
+                match_type: MatchType::Semantic,
+            },
+            RankedResult {
+                document: DocumentMeta {
+                    id: "specs/Other.md".to_string(),
+                    source_path: "specs/Other.md".to_string(),
+                    doc_type: DocType::Spec,
+                    title: "Other".to_string(),
+                    last_modified: String::new(),
+                    tags: vec![],
+                },
+                score: 0.6,
+                snippet: "Other snippet".to_string(),
+                match_type: MatchType::Semantic,
+            },
+        ];
+
+        // Client provides Auth.md (duplicate) and a new file
+        let context_files = vec!["specs/Auth.md".to_string()];
+
+        let merged = merge_context_files(&context_files, &existing, &tmp).unwrap();
+
+        // Should have 2 results: client Auth.md (score 1.0) + auto Other.md (score 0.6)
+        assert_eq!(merged.len(), 2);
+
+        // First result is the client-provided one with score 1.0
+        assert_eq!(merged[0].document.source_path, "specs/Auth.md");
+        assert_eq!(merged[0].score, 1.0);
+        assert_eq!(merged[0].match_type, MatchType::Keyword);
+
+        // Second result is the non-duplicate auto result
+        assert_eq!(merged[1].document.source_path, "specs/Other.md");
+        assert_eq!(merged[1].score, 0.6);
+
+        // Cleanup
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_validate_context_file_path_rejects_traversal() {
+        let tmp = std::env::temp_dir().join("ah_test_validate_ctx");
+        let _ = std::fs::create_dir_all(&tmp);
+
+        assert!(validate_context_file_path("../etc/passwd", &tmp).is_err());
+        assert!(validate_context_file_path("/etc/passwd", &tmp).is_err());
+        assert!(validate_context_file_path("specs/../../../etc/passwd", &tmp).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

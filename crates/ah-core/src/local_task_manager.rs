@@ -2003,6 +2003,15 @@ where
                         ah_rest_api_contract::types::SessionEvent::Workspace(w) => {
                             format!("Workspace({:?})", w.status)
                         }
+                        ah_rest_api_contract::types::SessionEvent::SubAgent(_) => {
+                            "SubAgent".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::Delegation(_) => {
+                            "Delegation".to_string()
+                        }
+                        ah_rest_api_contract::types::SessionEvent::Orchestration(_) => {
+                            "Orchestration".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -3990,6 +3999,49 @@ fn convert_api_session_event(
                     None
                 }
             }
+        }
+        ApiSessionEvent::SubAgent(event) => {
+            let sub_agent_id = String::from_utf8_lossy(&event.sub_agent_id).to_string();
+            let parent_session_id = String::from_utf8_lossy(&event.parent_session_id).to_string();
+            let inner_json = String::from_utf8_lossy(&event.inner_event).to_string();
+            let inner_event: SessionEvent = serde_json::from_str(&inner_json).ok()?;
+            Some(SessionEvent::SubAgent {
+                sub_agent_id,
+                parent_session_id,
+                event: Box::new(inner_event),
+                ts: datetime_ts,
+            })
+        }
+        ApiSessionEvent::Delegation(event) => {
+            let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+            let kind = crate::DelegationKind::from_str_lossy(&kind_str);
+            let description =
+                event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+            Some(SessionEvent::Delegation {
+                kind,
+                description,
+                active_sub_agents: event.active_sub_agents,
+                total_sub_agents: event.total_sub_agents,
+                payload,
+                ts: datetime_ts,
+            })
+        }
+        ApiSessionEvent::Orchestration(event) => {
+            let kind_str = String::from_utf8_lossy(&event.kind).to_string();
+            let kind = crate::OrchestrationKind::from_str_lossy(&kind_str);
+            let target_session_id =
+                event.target_session_id.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            let description =
+                event.description.as_ref().map(|b| String::from_utf8_lossy(b).to_string());
+            let payload = event.payload.as_ref().and_then(|b| serde_json::from_slice(b).ok());
+            Some(SessionEvent::Orchestration {
+                kind,
+                target_session_id,
+                description,
+                payload,
+                ts: datetime_ts,
+            })
         }
     }
 }

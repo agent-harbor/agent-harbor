@@ -42,6 +42,29 @@ import type { SaveStatusType } from '~/components/task-feed/draft/SaveStatus';
 import type { AgentSelection } from '~/components/task-feed/draft/ModelMultiSelect';
 import type { DraftRepository } from '~/components/task-feed/draft/draftCardUtils';
 import type { DraftSaveState } from '~/state/types';
+import type { SpecSuggestionItem } from '~/viewmodel/spec-suggestions-vm';
+
+// =============================================================================
+// Spec Suggestions Props (sub-interface for DraftCardViewProps)
+// =============================================================================
+
+/**
+ * Props for the spec suggestions panel, passed through from DraftContext
+ * to the view via the ViewModel.
+ */
+export interface SpecSuggestionsProps {
+  items: SpecSuggestionItem[];
+  status: 'idle' | 'searching' | 'results' | 'error';
+  error: string;
+  hasManualOverrides: boolean;
+  isPanelVisible: boolean;
+  isCollapsed: boolean;
+  selectedCount: number;
+  totalCount: number;
+  onToggleCollapse: () => void;
+  onCycleFileState: (filePath: string) => void;
+  onClearOverrides: () => void;
+}
 
 // =============================================================================
 // Pure helper functions
@@ -206,6 +229,11 @@ export interface DraftCardViewProps {
 
   /** Called when the remove (X) button is clicked */
   onRemove: () => void;
+
+  // -- Spec suggestions --
+
+  /** Spec suggestions panel state and callbacks */
+  specSuggestions: SpecSuggestionsProps;
 }
 
 // =============================================================================
@@ -274,6 +302,11 @@ export interface DraftCardVMConfig {
 
   /** Called when the remove (X) button is clicked */
   onRemove: () => void;
+
+  // -- Spec suggestions --
+
+  /** Spec suggestions panel state and callbacks */
+  specSuggestions: SpecSuggestionsProps;
 }
 
 // =============================================================================
@@ -451,6 +484,13 @@ export class DraftCardVM {
     return this.config.onRemove;
   }
 
+  // -- Spec suggestions (pass-through) --
+
+  /** Spec suggestions panel state and callbacks. */
+  get specSuggestions(): SpecSuggestionsProps {
+    return this.config.specSuggestions;
+  }
+
   // -- Convenience: produce the full props object --
 
   /**
@@ -486,6 +526,7 @@ export class DraftCardVM {
       onAgentSelectionsChange: this.onAgentSelectionsChange,
       onSubmit: this.onSubmit,
       onRemove: this.onRemove,
+      specSuggestions: this.specSuggestions,
     };
   }
 }
@@ -521,6 +562,9 @@ export interface DraftCardVMFactoryOptions {
   onAgentSelectionsChange: (selections: AgentSelection[]) => void;
   onSubmit: () => void;
   onRemove: () => void;
+
+  /** Spec suggestions panel state and callbacks */
+  specSuggestions: SpecSuggestionsProps;
 }
 
 /**
@@ -588,6 +632,7 @@ export function createDraftCardVMFromState(
     onAgentSelectionsChange: options.onAgentSelectionsChange,
     onSubmit: options.onSubmit,
     onRemove: options.onRemove,
+    specSuggestions: options.specSuggestions,
   };
 
   return new DraftCardVM(config);

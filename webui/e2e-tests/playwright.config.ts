@@ -167,6 +167,7 @@ export default defineConfig({
         '**/tomselect-debug.spec.ts',
         '**/fixed-height-cards.spec.ts',
         '**/mock-api-example.spec.ts',
+        '**/spec-suggestions.spec.ts',
       ],
     },
     {

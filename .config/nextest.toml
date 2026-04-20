@@ -82,8 +82,11 @@ browser-credentials-e2e = { max-threads = 1 }
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
 # subdirectories. Cap parallelism to avoid stale-page issues under heavy I/O.
+# FSKit tests (case_3/4) involve kernel-assisted I/O that is significantly slower
+# under full workspace load. Extend timeout to prevent false timeouts.
 filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Serialize tests that contend on the AgentFS daemon. This covers:
@@ -194,6 +197,13 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 filter = 'package(ah-command-trace-e2e-tests) & binary(shim_injection_smoke)'
 test-group = 'command-trace-e2e-serial'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# ah-cli account_selection_integration tests spawn `ah health` subprocesses.
+# Under heavy parallel test load, binary startup takes longer than the default
+# 60s timeout. Give these tests a longer window.
+filter = 'package(ah-cli) & test(/^health_/)'
+slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The acp_round_trip_recording test uses a 60s internal watchdog

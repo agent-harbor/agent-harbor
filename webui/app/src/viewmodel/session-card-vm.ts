@@ -34,7 +34,7 @@
  * ```
  */
 
-import type { Session, SessionStatus } from '~/lib/api';
+import type { Session, SessionStatus, MilestoneProgressResponse } from '~/lib/api';
 
 // =============================================================================
 // Pure helper functions
@@ -207,10 +207,21 @@ export interface SessionCardViewProps {
    */
   changeSummary?: string | undefined;
 
+  // -- Milestone progress --
+
+  /**
+   * Optional milestone progress data for running/completed sessions.
+   * When provided, a compact progress bar is shown below the metadata row.
+   */
+  milestoneProgress?: MilestoneProgressResponse | null;
+
   // -- Feedback --
 
   /** Number of pending feedback requests for this session (0 = no badge shown) */
   pendingFeedbackCount?: number;
+
+  /** Called when the feedback badge is clicked */
+  onFeedbackClick?: () => void;
 
   // -- Selection / Focus --
 
@@ -278,6 +289,18 @@ export interface SessionCardVMConfig {
 
   /** Callback when the cancel button is clicked */
   onCancel: () => void;
+
+  /**
+   * Optional milestone progress data for running/completed sessions.
+   * When provided, a compact progress bar is shown below the metadata row.
+   */
+  milestoneProgress?: MilestoneProgressResponse | null;
+
+  /** Number of pending feedback requests for this session */
+  pendingFeedbackCount?: number;
+
+  /** Called when the feedback badge is clicked */
+  onFeedbackClick?: () => void;
 }
 
 // =============================================================================
@@ -398,6 +421,21 @@ export class SessionCardVM {
     return this.config.changeSummary;
   }
 
+  /** Optional milestone progress data. */
+  get milestoneProgress(): MilestoneProgressResponse | null | undefined {
+    return this.config.milestoneProgress;
+  }
+
+  /** Number of pending feedback requests. */
+  get pendingFeedbackCount(): number | undefined {
+    return this.config.pendingFeedbackCount;
+  }
+
+  /** Feedback badge click handler. */
+  get onFeedbackClick(): (() => void) | undefined {
+    return this.config.onFeedbackClick;
+  }
+
   /** Whether this card is currently selected. */
   get isSelected(): boolean {
     return this.config.isSelected;
@@ -444,6 +482,11 @@ export class SessionCardVM {
       canStop: this.canStop,
       canCancel: this.canCancel,
       changeSummary: this.changeSummary,
+      milestoneProgress: this.milestoneProgress ?? null,
+      ...(this.pendingFeedbackCount != null
+        ? { pendingFeedbackCount: this.pendingFeedbackCount }
+        : {}),
+      ...(this.onFeedbackClick != null ? { onFeedbackClick: this.onFeedbackClick } : {}),
       isSelected: this.isSelected,
       onSelect: this.onSelect,
       onStop: this.onStop,
