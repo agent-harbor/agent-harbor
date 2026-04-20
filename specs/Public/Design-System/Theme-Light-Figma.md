@@ -4,6 +4,47 @@
 
 Clean, minimal light theme derived from Figma designs. White backgrounds, blue accents, no glow effects.
 
+## Figma Source
+
+The canonical design source for this theme lives in the Blocksense Figma workspace:
+
+- **File**: [Agent Harbor](https://figma.com/design/z4M3yYAIgvMtSfCTYALXP7/agent-harbor)
+- **File key**: `z4M3yYAIgvMtSfCTYALXP7`
+- **Workspace**: Blocksense (team `1450859727070744155`)
+
+### Key Frames (node IDs for MCP/API access)
+
+| Frame          | Node ID  | Dimensions | Description                                    |
+| -------------- | -------- | ---------- | ---------------------------------------------- |
+| Dashboard ver3 | `12:19`  | 1440×1024  | Primary dashboard design (task feed + sidebar) |
+| Dashboard ver2 | `12:182` | 1440×1045  | Earlier dashboard iteration                    |
+| Dashboard ver1 | `12:495` | 1292×1045  | First dashboard iteration                      |
+| Project page   | `12:738` | 1440×1024  | Project detail view                            |
+
+### Page Structure
+
+| Page    | Node ID | Contents                                 |
+| ------- | ------- | ---------------------------------------- |
+| Cover   | `0:1`   | Logo mark + dock icon                    |
+| Sandbox | `1:2`   | All design frames (primary working page) |
+
+### Extracting Design Context
+
+Use the Figma MCP tools to pull live design data:
+
+```
+# Get structure of a frame
+mcp__plugin_figma_figma__get_metadata(fileKey="z4M3yYAIgvMtSfCTYALXP7", nodeId="12:19")
+
+# Get screenshot of a frame
+mcp__plugin_figma_figma__get_screenshot(fileKey="z4M3yYAIgvMtSfCTYALXP7", nodeId="12:19")
+
+# Get design context with code reference
+mcp__plugin_figma_figma__get_design_context(fileKey="z4M3yYAIgvMtSfCTYALXP7", nodeId="12:19")
+```
+
+When updating token values, always cross-reference against the live Figma file — it is the source of truth for the light theme.
+
 ## Token Values
 
 ### Surfaces

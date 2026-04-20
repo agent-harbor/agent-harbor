@@ -272,3 +272,13 @@ When reviewing Electron screenshots, additionally evaluate:
 - **Scroll behavior** — does scrollable content interact correctly with the window frame?
 - **Focus states** — do focus rings extend to the window boundary or stay inset?
 - **Resize behavior** — at different window sizes, does the layout adapt without clipping?
+
+### Figma design reference
+
+The light theme design source lives in Figma. See
+[Theme-Light-Figma.md](../../specs/Public/Design-System/Theme-Light-Figma.md) for
+file key, key frame node IDs, and MCP tool commands for extracting live design context.
+
+When comparing implementation screenshots against the design, pull the latest Figma
+screenshot using `mcp__plugin_figma_figma__get_screenshot` and send both to the
+review sub-agent for side-by-side comparison.
