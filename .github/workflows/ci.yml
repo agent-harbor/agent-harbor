@@ -38,7 +38,7 @@ env:
 
 jobs:
   lint:
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     permissions:
       contents: write
       pull-requests: write
@@ -251,7 +251,7 @@ jobs:
 
   cloud-automation-mock:
     name: Cloud automation mock (headless)
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     if: ${{ false }} # temporarily disabled
 
     steps:
@@ -305,7 +305,7 @@ jobs:
         run: yarn commitlint --from ${{ github.event.pull_request.base.sha }} --to ${{ github.event.pull_request.head.sha }}
 
   webui:
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
       - uses: actions/checkout@v4
@@ -533,7 +533,7 @@ jobs:
   # This provides continuous validation of the packaging infrastructure
   build-linux-packages:
     name: Build Linux packages
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
       - uses: actions/checkout@v5
@@ -574,7 +574,7 @@ jobs:
   verify-deb-packages:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     strategy:
       fail-fast: false
       matrix:
@@ -620,7 +620,7 @@ jobs:
   verify-rpm-packages:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     strategy:
       fail-fast: false
       matrix:
@@ -664,7 +664,7 @@ jobs:
   verify-archlinux-packages:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
       - uses: actions/checkout@v5
@@ -699,7 +699,7 @@ jobs:
   verify-alpine-packages:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
 
     steps:
       - uses: actions/checkout@v5
@@ -736,7 +736,7 @@ jobs:
   verify-install-script:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
-    runs-on: [self-hosted, nixos, x86-64-v3]
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
     strategy:
       fail-fast: false
       matrix:
