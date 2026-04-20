@@ -9,7 +9,7 @@
 
 import { test, expect } from '@playwright/test';
 import type { Frame, ElementHandle, Page, Browser, BrowserContext } from 'playwright';
-import { chromium } from 'playwright';
+import { chromium as _chromium } from 'playwright';
 import { launchTestBrowser } from './test-browser-utils.js';
 import { GeminiAdapter, type GeminiMode } from '../gemini/index.js';
 import { ChatFeature, MessageRole, type ChatStreamEvent } from '../types.js';

@@ -817,7 +817,9 @@ export abstract class ChatServiceAdapter
     const input = await builder.waitOn(frame);
 
     // Check if it's contenteditable
-    const isContentEditable = await input.evaluate(el => el.getAttribute('contenteditable'));
+    const isContentEditable = await input.evaluate(el =>
+      (el as Element).getAttribute('contenteditable'),
+    );
 
     if (isContentEditable === 'true') {
       // For contenteditable, focus and type character by character

@@ -677,7 +677,7 @@ export class AutomationRpcServer {
     // Get current URL if window is available
     let currentUrl: string | undefined;
     if (session.window && !session.window.isDestroyed()) {
-      currentUrl = session.shell.url() ?? undefined;
+      currentUrl = session.shell?.url() ?? undefined;
     }
 
     // Check if window is visible
@@ -811,7 +811,7 @@ export class AutomationRpcServer {
     const { sessionId } = this.validateSessionIdParam(params);
     const session = this.getSession(sessionId);
 
-    session.shell.show();
+    session.shell!.show();
   }
 
   /**
@@ -821,7 +821,7 @@ export class AutomationRpcServer {
     const { sessionId } = this.validateSessionIdParam(params);
     const session = this.getSession(sessionId);
 
-    session.shell.hide();
+    session.shell!.hide();
   }
 
   /**
@@ -833,7 +833,7 @@ export class AutomationRpcServer {
     // Use Array.from to convert Map values to array for iteration compatibility
     const sessionsArray = Array.from(this.sessions.values());
     for (const session of sessionsArray) {
-      const currentUrl = session.shell.url() ?? undefined;
+      const currentUrl = session.shell?.url() ?? undefined;
       const visible = session.window?.isVisible() ?? false;
 
       statuses.push({

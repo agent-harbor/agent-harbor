@@ -16,7 +16,7 @@ import { app, dialog } from 'electron';
 import { execSync } from 'child_process';
 import { existsSync } from 'fs';
 import { join } from 'path';
-import * as os from 'os';
+import * as _os from 'os';
 import { getDaemonConfig, setDaemonConfigValue, setDaemonConfig } from './config';
 
 // ============================================================================

@@ -518,7 +518,7 @@ export async function waitForPageReady(page: Page, hydrationMs: number = 5000): 
  * @param origin - Origin to check cookies for (e.g., 'https://chatgpt.com')
  * @returns true if cookies exist for the origin
  */
-export function profileHasCookiesForOrigin(profileName: string, origin: string): boolean {
+export function profileHasCookiesForOrigin(profileName: string, _origin: string): boolean {
   const profilePath = getLiveTestProfilePath(profileName);
   const cookiesPath = path.join(profilePath, 'Default', 'Cookies');
 
