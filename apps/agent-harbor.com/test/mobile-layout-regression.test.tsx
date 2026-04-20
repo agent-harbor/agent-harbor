@@ -41,10 +41,13 @@ test('desktop capabilities layout keeps the scroll-scrub container', () => {
 
   assert.match(markup, /data-capabilities-layout="desktop"/);
   assert.doesNotMatch(markup, /data-capabilities-layout="mobile"/);
+  assert.match(markup, /data-matrix-boundary="end"/);
   assert.match(markup, /relative hidden lg:block/);
   assert.match(markup, /height:120vh/);
   assert.match(markup, /Isolated Execution/);
   assert.match(markup, /sticky top-0 flex h-\[60vh\] items-start pt-\[15vh\]/);
+  assert.match(markup, /type="button"/);
+  assert.doesNotMatch(markup, /href="#/);
 });
 
 test('workflow and CTA spacing use the normalized section rhythm', () => {
