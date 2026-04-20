@@ -140,50 +140,46 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
           ${isPulsing() ? 'ring-cyan-400/70' : ''}
         `}
       >
-        {/* Hero badge with elapsed time */}
-        <div
-          class={`
-            absolute -top-3 left-4 z-10
-            inline-flex items-center gap-2
-            px-3 py-1 rounded-full
-            bg-surface-overlay border border-cyan-400/50
-            text-sm font-medium
-          `}
-          data-testid="hero-badge"
-        >
-          {/* Status indicator */}
-          <span
+        {/* Hero top bar: badge left, controls right */}
+        <div class="absolute -top-3 left-4 right-4 z-10 flex items-center justify-between">
+          {/* Badge with elapsed time */}
+          <div
             class={`
-              w-2 h-2 rounded-full
-              ${props.isRunning ? 'bg-cyan-400 animate-pulse' : 'bg-green-400'}
+              inline-flex items-center gap-2
+              px-3 py-1 rounded-full
+              bg-surface-overlay border border-cyan-400/50
+              text-sm font-medium
             `}
-            aria-hidden="true"
-          />
-
-          {/* Label */}
-          <span class="text-brand-primary">{props.isRunning ? 'Active' : 'Completed'}</span>
-
-          {/* Elapsed time */}
-          <span class="font-mono text-heading" data-testid="elapsed-time">
-            {formatElapsedTime(props.elapsedMs)}
-          </span>
-        </div>
-
-        {/* Control buttons */}
-        <div
-          class={`
-            absolute top-3 right-4 z-10
-            flex items-center gap-2
-          `}
-        >
-          {/* Stop button (only when running) */}
-          <Show when={props.isRunning && props.onStop}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onStop?.();
-              }}
+            data-testid="hero-badge"
+          >
+            {/* Status indicator */}
+            <span
               class={`
+                w-2 h-2 rounded-full
+                ${props.isRunning ? 'bg-cyan-400 animate-pulse' : 'bg-green-400'}
+              `}
+              aria-hidden="true"
+            />
+
+            {/* Label */}
+            <span class="text-brand-primary">{props.isRunning ? 'Active' : 'Completed'}</span>
+
+            {/* Elapsed time */}
+            <span class="font-mono text-heading" data-testid="elapsed-time">
+              {formatElapsedTime(props.elapsedMs)}
+            </span>
+          </div>
+
+          {/* Control buttons */}
+          <div class="flex items-center gap-2">
+            {/* Stop button (only when running) */}
+            <Show when={props.isRunning && props.onStop}>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  props.onStop?.();
+                }}
+                class={`
                 inline-flex items-center gap-1.5
                 px-3 py-1 rounded-full
                 bg-red-500/20 border border-red-500/50
@@ -191,25 +187,25 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
                 hover:bg-red-500/30 hover:border-red-500/70
                 transition-colors duration-200
               `}
-              title="Stop running action"
-              aria-label="Stop running action"
-              data-testid="hero-stop-button"
-            >
-              <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
-                <rect x="6" y="6" width="12" height="12" rx="1" />
-              </svg>
-              <span>Stop</span>
-            </button>
-          </Show>
+                title="Stop running action"
+                aria-label="Stop running action"
+                data-testid="hero-stop-button"
+              >
+                <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                  <rect x="6" y="6" width="12" height="12" rx="1" />
+                </svg>
+                <span>Stop</span>
+              </button>
+            </Show>
 
-          {/* Undock button (only when docked) */}
-          <Show when={props.isDocked && props.onUndock}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onUndock?.();
-              }}
-              class={`
+            {/* Undock button (only when docked) */}
+            <Show when={props.isDocked && props.onUndock}>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  props.onUndock?.();
+                }}
+                class={`
                 inline-flex items-center gap-1.5
                 px-3 py-1 rounded-full
                 bg-surface-hover border border-default
@@ -217,21 +213,22 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
                 hover:bg-surface-hover hover:border-default
                 transition-colors duration-200
               `}
-              title="Return to position in timeline"
-              aria-label="Return to position in timeline"
-              data-testid="hero-undock-button"
-            >
-              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M5 10l7-7m0 0l7 7m-7-7v18"
-                />
-              </svg>
-              <span>Jump</span>
-            </button>
-          </Show>
+                title="Return to position in timeline"
+                aria-label="Return to position in timeline"
+                data-testid="hero-undock-button"
+              >
+                <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M5 10l7-7m0 0l7 7m-7-7v18"
+                  />
+                </svg>
+                <span>Jump</span>
+              </button>
+            </Show>
+          </div>
         </div>
 
         {/* Card content */}

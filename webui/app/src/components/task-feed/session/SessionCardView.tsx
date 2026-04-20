@@ -70,7 +70,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           'bg-cyan-500/5': props.isSelected,
         }}
       >
-        <h3 id={`session-heading-${props.sessionId}`}>
+        <h3 id={`session-heading-${props.sessionId}`} class="line-clamp-2">
           <A
             href={props.detailHref}
             data-testid="task-title-link"
@@ -88,7 +88,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
       </div>
 
       {/* Metadata row with status indicator */}
-      <div class="mb-3">
+      <div class="mb-3 mt-1">
         <div class="flex items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-1 text-xs text-muted min-w-0">
             {/* Pulsing status indicator */}

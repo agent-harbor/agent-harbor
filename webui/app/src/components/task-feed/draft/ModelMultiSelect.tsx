@@ -328,8 +328,8 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
           const decreaseDisabled = count <= 0 ? 'disabled' : '';
           const key = modelKey(data.value);
           return `
-            <div class="flex items-center justify-between gap-3 min-w-[200px]">
-              <span class="model-label whitespace-nowrap overflow-hidden text-ellipsis">${escape(data.label)}</span>
+            <div class="flex items-center justify-between gap-3 min-w-[280px]">
+              <span class="model-label whitespace-nowrap">${escape(data.label)}</span>
               <div class="model-counter flex items-center gap-1" data-model-key="${key}">
                 <button
                   type="button"
