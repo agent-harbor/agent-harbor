@@ -53,7 +53,9 @@ export function FeedbackBadge(props: FeedbackBadgeProps): JSX.Element {
           inline-flex items-center gap-1
           px-1.5 py-0.5 rounded
           text-[9px] font-bold
-          bg-cyan-500/15 text-cyan-400
+          bg-cyan-500/15 text-cyan-300
+          border border-cyan-400/50
+          shadow-[0_0_8px_rgba(0,255,247,0.25)]
           animate-pulse
         `}
         data-testid="feedback-badge"

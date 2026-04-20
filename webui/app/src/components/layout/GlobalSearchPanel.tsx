@@ -126,7 +126,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
     <Show when={props.isOpen}>
       {/* Backdrop */}
       <div
-        class="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm"
+        class="fixed inset-0 z-50 bg-black/60 backdrop-blur-md"
         onClick={() => props.onClose?.()}
         aria-hidden="true"
       />

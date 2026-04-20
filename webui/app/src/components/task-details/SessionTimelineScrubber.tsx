@@ -108,7 +108,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
       </div>
 
       {/* Timeline bar */}
-      <div class="relative h-10 flex items-center">
+      <div class="relative h-14 flex items-center">
         {/* Background track */}
         <div class="absolute inset-x-0 h-1 rounded-full bg-surface-hover" />
 
@@ -120,11 +120,14 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
 
         {/* Moment markers */}
         <For each={props.timeline.moments}>
-          {moment => {
+          {(moment, momentIdx) => {
             const position = () => getMomentPosition(moment, props.timeline);
             const isCurrent = () => moment.id === props.timeline.currentMomentId;
             const isHovered = () => hoveredMomentId() === moment.id;
             const icon = () => getMomentIcon(moment);
+            const isFirst = () => momentIdx() === 0;
+            const isLast = () => momentIdx() === props.timeline.moments.length - 1;
+            const showLabel = () => isFirst() || isCurrent() || isLast();
 
             return (
               <div
@@ -161,6 +164,16 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                     <div class="absolute inset-0 rounded-full bg-cyan-400/40 animate-ping" />
                   </Show>
                 </button>
+
+                {/* Persistent timestamp label for first, current, and last moments */}
+                <Show when={showLabel()}>
+                  <div
+                    class="absolute top-full mt-1 left-1/2 -translate-x-1/2 whitespace-nowrap text-[10px] text-muted tabular-nums pointer-events-none"
+                    aria-hidden="true"
+                  >
+                    {formatMomentTime(moment.timestamp, startTime())}
+                  </div>
+                </Show>
 
                 {/* Hover preview tooltip */}
                 <Show when={isHovered() && !props.disabled}>

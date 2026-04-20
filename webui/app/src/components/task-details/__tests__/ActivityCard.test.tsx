@@ -266,7 +266,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const body = screen.getByTestId('card-body');
 
       // Should have max-height when not expanded
-      expect(body.classList.contains('max-h-48')).toBe(true);
+      expect(body.classList.contains('max-h-96')).toBe(true);
       expect(body.classList.contains('overflow-hidden')).toBe(true);
     });
   });

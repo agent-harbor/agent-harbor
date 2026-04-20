@@ -305,7 +305,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       <div
         class="px-3 pb-3"
         classList={{
-          'max-h-48 overflow-hidden': !isExpanded(),
+          'max-h-96 overflow-hidden': !isExpanded(),
         }}
         data-testid="card-body"
       >

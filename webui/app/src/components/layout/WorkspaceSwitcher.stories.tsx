@@ -122,3 +122,25 @@ export const CreateNew: Story = {
     onCreate: () => console.log('Create workspace clicked'),
   },
 };
+
+/**
+ * Dropdown open state showing all workspaces.
+ * Uses a play function to programmatically click the trigger after mount.
+ */
+export const DropdownOpen: Story = {
+  args: {
+    workspaces: [agentHarbor, clientProjects, openSource],
+    currentWorkspace: agentHarbor,
+    onSwitch: workspace => console.log('Switch to:', workspace.name),
+    onCreate: () => console.log('Create workspace clicked'),
+  },
+  decorators: [
+    (Story: () => any) => {
+      setTimeout(() => {
+        const trigger = document.querySelector<HTMLButtonElement>('[aria-haspopup="listbox"]');
+        trigger?.click();
+      }, 100);
+      return <Story />;
+    },
+  ],
+};
