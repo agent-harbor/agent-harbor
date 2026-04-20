@@ -2,6 +2,15 @@
 
 A methodology for iterating on visual design using coding AI agents using screenshot automation and sub-agent review. Applicable to any UI work.
 
+## Prerequisites
+
+This guide assumes you're building UI features following the [How to Add WebUI Features](how-to-add-webui-features.md) process. Step 7 (Storybook) and this visual iteration workflow work together — Storybook provides the screenshots, this workflow provides the review loop.
+
+For the design rules being evaluated against, see:
+
+- [Design-System.md](../../specs/Public/Design-System/Design-System.md) — structural tokens and patterns
+- [WebUI-PRD.md](../../specs/Public/WebUI-PRD.md) — product requirements defining what to build
+
 ## Overview
 
 The core loop:

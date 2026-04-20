@@ -33,3 +33,9 @@ Under 200 words. Rating 1-10.
 ## Dual Theme Evaluation
 
 Both themes (Dark Neon Cyan and Light Figma Clean) must pass the same evaluation criteria. When reviewing, check that all elements render correctly in both themes. Report any elements that look correct in one theme but broken in the other.
+
+## See Also
+
+- [Platform-Commercial.md](../Platform-Commercial.md) — full product requirements for the platform
+- [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — implementation process
+- [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — visual review methodology

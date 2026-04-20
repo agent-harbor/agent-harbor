@@ -19,6 +19,14 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
 
+### Related Documents
+
+- **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
+- **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product
+- **Implementation guide**: [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — 7-layer development process
+- **Visual design iteration**: [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — screenshot-driven design review workflow
+- **Commercial platform**: [Platform-Commercial.md](Platform-Commercial.md) — auth, billing, team management features built on top of this dashboard
+
 ### User Roles
 
 - Admin: Manage tenants, executors, policies.

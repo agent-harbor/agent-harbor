@@ -131,6 +131,13 @@ const _MockFocusProvider: Component<{
 // Storybook. All stories below render the 'default' footer context (no
 // specific element focused), which shows the Navigate + Go shortcuts.
 //
+// COVERAGE GAP: The following footer variants are not covered:
+// - 'draft-textarea' focused: Shows "Launch Agent(s)" + "New Line" + "Next Field"
+// - 'session-card' focused: Shows "Navigate" + "Review Session Details"
+// These would require a Storybook-specific LiveStore mock to inject the
+// appropriate FocusState, which is non-trivial because FocusProvider
+// internally calls getLiveStore() to create an async resource.
+//
 // A future enhancement could add a Storybook-specific LiveStore mock to
 // enable all three footer states.
 

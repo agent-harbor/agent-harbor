@@ -9,6 +9,20 @@ This document is the canonical design system reference for all Agent Harbor prod
 
 Visual review sub-agents read this file plus the active theme file to evaluate screenshots.
 
+## Products Using This System
+
+| Product                        | PRD                                                 | Design Brief                                           |
+| ------------------------------ | --------------------------------------------------- | ------------------------------------------------------ |
+| WebUI Dashboard                | [WebUI-PRD.md](../WebUI-PRD.md)                     | [WebUI-Design-Brief.md](WebUI-Design-Brief.md)         |
+| Platform (auth, billing, team) | [Platform-Commercial.md](../Platform-Commercial.md) | [Platform-Design-Brief.md](Platform-Design-Brief.md)   |
+| Terminal UI                    | [TUI-PRD.md](../TUI-PRD.md)                         | [TUI-Design-Brief.md](TUI-Design-Brief.md)             |
+| Documentation Site             | [Docs-Site-PRD.md](../Docs-Site-PRD.md)             | [Docs-Site-Design-Brief.md](Docs-Site-Design-Brief.md) |
+
+### Contributor Guides
+
+- [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — 7-layer development process
+- [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — screenshot-driven design review
+
 ## Semantic Color Tokens
 
 All colors in the UI are referenced through semantic tokens. Components use Tailwind utility classes mapped to these tokens (e.g., `bg-surface-page`, `text-primary`, `border-default`). Never hardcode raw hex values in components.

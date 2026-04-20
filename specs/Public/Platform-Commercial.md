@@ -8,6 +8,15 @@ billing via Stripe, and managed executor rental. These features are architectura
 separate from the core dashboard so that the dashboard can be open-sourced and used
 locally without any platform dependencies.
 
+### Related Documents
+
+- **Foundation**: [WebUI-PRD.md](WebUI-PRD.md) — the core dashboard this platform extends
+- **Design system**: [Design-System.md](Design-System/Design-System.md) — shared design tokens
+- **Design brief**: [Platform-Design-Brief.md](Design-System/Platform-Design-Brief.md) — visual review criteria for platform features
+- **Implementation guide**: [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — 7-layer development process
+- **Visual design iteration**: [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — screenshot-driven design review workflow
+- **Milestones**: [Platform-Commercial.milestones.org](Platform-Commercial.milestones.org) — implementation progress
+
 ### Deployment Modes
 
 | Mode                          | Dashboard | Platform Layer | Auth               | Billing |
