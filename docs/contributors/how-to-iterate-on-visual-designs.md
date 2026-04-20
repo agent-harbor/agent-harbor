@@ -238,14 +238,16 @@ This project's design system and review briefs are at:
 
 ### Screenshot capture tools
 
-| Target                      | Command                                                         | Output                      |
-| --------------------------- | --------------------------------------------------------------- | --------------------------- |
-| **Storybook** (components)  | `just webui-screenshot-stories [--view <name>] [--size <size>]` | `webui/app/screenshots/`    |
-| **Electron app** (full app) | `just electron-screenshot-stories [--size <size>]`              | `electron-app/screenshots/` |
+| Target                              | Command                                                         | Output                      |
+| ----------------------------------- | --------------------------------------------------------------- | --------------------------- |
+| **Storybook** (components)          | `just webui-screenshot-stories [--view <name>] [--size <size>]` | `webui/app/screenshots/`    |
+| **Electron app** (full app)         | `just electron-screenshot-stories [--size <size>]`              | `electron-app/screenshots/` |
+| **Website** (agent-harbor.com)      | `cd apps/agent-harbor.com && npx storybook dev -p 6007`        | Port 6007                   |
 
 ### Available products
 
 - `WebUI-Design-Brief.md` — Dashboard (task feed, session details), including Electron app
+- `Website-Design-Brief.md` — Marketing website (agent-harbor.com)
 - `Platform-Design-Brief.md` — Platform (auth, portal, admin)
 - `TUI-Design-Brief.md` — Terminal UI
 - `Docs-Site-Design-Brief.md` — Documentation site
