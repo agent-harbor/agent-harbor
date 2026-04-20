@@ -12,6 +12,7 @@ on:
 jobs:
   test-backstore-macos:
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4

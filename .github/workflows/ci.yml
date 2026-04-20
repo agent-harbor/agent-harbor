@@ -39,6 +39,7 @@ env:
 jobs:
   lint:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
@@ -86,6 +87,7 @@ jobs:
   # Generate test matrix dynamically based on available runners per platform
   test-matrix:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
@@ -121,6 +123,7 @@ jobs:
 
     name: Rust tests | ${{ matrix.name }} (${{ matrix.shard }}/${{ matrix.total }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
     continue-on-error: ${{ matrix.allowedToFail }}
 
     # Enable worktree isolation to prevent cross-fire between concurrent CI runs.
@@ -196,6 +199,7 @@ jobs:
     name: Rust tests
     needs: [test]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: always()
     steps:
       - name: Check shard results
@@ -210,6 +214,7 @@ jobs:
     name: Report skipped tests
     needs: [test]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     if: always() && github.event.pull_request.number
     permissions:
       contents: read
@@ -248,6 +253,7 @@ jobs:
   cloud-automation-mock:
     name: Cloud automation mock (headless)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     if: ${{ false }} # temporarily disabled
 
     steps:
@@ -278,6 +284,7 @@ jobs:
 
   commitlint:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v5
@@ -302,6 +309,7 @@ jobs:
 
   webui:
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4
@@ -342,6 +350,7 @@ jobs:
   build-electron-windows:
     name: Build Electron Windows packages (DIY env)
     runs-on: windows-latest
+    timeout-minutes: 10
     continue-on-error: true
 
     steps:
@@ -440,6 +449,7 @@ jobs:
   test-rust-windows:
     name: Rust tests | windows-x64 (${{ matrix.shard }}/3)
     runs-on: windows-latest
+    timeout-minutes: 10
     continue-on-error: true
 
     strategy:
@@ -530,6 +540,7 @@ jobs:
   build-linux-packages:
     name: Build Linux packages
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v5
@@ -571,6 +582,7 @@ jobs:
     name: Verify .deb | ${{ matrix.distro }}
     needs: build-linux-packages
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -617,6 +629,7 @@ jobs:
     name: Verify .rpm | ${{ matrix.distro }}
     needs: build-linux-packages
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -661,6 +674,7 @@ jobs:
     name: Verify .pkg.tar.zst | archlinux:latest
     needs: build-linux-packages
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v5
@@ -696,6 +710,7 @@ jobs:
     name: Verify .apk | alpine:latest
     needs: build-linux-packages
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v5
@@ -733,6 +748,7 @@ jobs:
     name: Verify install.sh | ${{ matrix.distro }}
     needs: build-linux-packages
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:

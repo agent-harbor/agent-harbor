@@ -46,6 +46,7 @@ jobs:
 
     name: Build devshell | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
 
     steps:
       - name: List Installed Xcodes
@@ -90,6 +91,7 @@ jobs:
 
     name: Build package | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
 
     steps:
       - name: List Installed Xcodes
@@ -270,6 +272,7 @@ jobs:
     needs:
       - build-install-script
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
@@ -297,6 +300,7 @@ jobs:
       - generate-test-matrix
       - build-install-script
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
@@ -364,6 +368,7 @@ jobs:
       - build-install-script
       - test-distro
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 

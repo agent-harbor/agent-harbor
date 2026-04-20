@@ -29,6 +29,7 @@ jobs:
   gui-tests-x11:
     name: X11 GUI Tests (Xvfb)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     # Allow GUI tests to fail without blocking the workflow
     # These tests are experimental and may have environment-specific issues
     continue-on-error: true
@@ -59,6 +60,7 @@ jobs:
   gui-tests-wayland:
     name: Wayland GUI Tests (Sway)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     # Allow GUI tests to fail without blocking the workflow
     # These tests are experimental and may have environment-specific issues
     continue-on-error: true
@@ -89,6 +91,7 @@ jobs:
   pty-tests:
     name: PTY Tests (terminal-only multiplexers)
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     # Allow PTY tests to fail without blocking the workflow
     # These tests require TTY environment and may have environment-specific issues
     continue-on-error: true

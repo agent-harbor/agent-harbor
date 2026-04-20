@@ -166,6 +166,7 @@ jobs:
   tests-complete:
     name: All Electron Tests Complete
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     needs:
       - unit-tests
       - integration-tests

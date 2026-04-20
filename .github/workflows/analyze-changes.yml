@@ -44,6 +44,7 @@ jobs:
   analyze-changes:
     name: Analyze changed filesets
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     outputs:
       rust-workspace: ${{ steps.analyze.outputs.rustWorkspace }}
       webui: ${{ steps.analyze.outputs.webui }}
