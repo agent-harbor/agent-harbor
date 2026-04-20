@@ -35,6 +35,35 @@ on:
         description: 'Force all areas to be marked as affected'
         type: boolean
         default: false
+  # Called as a reusable workflow from ci.yml, nix-ci.yml, etc.
+  # Inherits the calling workflow's event context, so PR base/head SHAs
+  # are available via github.event.pull_request when called from a PR workflow.
+  workflow_call:
+    outputs:
+      rust-workspace:
+        description: 'Rust workspace files changed'
+        value: ${{ jobs.analyze-changes.outputs.rust-workspace }}
+      webui:
+        description: 'WebUI frontend files changed'
+        value: ${{ jobs.analyze-changes.outputs.webui }}
+      electron-app:
+        description: 'Electron app or JS libs changed'
+        value: ${{ jobs.analyze-changes.outputs.electron-app }}
+      nix-config:
+        description: 'Nix flake configuration changed'
+        value: ${{ jobs.analyze-changes.outputs.nix-config }}
+      docs:
+        description: 'Documentation or specs changed'
+        value: ${{ jobs.analyze-changes.outputs.docs }}
+      scripts:
+        description: 'CI scripts or workflows changed'
+        value: ${{ jobs.analyze-changes.outputs.scripts }}
+      tests:
+        description: 'Integration test infrastructure changed'
+        value: ${{ jobs.analyze-changes.outputs.tests }}
+      packaging:
+        description: 'Packaging/deploy config changed'
+        value: ${{ jobs.analyze-changes.outputs.packaging }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.repository }}-${{ github.head_ref || github.ref_name }}
@@ -72,19 +101,18 @@ jobs:
       - name: Get changed files
         id: changed
         run: |
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          # PR context: available both on pull_request trigger and workflow_call
+          # from a pull_request-triggered calling workflow.
+          if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
             BASE="${{ github.event.pull_request.base.sha }}"
             HEAD="${{ github.event.pull_request.head.sha }}"
             git diff --name-only "${BASE}...${HEAD}" > /tmp/changed-files.txt
           elif [ "${{ github.event_name }}" = "merge_group" ]; then
             git diff --name-only HEAD~1...HEAD > /tmp/changed-files.txt
+          elif [ "${{ inputs.force_all }}" = "true" ]; then
+            git ls-files > /tmp/changed-files.txt
           else
-            # workflow_dispatch: treat all files as changed unless force_all is false
-            if [ "${{ inputs.force_all }}" = "true" ]; then
-              git ls-files > /tmp/changed-files.txt
-            else
-              git diff --name-only HEAD~1...HEAD > /tmp/changed-files.txt
-            fi
+            git diff --name-only HEAD~1...HEAD > /tmp/changed-files.txt
           fi
           echo "Changed files ($(wc -l < /tmp/changed-files.txt) total):"
           cat /tmp/changed-files.txt
