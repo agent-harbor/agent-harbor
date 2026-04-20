@@ -372,8 +372,12 @@ jobs:
   # Job 6: Summary
   # ============================================================================
   summary:
-    if: github.event_name != 'push' && always()
+    if: >-
+      github.event_name != 'push' && always() &&
+      (needs.check-changes.outputs.nix-config == 'true' ||
+       needs.check-changes.outputs.rust-workspace == 'true')
     needs:
+      - check-changes
       - build-devshell
       - build-package
       - build-install-script
