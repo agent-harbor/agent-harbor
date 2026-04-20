@@ -9,7 +9,7 @@
  * with a single "Arena: <mode>" badge. Models are revealed after voting.
  */
 
-import { For, Show, type JSX } from 'solid-js';
+import { For, Show } from 'solid-js';
 import type { ArenaMode } from '@agent-harbor/rest-client';
 import {
   getArenaModeLabel,

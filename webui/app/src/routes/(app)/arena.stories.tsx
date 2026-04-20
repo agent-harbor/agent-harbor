@@ -9,7 +9,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { createSignal, Show } from 'solid-js';
+import { Show } from 'solid-js';
 import { StorybookProviders } from '../../stories/MockProviders';
 import type {
   ArenaCategory,

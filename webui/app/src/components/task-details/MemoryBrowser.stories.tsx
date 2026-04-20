@@ -115,7 +115,7 @@ last_updated: 2026-04-10
 `,
 };
 
-const authDecisionContent: MemoryFileContent = {
+const _authDecisionContent: MemoryFileContent = {
   ...authDecision,
   content: `---
 type: decision
@@ -153,7 +153,7 @@ Chose **Argon2id** over bcrypt for password hashing based on OWASP 2024 guidelin
 `,
 };
 
-const releaseProcedureContent: MemoryFileContent = {
+const _releaseProcedureContent: MemoryFileContent = {
   ...releaseProcedure,
   content: `---
 type: procedure

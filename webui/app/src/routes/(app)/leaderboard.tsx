@@ -9,7 +9,7 @@
  * and trend indicators with filtering by language and time range.
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import type { ArenaCategory, ModelRating } from '@agent-harbor/rest-client';
 import { getCategoryLabel } from '../../viewmodel/arena-vm';
@@ -38,9 +38,9 @@ export default function LeaderboardPage() {
   const [category, setCategory] = createSignal<ArenaCategory>('coding');
   const [language, setLanguage] = createSignal<string>('all');
   const [timeRange, setTimeRange] = createSignal<TimeRange>('all');
-  const [ratings, setRatings] = createSignal<ModelRating[]>([]);
-  const [totalBattles, setTotalBattles] = createSignal(0);
-  const [lastUpdated, setLastUpdated] = createSignal('');
+  const [ratings, _setRatings] = createSignal<ModelRating[]>([]);
+  const [totalBattles, _setTotalBattles] = createSignal(0);
+  const [lastUpdated, _setLastUpdated] = createSignal('');
 
   const showLanguageFilter = () => category() === 'coding';
 

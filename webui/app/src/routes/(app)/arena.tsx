@@ -9,7 +9,7 @@
  * to update ELO ratings. Models are revealed only after voting.
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import { createSignal, For, Show } from 'solid-js';
 import { Title, Meta } from '@solidjs/meta';
 import type {
   ArenaCategory,
@@ -20,11 +20,9 @@ import type {
 import {
   getCategoryLabel,
   getArenaModeLabel,
-  getArenaModeDescription,
   getThinkingLevelLabel,
   getThinkingLevelDescription,
   getResultLabel,
-  formatBattleAge,
 } from '../../viewmodel/arena-vm';
 
 // =============================================================================

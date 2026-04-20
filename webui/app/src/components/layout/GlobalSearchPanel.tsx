@@ -13,7 +13,6 @@ import { createSignal, For, Show, onMount, onCleanup } from 'solid-js';
 import type { SearchResult } from '@agent-harbor/rest-client';
 
 import {
-  getResultTypeIcon,
   getResultTypeLabel,
   getResultTypeColor,
   highlightMatch,
@@ -46,7 +45,7 @@ export interface GlobalSearchPanelProps {
 // Constants
 // =============================================================================
 
-const TYPE_ICON_CLASSES: Record<string, string> = {
+const _TYPE_ICON_CLASSES: Record<string, string> = {
   blue: 'text-blue-400',
   green: 'text-green-400',
   amber: 'text-amber-400',

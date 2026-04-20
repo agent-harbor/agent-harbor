@@ -21,14 +21,11 @@ import {
   type DateRange,
 } from '@agent-harbor/platform/src/viewmodel/usage-vm';
 import { formatCurrency } from '@agent-harbor/platform/src/viewmodel/billing-vm';
-import { apiClient } from '~/lib/api';
 import type { SeatUsageData, ExecutorUsageData, UsageDataPoint } from '~/lib/api';
 
 // =============================================================================
 // Mock data — will be replaced with real API calls once org context is wired
 // =============================================================================
-
-const MOCK_ORG_ID = 'org-1';
 
 function generateMockDates(days: number): UsageDataPoint[] {
   const points: UsageDataPoint[] = [];

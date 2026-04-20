@@ -17,7 +17,7 @@ import {
   getCustomerStatusBadge,
   formatMrr,
 } from '@agent-harbor/platform/src/viewmodel/admin-customers-vm';
-import type { AdminCustomerDetail, OrgMember, SubscriptionInfo, Invoice } from '~/lib/api';
+import type { AdminCustomerDetail } from '~/lib/api';
 
 // =============================================================================
 // Mock data — will be replaced with real API calls once admin endpoints are wired

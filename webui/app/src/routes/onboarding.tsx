@@ -18,7 +18,6 @@ import {
   validateInviteEntry,
   PLAN_FEATURES,
   type OnboardingStep,
-  type OrgFormData,
   type PlanChoice,
   type InviteEntry,
 } from '@agent-harbor/platform/src/viewmodel/onboarding-vm';

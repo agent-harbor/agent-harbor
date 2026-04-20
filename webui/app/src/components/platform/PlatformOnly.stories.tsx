@@ -9,7 +9,6 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { createContext, useContext, type JSX } from 'solid-js';
 import { PlatformOnly } from './PlatformOnly';
 import type { PlatformCapabilities } from '~/contexts/PlatformContext';
 
