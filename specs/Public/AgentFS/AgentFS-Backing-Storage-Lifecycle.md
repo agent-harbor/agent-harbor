@@ -1,4 +1,4 @@
-<!-- cspell:ignore blockmap -->
+<!-- cspell:ignore blockmap sufile -->
 
 # AgentFS — Backing Storage Lifecycle and Resource Pooling
 
@@ -58,13 +58,160 @@ When `memory_budget_bytes == 0`:
 
 ## 2. Kernel-Assisted I/O
 
-### FSKit (macOS)
+### FSKit (macOS) — NILFS-Inspired Device Allocator
 
-When kernel-assisted I/O is enabled, AgentFS implements `FSVolumeKernelOffloadedIOOperations`:
+When kernel-assisted I/O is enabled, AgentFS implements `FSVolumeKernelOffloadedIOOperations` with a **log-structured, append-only device allocator** inspired by [NILFS2](https://docs.kernel.org/filesystems/nilfs2.html). The design is simplified relative to NILFS2 because per-task bump areas are discarded as a whole, eliminating the need for garbage collection.
 
-- **Bump-pointer allocator**: Since AgentFS preserves all data (deleted files become history), a simple append-only allocator over the block device suffices. No space reclamation is needed within the device lifetime.
-- **Tiered storage**: Per-branch, the allocator first writes to the RAM disk. If the RAM disk is exhausted, it switches to the sparse file-backed block device.
-- **Block device sources**: Each branch gets its own RAM disk (`hdiutil attach -nomount ram://...`) and/or sparse file-backed device (`hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount <sparse-file>`).
+#### Design Principles (NILFS2 parallels)
+
+| NILFS2 Concept                          | AgentFS Equivalent                                                  | Rationale                           |
+| --------------------------------------- | ------------------------------------------------------------------- | ----------------------------------- |
+| Log-structured segments                 | Per-branch `BumpSegment` on block device                            | Sequential writes, no seeks         |
+| Checkpoint = super-root at log position | Checkpoint = `(bump_offset, metadata_snapshot)`                     | Immutable history point             |
+| B-tree per inode (logical block → VBN)  | `ExtentMap` per `ContentId` (logical offset → device offset)        | O(log n) read lookups               |
+| DAT (Disk Address Translation)          | **Omitted** — no GC means no block relocation                       | Saves one B-tree traversal per read |
+| Segment usage file (sufile)             | **Omitted** — bulk discard eliminates per-segment liveness tracking |                                     |
+| GC / segment cleaner                    | **Omitted** — per-task areas discarded as a whole                   |                                     |
+| Copy-on-write B-tree nodes              | `ContentDescriptor::Cow` (metadata-only, no data copy)              | O(1) snapshot creation              |
+
+**Key advantage over NILFS2**: one fewer indirection per read. NILFS2 does `inode B-tree → VBN → DAT → physical`. AgentFS does `ExtentMap → physical` directly because blocks are never relocated.
+
+#### Architecture: Single Source of Truth in Rust
+
+```
+┌─────────────────────────────────────────────────────┐
+│  Kernel (XNU)                                       │
+│  DMA reads/writes block device at physical offsets  │
+└───────────────┬─────────────────────────────────────┘
+                │ blockmapFile → packs DeviceExtents
+┌───────────────┼─────────────────────────────────────┐
+│  Swift (AgentFsVolumeOffloaded)                     │
+│  Thin relay: calls Rust FFI, packs into packer      │
+│  No extent bookkeeping of its own                   │
+└───────────────┼─────────────────────────────────────┘
+                │ FFI: af_blockmap_file / af_complete_io
+┌───────────────┼─────────────────────────────────────┐
+│  Rust VFS + DeviceAllocator                         │
+│  • Authoritative extent maps (ContentDescriptor)    │
+│  • Per-branch BumpSegments on block device          │
+│  • COW chain resolution for reads                   │
+│  • O(1) snapshot via segment freeze                 │
+└───────────────┼─────────────────────────────────────┘
+                │
+┌───────────────┼─────────────────────────────────────┐
+│  Block Device (sparse file via hdiutil)             │
+│  [seg0: branch A frozen][seg1: branch A active]     │
+│  [seg2: branch B active][............free........]  │
+└─────────────────────────────────────────────────────┘
+```
+
+- **Rust VFS** = authoritative owner of all extent maps and metadata.
+- **Swift** = thin relay: calls Rust FFI in `blockmapFile`, packs results into `FSExtentPacker`.
+- **Block device** = sole data store. The Rust allocator tracks offsets but never touches data bytes — the kernel DMAs data directly.
+- **No temp file** — the bump allocator is metadata-only. It advances a write pointer and records extents on the block device. Data is read/written by the kernel via offloaded I/O.
+
+#### Data Structures
+
+##### DeviceExtent — one contiguous region on the block device
+
+```rust
+pub struct DeviceExtent {
+    pub device_offset: u64,  // Physical byte offset on block device
+    pub file_offset: u64,    // Logical byte offset within the file
+    pub length: u64,         // Length in bytes (block-aligned)
+}
+```
+
+Analogous to a NILFS2 "block run" in a B-tree leaf, but storing physical addresses directly (no VBN indirection).
+
+##### ExtentMap — per-file logical-to-physical mapping
+
+```rust
+pub struct ExtentMap {
+    extents: Vec<DeviceExtent>,  // Sorted by file_offset, non-overlapping
+}
+```
+
+Analogous to NILFS2's per-inode B-tree. Simplified to a sorted Vec since files typically have few extents. Binary search gives O(log n) lookups; for the common case (single extent for a sequentially written file), this is O(1).
+
+Each write appends a new `DeviceExtent`. No reallocation of previous data — the file becomes logically fragmented but each extent is individually addressable. This matches NILFS2's behavior where each write creates new blocks in the log.
+
+##### ContentDescriptor — COW-aware file content
+
+```rust
+pub enum ContentDescriptor {
+    /// File owns its extent map exclusively. Writes append directly.
+    Owned { extent_map: ExtentMap, logical_size: u64 },
+
+    /// Copy-on-write: reads fall through to base for ranges not overridden.
+    /// Created when branching from a snapshot (O(1), no data copy).
+    Cow {
+        base: ContentId,         // Base content to read from
+        overrides: ExtentMap,    // New extents written in this branch
+        logical_size: u64,
+    },
+}
+```
+
+NILFS2 parallel: in NILFS2, all files in a checkpoint share the same B-tree structure until modified. The `Cow` variant achieves the same sharing without B-tree node copying.
+
+##### BumpSegment — per-branch write region
+
+```rust
+pub struct BumpSegment {
+    pub base_offset: u64,    // Start of segment on device
+    pub write_cursor: u64,   // Current bump pointer (monotonically advancing)
+    pub capacity: u64,       // Segment capacity
+    pub owner: BranchId,     // Owning branch
+    pub frozen: bool,        // True after snapshot (no more writes)
+}
+```
+
+NILFS2 parallel: analogous to NILFS2 segments. Unlike NILFS2, segments are never cleaned — they're discarded as a whole when the task/branch is deleted.
+
+##### DeviceAllocator — unified allocator
+
+Manages all segments and content descriptors. Key operations:
+
+- `allocate_extent(branch_id, content_id, file_offset, length)` → advances bump pointer, appends `DeviceExtent`
+- `resolve_extents(content_id, file_offset, length)` → walks COW chain, returns device extents
+- `clone_cow(base)` → O(1) metadata operation creating a `Cow` descriptor
+- `freeze_segment(branch_id)` → marks segment read-only (snapshot)
+- `discard_branch_segments(branch_id)` → bulk reclaim (branch delete)
+
+#### Read Path (optimized for current state)
+
+```
+resolve_path → ContentId → resolve_extents:
+  Owned: binary search extent_map [O(log n), usually O(1)]
+  Cow:   check overrides first, fall through to base [O(depth), typically 1 hop]
+→ pack DeviceExtents into FSExtentPacker → kernel DMA
+```
+
+Performance: 1 HashMap lookup + 1 binary search. No indirection layer (no DAT).
+
+#### Write Path
+
+```
+resolve_path → if Clean: clone_cow (O(1), no data copy) → mark Dirty
+→ if existing extent covers range: return it (overwrite in place)
+→ else: allocate_extent in branch's BumpSegment [O(1) bump]
+→ pack DeviceExtent → kernel DMA → completeIO updates size
+```
+
+Each write bumps the pointer by exactly the write size (block-aligned). No pre-allocation waste.
+
+#### Snapshot / Branch Lifecycle
+
+1. **Snapshot** = freeze active `BumpSegment` + mark all streams `Clean`. O(1) per-segment, O(n) for stream marking.
+2. **Branch from snapshot** = share `ContentId`s via `Cow` descriptors. No data copying.
+3. **First write in branch** = create `Cow` override with new extent at the branch's bump pointer.
+4. **Branch discard** = `discard_branch_segments` frees all segments owned by the branch.
+
+#### Block Device Sources
+
+- **Tiered storage**: Per-branch, the allocator first writes to a RAM disk (`hdiutil attach -nomount ram://...`). If exhausted, it switches to a sparse file-backed block device.
+- **Block device sources**: Each branch gets its own RAM disk and/or sparse file-backed device (`hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount <sparse-file>`).
 
 ### FUSE (Linux)
 
