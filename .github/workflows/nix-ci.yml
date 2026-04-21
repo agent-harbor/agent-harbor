@@ -47,7 +47,7 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin]
             system: aarch64-darwin
 
     name: Build devshell | ${{ matrix.name }}
@@ -94,7 +94,7 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3, bare-metal]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin]
             system: aarch64-darwin
 
     name: Build package | ${{ matrix.name }}
