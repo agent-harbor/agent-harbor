@@ -9,6 +9,7 @@ members = [
   # AgentFS crates
   "crates/agentfs",
   "crates/agentfs-backstore-macos",
+  "crates/agentfs-bench",
   "crates/agentfs-client",
   "crates/agentfs-concurrency-stress-tests",
   "crates/agentfs-control-cli",
