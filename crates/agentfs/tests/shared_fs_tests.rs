@@ -395,7 +395,7 @@ async fn setup_mode_with_backstore(
             label: Some("shared-fs-test-bump".to_string()),
             fuse_standalone: true,
             use_bump_allocator: true,
-            sparse_device_size_mb: 50,
+            sparse_device_size_mb: 100,
             ..Default::default()
         },
     };
@@ -818,7 +818,7 @@ async fn setup_overlay_test(
             label: Some("overlay-test-bump".to_string()),
             fuse_standalone: true,
             use_bump_allocator: true,
-            sparse_device_size_mb: 50,
+            sparse_device_size_mb: 100,
             ..Default::default()
         },
     };

@@ -115,6 +115,36 @@ func af_get_file_extents(
     _ out_count: UnsafeMutablePointer<UInt32>?
 ) -> Int32
 
+@_silgen_name("af_blockmap_file")
+func af_blockmap_file(
+    _ fs: UInt64,
+    _ branch_id: UnsafePointer<CChar>?,
+    _ path: UnsafePointer<CChar>?,
+    _ offset: UInt64,
+    _ length: UInt64,
+    _ is_write: UInt32,
+    _ out_extents: UnsafeMutablePointer<AfBlockExtent>?,
+    _ max_extents: UInt32,
+    _ out_count: UnsafeMutablePointer<UInt32>?
+) -> Int32
+
+@_silgen_name("af_complete_io")
+func af_complete_io(
+    _ fs: UInt64,
+    _ branch_id: UnsafePointer<CChar>?,
+    _ path: UnsafePointer<CChar>?,
+    _ offset: UInt64,
+    _ length: UInt64,
+    _ is_write: UInt32
+) -> Int32
+
+@_silgen_name("af_init_device_allocator")
+func af_init_device_allocator(
+    _ fs: UInt64,
+    _ device_capacity: UInt64,
+    _ block_size: UInt64
+) -> Int32
+
 @available(macOS 15.4, *)
 private struct ProcessIdentityKey: Hashable {
     let pid: pid_t
@@ -136,7 +166,7 @@ class AgentFsVolume: FSVolume {
 
     /// Call body with a NUL-terminated C string created from a Data buffer.
     @inline(__always)
-    private func withNullTerminatedCStr<R>(_ bytes: Data, _ body: (UnsafePointer<CChar>) -> R) -> R {
+    fileprivate func withNullTerminatedCStr<R>(_ bytes: Data, _ body: (UnsafePointer<CChar>) -> R) -> R {
         var tmp = bytes
         tmp.append(0)
         return tmp.withUnsafeBytes { raw in
@@ -611,7 +641,7 @@ extension AgentFsVolume: FSVolume.Operations {
         logger.debug("synchronize")
     }
 
-    private func fetchAttributesFor(_ agentItem: AgentFsItem) throws -> FSItem.Attributes {
+    fileprivate func fetchAttributesFor(_ agentItem: AgentFsItem) throws -> FSItem.Attributes {
         var buffer = [CChar](repeating: 0, count: 64)
         let ok = coreQueue.sync { () -> Bool in
             let callingPid = getCallingPid()
@@ -2148,6 +2178,10 @@ extension AgentFsVolume: FSVolume.ItemDeactivation {
 /// routes **all** file I/O through `blockmapFile()` — the kernel reads/writes
 /// the backing block device directly without user-space data copies.
 ///
+/// This is a thin FFI relay: all extent allocation and tracking is done in the
+/// Rust `DeviceAllocatorBackend`. Swift just calls `af_blockmap_file` and packs
+/// the results into `FSExtentPacker`.
+///
 /// `AgentFsUnary.loadResource()` instantiates this class when the resource is
 /// an `FSBlockDeviceResource` (i.e. a backing sparse file was attached for the
 /// BumpAllocator backstore). Otherwise the plain `AgentFsVolume` is used and
@@ -2195,20 +2229,23 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
             throw fs_errorForPOSIXError(POSIXError.ENOTSUP.rawValue)
         }
 
+        let isWrite = flags.contains(.write)
         let (branchHex, subpath) = parseBranchPath(agentItem.pathBytes)
 
+        // Single FFI call to Rust DeviceAllocator — handles COW, allocation, resolution.
         var extents = [AfBlockExtent](repeating: AfBlockExtent(device_offset: 0, length: 0), count: 16)
         var count: UInt32 = 0
 
         let result: Int32 = coreQueue.sync {
             branchHex.withCString { branchCStr in
                 subpath.withCString { pathCStr in
-                    af_get_file_extents(
+                    af_blockmap_file(
                         fsHandle,
                         branchCStr,
                         pathCStr,
                         UInt64(offset),
                         UInt64(length),
+                        isWrite ? 1 : 0,
                         &extents,
                         16,
                         &count
@@ -2218,9 +2255,7 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
         }
 
         if result != 0 {
-            if let error = afResultToFSKitError(result) {
-                throw error
-            }
+            if let error = afResultToFSKitError(result) { throw error }
             throw fs_errorForPOSIXError(POSIXError.EIO.rawValue)
         }
 
@@ -2238,9 +2273,7 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
                 length: Int(extents[i].length)
             )
             logicalPos += Int64(extents[i].length)
-            if !canPackMore {
-                break
-            }
+            if !canPackMore { break }
         }
     }
 
@@ -2252,8 +2285,31 @@ extension AgentFsVolumeOffloaded: FSVolumeKernelOffloadedIOOperations {
         flags: FSCompleteIOFlags,
         operationID: FSOperationID
     ) async throws {
-        // No cleanup needed — bump allocator data is persistent and the extent
-        // mapping remains valid for the lifetime of the mount.
+        guard let agentItem = file as? AgentFsItem else { return }
+
+        let isWrite = flags.contains(.write)
+        let (branchHex, subpath) = parseBranchPath(agentItem.pathBytes)
+
+        // Notify Rust VFS so it updates file size metadata.
+        let _ = coreQueue.sync {
+            branchHex.withCString { branchCStr in
+                subpath.withCString { pathCStr in
+                    af_complete_io(
+                        fsHandle,
+                        branchCStr,
+                        pathCStr,
+                        UInt64(offset),
+                        UInt64(length),
+                        isWrite ? 1 : 0
+                    )
+                }
+            }
+        }
+
+        // Refresh cached attributes so FSKit sees updated size/times.
+        if isWrite {
+            do { let _ = try fetchAttributesFor(agentItem) } catch { }
+        }
     }
 
     func createFile(

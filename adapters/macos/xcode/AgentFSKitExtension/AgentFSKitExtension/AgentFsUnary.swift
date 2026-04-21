@@ -59,14 +59,28 @@ final class AgentFsUnary: FSUnaryFileSystem, FSUnaryFileSystemOperations {
 
         logger.info("AgentFS core initialized successfully")
 
-        // Always use user-space I/O volume for now.
-        // Kernel-offloaded I/O (AgentFsVolumeOffloaded) requires the BumpAllocator
-        // backstore, but the extension doesn't know which backstore mode is active.
-        // TODO: Query backstore mode via FFI and use AgentFsVolumeOffloaded when
-        // BumpAllocator is confirmed.
+        // Choose volume type based on resource:
+        // - FSBlockDeviceResource → AgentFsVolumeOffloaded (kernel-offloaded I/O)
+        // - Other → AgentFsVolume (user-space ReadWriteOperations)
         let volume: AgentFsVolume
-        logger.info("Using user-space I/O volume")
-        volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
+        if let blockDevice = resource as? FSBlockDeviceResource {
+            logger.info("Block device detected (\(blockDevice.bsdName, privacy: .public)) — using kernel-offloaded I/O")
+            volume = AgentFsVolumeOffloaded(resource: resource, coreHandle: coreHandle)
+
+            // Initialize the Rust DeviceAllocator with the block device's capacity.
+            let fsHandle = UInt64(UInt(bitPattern: coreHandle!))
+            let deviceCapacity = UInt64(blockDevice.blockCount) * UInt64(blockDevice.blockSize)
+            let blockSize = UInt64(blockDevice.blockSize)
+            let rc = af_init_device_allocator(fsHandle, deviceCapacity, blockSize)
+            if rc != 0 {
+                logger.warning("Failed to initialize DeviceAllocator (rc=\(rc)), falling back to user-space I/O")
+            } else {
+                logger.info("DeviceAllocator initialized: capacity=\(deviceCapacity), blockSize=\(blockSize)")
+            }
+        } else {
+            logger.info("Non-block-device resource — using user-space I/O")
+            volume = AgentFsVolume(resource: resource, coreHandle: coreHandle)
+        }
         replyHandler(volume, nil)
     }
 

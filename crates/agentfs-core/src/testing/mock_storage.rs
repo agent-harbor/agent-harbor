@@ -183,6 +183,10 @@ impl MockStorageBackend {
 }
 
 impl StorageBackend for MockStorageBackend {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         self.check_fault("read")?;
         self.inner.read(id, offset, buf)

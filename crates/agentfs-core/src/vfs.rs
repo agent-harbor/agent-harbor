@@ -6822,6 +6822,130 @@ impl FsCore {
         Ok(vec![(dev_offset + offset, clamped_length)])
     }
 
+    /// Blockmap a file for kernel-offloaded I/O (FSKit `blockmapFile`).
+    ///
+    /// For writes: triggers COW if needed, allocates device extents.
+    /// For reads: resolves extent chain (including COW fallthrough).
+    ///
+    /// Returns `(device_offset, length)` tuples suitable for packing
+    /// into `FSExtentPacker`.
+    pub fn blockmap_file(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+        is_write: bool,
+    ) -> FsResult<Vec<(u64, u64)>> {
+        tracing::debug!(
+            "blockmap_file: branch={:?} path={:?} offset={} length={} is_write={}",
+            branch_id,
+            path,
+            offset,
+            length,
+            is_write
+        );
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+
+        let content_id = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+            match &mut node.kind {
+                NodeKind::File { streams } => {
+                    let stream = streams.get_mut("").ok_or(FsError::NotFound)?;
+                    if is_write && self.is_content_shared(stream) {
+                        // COW trigger: create independent copy for writes.
+                        let new_content_id = self.storage.clone_cow(stream.content_id)?;
+                        stream.content_id = new_content_id;
+                        stream.mark_dirty();
+                    } else if is_write {
+                        stream.mark_dirty();
+                    }
+                    stream.content_id
+                }
+                _ => return Err(FsError::InvalidArgument),
+            }
+        };
+
+        // Delegate to the DeviceAllocatorBackend if available.
+        if let Some(device_alloc) =
+            self.storage
+                .as_any()
+                .downcast_ref::<crate::device_allocator::DeviceAllocatorBackend>()
+        {
+            return device_alloc.blockmap_file(branch_id, content_id, offset, length, is_write);
+        }
+
+        // Fallback: use get_physical_extent for non-device backends.
+        if is_write {
+            // For non-device backends, grow the file if needed.
+            let end = offset + length;
+            self.storage.truncate(content_id, end)?;
+        }
+        match self.storage.get_physical_extent(content_id) {
+            Some((dev_offset, dev_length)) => {
+                if offset >= dev_length {
+                    return Ok(vec![]);
+                }
+                let available = dev_length - offset;
+                let clamped = if length == 0 {
+                    available
+                } else {
+                    std::cmp::min(length, available)
+                };
+                Ok(vec![(dev_offset + offset, clamped)])
+            }
+            None => Ok(vec![]),
+        }
+    }
+
+    /// Notify the VFS that kernel I/O completed (FSKit `completeIO`).
+    ///
+    /// Updates file size metadata after the kernel wrote directly to the
+    /// block device, bypassing the VFS write path.
+    pub fn complete_io(
+        &self,
+        branch_id: BranchId,
+        path: &Path,
+        offset: u64,
+        length: u64,
+        is_write: bool,
+    ) -> FsResult<()> {
+        if !is_write {
+            return Ok(());
+        }
+
+        let (node_id, _) = self.resolve_path_impl(branch_id, path, None)?;
+        let new_end = offset + length;
+
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        if let NodeKind::File { streams } = &mut node.kind {
+            if let Some(stream) = streams.get_mut("") {
+                if new_end > stream.size {
+                    stream.size = new_end;
+                }
+                if let Some(device_alloc) =
+                    self.storage
+                        .as_any()
+                        .downcast_ref::<crate::device_allocator::DeviceAllocatorBackend>()
+                {
+                    device_alloc.complete_io(stream.content_id, offset, length);
+                }
+            }
+        }
+
+        // Update modification time.
+        let (sec, nsec) = FsCore::current_time_components();
+        let node = nodes.get_mut(&node_id).ok_or(FsError::NotFound)?;
+        node.times.mtime = sec;
+        node.times.mtime_nsec = nsec;
+        node.times.ctime = sec;
+        node.times.ctime_nsec = nsec;
+
+        Ok(())
+    }
+
     /// Configure overlay root after FsCore creation (for FSKit extension).
     /// This enables overlay mode with the given lower filesystem root path,
     /// allowing the VFS to serve files from the host filesystem.
@@ -6866,6 +6990,12 @@ impl FsCore {
     ///
     /// This should only be called on a freshly created FsCore before any data
     /// has been written, as existing in-memory data will not be migrated.
+    /// Replace the storage backend. Used by the FFI to switch to
+    /// DeviceAllocatorBackend for kernel-offloaded I/O.
+    pub fn set_storage(&mut self, storage: Arc<dyn StorageBackend>) {
+        self.storage = storage;
+    }
+
     pub fn create_backstore_bump_allocator(
         &mut self,
         capacity_bytes: u64,

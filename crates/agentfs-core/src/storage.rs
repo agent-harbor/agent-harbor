@@ -18,7 +18,10 @@ use crate::config::BackstoreMode;
 use crate::error::FsResult;
 use crate::{Backstore, ContentId, FsError, types::FallocateMode};
 
-pub trait StorageBackend: Send + Sync {
+pub trait StorageBackend: Send + Sync + std::any::Any {
+    /// Downcast support for runtime type checks (e.g., DeviceAllocatorBackend).
+    fn as_any(&self) -> &dyn std::any::Any;
+
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize>;
     fn write(&self, id: ContentId, offset: u64, data: &[u8]) -> FsResult<usize>;
     fn truncate(&self, id: ContentId, new_len: u64) -> FsResult<()>;
@@ -126,6 +129,10 @@ impl InMemoryBackend {
 }
 
 impl StorageBackend for InMemoryBackend {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn read(&self, id: ContentId, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
         let data = self.data.lock().unwrap();
         let content = data.get(&id).ok_or(FsError::NotFound)?;
@@ -556,6 +563,10 @@ impl HostFsBackend {
 }
 
 impl StorageBackend for HostFsBackend {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn get_content_path(&self, id: ContentId) -> Option<std::path::PathBuf> {
         Some(self.content_path(id))
     }

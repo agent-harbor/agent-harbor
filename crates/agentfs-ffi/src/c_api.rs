@@ -2338,6 +2338,161 @@ pub unsafe extern "C" fn af_get_file_extents(
     }
 }
 
+/// Blockmap a file for kernel-offloaded I/O.
+///
+/// For writes (`is_write=1`): triggers COW if needed, allocates device extents.
+/// For reads (`is_write=0`): resolves extent chain (including COW fallthrough).
+///
+/// Returns AfOk on success. `out_count` is set to the number of extents.
+#[no_mangle]
+pub unsafe extern "C" fn af_blockmap_file(
+    fs: AfFs,
+    branch_id_ptr: *const c_char,
+    path_ptr: *const c_char,
+    offset: u64,
+    length: u64,
+    is_write: u32,
+    out_extents: *mut AfBlockExtent,
+    max_extents: u32,
+    out_count: *mut u32,
+) -> AfResult {
+    if branch_id_ptr.is_null() || path_ptr.is_null() || out_extents.is_null() || out_count.is_null()
+    {
+        return AfResult::AfErrInval;
+    }
+
+    let branch_str = match unsafe { CStr::from_ptr(branch_id_ptr) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+    let branch_id: agentfs_core::BranchId = if branch_str == "default" {
+        agentfs_core::BranchId::DEFAULT
+    } else {
+        match branch_str.parse() {
+            Ok(id) => id,
+            Err(_) => return AfResult::AfErrInval,
+        }
+    };
+    let path_str = match unsafe { CStr::from_ptr(path_ptr) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    match core.blockmap_file(
+        branch_id,
+        Path::new(path_str),
+        offset,
+        length,
+        is_write != 0,
+    ) {
+        Ok(extents) => {
+            let count = extents.len().min(max_extents as usize);
+            for (i, &(dev_offset, len)) in extents.iter().take(count).enumerate() {
+                unsafe {
+                    *out_extents.add(i) = AfBlockExtent {
+                        device_offset: dev_offset,
+                        length: len,
+                    };
+                }
+            }
+            unsafe { *out_count = count as u32 };
+            AfResult::AfOk
+        }
+        Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
+/// Notify the VFS that kernel I/O completed (FSKit `completeIO`).
+///
+/// Updates file size metadata after the kernel wrote directly to the
+/// block device, bypassing the VFS write path.
+#[no_mangle]
+pub unsafe extern "C" fn af_complete_io(
+    fs: AfFs,
+    branch_id_ptr: *const c_char,
+    path_ptr: *const c_char,
+    offset: u64,
+    length: u64,
+    is_write: u32,
+) -> AfResult {
+    if branch_id_ptr.is_null() || path_ptr.is_null() {
+        return AfResult::AfErrInval;
+    }
+
+    let branch_str = match unsafe { CStr::from_ptr(branch_id_ptr) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+    let branch_id: agentfs_core::BranchId = if branch_str == "default" {
+        agentfs_core::BranchId::DEFAULT
+    } else {
+        match branch_str.parse() {
+            Ok(id) => id,
+            Err(_) => return AfResult::AfErrInval,
+        }
+    };
+    let path_str = match unsafe { CStr::from_ptr(path_ptr) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return AfResult::AfErrInval,
+    };
+
+    let instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get(&fs) {
+        Some(c) => c,
+        None => return AfResult::AfErrInval,
+    };
+
+    match core.complete_io(
+        branch_id,
+        Path::new(path_str),
+        offset,
+        length,
+        is_write != 0,
+    ) {
+        Ok(()) => AfResult::AfOk,
+        Err(e) => fs_error_to_af_result(&e),
+    }
+}
+
+/// Initialize the device allocator for kernel-offloaded I/O.
+///
+/// Switches the FsCore's storage backend to `DeviceAllocatorBackend`
+/// with the given device capacity and block size. Must be called before
+/// any file operations on the offloaded volume.
+#[no_mangle]
+pub unsafe extern "C" fn af_init_device_allocator(
+    fs: AfFs,
+    device_capacity: u64,
+    block_size: u64,
+) -> AfResult {
+    tracing::info!(
+        "af_init_device_allocator: fs={}, capacity={}, block_size={}",
+        fs,
+        device_capacity,
+        block_size
+    );
+
+    let mut instances = FS_INSTANCES.lock().unwrap();
+    let core = match instances.get_mut(&fs) {
+        Some(c) => c,
+        None => {
+            tracing::error!("af_init_device_allocator: fs handle {} not found", fs);
+            return AfResult::AfErrInval;
+        }
+    };
+
+    let backend =
+        agentfs_core::device_allocator::DeviceAllocatorBackend::new(device_capacity, block_size);
+    core.set_storage(std::sync::Arc::new(backend));
+    AfResult::AfOk
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

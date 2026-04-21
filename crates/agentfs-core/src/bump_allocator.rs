@@ -156,6 +156,10 @@ impl BumpAllocatorBackend {
 }
 
 impl StorageBackend for BumpAllocatorBackend {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+
     fn get_physical_extent(&self, id: ContentId) -> Option<(u64, u64)> {
         self.allocations
             .lock()
