@@ -33,16 +33,16 @@ mkdir -p "$BENCH_DIR" "$NILFS_MNT" "$EXT4_MNT" "$TMPFS_MNT"
 # --- NILFS2 ---
 echo "--- Setting up NILFS2 filesystem ---"
 if ! command -v mkfs.nilfs2 &>/dev/null; then
-    echo "ERROR: mkfs.nilfs2 not found. Install nilfs-utils:"
-    echo "  Debian/Ubuntu: sudo apt install nilfs-tools"
-    echo "  Fedora:        sudo dnf install nilfs-utils"
-    echo "  Arch:          sudo pacman -S nilfs-utils"
-    exit 1
+  echo "ERROR: mkfs.nilfs2 not found. Install nilfs-utils:"
+  echo "  Debian/Ubuntu: sudo apt install nilfs-tools"
+  echo "  Fedora:        sudo dnf install nilfs-utils"
+  echo "  Arch:          sudo pacman -S nilfs-utils"
+  exit 1
 fi
 
 if mountpoint -q "$NILFS_MNT" 2>/dev/null; then
-    echo "  Already mounted at $NILFS_MNT, unmounting..."
-    sudo umount "$NILFS_MNT"
+  echo "  Already mounted at $NILFS_MNT, unmounting..."
+  sudo umount "$NILFS_MNT"
 fi
 
 dd if=/dev/zero of="$NILFS_IMG" bs=1M count="$SIZE_MB" status=progress 2>&1
@@ -54,7 +54,7 @@ echo "  NILFS2 mounted at $NILFS_MNT"
 # --- ext4 (baseline comparison) ---
 echo "--- Setting up ext4 filesystem (baseline) ---"
 if mountpoint -q "$EXT4_MNT" 2>/dev/null; then
-    sudo umount "$EXT4_MNT"
+  sudo umount "$EXT4_MNT"
 fi
 
 dd if=/dev/zero of="$EXT4_IMG" bs=1M count="$SIZE_MB" status=progress 2>&1
@@ -66,7 +66,7 @@ echo "  ext4 mounted at $EXT4_MNT"
 # --- tmpfs (memory-speed baseline) ---
 echo "--- Setting up tmpfs (memory baseline) ---"
 if mountpoint -q "$TMPFS_MNT" 2>/dev/null; then
-    sudo umount "$TMPFS_MNT"
+  sudo umount "$TMPFS_MNT"
 fi
 
 sudo mount -t tmpfs -o size="${SIZE_MB}m" tmpfs "$TMPFS_MNT"

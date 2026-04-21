@@ -97,5 +97,10 @@ fn bench_extent_covers(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_extent_resolve, bench_extent_insert, bench_extent_covers);
+criterion_group!(
+    benches,
+    bench_extent_resolve,
+    bench_extent_insert,
+    bench_extent_covers
+);
 criterion_main!(benches);

@@ -53,9 +53,7 @@ pub fn snapshot_and_branch(
     alloc: &DeviceAllocatorBackend,
     ids: &[agentfs_core::types::ContentId],
 ) -> Vec<agentfs_core::types::ContentId> {
-    ids.iter()
-        .map(|&id| alloc.clone_cow(id).unwrap())
-        .collect()
+    ids.iter().map(|&id| alloc.clone_cow(id).unwrap()).collect()
 }
 
 /// Workload parameters for the NILFS2 comparison benchmark.

@@ -23,12 +23,12 @@ cd crates/agentfs-bench
 
 ## What Gets Compared
 
-| Component | What it tests | Platform |
-|---|---|---|
+| Component                  | What it tests                                                             | Platform        |
+| -------------------------- | ------------------------------------------------------------------------- | --------------- |
 | **DeviceAllocator** (Rust) | Pure metadata operations: extent allocation, COW clone, extent resolution | Any (no kernel) |
-| **NILFS2** (kernel) | Full filesystem: log-structured writes, checkpoints, GC | Linux only |
-| **ext4** (kernel) | Baseline: conventional journaling filesystem | Linux only |
-| **tmpfs** (kernel) | Memory-speed baseline: shows kernel VFS overhead | Linux only |
+| **NILFS2** (kernel)        | Full filesystem: log-structured writes, checkpoints, GC                   | Linux only      |
+| **ext4** (kernel)          | Baseline: conventional journaling filesystem                              | Linux only      |
+| **tmpfs** (kernel)         | Memory-speed baseline: shows kernel VFS overhead                          | Linux only      |
 
 ## Benchmark Components
 
@@ -76,18 +76,18 @@ completed on a Linux machine:
 ### In `run-bench.sh`
 
 - [ ] Extend `nilfs2-vs-agentfs` binary to accept `--ext4-dir` for
-  side-by-side ext4 comparison
+      side-by-side ext4 comparison
 - [ ] Add btree-ondisk criterion benchmark (`benches/btree_comparison.rs`)
-  comparing NILFS2-derived B-tree against our ExtentMap sorted Vec
+      comparing NILFS2-derived B-tree against our ExtentMap sorted Vec
 
 ### In `run-fio-bench.sh`
 
 - [ ] Workload 5: Large sequential write (128K blocks, 500MB)
 - [ ] Workload 6: Append-only write pattern (models bump allocator I/O)
 - [ ] Workload 7: Snapshot overhead — measure read latency before/after
-  NILFS2 checkpoint vs our COW
+      NILFS2 checkpoint vs our COW
 - [ ] Workload 8: Write amplification — measure actual vs logical bytes
-  using `/sys/block/loopN/stat`
+      using `/sys/block/loopN/stat`
 - [ ] Workload 9: Concurrent branch simulation (two writers, separate dirs)
 
 ### In `src/nilfs2_vs_agentfs.rs`

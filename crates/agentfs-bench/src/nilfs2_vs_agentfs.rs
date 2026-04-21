@@ -1,6 +1,8 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+#![allow(clippy::disallowed_methods)] // benchmark binary outputs results to stdout
+
 //! NILFS2 vs AgentFS DeviceAllocator comparison benchmark.
 //!
 //! This binary runs equivalent I/O workloads on:
@@ -117,9 +119,7 @@ fn bench_device_allocator() {
         let start = Instant::now();
         let mut offset = 0u64;
         while offset < total {
-            let _ = alloc
-                .blockmap_file(branch, id, offset, block_size, true)
-                .unwrap();
+            let _ = alloc.blockmap_file(branch, id, offset, block_size, true).unwrap();
             offset += block_size;
         }
         alloc.complete_io(id, 0, total);
@@ -274,10 +274,7 @@ fn bench_nilfs2_filesystem(dir: &Path) {
 
         if has_mkcp {
             let start = Instant::now();
-            let status = std::process::Command::new("mkcp")
-                .arg(dir)
-                .status()
-                .unwrap();
+            let status = std::process::Command::new("mkcp").arg(dir).status().unwrap();
             let elapsed = start.elapsed();
             if status.success() {
                 println!(
