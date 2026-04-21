@@ -16,6 +16,7 @@ use crate::correction::DomainErrorCorrector;
 /// Primarily an input channel — the user speaks, and the system transcribes
 /// and corrects the text. Output (TTS) is stubbed for future work.
 pub struct VoiceChannel {
+    #[cfg_attr(not(feature = "local-whisper"), allow(dead_code))]
     corrector: Option<DomainErrorCorrector>,
 }
 

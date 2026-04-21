@@ -14,14 +14,8 @@ type TaskFeedHeaderProps = {
 };
 
 export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
-  const {
-    statusFilter,
-    setStatusFilter,
-    statusOptions,
-    sessionsData,
-    repoFilter,
-    setRepoFilter,
-  } = useSession();
+  const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
+    useSession();
 
   const sessionsInfo = createMemo<SessionsResponse>(() => {
     const propData = props.initialSessions;

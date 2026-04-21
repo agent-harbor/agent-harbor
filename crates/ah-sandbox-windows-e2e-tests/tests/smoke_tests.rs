@@ -45,9 +45,8 @@ mod windows_tests {
         // Resume and wait for completion
         unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
-        let exit_code =
-            unsafe { inject::wait_process(process.raw(), 10_000) }
-                .expect("failed to wait for process");
+        let exit_code = unsafe { inject::wait_process(process.raw(), 10_000) }
+            .expect("failed to wait for process");
 
         assert_eq!(
             exit_code, 0,

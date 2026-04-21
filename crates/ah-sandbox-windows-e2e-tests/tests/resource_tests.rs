@@ -166,9 +166,8 @@ mod windows_resource_tests {
 
         unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
-        let exit_code =
-            unsafe { inject::wait_process(process.raw(), 10_000) }
-                .expect("failed to wait for process");
+        let exit_code = unsafe { inject::wait_process(process.raw(), 10_000) }
+            .expect("failed to wait for process");
 
         assert_eq!(
             exit_code, 0,
@@ -198,9 +197,8 @@ mod windows_resource_tests {
 
         unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
-        let exit_code =
-            unsafe { inject::wait_process(process.raw(), 10_000) }
-                .expect("failed to wait for process");
+        let exit_code = unsafe { inject::wait_process(process.raw(), 10_000) }
+            .expect("failed to wait for process");
 
         assert_eq!(
             exit_code, 0,
@@ -227,9 +225,8 @@ mod windows_resource_tests {
 
         unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
-        let _exit_code =
-            unsafe { inject::wait_process(process.raw(), 10_000) }
-                .expect("failed to wait for process");
+        let _exit_code = unsafe { inject::wait_process(process.raw(), 10_000) }
+            .expect("failed to wait for process");
 
         let metrics = job.query_metrics().expect("failed to query metrics");
 
@@ -276,9 +273,8 @@ mod windows_resource_tests {
 
         unsafe { inject::resume_thread(thread.raw()) }.expect("failed to resume thread");
 
-        let _exit_code =
-            unsafe { inject::wait_process(process.raw(), 10_000) }
-                .expect("failed to wait for process");
+        let _exit_code = unsafe { inject::wait_process(process.raw(), 10_000) }
+            .expect("failed to wait for process");
 
         let metrics = job.query_metrics().expect("failed to query metrics");
 

@@ -179,7 +179,8 @@ fn install_playwright_browser(browser: &str) -> bool {
 fn playwright_browser_is_launchable(browser: &str) -> bool {
     ensure_playwright_browser_environment();
     let script = match browser {
-        "chromium" => r#"const { chromium } = require('playwright');
+        "chromium" => {
+            r#"const { chromium } = require('playwright');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -201,8 +202,10 @@ const path = require('path');
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
-})().catch(err => { console.error(err.message); process.exit(1); });"#,
-        "firefox" => r#"const { firefox } = require('playwright');
+})().catch(err => { console.error(err.message); process.exit(1); });"#
+        }
+        "firefox" => {
+            r#"const { firefox } = require('playwright');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -217,8 +220,10 @@ const path = require('path');
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
-})().catch(err => { console.error(err.message); process.exit(1); });"#,
-        "webkit" => r#"const { webkit } = require('playwright');
+})().catch(err => { console.error(err.message); process.exit(1); });"#
+        }
+        "webkit" => {
+            r#"const { webkit } = require('playwright');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -233,7 +238,8 @@ const path = require('path');
   } finally {
     fs.rmSync(profileDir, { recursive: true, force: true });
   }
-})().catch(err => { console.error(err.message); process.exit(1); });"#,
+})().catch(err => { console.error(err.message); process.exit(1); });"#
+        }
         _ => return false,
     };
 
@@ -254,10 +260,10 @@ fn require_playwright_browser(browser: &str) {
         .lock()
         .expect("Playwright browser install mutex poisoned");
 
-    if !playwright_browser_is_launchable(browser) {
-        if !install_playwright_browser(browser) || !playwright_browser_is_launchable(browser) {
-            skip_void!("Playwright browser executable is not installed");
-        }
+    if !playwright_browser_is_launchable(browser)
+        && (!install_playwright_browser(browser) || !playwright_browser_is_launchable(browser))
+    {
+        skip_void!("Playwright browser executable is not installed");
     }
 }
 

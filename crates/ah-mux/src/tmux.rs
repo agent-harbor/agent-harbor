@@ -524,12 +524,7 @@ impl TmuxMultiplexer {
     }
 
     fn ensure_pane_exists(&self, pane: &PaneId) -> Result<(), MuxError> {
-        self.run_tmux_command(&[
-            "capture-pane",
-            "-p",
-            "-t",
-            pane,
-        ])?;
+        self.run_tmux_command(&["capture-pane", "-p", "-t", pane])?;
         Ok(())
     }
 
@@ -2361,7 +2356,10 @@ mod tests {
             if use_snapshot_session {
                 let _ = writeln!(log.file, "capturing two-pane snapshot");
                 if let Ok(snapshot) = snapshot_testing::snapshot_continuous_session() {
-                    snapshot_testing::assert_snapshot_optional("complex_layout_two_panes", snapshot);
+                    snapshot_testing::assert_snapshot_optional(
+                        "complex_layout_two_panes",
+                        snapshot,
+                    );
                 }
             }
 

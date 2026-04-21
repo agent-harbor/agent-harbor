@@ -238,11 +238,11 @@ This project's design system and review briefs are at:
 
 ### Screenshot capture tools
 
-| Target                              | Command                                                         | Output                      |
-| ----------------------------------- | --------------------------------------------------------------- | --------------------------- |
-| **Storybook** (components)          | `just webui-screenshot-stories [--view <name>] [--size <size>]` | `webui/app/screenshots/`    |
-| **Electron app** (full app)         | `just electron-screenshot-stories [--size <size>]`              | `electron-app/screenshots/` |
-| **Website** (agent-harbor.com)      | `cd apps/agent-harbor.com && npx storybook dev -p 6007`        | Port 6007                   |
+| Target                         | Command                                                         | Output                      |
+| ------------------------------ | --------------------------------------------------------------- | --------------------------- |
+| **Storybook** (components)     | `just webui-screenshot-stories [--view <name>] [--size <size>]` | `webui/app/screenshots/`    |
+| **Electron app** (full app)    | `just electron-screenshot-stories [--size <size>]`              | `electron-app/screenshots/` |
+| **Website** (agent-harbor.com) | `cd apps/agent-harbor.com && npx storybook dev -p 6007`         | Port 6007                   |
 
 ### Available products
 
