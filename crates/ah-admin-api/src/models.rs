@@ -248,6 +248,253 @@ pub struct UsageStatsResponse {
 }
 
 // =============================================================================
+// Team Analytics Models
+// =============================================================================
+
+/// Time period used to slice team analytics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamAnalyticsPeriod {
+    /// Last 24 hours
+    #[serde(rename = "24h")]
+    Last24h,
+    /// Last 7 days
+    #[serde(rename = "7d")]
+    Last7d,
+    /// Last 30 days
+    #[serde(rename = "30d")]
+    Last30d,
+    /// Last 90 days
+    #[serde(rename = "90d")]
+    Last90d,
+}
+
+impl Default for TeamAnalyticsPeriod {
+    fn default() -> Self {
+        Self::Last7d
+    }
+}
+
+/// Query parameters for team analytics endpoints.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema, utoipa::IntoParams)]
+pub struct TeamAnalyticsQuery {
+    /// Time period slicer for analytics aggregation
+    #[serde(default)]
+    pub period: TeamAnalyticsPeriod,
+}
+
+/// Team member role values exposed by the admin analytics API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum TeamAnalyticsMemberRole {
+    /// Administrator
+    Admin,
+    /// Developer
+    Developer,
+    /// Read-only viewer
+    Viewer,
+}
+
+/// Subscription states exposed by the admin analytics API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamAnalyticsSubscriptionStatus {
+    /// Subscription is active
+    Active,
+    /// Subscription is in a trial period
+    Trialing,
+    /// Subscription payment is past due
+    PastDue,
+    /// Subscription is cancelled
+    Cancelled,
+}
+
+/// Workspace usage row in the team analytics response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamAnalyticsWorkspace {
+    /// Workspace identifier
+    pub id: String,
+    /// Workspace display name
+    pub name: String,
+    /// Number of repositories in the workspace
+    pub repository_count: u64,
+    /// Number of active sessions in the selected period
+    pub active_session_count: u64,
+    /// Tokens consumed by this workspace
+    pub token_count: u64,
+    /// Number of members with workspace access
+    pub member_count: u64,
+}
+
+/// Team member usage row in the team analytics response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamAnalyticsMember {
+    /// Member identifier
+    pub id: String,
+    /// Member display name
+    pub name: String,
+    /// Member email
+    pub email: String,
+    /// Member role
+    pub role: TeamAnalyticsMemberRole,
+    /// Workspaces this member belongs to
+    pub workspace_ids: Vec<String>,
+    /// Subscriptions used by this member
+    pub subscription_ids: Vec<String>,
+    /// Tokens consumed by this member
+    pub token_count: u64,
+    /// Conversation messages sent/received by this member's sessions
+    pub message_count: u64,
+    /// Lines of code generated or edited by this member's sessions
+    pub lines_of_code: u64,
+    /// Number of sessions in the selected period
+    pub session_count: u64,
+    /// Last activity timestamp (ISO 8601)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_active_at: Option<String>,
+}
+
+/// Subscription usage row in the team analytics response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamAnalyticsSubscription {
+    /// Subscription identifier
+    pub id: String,
+    /// Provider display name
+    pub provider: String,
+    /// Plan display name
+    pub plan_name: String,
+    /// Subscription status
+    pub status: TeamAnalyticsSubscriptionStatus,
+    /// Token limit for the selected period; omitted for unlimited plans
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_limit: Option<u64>,
+    /// Tokens consumed in the selected period
+    pub tokens_consumed: u64,
+    /// Renewal timestamp (ISO 8601)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub renews_at: Option<String>,
+}
+
+/// Agent/model usage row in the team analytics response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamAnalyticsAgentModelUsage {
+    /// Agent display name
+    pub agent_name: String,
+    /// Model display name
+    pub model_name: String,
+    /// Tokens consumed by this agent/model pair
+    pub token_count: u64,
+    /// Sessions using this agent/model pair
+    pub session_count: u64,
+    /// Member identifier
+    pub member_id: String,
+    /// Workspace identifier
+    pub workspace_id: String,
+}
+
+/// Conversation recording row in the team analytics response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamAnalyticsConversationRecording {
+    /// Recording identifier
+    pub id: String,
+    /// Member identifier
+    pub member_id: String,
+    /// Workspace identifier
+    pub workspace_id: String,
+    /// Conversation title
+    pub title: String,
+    /// Agent display name
+    pub agent_name: String,
+    /// Model display name
+    pub model_name: String,
+    /// Tokens consumed by the session
+    pub token_count: u64,
+    /// Session start timestamp (ISO 8601)
+    pub started_at: String,
+    /// Session duration in seconds
+    pub duration_seconds: u64,
+    /// S3 URI for the session recording object/prefix
+    pub s3_uri: String,
+}
+
+/// Response from GET /admin/team-analytics.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamAnalyticsResponse {
+    /// Time the analytics snapshot was generated (ISO 8601)
+    pub generated_at: String,
+    /// Time period used for aggregation
+    pub period: TeamAnalyticsPeriod,
+    /// Workspace usage rows
+    pub workspaces: Vec<TeamAnalyticsWorkspace>,
+    /// Member usage rows
+    pub members: Vec<TeamAnalyticsMember>,
+    /// Subscription usage rows
+    pub subscriptions: Vec<TeamAnalyticsSubscription>,
+    /// Agent/model usage rows
+    pub usage_by_agent_model: Vec<TeamAnalyticsAgentModelUsage>,
+    /// Recent conversation recordings
+    pub recordings: Vec<TeamAnalyticsConversationRecording>,
+}
+
+/// Recording file row nested under a member folder.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamRecordingFile {
+    /// Recording identifier
+    pub id: String,
+    /// Workspace identifier
+    pub workspace_id: String,
+    /// Workspace display name
+    pub workspace_name: String,
+    /// Conversation title
+    pub title: String,
+    /// Agent display name
+    pub agent_name: String,
+    /// Model display name
+    pub model_name: String,
+    /// Tokens consumed by the session
+    pub token_count: u64,
+    /// Session start timestamp (ISO 8601)
+    pub started_at: String,
+    /// Session duration in seconds
+    pub duration_seconds: u64,
+    /// S3 URI for the session recording object/prefix
+    pub s3_uri: String,
+}
+
+/// Member folder in the conversation recordings response.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamRecordingMemberFolder {
+    /// Member identifier
+    pub member_id: String,
+    /// Member display name
+    pub member_name: String,
+    /// Member email
+    pub member_email: String,
+    /// Member role
+    pub role: TeamAnalyticsMemberRole,
+    /// Number of recording files in this folder
+    pub recording_count: u64,
+    /// Total tokens across this member's recordings
+    pub total_tokens: u64,
+    /// Latest recording start timestamp (ISO 8601)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_started_at: Option<String>,
+    /// Recording files for this member
+    pub recordings: Vec<TeamRecordingFile>,
+}
+
+/// Response from GET /admin/team-analytics/recordings.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TeamRecordingsResponse {
+    /// Time the recording index was generated (ISO 8601)
+    pub generated_at: String,
+    /// Time period used for the recording index
+    pub period: TeamAnalyticsPeriod,
+    /// Member folders containing recording files
+    pub members: Vec<TeamRecordingMemberFolder>,
+}
+
+// =============================================================================
 // Audit Log Models
 // =============================================================================
 

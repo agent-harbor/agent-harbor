@@ -21,6 +21,7 @@ pub mod api_keys;
 pub mod audit;
 pub mod models;
 pub mod quotas;
+pub mod team_analytics;
 pub mod tenants;
 pub mod usage;
 
@@ -53,6 +54,9 @@ use utoipa_swagger_ui::SwaggerUi;
         api_keys::revoke_api_key,
         // Usage statistics
         usage::get_usage_stats,
+        // Team analytics
+        team_analytics::get_team_analytics,
+        team_analytics::get_team_recordings,
         // Audit logs
         audit::query_audit_logs,
     ),
@@ -75,6 +79,20 @@ use utoipa_swagger_ui::SwaggerUi;
             models::ApiKeyListResponse,
             // Usage statistics
             models::UsageStatsResponse,
+            // Team analytics
+            models::TeamAnalyticsPeriod,
+            models::TeamAnalyticsQuery,
+            models::TeamAnalyticsMemberRole,
+            models::TeamAnalyticsSubscriptionStatus,
+            models::TeamAnalyticsWorkspace,
+            models::TeamAnalyticsMember,
+            models::TeamAnalyticsSubscription,
+            models::TeamAnalyticsAgentModelUsage,
+            models::TeamAnalyticsConversationRecording,
+            models::TeamAnalyticsResponse,
+            models::TeamRecordingFile,
+            models::TeamRecordingMemberFolder,
+            models::TeamRecordingsResponse,
             // Audit logs
             models::AuditLogQuery,
             models::AuditLogEntry,
@@ -140,6 +158,12 @@ pub fn create_admin_router(state: Arc<AdminApiState>) -> Router {
         )
         // Usage statistics
         .route("/tenants/:id/usage", get(usage::get_usage_stats))
+        // Team analytics
+        .route("/team-analytics", get(team_analytics::get_team_analytics))
+        .route(
+            "/team-analytics/recordings",
+            get(team_analytics::get_team_recordings),
+        )
         // Audit logs
         .route("/audit-logs", get(audit::query_audit_logs))
         .with_state(state);
@@ -178,6 +202,8 @@ mod tests {
         assert!(openapi.paths.paths.contains_key("/admin/tenants/{id}/quotas"));
         assert!(openapi.paths.paths.contains_key("/admin/tenants/{id}/api-keys"));
         assert!(openapi.paths.paths.contains_key("/admin/tenants/{id}/usage"));
+        assert!(openapi.paths.paths.contains_key("/admin/team-analytics"));
+        assert!(openapi.paths.paths.contains_key("/admin/team-analytics/recordings"));
         assert!(openapi.paths.paths.contains_key("/admin/audit-logs"));
     }
 }

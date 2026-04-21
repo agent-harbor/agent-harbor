@@ -200,6 +200,147 @@ export interface UsageStats {
 }
 
 // =============================================================================
+// Team Analytics Types
+// =============================================================================
+
+/**
+ * Time period used to slice team analytics.
+ */
+export type TeamAnalyticsPeriod = '24h' | '7d' | '30d' | '90d';
+
+/**
+ * Team member role values exposed by the admin analytics API.
+ */
+export type TeamAnalyticsMemberRole = 'admin' | 'developer' | 'viewer';
+
+/**
+ * Subscription states exposed by the admin analytics API.
+ */
+export type TeamAnalyticsSubscriptionStatus = 'active' | 'trialing' | 'past_due' | 'cancelled';
+
+/**
+ * Workspace usage row in the team analytics response.
+ */
+export interface TeamAnalyticsWorkspace {
+  id: string;
+  name: string;
+  repository_count: number;
+  active_session_count: number;
+  token_count: number;
+  member_count: number;
+}
+
+/**
+ * Team member usage row in the team analytics response.
+ */
+export interface TeamAnalyticsMember {
+  id: string;
+  name: string;
+  email: string;
+  role: TeamAnalyticsMemberRole;
+  workspace_ids: string[];
+  subscription_ids: string[];
+  token_count: number;
+  message_count: number;
+  lines_of_code: number;
+  session_count: number;
+  last_active_at?: string;
+}
+
+/**
+ * Subscription usage row in the team analytics response.
+ */
+export interface TeamAnalyticsSubscription {
+  id: string;
+  provider: string;
+  plan_name: string;
+  status: TeamAnalyticsSubscriptionStatus;
+  token_limit?: number;
+  tokens_consumed: number;
+  renews_at?: string;
+}
+
+/**
+ * Agent/model usage row in the team analytics response.
+ */
+export interface TeamAnalyticsAgentModelUsage {
+  agent_name: string;
+  model_name: string;
+  token_count: number;
+  session_count: number;
+  member_id: string;
+  workspace_id: string;
+}
+
+/**
+ * Conversation recording row in the team analytics response.
+ */
+export interface TeamAnalyticsConversationRecording {
+  id: string;
+  member_id: string;
+  workspace_id: string;
+  title: string;
+  agent_name: string;
+  model_name: string;
+  token_count: number;
+  started_at: string;
+  duration_seconds: number;
+  s3_uri: string;
+}
+
+/**
+ * Response from GET /admin/team-analytics.
+ */
+export interface TeamAnalyticsResponse {
+  generated_at: string;
+  period: TeamAnalyticsPeriod;
+  workspaces: TeamAnalyticsWorkspace[];
+  members: TeamAnalyticsMember[];
+  subscriptions: TeamAnalyticsSubscription[];
+  usage_by_agent_model: TeamAnalyticsAgentModelUsage[];
+  recordings: TeamAnalyticsConversationRecording[];
+}
+
+/**
+ * Recording file row nested under a member folder.
+ */
+export interface TeamRecordingFile {
+  id: string;
+  workspace_id: string;
+  workspace_name: string;
+  title: string;
+  agent_name: string;
+  model_name: string;
+  token_count: number;
+  started_at: string;
+  duration_seconds: number;
+  s3_uri: string;
+}
+
+/**
+ * Member folder in the conversation recordings response.
+ */
+export interface TeamRecordingMemberFolder {
+  member_id: string;
+  member_name: string;
+  member_email: string;
+  role: TeamAnalyticsMemberRole;
+  recording_count: number;
+  total_tokens: number;
+  latest_started_at?: string;
+  recordings: TeamRecordingFile[];
+}
+
+/**
+ * Response from GET /admin/team-analytics/recordings.
+ */
+export interface TeamRecordingsResponse {
+  generated_at: string;
+  period: TeamAnalyticsPeriod;
+  members: TeamRecordingMemberFolder[];
+}
+
+// =============================================================================
 // Audit Log Types
 // =============================================================================
 

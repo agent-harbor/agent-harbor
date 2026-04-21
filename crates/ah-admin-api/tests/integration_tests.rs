@@ -268,6 +268,63 @@ async fn test_api_key_generation_entropy() {
 }
 
 // =============================================================================
+// Test: Team Analytics Contract
+// =============================================================================
+
+/// Test the Team Analytics placeholder response contracts.
+///
+/// Verifies:
+/// - /admin/team-analytics returns the dashboard snapshot shape
+/// - /admin/team-analytics/recordings returns member folders with files
+/// - Requested period values are preserved in responses
+#[tokio::test]
+async fn test_team_analytics_contract() {
+    let (app, _db) = create_test_app().await;
+
+    let analytics_req = Request::builder()
+        .method("GET")
+        .uri("/admin/team-analytics?period=30d")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.clone().oneshot(analytics_req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let analytics: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(analytics["period"], "30d");
+    assert!(analytics["workspaces"].as_array().unwrap().len() >= 3);
+    assert!(analytics["members"].as_array().unwrap().len() >= 3);
+    assert!(analytics["subscriptions"].as_array().unwrap().len() >= 5);
+    assert_eq!(analytics["members"][0]["role"], "admin");
+    assert!(analytics["members"][0]["message_count"].as_u64().unwrap() > 0);
+    assert!(analytics["members"][0]["lines_of_code"].as_u64().unwrap() > 0);
+
+    let recordings_req = Request::builder()
+        .method("GET")
+        .uri("/admin/team-analytics/recordings?period=7d")
+        .body(Body::empty())
+        .unwrap();
+
+    let response = app.clone().oneshot(recordings_req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    let recordings: serde_json::Value = serde_json::from_slice(&body).unwrap();
+
+    assert_eq!(recordings["period"], "7d");
+    assert!(recordings["members"].as_array().unwrap().len() >= 3);
+    assert_eq!(recordings["members"][0]["member_id"], "member-ada");
+    assert!(
+        recordings["members"][0]["recordings"][0]["s3_uri"]
+            .as_str()
+            .unwrap()
+            .starts_with("s3://")
+    );
+}
+
+// =============================================================================
 // Test: Admin Cannot Access Other Admin Tenants
 // =============================================================================
 

@@ -41,6 +41,9 @@ import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 // Admin/portal components
 import { TenantList } from '../components/admin/TenantList';
 import { AuditLogViewer } from '../components/admin/AuditLogViewer';
+import { TeamManagementObservability } from '../components/admin/TeamManagementObservability';
+import { ConversationRecordingsBrowser } from '../components/admin/ConversationRecordingsBrowser';
+import { createTeamObservabilitySampleSnapshot } from '../components/admin/team-observability-sample-data';
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { PortalDocs } from '../components/portal/PortalDocs';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
@@ -191,6 +194,7 @@ const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
   const navItems = [
     { name: 'Dashboard', href: '/admin' },
     { name: 'Tenants', href: '/admin/tenants' },
+    { name: 'Team Analytics', href: '/admin/team-analytics' },
     { name: 'Audit Logs', href: '/admin/audit' },
     { name: 'Settings', href: '/admin/settings' },
   ];
@@ -660,6 +664,28 @@ export const AdminTenantsPage: Story = {
         </div>
         <TenantList />
       </div>
+    </AdminPageLayout>
+  ),
+};
+
+/** Admin team analytics page. */
+export const AdminTeamAnalyticsPage: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Team Analytics">
+      <TeamManagementObservability snapshot={createTeamObservabilitySampleSnapshot('7d')} />
+    </AdminPageLayout>
+  ),
+};
+
+/** Admin conversation recordings browser page. */
+export const AdminConversationRecordingsPage: Story = {
+  render: () => (
+    <AdminPageLayout activeNav="Team Analytics">
+      <ConversationRecordingsBrowser
+        snapshot={createTeamObservabilitySampleSnapshot('7d')}
+        initialMemberId="member-katherine"
+        onOpenRecording={() => {}}
+      />
     </AdminPageLayout>
   ),
 };

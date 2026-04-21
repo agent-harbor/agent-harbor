@@ -29,6 +29,9 @@ import type {
   PaginationQuery,
   ErrorResponse,
   DashboardSummary,
+  TeamAnalyticsPeriod,
+  TeamAnalyticsResponse,
+  TeamRecordingsResponse,
 } from './types';
 
 /**
@@ -317,6 +320,36 @@ export function createAdminApiClient(config: AdminApiClientConfig = {}) {
      */
     async getUsageStats(tenantId: string): Promise<UsageStats> {
       return request<UsageStats>('GET', `/tenants/${encodeURIComponent(tenantId)}/usage`);
+    },
+
+    // =========================================================================
+    // Team Analytics
+    // =========================================================================
+
+    /**
+     * Get team-wide analytics for workspaces, members, subscriptions, and agent usage.
+     *
+     * @param period - Time period slicer for analytics aggregation
+     * @returns Team analytics snapshot
+     */
+    async getTeamAnalytics(period?: TeamAnalyticsPeriod): Promise<TeamAnalyticsResponse> {
+      return request<TeamAnalyticsResponse>('GET', '/team-analytics', {
+        query: { period },
+      });
+    },
+
+    /**
+     * Get conversation recording folders grouped by team member.
+     *
+     * @param period - Time period slicer for recording index aggregation
+     * @returns Member folder recording index
+     */
+    async getTeamAnalyticsRecordings(
+      period?: TeamAnalyticsPeriod,
+    ): Promise<TeamRecordingsResponse> {
+      return request<TeamRecordingsResponse>('GET', '/team-analytics/recordings', {
+        query: { period },
+      });
     },
 
     // =========================================================================
