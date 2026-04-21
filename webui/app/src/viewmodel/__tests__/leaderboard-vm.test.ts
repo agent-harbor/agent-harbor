@@ -105,7 +105,7 @@ describe('calculateElo', () => {
   });
 
   it('handles extreme upset with large rating gap', () => {
-    const { newA, newB } = calculateElo(2400, 800, 'model_b');
+    const { newB } = calculateElo(2400, 800, 'model_b');
     // Big swing for huge upset
     const swingB = newB - 800;
     expect(swingB).toBeGreaterThan(ELO_K_FACTOR / 2);

@@ -14,7 +14,6 @@ import {
   formatPeriodRange,
   calculateTotalCharges,
   formatHours,
-  type InvoiceStatus,
 } from '../billing-vm';
 import type { BillingPeriodSummary } from '@agent-harbor/rest-client';
 

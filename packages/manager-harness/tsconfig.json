@@ -5,7 +5,7 @@
     "moduleResolution": "NodeNext",
     "baseUrl": ".",
     "paths": {
-      "@agent-harbor/cloud-harness": ["../cloud-harness/dist/index.d.ts"]
+      "@agent-harbor/cloud-harness": ["../cloud-harness/src/index.ts"]
     },
     "declaration": true,
     "declarationMap": true,

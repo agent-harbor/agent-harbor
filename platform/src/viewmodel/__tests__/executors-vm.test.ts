@@ -5,7 +5,7 @@
  * Executors ViewModel Tests (M11)
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   getStatusColor,
   getStatusLabel,
@@ -17,7 +17,6 @@ import {
   formatMachineClassSpec,
   formatHourlyRate,
   validateProvisionForm,
-  type ExecutorStatus,
 } from '../executors-vm';
 import type { MachineClass } from '@agent-harbor/rest-client';
 

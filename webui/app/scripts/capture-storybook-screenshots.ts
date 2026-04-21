@@ -18,7 +18,7 @@
  */
 
 import { chromium, type Browser, type Page } from 'playwright';
-import { existsSync, mkdirSync, rmSync, readdirSync } from 'fs';
+import { existsSync, mkdirSync, rmSync } from 'fs';
 import { resolve, join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 
