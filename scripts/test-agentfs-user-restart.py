@@ -88,7 +88,9 @@ def start_daemon(session: SessionPaths, env: Dict[str, str], daemon_bin: Path, h
     daemon_log = session.log_dir / "ah-fs-snapshots-daemon.log"
     daemon_stdout = session.log_dir / "ah-fs-snapshots-daemon.stdout"
     cmd = [str(daemon_bin), "--socket-path", str(session.socket_path), "--log-dir", str(session.log_dir), "--log-level", "debug"]
-    proc = subprocess.Popen(cmd, env=env, stdout=open(daemon_stdout, "w"), stderr=subprocess.STDOUT)
+    stdout_fh = open(daemon_stdout, "w")
+    proc = subprocess.Popen(cmd, env=env, stdout=stdout_fh, stderr=subprocess.STDOUT)
+    stdout_fh.close()
     if not wait_for(session.socket_path, timeout=10):
         proc.kill()
         raise RuntimeError(f"Daemon socket did not appear at {session.socket_path} (see {daemon_stdout})")
