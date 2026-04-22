@@ -173,17 +173,37 @@ function ConfigRow(props: {
                 </button>
               }
             >
-              <select
-                disabled={!props.entry.editable}
-                value={props.entry.value}
-                onChange={e => props.onUpdate?.(props.entry.key, e.currentTarget.value)}
-                class={`text-sm font-mono bg-transparent border border-default/50 rounded px-1 py-0.5 ${
-                  props.entry.editable ? 'text-primary' : 'text-muted cursor-not-allowed'
-                }`}
-                data-testid="config-enum-select"
-              >
-                <For each={props.entry.enumValues}>{val => <option value={val}>{val}</option>}</For>
-              </select>
+              <div class="relative">
+                <select
+                  disabled={!props.entry.editable}
+                  value={props.entry.value}
+                  onChange={e => props.onUpdate?.(props.entry.key, e.currentTarget.value)}
+                  class={`appearance-none text-sm font-mono bg-transparent border border-default/50 rounded px-1 py-0.5 pr-6 ${
+                    props.entry.editable
+                      ? 'text-primary cursor-pointer'
+                      : 'text-muted cursor-not-allowed'
+                  }`}
+                  data-testid="config-enum-select"
+                >
+                  <For each={props.entry.enumValues}>
+                    {val => <option value={val}>{val}</option>}
+                  </For>
+                </select>
+                <svg
+                  class="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M19 9l-7 7-7-7"
+                  />
+                </svg>
+              </div>
             </Show>
           }
         >

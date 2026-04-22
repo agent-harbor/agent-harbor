@@ -27,8 +27,8 @@ type CountButtonProps = {
   size: 'sm' | 'md';
 } & Pick<ModelItemHandlers, 'increment' | 'decrement'>;
 
-// TODO: Use @apply directive
-const countIconClass = 'bg-white border border-[#E2E8F0] rounded-[110px] cursor-pointer';
+const countIconClass =
+  'bg-surface-hover border border-default rounded-[110px] cursor-pointer hover:border-brand/30';
 
 const CountButtons = (props: CountButtonProps) => (
   <>
@@ -46,7 +46,7 @@ const CountButtons = (props: CountButtonProps) => (
       aria-label={`${props.model.count} selected count`}
       aria-live="polite"
       class={`
-        font-manrope text-[12px] leading-normal font-medium text-[#004DFF]
+        font-manrope text-[12px] leading-normal font-medium text-brand
       `}
     >
       {props.model.count}
@@ -67,8 +67,8 @@ const CountButtons = (props: CountButtonProps) => (
 const ModelBadge = (props: ModelItemProps) => (
   <li
     class={`
-      flex items-center gap-1 rounded-[100px] border border-[#E2E8F0]
-      bg-[#F5F6F9] p-1
+      flex items-center gap-1 rounded-full border border-brand/30
+      bg-surface-overlay p-1
     `}
   >
     <CountButtons
@@ -80,7 +80,7 @@ const ModelBadge = (props: ModelItemProps) => (
     <span
       class={`
         text-[12px] leading-normal font-semibold tracking-[-0.24px]
-        text-[#4A5868]
+        text-secondary
       `}
     >
       {props.model.model}
@@ -93,7 +93,7 @@ const ModelBadge = (props: ModelItemProps) => (
       aria-label="Reset model count"
       iconProps={{ 'aria-hidden': 'true' }}
       onClick={() => props.reset(props.model)}
-      wrapperClass="cursor-pointer rounded-[100px] border border-[#FA6060]"
+      wrapperClass="cursor-pointer rounded-full border border-red-500/50 hover:border-red-400"
     />
   </li>
 );
@@ -103,10 +103,10 @@ const ModelOption = (props: ModelItemProps) => (
     role="option"
     aria-selected={props.model.count > 0}
     class={`
-      group flex items-center gap-2 bg-white p-2
+      group flex items-center gap-2 bg-surface-overlay p-2
       first:rounded-t-lg
       last:rounded-b-lg
-      hover:bg-[#F5F6F9]
+      hover:bg-surface-hover
     `}
   >
     <CountButtons
@@ -117,8 +117,8 @@ const ModelOption = (props: ModelItemProps) => (
     />
     <span
       class={`
-        text-[14px] leading-normal font-medium text-[#4B5563CC]
-        group-hover:font-bold group-hover:text-[#4A5868]
+        text-[14px] leading-normal font-medium text-secondary
+        group-hover:font-bold group-hover:text-primary
       `}
     >
       {props.model.model}
@@ -179,7 +179,7 @@ export const ModelsDropdown = () => {
           'items-start': hasSelectedModels(),
           'items-center': !hasSelectedModels(),
         }}
-        class="flex gap-2 rounded-lg border border-[#D4DAE3] bg-white px-3 py-1"
+        class="flex gap-2 rounded-lg border border-default bg-surface-card px-3 py-1"
         role="group"
         aria-label="Selected models"
       >
@@ -194,11 +194,11 @@ export const ModelsDropdown = () => {
               <li
                 class={`
                   text-[14px] leading-normal font-medium tracking-[-0.14px]
-                  text-[#4A5868]
+                  text-muted
                 `}
                 aria-hidden="true"
               >
-                Model
+                Models
               </li>
             }
           >
@@ -234,7 +234,7 @@ export const ModelsDropdown = () => {
         <ul
           class={`
             absolute right-0 left-0 z-10 mt-1 list-none rounded-lg border
-            border-[#D4DAE3] bg-white p-0
+            border-default bg-surface-overlay p-0 shadow-lg shadow-black/30
           `}
           aria-label="Available models"
           role="listbox"
@@ -245,7 +245,7 @@ export const ModelsDropdown = () => {
               <li
                 class={`
                   p-2 text-[14px] leading-normal font-medium tracking-[-0.14px]
-                  text-[#4A5868]
+                  text-muted
                 `}
               >
                 No models found

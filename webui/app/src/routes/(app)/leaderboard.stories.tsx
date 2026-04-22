@@ -296,28 +296,60 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
         {/* Filters */}
         <div class="flex items-center gap-4 border-b border-default px-6 py-3">
           <Show when={props.category === 'coding'}>
-            <select
-              class="rounded-lg border border-default bg-surface px-3 py-1.5 text-xs font-medium text-primary"
-              value={props.selectedLanguage ?? 'all'}
-            >
-              <For each={[...CODING_LANGUAGES]}>
-                {lang => (
-                  <option value={lang}>
-                    {lang === 'all'
-                      ? 'All Languages'
-                      : lang === 'c-cpp'
-                        ? 'C/C++'
-                        : lang.charAt(0).toUpperCase() + lang.slice(1)}
-                  </option>
-                )}
-              </For>
-            </select>
+            <div class="relative">
+              <select
+                class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                value={props.selectedLanguage ?? 'all'}
+              >
+                <For each={[...CODING_LANGUAGES]}>
+                  {lang => (
+                    <option value={lang}>
+                      {lang === 'all'
+                        ? 'All Languages'
+                        : lang === 'c-cpp'
+                          ? 'C/C++'
+                          : lang.charAt(0).toUpperCase() + lang.slice(1)}
+                    </option>
+                  )}
+                </For>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
           </Show>
-          <select class="rounded-lg border border-default bg-surface px-3 py-1.5 text-xs font-medium text-primary">
-            <option>All Time</option>
-            <option>Last 30 Days</option>
-            <option>Last 7 Days</option>
-          </select>
+          <div class="relative">
+            <select class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+              <option>All Time</option>
+              <option>Last 30 Days</option>
+              <option>Last 7 Days</option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
         </div>
 
         {/* Table */}

@@ -282,20 +282,36 @@ export default function TeamRoute() {
                                 member.userId !== currentUserId()
                               }
                             >
-                              <select
-                                value={member.role}
-                                onChange={e =>
-                                  handleChangeRole(
-                                    member.userId,
-                                    e.currentTarget.value as MemberRole,
-                                  )
-                                }
-                                class="rounded border border-default bg-surface-overlay px-2 py-1 font-mono text-xs text-primary focus:border-brand-primary focus:outline-none"
-                              >
-                                <option value="admin">Admin</option>
-                                <option value="operator">Operator</option>
-                                <option value="viewer">Viewer</option>
-                              </select>
+                              <div class="relative">
+                                <select
+                                  value={member.role}
+                                  onChange={e =>
+                                    handleChangeRole(
+                                      member.userId,
+                                      e.currentTarget.value as MemberRole,
+                                    )
+                                  }
+                                  class="appearance-none cursor-pointer rounded border border-default bg-surface-overlay px-2 py-1 pr-6 font-mono text-xs text-primary focus:border-brand-primary focus:outline-none"
+                                >
+                                  <option value="admin">Admin</option>
+                                  <option value="operator">Operator</option>
+                                  <option value="viewer">Viewer</option>
+                                </select>
+                                <svg
+                                  class="pointer-events-none absolute right-1 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  viewBox="0 0 24 24"
+                                  aria-hidden="true"
+                                >
+                                  <path
+                                    stroke-linecap="round"
+                                    stroke-linejoin="round"
+                                    stroke-width="2"
+                                    d="M19 9l-7 7-7-7"
+                                  />
+                                </svg>
+                              </div>
                             </Show>
                             <Show
                               when={canRemoveMember(
@@ -434,16 +450,32 @@ export default function TeamRoute() {
                     <label for="invite-role" class="mb-1.5 block font-mono text-sm text-primary">
                       Role
                     </label>
-                    <select
-                      id="invite-role"
-                      value={inviteRole()}
-                      onChange={e => setInviteRole(e.currentTarget.value as MemberRole)}
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-                    >
-                      <option value="admin">Admin</option>
-                      <option value="operator">Operator</option>
-                      <option value="viewer">Viewer</option>
-                    </select>
+                    <div class="relative">
+                      <select
+                        id="invite-role"
+                        value={inviteRole()}
+                        onChange={e => setInviteRole(e.currentTarget.value as MemberRole)}
+                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      >
+                        <option value="admin">Admin</option>
+                        <option value="operator">Operator</option>
+                        <option value="viewer">Viewer</option>
+                      </select>
+                      <svg
+                        class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M19 9l-7 7-7-7"
+                        />
+                      </svg>
+                    </div>
                   </div>
 
                   <div class="flex justify-end gap-3">

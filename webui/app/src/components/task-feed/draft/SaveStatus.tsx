@@ -26,28 +26,28 @@ export const SaveStatus = (props: SaveStatusProps) => {
           text: 'Unsaved',
           icon: '○',
           color: 'text-muted',
-          bgColor: 'bg-gray-50',
+          bgColor: 'bg-surface-overlay border border-default',
         };
       case 'saving':
         return {
           text: 'Saving...',
           icon: '⟳',
-          color: 'text-orange-600',
-          bgColor: 'bg-orange-50',
+          color: 'text-status-warning',
+          bgColor: 'bg-surface-overlay border border-status-warning/30',
         };
       case 'saved':
         return {
           text: 'Saved',
           icon: '✓',
-          color: 'text-green-600',
-          bgColor: 'bg-green-50',
+          color: 'text-status-success',
+          bgColor: 'bg-surface-overlay border border-status-success/30',
         };
       case 'error':
         return {
           text: 'Save failed',
           icon: '✗',
-          color: 'text-red-600',
-          bgColor: 'bg-red-50',
+          color: 'text-status-error',
+          bgColor: 'bg-surface-overlay border border-status-error/30',
         };
     }
   };

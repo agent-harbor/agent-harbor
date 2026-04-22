@@ -329,18 +329,34 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
           {/* Event Type Filter */}
           <div>
             <label class="block text-xs font-medium text-primary">Event Type</label>
-            <select
-              value={eventTypeFilter()}
-              onChange={e => setEventTypeFilter(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-            >
-              <option value="">All Types</option>
-              <option value="fs_access_decision">FS Access Decision</option>
-              <option value="api_call">API Call</option>
-              <option value="login">Login</option>
-              <option value="logout">Logout</option>
-              <option value="permission_change">Permission Change</option>
-            </select>
+            <div class="relative">
+              <select
+                value={eventTypeFilter()}
+                onChange={e => setEventTypeFilter(e.currentTarget.value)}
+                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              >
+                <option value="">All Types</option>
+                <option value="fs_access_decision">FS Access Decision</option>
+                <option value="api_call">API Call</option>
+                <option value="login">Login</option>
+                <option value="logout">Logout</option>
+                <option value="permission_change">Permission Change</option>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
           </div>
 
           {/* Path Filter */}

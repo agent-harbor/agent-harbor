@@ -282,15 +282,31 @@ export default function OnboardingRoute() {
                           class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                         />
                       </div>
-                      <select
-                        value={invite.role}
-                        onChange={e => updateInvite(i(), 'role', e.currentTarget.value)}
-                        class="rounded-md border border-default bg-surface-overlay px-2 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-                      >
-                        <option value="admin">Admin</option>
-                        <option value="operator">Operator</option>
-                        <option value="viewer">Viewer</option>
-                      </select>
+                      <div class="relative">
+                        <select
+                          value={invite.role}
+                          onChange={e => updateInvite(i(), 'role', e.currentTarget.value)}
+                          class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-2 py-2 pr-7 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                        >
+                          <option value="admin">Admin</option>
+                          <option value="operator">Operator</option>
+                          <option value="viewer">Viewer</option>
+                        </select>
+                        <svg
+                          class="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                          fill="none"
+                          stroke="currentColor"
+                          viewBox="0 0 24 24"
+                          aria-hidden="true"
+                        >
+                          <path
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            stroke-width="2"
+                            d="M19 9l-7 7-7-7"
+                          />
+                        </svg>
+                      </div>
                       <Show when={invites().length > 1}>
                         <button
                           type="button"

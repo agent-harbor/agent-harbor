@@ -26,7 +26,7 @@ export default {
   },
   decorators: [
     (Story: () => any) => (
-      <div class="p-4 bg-white">
+      <div class="p-4 bg-surface-page rounded-lg">
         <Story />
       </div>
     ),

@@ -379,7 +379,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           e.currentTarget.value = '';
                         }
                       }}
-                      class="rounded-lg border border-default bg-surface-hover text-primary px-3 py-1.5 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
+                      class="appearance-none cursor-pointer rounded-lg border border-default bg-surface-hover text-primary px-3 py-1.5 pr-8 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
                       aria-label="Change tenant status"
                     >
                       <option value="">Change Status...</option>
@@ -387,6 +387,20 @@ export function TenantDetail(props: TenantDetailProps) {
                         <option value={action.nextStatus}>{action.label}</option>
                       ))}
                     </select>
+                    <svg
+                      class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                      aria-hidden="true"
+                    >
+                      <path
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="2"
+                        d="M19 9l-7 7-7-7"
+                      />
+                    </svg>
                   </div>
                 </div>
               </div>

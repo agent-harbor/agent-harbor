@@ -54,7 +54,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         'ring-2 ring-cyan-400/50 border-cyan-400/50 bg-cyan-500/5 shadow-[0_0_20px_rgba(0,255,247,0.15)]':
           props.isSelected,
         'border-brand/40 shadow-[0_0_15px_rgba(0,255,247,0.1)]': !props.isSelected && isPaused(),
-        'border-default/60': !props.isSelected && !isPaused(),
+        'border-default': !props.isSelected && !isPaused(),
       }}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
@@ -157,7 +157,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
           </div>
 
           {/* Action buttons - right-aligned, won't collide with metadata */}
-          <div class="flex gap-2 flex-shrink-0">
+          <div class="flex gap-2 flex-shrink-0 ml-3">
             <Show when={props.canStop}>
               <button
                 onClick={e => {

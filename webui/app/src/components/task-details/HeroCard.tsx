@@ -110,11 +110,10 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
     }
   });
 
-  // Docked card positioning
-  const dockedClasses = () =>
-    props.isDocked
-      ? 'fixed bottom-16 left-4 right-4 z-50 max-w-4xl mx-auto shadow-2xl'
-      : 'relative';
+  // When docked, the parent layout renders this component outside the scroll
+  // container (between the activity timeline and InstructionsCard). No special
+  // positioning needed — the layout handles placement.
+  const dockedClasses = () => 'relative';
 
   return (
     <div
@@ -232,7 +231,8 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
         </div>
 
         {/* Card content */}
-        <div class="pt-2">{props.children}</div>
+        {/* Suppress inner card border — the HeroCard ring provides the visual boundary */}
+        <div class="pt-2 [&>*]:border-transparent">{props.children}</div>
 
         {/* Bottom accent line */}
         <div

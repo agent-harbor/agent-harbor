@@ -161,38 +161,70 @@ export default function ExecutorFleetRoute() {
             class="mb-6 flex flex-col gap-4 sm:flex-row sm:items-center"
             data-testid="fleet-filters"
           >
-            <select
-              value={statusFilter() ?? 'All'}
-              onChange={e => {
-                const val = e.currentTarget.value;
-                setStatusFilter(val === 'All' ? null : val);
-              }}
-              class="rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
-            >
-              <For each={statusOptions()}>
-                {option => (
-                  <option value={option}>
-                    {option === 'All'
-                      ? 'All Statuses'
-                      : option.charAt(0).toUpperCase() + option.slice(1)}
-                  </option>
-                )}
-              </For>
-            </select>
-            <select
-              value={classFilter() ?? 'All'}
-              onChange={e => {
-                const val = e.currentTarget.value;
-                setClassFilter(val === 'All' ? null : val);
-              }}
-              class="rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
-            >
-              <For each={classOptions()}>
-                {option => (
-                  <option value={option}>{option === 'All' ? 'All Classes' : option}</option>
-                )}
-              </For>
-            </select>
+            <div class="relative">
+              <select
+                value={statusFilter() ?? 'All'}
+                onChange={e => {
+                  const val = e.currentTarget.value;
+                  setStatusFilter(val === 'All' ? null : val);
+                }}
+                class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
+              >
+                <For each={statusOptions()}>
+                  {option => (
+                    <option value={option}>
+                      {option === 'All'
+                        ? 'All Statuses'
+                        : option.charAt(0).toUpperCase() + option.slice(1)}
+                    </option>
+                  )}
+                </For>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
+            <div class="relative">
+              <select
+                value={classFilter() ?? 'All'}
+                onChange={e => {
+                  const val = e.currentTarget.value;
+                  setClassFilter(val === 'All' ? null : val);
+                }}
+                class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
+              >
+                <For each={classOptions()}>
+                  {option => (
+                    <option value={option}>{option === 'All' ? 'All Classes' : option}</option>
+                  )}
+                </For>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
           </div>
 
           <div class="rounded-lg border border-default bg-surface-card" data-testid="fleet-table">

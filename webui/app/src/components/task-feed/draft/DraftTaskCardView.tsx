@@ -12,7 +12,7 @@
  * - Styled "Go" button
  */
 
-import { Show, createSignal } from 'solid-js';
+import { Show, For, createSignal } from 'solid-js';
 
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm';
 import { SaveStatus } from './SaveStatus';
@@ -116,6 +116,19 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         <SpecSuggestionsPanel {...props.specSuggestions} />
       </Show>
 
+      {/* Validation errors */}
+      <Show when={props.validationErrors && props.validationErrors.length > 0}>
+        <div class="mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
+          <For each={props.validationErrors}>
+            {error => (
+              <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
+                {error}
+              </span>
+            )}
+          </For>
+        </div>
+      </Show>
+
       {/* Execution controls - badge-style layout */}
       <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
         {/* Arena mode toggle */}
@@ -157,7 +170,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
                 return [base, ...(repository.keywords ?? [])];
               }}
               placeholder="Repository"
-              class="w-28 border-0 bg-transparent text-[10px]"
+              class="w-36 border-0 bg-transparent text-[10px] truncate"
               testId="repo-selector"
             />
           </div>

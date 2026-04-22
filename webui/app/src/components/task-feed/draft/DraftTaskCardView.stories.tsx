@@ -62,6 +62,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     isSubmitting,
     submitButtonText: overrides?.submitButtonText ?? (isSubmitting ? '...' : 'Go'),
     isSelected: overrides?.isSelected ?? false,
+    validationErrors: overrides?.validationErrors ?? [],
     onPromptInput: overrides?.onPromptInput ?? (() => {}),
     onPromptKeyDown: overrides?.onPromptKeyDown ?? (() => {}),
     onPromptFocus: overrides?.onPromptFocus ?? (() => {}),

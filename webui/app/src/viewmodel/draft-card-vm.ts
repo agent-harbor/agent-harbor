@@ -230,6 +230,11 @@ export interface DraftCardViewProps {
   /** Called when the remove (X) button is clicked */
   onRemove: () => void;
 
+  // -- Validation --
+
+  /** Validation error messages to display (empty array = no errors) */
+  validationErrors: string[];
+
   // -- Spec suggestions --
 
   /** Spec suggestions panel state and callbacks */
@@ -430,6 +435,23 @@ export class DraftCardVM {
     return this.config.isSubmitting ? '...' : 'Go';
   }
 
+  // -- Validation --
+
+  /** Validation error messages to display. */
+  get validationErrors(): string[] {
+    const errors: string[] = [];
+    if (this.isPromptEmpty) {
+      errors.push('Prompt is required');
+    }
+    if (!this.hasAgentsSelected) {
+      errors.push('Select at least one model');
+    }
+    if (!this.selectedRepository) {
+      errors.push('Select a repository');
+    }
+    return errors;
+  }
+
   // -- Selection / Focus --
 
   /** Whether this card is currently selected. */
@@ -526,6 +548,7 @@ export class DraftCardVM {
       onAgentSelectionsChange: this.onAgentSelectionsChange,
       onSubmit: this.onSubmit,
       onRemove: this.onRemove,
+      validationErrors: this.validationErrors,
       specSuggestions: this.specSuggestions,
     };
   }

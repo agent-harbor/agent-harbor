@@ -223,16 +223,32 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 <label for="category" class="block text-sm font-medium text-primary">
                   Category
                 </label>
-                <select
-                  id="category"
-                  value={category()}
-                  onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
-                  class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                >
-                  <For each={CATEGORY_OPTIONS}>
-                    {option => <option value={option.value}>{option.label}</option>}
-                  </For>
-                </select>
+                <div class="relative">
+                  <select
+                    id="category"
+                    value={category()}
+                    onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  >
+                    <For each={CATEGORY_OPTIONS}>
+                      {option => <option value={option.value}>{option.label}</option>}
+                    </For>
+                  </select>
+                  <svg
+                    class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M19 9l-7 7-7-7"
+                    />
+                  </svg>
+                </div>
               </div>
 
               {/* Priority */}
@@ -240,20 +256,36 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 <label for="priority" class="block text-sm font-medium text-primary">
                   Priority
                 </label>
-                <select
-                  id="priority"
-                  value={priority()}
-                  onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
-                  class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-                >
-                  <For each={PRIORITY_OPTIONS}>
-                    {option => (
-                      <option value={option.value}>
-                        {option.label} - {option.description}
-                      </option>
-                    )}
-                  </For>
-                </select>
+                <div class="relative">
+                  <select
+                    id="priority"
+                    value={priority()}
+                    onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  >
+                    <For each={PRIORITY_OPTIONS}>
+                      {option => (
+                        <option value={option.value}>
+                          {option.label} - {option.description}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                  <svg
+                    class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                    aria-hidden="true"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M19 9l-7 7-7-7"
+                    />
+                  </svg>
+                </div>
               </div>
             </div>
 

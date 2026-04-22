@@ -237,15 +237,31 @@ function SelectOption(props: {
   return (
     <div class="flex items-center justify-between">
       <span class="text-sm text-primary">{props.label}</span>
-      <select
-        value={props.value}
-        onChange={e => props.onChange(e.currentTarget.value)}
-        class="rounded-lg border border-default bg-surface-hover px-3 py-1.5 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
-      >
-        <For each={props.options}>
-          {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
-        </For>
-      </select>
+      <div class="relative">
+        <select
+          value={props.value}
+          onChange={e => props.onChange(e.currentTarget.value)}
+          class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
+        >
+          <For each={props.options}>
+            {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}
+          </For>
+        </select>
+        <svg
+          class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+          aria-hidden="true"
+        >
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M19 9l-7 7-7-7"
+          />
+        </svg>
+      </div>
     </div>
   );
 }

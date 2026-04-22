@@ -35,6 +35,9 @@ import {
 import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
 import { ModifiedFiles } from '../components/task-details/ModifiedFiles';
 import { FileDiff } from '../components/task-details/FileDiff';
+import { InstructionsCard } from '../components/task-details/InstructionsCard';
+import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
+import { TaskListItem, type TaskListItemProps } from '../components/task-details/TaskListItem';
 import type { ModifiedFile } from '../components/task-details/file-types';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
@@ -43,6 +46,8 @@ import { TenantList } from '../components/admin/TenantList';
 import { AuditLogViewer } from '../components/admin/AuditLogViewer';
 import { PortalDashboard } from '../components/portal/PortalDashboard';
 import { PortalDocs } from '../components/portal/PortalDocs';
+import type { TenantListResponse, AuditLogResponse } from '../services/admin/types';
+import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
@@ -125,6 +130,7 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
     onAgentSelectionsChange: overrides?.onAgentSelectionsChange ?? (() => {}),
     onSubmit: overrides?.onSubmit ?? (() => {}),
     onRemove: overrides?.onRemove ?? (() => {}),
+    validationErrors: overrides?.validationErrors ?? [],
     specSuggestions: overrides?.specSuggestions ?? {
       items: [],
       status: 'idle' as const,
@@ -142,6 +148,105 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
 };
 
 // =============================================================================
+// Mock data for admin/portal pages (prevents real API calls in Storybook)
+// =============================================================================
+
+const mockTenantListData: TenantListResponse = {
+  tenants: [
+    {
+      id: 'a1b2c3d4-0000-0000-0000-000000000001',
+      name: 'Acme Corporation',
+      slug: 'acme-corp',
+      status: 'active',
+      created_at: '2025-11-01T10:00:00Z',
+      updated_at: '2026-01-20T15:30:00Z',
+    },
+    {
+      id: 'a1b2c3d4-0000-0000-0000-000000000002',
+      name: 'Globex Industries',
+      slug: 'globex',
+      status: 'active',
+      created_at: '2025-12-15T08:00:00Z',
+      updated_at: '2026-01-18T12:00:00Z',
+    },
+    {
+      id: 'a1b2c3d4-0000-0000-0000-000000000003',
+      name: 'Initech',
+      slug: 'initech',
+      status: 'suspended',
+      created_at: '2025-10-01T09:00:00Z',
+      updated_at: '2026-01-10T11:00:00Z',
+    },
+  ],
+  total: 3,
+};
+
+const mockAuditLogData: AuditLogResponse = {
+  entries: [
+    {
+      id: 1,
+      tenant_id: 'a1b2c3d4-0000-0000-0000-000000000001',
+      session_id: 'sess-001',
+      timestamp: 1706270400,
+      event_type: 'fs_access_decision',
+      path: '/workspace/src/auth/oauth2.ts',
+      operation: 'read',
+      pid: 12345,
+      allowed: true,
+      created_at: '2026-01-26T10:00:00Z',
+    },
+    {
+      id: 2,
+      tenant_id: 'a1b2c3d4-0000-0000-0000-000000000001',
+      timestamp: 1706270460,
+      event_type: 'api_call',
+      path: '/api/v1/sessions',
+      operation: 'POST',
+      pid: 12346,
+      allowed: true,
+      created_at: '2026-01-26T10:01:00Z',
+    },
+    {
+      id: 3,
+      tenant_id: 'a1b2c3d4-0000-0000-0000-000000000002',
+      session_id: 'sess-002',
+      timestamp: 1706270520,
+      event_type: 'fs_access_decision',
+      path: '/etc/passwd',
+      operation: 'read',
+      pid: 12347,
+      allowed: false,
+      reason: 'Path outside allowed workspace',
+      created_at: '2026-01-26T10:02:00Z',
+    },
+  ],
+  total: 3,
+};
+
+const mockPortalDashboardData: PortalDashboardSummary = {
+  tenant: {
+    id: 'a1b2c3d4-0000-0000-0000-000000000001',
+    name: 'Acme Corporation',
+    slug: 'acme-corp',
+    created_at: '2025-11-01T10:00:00Z',
+  },
+  usage: {
+    requests_today: 1247,
+    storage_bytes_used: 536870912,
+    active_sessions: 3,
+    executor_count: 5,
+    computed_at: '2026-01-26T10:00:00Z',
+  },
+  quotas: {
+    max_requests_per_day: 10000,
+    max_storage_bytes: 5368709120,
+    max_concurrent_sessions: 10,
+    max_executors: 20,
+  },
+  active_api_keys: 4,
+};
+
+// =============================================================================
 // Reusable layout wrappers using real components
 // =============================================================================
 
@@ -153,18 +258,19 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
  * Storybook's Route-based rendering. The real Navbar and Footer have
  * their own dedicated stories (Layout/Navbar, Layout/Footer).
  */
-const AppPageLayout = (props: { children: any }) => {
+const AppPageLayout = (props: { children: any; headerRight?: any }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
         <header class="border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md">
-          <div class="flex items-center">
+          <div class="flex items-center justify-between">
             <div class="flex items-center space-x-3">
               <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
                 AH
               </div>
               <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
             </div>
+            {props.headerRight}
           </div>
         </header>
         <main id="main" class="flex-1 overflow-hidden">
@@ -366,31 +472,196 @@ const mockFiles: ModifiedFile[] = [
   { id: '3', path: 'tests/auth.test.ts', status: 'added', linesAdded: 120, linesRemoved: 0 },
 ];
 
-// A realistic unified diff string with paired changes for intra-line highlighting
-const mockDiffContent = `@@ -1,8 +1,12 @@
- use std::collections::HashMap;
- use serde::Deserialize;
--fn authenticate() {
-+pub async fn authenticate(config: &AuthConfig) -> Result<Token, AuthError> {
-+    let client = reqwest::Client::new();
-+    let response = client.post(&config.token_url)
-+        .json(&serde_json::json!({ "grant_type": "client_credentials" }))
-+        .send().await?;
-     Ok(token)
- }`;
+// Per-file diffs matching mockFiles — each diff corresponds to the file at the same index.
+// Line counts align with linesAdded/linesRemoved in mockFiles.
+const mockDiffs: Record<string, string> = {
+  'src/auth/oauth2.ts': `@@ -1,10 +1,32 @@
+ import { AuthConfig } from './config';
+-import { createToken } from './token';
++import { createToken, refreshToken } from './token';
++import { TokenStore } from './store';
+
+-export function authenticate(config: AuthConfig) {
+-  const token = createToken(config.clientId, config.secret);
+-  return token;
++export async function authenticate(config: AuthConfig): Promise<Token> {
++  const tokenStore = new TokenStore(config.storePath);
++  const existing = await tokenStore.load();
++
++  if (existing && !existing.isExpired()) {
++    return existing;
++  }
++
++  if (existing?.refreshToken) {
++    try {
++      const refreshed = await refreshToken(existing.refreshToken, config);
++      await tokenStore.save(refreshed);
++      return refreshed;
++    } catch {
++      // Refresh failed, fall through to full auth
++    }
++  }
++
++  const response = await fetch(config.tokenUrl, {
++    method: 'POST',
++    headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({
++      grant_type: 'client_credentials',
++      client_id: config.clientId,
++      client_secret: config.secret,
++    }),
++  });
++
++  const token = await createToken(response);
++  await tokenStore.save(token);
++  return token;
+ }`,
+
+  'src/config.ts': `@@ -5,7 +5,11 @@
+ export interface AuthConfig {
+   clientId: string;
+   secret: string;
+-  tokenUrl: string;
++  tokenUrl: string;
++  /** Path to persistent token storage */
++  storePath: string;
++  /** Token refresh window in seconds (default: 300) */
++  refreshWindow?: number;
+ }`,
+
+  'tests/auth.test.ts': `@@ -0,0 +1,120 @@
++import { describe, it, expect, vi } from 'vitest';
++import { authenticate } from '../src/auth/oauth2';
++import { TokenStore } from '../src/auth/store';
++
++describe('OAuth2 Authentication', () => {
++  const baseConfig = {
++    clientId: 'test-client',
++    secret: 'test-secret',
++    tokenUrl: 'https://auth.example.com/token',
++    storePath: '/tmp/test-tokens',
++  };
++
++  it('should authenticate with client credentials', async () => {
++    global.fetch = vi.fn().mockResolvedValue({
++      ok: true,
++      json: () => Promise.resolve({
++        access_token: 'new-token',
++        expires_in: 3600,
++        refresh_token: 'refresh-123',
++      }),
++    });
++
++    const token = await authenticate(baseConfig);
++    expect(token.accessToken).toBe('new-token');
++    expect(fetch).toHaveBeenCalledWith(
++      baseConfig.tokenUrl,
++      expect.objectContaining({ method: 'POST' }),
++    );
++  });
++
++  it('should reuse cached token when not expired', async () => {
++    const mockToken = {
++      accessToken: 'cached-token',
++      isExpired: () => false,
++      refreshToken: 'refresh-456',
++    };
++    vi.spyOn(TokenStore.prototype, 'load').mockResolvedValue(mockToken);
++
++    const token = await authenticate(baseConfig);
++    expect(token.accessToken).toBe('cached-token');
++    expect(fetch).not.toHaveBeenCalled();
++  });
++
++  it('should refresh expired token', async () => {
++    const expiredToken = {
++      accessToken: 'expired',
++      isExpired: () => true,
++      refreshToken: 'refresh-789',
++    };
++    vi.spyOn(TokenStore.prototype, 'load').mockResolvedValue(expiredToken);
++    global.fetch = vi.fn().mockResolvedValue({
++      ok: true,
++      json: () => Promise.resolve({
++        access_token: 'refreshed-token',
++        expires_in: 3600,
++        refresh_token: 'refresh-new',
++      }),
++    });
++
++    const token = await authenticate(baseConfig);
++    expect(token.accessToken).toBe('refreshed-token');
++  });
++});`,
+};
 
 /**
- * Task details content using real presentational components.
- *
- * Uses real ModifiedFiles and FileDiff components with mock data.
- * The AgentActivity section remains styled inline since the real
- * AgentActivity component requires SSE data.
+ * Mock task history for the compact left sidebar.
  */
-const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
+const mockTaskHistory: TaskListItemProps[] = [
+  {
+    sessionId: 'session-detail',
+    prompt: 'Implement OAuth2 authentication with refresh token rotation',
+    status: 'running',
+    isSelected: true,
+    progressPercent: 40,
+    progressLabel: '2/5',
+  },
+  {
+    sessionId: 'session-2',
+    prompt: 'Fix TypeScript compilation errors in dashboard component',
+    status: 'completed',
+  },
+  {
+    sessionId: 'session-3',
+    prompt: 'Add rate limiting middleware for API endpoints',
+    status: 'completed',
+  },
+  {
+    sessionId: 'session-4',
+    prompt: 'Refactor database queries for better performance',
+    status: 'queued',
+  },
+  {
+    sessionId: 'session-5',
+    prompt: 'Update CI pipeline for ARM64 builds',
+    status: 'running',
+    progressPercent: 75,
+    progressLabel: '3/4',
+  },
+  {
+    sessionId: 'session-6',
+    prompt: 'Fix memory leak in WebSocket connection handler',
+    status: 'failed',
+  },
+  {
+    sessionId: 'session-7',
+    prompt: 'Add unit tests for credential encryption module',
+    status: 'completed',
+  },
+  {
+    sessionId: 'session-8',
+    prompt: 'Implement workspace snapshot restore from timeline',
+    status: 'paused',
+  },
+];
+
+const TaskDetailsContent = (props: {
+  session: SessionCardViewProps;
+  forceDocked?: boolean;
+  isTaskListVisible: boolean;
+  isFilesVisible: boolean;
+}) => {
   const [searchQuery, setSearchQuery] = createSignal('');
   const [statusFilter, setStatusFilter] = createSignal('all');
-  const [selectedFileIndex, setSelectedFileIndex] = createSignal(0);
-  const { isDocked, registerHeroRef, undock } = useHeroCardDocking();
+  const docking = useHeroCardDocking();
+  // Allow stories to force the docked state for visual review
+  const isDocked = () => props.forceDocked ?? docking.isDocked();
+  const { registerHeroRef, undock } = docking;
+
+  // Refs for each file's diff section, keyed by file path
+  const fileRefs: Record<string, HTMLElement | undefined> = {};
+  let diffScrollContainer: HTMLDivElement | undefined;
 
   const filteredFiles = () => {
     const filter = statusFilter();
@@ -398,21 +669,33 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
     return mockFiles.filter(f => f.status === filter);
   };
 
+  const scrollToFile = (path: string) => {
+    const el = fileRefs[path];
+    if (el && diffScrollContainer) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
+
   return (
     <div class="flex h-full bg-surface-page" data-testid="task-details">
-      {/* Left sidebar with real ModifiedFiles */}
-      <div class="flex w-80 flex-col border-r border-default bg-surface-overlay">
-        <ModifiedFiles
-          files={filteredFiles()}
-          searchQuery={searchQuery()}
-          onSearchChange={setSearchQuery}
-          statusFilter={statusFilter()}
-          onStatusFilterChange={setStatusFilter}
-          onFileSelect={file => {
-            const idx = mockFiles.findIndex(f => f.path === file.path);
-            if (idx >= 0) setSelectedFileIndex(idx);
-          }}
-        />
+      {/* LEFT: Task history sidebar (collapsible) */}
+      <Show when={props.isTaskListVisible}>
+        <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
+          <div class="px-3 py-3 border-b border-default">
+            <h3 class="text-xs font-bold text-secondary uppercase tracking-wide">Tasks</h3>
+          </div>
+          <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
+            <For each={mockTaskHistory}>
+              {task => <TaskListItem {...task} onClick={id => console.log('Select task:', id)} />}
+            </For>
+          </div>
+        </div>
+      </Show>
+
+      {/* CENTER: Agent Activity + Instructions (always visible) */}
+      <div
+        class={`flex-1 min-w-0 flex flex-col bg-surface-overlay ${props.isFilesVisible ? 'border-r border-default' : ''}`}
+      >
         {/* Activity timeline with fork insertion points */}
         <div class="flex-1 overflow-y-auto p-4">
           <div class="flex items-center gap-2 mb-3">
@@ -433,48 +716,127 @@ const TaskDetailsContent = (props: { session: SessionCardViewProps }) => {
             />
             <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
             <EditedCard
-              files={[{ path: 'src/auth/oauth2.ts', linesAdded: 25, linesRemoved: 3 }]}
+              files={mockFiles.map(f => ({
+                path: f.path,
+                linesAdded: f.linesAdded,
+                linesRemoved: f.linesRemoved,
+              }))}
               timestamp="10:24:00"
             />
             <BranchInsertionPoint position={2} onBranch={pos => console.log('Branch at', pos)} />
+            {/* Hero card: in-timeline when visible, hides when docked */}
+            <div ref={registerHeroRef}>
+              <Show when={!isDocked()}>
+                <HeroCard
+                  elapsedMs={45000}
+                  isRunning={true}
+                  onStop={() => {}}
+                  isDocked={false}
+                  onUndock={undock}
+                >
+                  <RanCard
+                    command="npx vitest run tests/auth.test.ts"
+                    exitCode={0}
+                    timestamp="10:24:30"
+                  />
+                </HeroCard>
+              </Show>
+            </div>
+            <BranchInsertionPoint position={3} onBranch={pos => console.log('Branch at', pos)} />
           </div>
         </div>
-        {/* Hero card showing currently active action */}
-        <div class="border-t border-default p-4" ref={registerHeroRef}>
-          <HeroCard
-            elapsedMs={45000}
-            isRunning={true}
-            onStop={() => {}}
-            isDocked={isDocked()}
-            onUndock={undock}
-          >
-            <RanCard command="cargo test --all-features" exitCode={-1} timestamp="10:24:30" />
-          </HeroCard>
+        {/* Docked hero card: appears above InstructionsCard when scrolled out of timeline */}
+        <Show when={isDocked()}>
+          <div class="border-t border-default p-4">
+            <HeroCard
+              elapsedMs={45000}
+              isRunning={true}
+              onStop={() => {}}
+              isDocked={true}
+              onUndock={undock}
+            >
+              <RanCard
+                command="npx vitest run tests/auth.test.ts"
+                exitCode={0}
+                timestamp="10:24:30"
+              />
+            </HeroCard>
+          </div>
+        </Show>
+        {/* Instructions card: persistent input for providing instructions to the agent */}
+        <div class="border-t border-default p-4">
+          <InstructionsCard
+            onSubmit={text => console.log('Submit:', text)}
+            onStop={() => console.log('Stop')}
+            onModelsClick={() => console.log('Models')}
+            onOptionsClick={() => console.log('Options')}
+            isProcessing={true}
+            contextUsagePercent={42}
+            placeholder="Send follow-up instructions..."
+          />
         </div>
       </div>
 
-      {/* Main content with real FileDiff */}
-      <div class="flex-1 overflow-y-auto">
-        <div class="sticky top-0 z-20 border-b border-default bg-surface-page px-4 py-3">
-          <div class="flex items-center justify-between">
-            <h2 class="text-lg font-medium text-heading">{props.session.prompt}</h2>
-            <span class="text-sm text-orange-400">● running</span>
+      {/* RIGHT: Modified files + Diff view (collapsible) */}
+      <Show when={props.isFilesVisible}>
+        <div class="flex-1 flex flex-col bg-surface-page">
+          {/* Diff header */}
+          <div class="sticky top-0 z-20 border-b border-default bg-surface-page px-4 py-3">
+            <div class="flex items-center justify-between">
+              <h2 class="text-lg font-medium text-heading">{props.session.prompt}</h2>
+              <span class="text-sm text-orange-400">● running</span>
+            </div>
+            {/* Diff summary bar */}
+            <div class="mt-2 flex items-center gap-4 text-xs font-mono text-secondary">
+              <span>{mockFiles.length} files changed</span>
+              <span class="text-status-success">
+                +{mockFiles.reduce((sum, f) => sum + f.linesAdded, 0)}
+              </span>
+              <span class="text-status-error">
+                -{mockFiles.reduce((sum, f) => sum + f.linesRemoved, 0)}
+              </span>
+            </div>
+          </div>
+          {/* Modified files as a collapsible section at the top */}
+          <div class="border-b border-default">
+            <ModifiedFiles
+              files={filteredFiles()}
+              searchQuery={searchQuery()}
+              onSearchChange={setSearchQuery}
+              statusFilter={statusFilter()}
+              onStatusFilterChange={setStatusFilter}
+              onFileSelect={file => scrollToFile(file.path)}
+            />
+          </div>
+          {/* Unified diff view */}
+          <div class="flex-1 overflow-y-auto" ref={diffScrollContainer}>
+            <For each={filteredFiles()}>
+              {(file, index) => (
+                <div
+                  ref={el => {
+                    fileRefs[file.path] = el;
+                  }}
+                >
+                  <FileDiff
+                    file={file}
+                    index={index()}
+                    totalFiles={filteredFiles().length}
+                    onNavigate={(direction, currentIndex) => {
+                      const files = filteredFiles();
+                      const targetIdx =
+                        direction === 'next'
+                          ? Math.min(currentIndex + 1, files.length - 1)
+                          : Math.max(currentIndex - 1, 0);
+                      scrollToFile(files[targetIdx]!.path);
+                    }}
+                    diffContent={mockDiffs[file.path] ?? ''}
+                  />
+                </div>
+              )}
+            </For>
           </div>
         </div>
-        <FileDiff
-          file={mockFiles[selectedFileIndex()]!}
-          index={selectedFileIndex()}
-          totalFiles={mockFiles.length}
-          onNavigate={(direction, currentIndex) => {
-            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
-              setSelectedFileIndex(currentIndex + 1);
-            } else if (direction === 'prev' && currentIndex > 0) {
-              setSelectedFileIndex(currentIndex - 1);
-            }
-          }}
-          diffContent={mockDiffContent}
-        />
-      </div>
+      </Show>
     </div>
   );
 };
@@ -588,9 +950,12 @@ export const TaskFeedPage: Story = {
   },
 };
 
-/** Task details view with agent activity and diff viewer. */
+/** Task details view with agent activity and diff viewer (3-column layout). */
 export const TaskDetailsPage: Story = {
   render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(true);
+    const [isFilesVisible, setFilesVisible] = createSignal(true);
+
     const session = createSessionViewProps({
       sessionId: 'session-detail',
       prompt: 'Implement OAuth2 authentication with refresh token rotation',
@@ -607,8 +972,311 @@ export const TaskDetailsPage: Story = {
     });
 
     return (
-      <AppPageLayout>
-        <TaskDetailsContent session={session} />
+      <AppPageLayout
+        headerRight={
+          <div class="flex items-center gap-3">
+            {/* Sidebar toggle - left (task list) */}
+            <button
+              onClick={() => setTaskListVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle task list"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              siblings={[
+                { id: 'sibling-1', name: 'oauth2-auth-impl' },
+                { id: 'sibling-2', name: 'fix-token-refresh' },
+              ]}
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            {/* Sidebar toggle - right (files/diff) */}
+            <button
+              onClick={() => setFilesVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle files panel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+          </div>
+        }
+      >
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/**
+ * Task details with the HeroCard docked above the InstructionsCard.
+ * Simulates the state where the user has scrolled the activity timeline
+ * past the hero card, causing it to dock just above the input area.
+ */
+export const TaskDetailsDockedHero: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(true);
+    const [isFilesVisible, setFilesVisible] = createSignal(true);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-docked',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      activityLines: [
+        'Thoughts: Planning OAuth2 implementation',
+        'Tool usage: read src/auth/index.ts',
+        'File edits: src/auth/oauth2.ts (+25 -3)',
+      ],
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout
+        headerRight={
+          <div class="flex items-center gap-3">
+            <button
+              onClick={() => setTaskListVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle task list"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              siblings={[
+                { id: 'sibling-1', name: 'oauth2-auth-impl' },
+                { id: 'sibling-2', name: 'fix-token-refresh' },
+              ]}
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <button
+              onClick={() => setFilesVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle files panel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+          </div>
+        }
+      >
+        <TaskDetailsContent
+          session={session}
+          forceDocked={true}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with left sidebar (task list) collapsed. */
+export const TaskDetailsLeftCollapsed: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(false);
+    const [isFilesVisible, setFilesVisible] = createSignal(true);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout
+        headerRight={
+          <div class="flex items-center gap-3">
+            <button
+              onClick={() => setTaskListVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle task list"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              siblings={[
+                { id: 'sibling-1', name: 'oauth2-auth-impl' },
+                { id: 'sibling-2', name: 'fix-token-refresh' },
+              ]}
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <button
+              onClick={() => setFilesVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle files panel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+          </div>
+        }
+      >
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with right sidebar (files/diff) collapsed. */
+export const TaskDetailsRightCollapsed: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(true);
+    const [isFilesVisible, setFilesVisible] = createSignal(false);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout
+        headerRight={
+          <div class="flex items-center gap-3">
+            <button
+              onClick={() => setTaskListVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle task list"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              siblings={[
+                { id: 'sibling-1', name: 'oauth2-auth-impl' },
+                { id: 'sibling-2', name: 'fix-token-refresh' },
+              ]}
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <button
+              onClick={() => setFilesVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle files panel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+          </div>
+        }
+      >
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with only center panel visible (both sidebars collapsed). */
+export const TaskDetailsCenterOnly: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(false);
+    const [isFilesVisible, setFilesVisible] = createSignal(false);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout
+        headerRight={
+          <div class="flex items-center gap-3">
+            <button
+              onClick={() => setTaskListVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle task list"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              siblings={[
+                { id: 'sibling-1', name: 'oauth2-auth-impl' },
+                { id: 'sibling-2', name: 'fix-token-refresh' },
+              ]}
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <button
+              onClick={() => setFilesVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle files panel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+          </div>
+        }
+      >
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+        />
       </AppPageLayout>
     );
   },
@@ -660,7 +1328,7 @@ export const AdminTenantsPage: Story = {
             Manage tenant organizations and their configurations.
           </p>
         </div>
-        <TenantList />
+        <TenantList initialData={mockTenantListData} />
       </div>
     </AdminPageLayout>
   ),
@@ -677,7 +1345,7 @@ export const AdminAuditLogsPage: Story = {
             Review security events, access decisions, and administrative actions.
           </p>
         </div>
-        <AuditLogViewer />
+        <AuditLogViewer initialData={mockAuditLogData} />
       </div>
     </AdminPageLayout>
   ),
@@ -691,7 +1359,7 @@ export const AdminAuditLogsPage: Story = {
 export const PortalDashboardPage: Story = {
   render: () => (
     <PortalPageLayout activeNav="Dashboard">
-      <PortalDashboard />
+      <PortalDashboard initialData={mockPortalDashboardData} />
     </PortalPageLayout>
   ),
 };

@@ -53,6 +53,7 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     isSubmitting,
     submitButtonText: overrides?.submitButtonText ?? (isSubmitting ? '...' : 'Go'),
     isSelected: overrides?.isSelected ?? false,
+    validationErrors: overrides?.validationErrors ?? [],
     onPromptInput: overrides?.onPromptInput ?? (() => {}),
     onPromptKeyDown: overrides?.onPromptKeyDown ?? (() => {}),
     onPromptFocus: overrides?.onPromptFocus ?? (() => {}),
@@ -187,6 +188,7 @@ export const DraftWithValidationErrors: Story = {
     selectedBranch: '',
     canSubmit: false,
     saveStatus: 'saved',
+    validationErrors: ['Prompt is required', 'Select at least one model', 'Select a repository'],
   }),
 };
 

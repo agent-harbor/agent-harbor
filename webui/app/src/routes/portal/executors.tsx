@@ -501,26 +501,42 @@ export default function ExecutorsRoute() {
                     >
                       Machine Class
                     </label>
-                    <select
-                      id="provision-machine-class"
-                      value={provisionMachineClass()}
-                      onChange={e => {
-                        setProvisionMachineClass(e.currentTarget.value);
-                        setProvisionOs('');
-                        setProvisionRegion('');
-                      }}
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-                    >
-                      <option value="">Select machine class...</option>
-                      <For each={machineClasses()}>
-                        {mc => (
-                          <option value={mc.id}>
-                            {mc.name} -- {formatMachineClassSpec(mc)} (
-                            {formatHourlyRate(mc.hourlyRateCents)})
-                          </option>
-                        )}
-                      </For>
-                    </select>
+                    <div class="relative">
+                      <select
+                        id="provision-machine-class"
+                        value={provisionMachineClass()}
+                        onChange={e => {
+                          setProvisionMachineClass(e.currentTarget.value);
+                          setProvisionOs('');
+                          setProvisionRegion('');
+                        }}
+                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      >
+                        <option value="">Select machine class...</option>
+                        <For each={machineClasses()}>
+                          {mc => (
+                            <option value={mc.id}>
+                              {mc.name} -- {formatMachineClassSpec(mc)} (
+                              {formatHourlyRate(mc.hourlyRateCents)})
+                            </option>
+                          )}
+                        </For>
+                      </select>
+                      <svg
+                        class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M19 9l-7 7-7-7"
+                        />
+                      </svg>
+                    </div>
                     <Show when={provisionErrors()['machineClass']}>
                       <p class="mt-1 font-mono text-xs text-status-error">
                         {provisionErrors()['machineClass']}
@@ -531,16 +547,32 @@ export default function ExecutorsRoute() {
                     <label for="provision-os" class="mb-1.5 block font-mono text-sm text-primary">
                       Operating System
                     </label>
-                    <select
-                      id="provision-os"
-                      value={provisionOs()}
-                      onChange={e => setProvisionOs(e.currentTarget.value)}
-                      disabled={!provisionMachineClass()}
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
-                    >
-                      <option value="">Select OS...</option>
-                      <For each={filteredOs()}>{os => <option value={os}>{os}</option>}</For>
-                    </select>
+                    <div class="relative">
+                      <select
+                        id="provision-os"
+                        value={provisionOs()}
+                        onChange={e => setProvisionOs(e.currentTarget.value)}
+                        disabled={!provisionMachineClass()}
+                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
+                      >
+                        <option value="">Select OS...</option>
+                        <For each={filteredOs()}>{os => <option value={os}>{os}</option>}</For>
+                      </select>
+                      <svg
+                        class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M19 9l-7 7-7-7"
+                        />
+                      </svg>
+                    </div>
                     <Show when={provisionErrors()['os']}>
                       <p class="mt-1 font-mono text-xs text-status-error">
                         {provisionErrors()['os']}
@@ -554,18 +586,34 @@ export default function ExecutorsRoute() {
                     >
                       Region
                     </label>
-                    <select
-                      id="provision-region"
-                      value={provisionRegion()}
-                      onChange={e => setProvisionRegion(e.currentTarget.value)}
-                      disabled={!provisionMachineClass()}
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
-                    >
-                      <option value="">Select region...</option>
-                      <For each={filteredRegions()}>
-                        {region => <option value={region}>{region}</option>}
-                      </For>
-                    </select>
+                    <div class="relative">
+                      <select
+                        id="provision-region"
+                        value={provisionRegion()}
+                        onChange={e => setProvisionRegion(e.currentTarget.value)}
+                        disabled={!provisionMachineClass()}
+                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
+                      >
+                        <option value="">Select region...</option>
+                        <For each={filteredRegions()}>
+                          {region => <option value={region}>{region}</option>}
+                        </For>
+                      </select>
+                      <svg
+                        class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                        fill="none"
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                        aria-hidden="true"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M19 9l-7 7-7-7"
+                        />
+                      </svg>
+                    </div>
                     <Show when={provisionErrors()['region']}>
                       <p class="mt-1 font-mono text-xs text-status-error">
                         {provisionErrors()['region']}

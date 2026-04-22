@@ -158,24 +158,40 @@ export default function CustomersIndexRoute() {
               onInput={e => setSearch(e.currentTarget.value)}
               class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary sm:w-64"
             />
-            <select
-              value={planFilter() ?? 'All'}
-              onChange={e => {
-                const val = e.currentTarget.value;
-                setPlanFilter(val === 'All' ? null : val);
-              }}
-              class="rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
-            >
-              <For each={[...PLAN_OPTIONS]}>
-                {option => (
-                  <option value={option}>
-                    {option === 'All'
-                      ? 'All Plans'
-                      : option.charAt(0).toUpperCase() + option.slice(1)}
-                  </option>
-                )}
-              </For>
-            </select>
+            <div class="relative">
+              <select
+                value={planFilter() ?? 'All'}
+                onChange={e => {
+                  const val = e.currentTarget.value;
+                  setPlanFilter(val === 'All' ? null : val);
+                }}
+                class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              >
+                <For each={[...PLAN_OPTIONS]}>
+                  {option => (
+                    <option value={option}>
+                      {option === 'All'
+                        ? 'All Plans'
+                        : option.charAt(0).toUpperCase() + option.slice(1)}
+                    </option>
+                  )}
+                </For>
+              </select>
+              <svg
+                class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+                aria-hidden="true"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </div>
           </div>
 
           <div

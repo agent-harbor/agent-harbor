@@ -87,7 +87,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
 
   return (
     <div
-      class="relative h-4 -my-1 group"
+      class="relative h-8 my-1 group"
       onMouseEnter={() => !props.disabled && setIsHovered(true)}
       onMouseLeave={() => setIsHovered(false)}
       data-testid="branch-insertion-point"

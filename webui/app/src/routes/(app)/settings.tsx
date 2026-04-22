@@ -15,8 +15,8 @@ const TABS = [
 
 type TabId = (typeof TABS)[number]['id'];
 
-export default function Settings() {
-  const [activeTab, setActiveTab] = createSignal<TabId>('general');
+export default function Settings(props: { initialTab?: TabId }) {
+  const [activeTab, setActiveTab] = createSignal<TabId>(props.initialTab ?? 'general');
 
   return (
     <>
@@ -87,17 +87,49 @@ function GeneralSettings() {
       </div>
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
-          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
-            <option>Dark (Default)</option>
-            <option>Light</option>
-          </select>
+          <div class="relative">
+            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+              <option>Dark (Default)</option>
+              <option>Light</option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
-          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
-            <option>VS Code</option>
-            <option>Cursor</option>
-            <option>Windsurf</option>
-          </select>
+          <div class="relative">
+            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+              <option>VS Code</option>
+              <option>Cursor</option>
+              <option>Windsurf</option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
         </SettingRow>
         <SettingRow
           label="Activity Lines"
@@ -177,24 +209,72 @@ function AgentSettings() {
       </div>
       <div class="space-y-4">
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
-          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
-            <option>Claude Code</option>
-            <option>Codex</option>
-            <option>Copilot</option>
-          </select>
+          <div class="relative">
+            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+              <option>Claude Code</option>
+              <option>Codex</option>
+              <option>Copilot</option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
         </SettingRow>
         <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
-          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
-            <option>Docker (Recommended)</option>
-            <option>Copy-on-Write</option>
-            <option>None</option>
-          </select>
+          <div class="relative">
+            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+              <option>Docker (Recommended)</option>
+              <option>Copy-on-Write</option>
+              <option>None</option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
         </SettingRow>
         <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
-          <select class="rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
-            <option>Isolated Copy</option>
-            <option>In-Place</option>
-          </select>
+          <div class="relative">
+            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+              <option>Isolated Copy</option>
+              <option>In-Place</option>
+            </select>
+            <svg
+              class="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M19 9l-7 7-7-7"
+              />
+            </svg>
+          </div>
         </SettingRow>
       </div>
     </div>
