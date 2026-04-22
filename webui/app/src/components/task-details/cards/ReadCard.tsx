@@ -167,42 +167,34 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
 
   return (
     <div
-      class={`
-        flex items-start gap-2
-        px-3 py-2
-        bg-surface-page/30
-        hover:bg-surface-page/50
-        transition-colors duration-200
-        border-b border-default/20 last:border-b-0
-      `}
+      class="flex items-center justify-between px-3 py-1.5 border-b border-default/20 last:border-b-0"
       data-testid={`read-file-entry-${props.index}`}
     >
-      {/* File icon - using FileIcon component (M14) */}
-      <span
-        class="flex-shrink-0 mt-0.5"
-        aria-hidden="true"
-        data-testid={`read-file-icon-${props.index}`}
-      >
-        <FileIcon path={props.file.path} size="sm" />
-      </span>
+      {/* Left side: icon + path */}
+      <div class="flex items-center gap-2 min-w-0 flex-1">
+        <span
+          class="flex-shrink-0"
+          aria-hidden="true"
+          data-testid={`read-file-icon-${props.index}`}
+        >
+          <FileIcon path={props.file.path} size="sm" />
+        </span>
 
-      {/* File path and line range */}
-      <div class="flex-1 min-w-0">
-        {/* File path */}
         <div class="font-mono text-sm truncate" data-testid={`read-file-path-${props.index}`}>
-          {/* Directory part (muted) */}
           <Show when={directory()}>
             <span class="text-muted">{directory()}</span>
           </Show>
-          {/* Filename (highlighted by type) */}
           <span class={fileColor()}>{filename()}</span>
         </div>
-
-        {/* Line range */}
-        <div class="text-xs text-muted mt-0.5" data-testid={`read-file-lines-${props.index}`}>
-          {lineRange()}
-        </div>
       </div>
+
+      {/* Right side: line range */}
+      <span
+        class="flex-shrink-0 text-xs text-muted ml-2"
+        data-testid={`read-file-lines-${props.index}`}
+      >
+        {lineRange()}
+      </span>
     </div>
   );
 }

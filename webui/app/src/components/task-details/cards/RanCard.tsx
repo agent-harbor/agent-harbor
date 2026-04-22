@@ -100,31 +100,15 @@ function formatBytes(bytes: number): string {
  */
 function getStatusColor(exitCode: number | null, skipped = false): string {
   if (skipped) {
-    return 'text-muted bg-surface-hover/50 border-default';
+    return 'text-muted';
   }
   if (exitCode === null) {
-    return 'text-cyan-400 bg-cyan-500/10 border-cyan-600 animate-pulse';
+    return 'text-cyan-400 animate-pulse';
   }
   if (exitCode === 0) {
-    return 'text-status-success bg-status-success/10 border-green-600';
+    return 'text-status-success';
   }
-  return 'text-status-error bg-status-error/10 border-red-600';
-}
-
-/**
- * Gets the exit code badge color.
- *
- * @param exitCode - The exit code
- * @returns Tailwind color class for the badge
- */
-function getExitCodeBadgeColor(exitCode: number | undefined): string {
-  if (exitCode === undefined) {
-    return 'bg-cyan-500/20 text-brand-primary border-cyan-500/30';
-  }
-  if (exitCode === 0) {
-    return 'bg-status-success/20 text-status-success border-green-500/30';
-  }
-  return 'bg-status-error/20 text-status-error border-red-500/30';
+  return 'text-status-error';
 }
 
 /**
@@ -169,12 +153,10 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
             </Show>
 
             {/* Stage badge */}
-            <div
+            <span
               class={`
-                inline-flex items-center gap-1.5
-                px-2 py-1 rounded-md
+                inline-flex items-center gap-1
                 text-xs font-mono
-                border
                 ${getStatusColor(stage.exitCode, stage.skipped)}
               `}
               title={
@@ -196,22 +178,14 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 
               {/* Exit code indicator */}
               <Show when={stage.exitCode !== null && !stage.skipped}>
-                <span
-                  class={`
-                    w-4 h-4 flex items-center justify-center
-                    rounded-full text-[10px] font-bold
-                    ${stage.exitCode === 0 ? 'bg-status-success/30' : 'bg-status-error/30'}
-                  `}
-                >
-                  {stage.exitCode === 0 ? '✓' : stage.exitCode}
-                </span>
+                <span class="text-[10px]">{stage.exitCode === 0 ? '✓' : `✗${stage.exitCode}`}</span>
               </Show>
 
               {/* Skipped indicator */}
               <Show when={stage.skipped}>
                 <span class="text-muted">—</span>
               </Show>
-            </div>
+            </span>
           </>
         )}
       </For>
@@ -484,13 +458,11 @@ export function RanCard(props: RanCardProps): JSX.Element {
         {/* Exit code / Running status */}
         <div class="flex items-center justify-between mt-2">
           <div class="flex items-center gap-2">
-            {/* Exit code badge */}
+            {/* Exit code indicator */}
             <span
               class={`
-                inline-flex items-center gap-1
-                px-2 py-0.5 rounded border
                 text-xs font-mono
-                ${getExitCodeBadgeColor(props.exitCode)}
+                ${props.exitCode === undefined ? 'text-brand-primary' : props.exitCode === 0 ? 'text-status-success' : 'text-status-error'}
               `}
               data-testid="exit-code-badge"
             >
@@ -498,18 +470,14 @@ export function RanCard(props: RanCardProps): JSX.Element {
                 when={props.exitCode !== undefined}
                 fallback={
                   <>
-                    <span class="w-2 h-2 rounded-full bg-cyan-400 animate-pulse" />
+                    <span class="w-2 h-2 inline-block rounded-full bg-cyan-400 animate-pulse mr-1 align-middle" />
                     <span>Running</span>
                   </>
                 }
               >
-                <span>exit {props.exitCode}</span>
-                <Show when={props.exitCode === 0}>
-                  <span class="text-status-success">✓</span>
-                </Show>
-                <Show when={props.exitCode !== 0}>
-                  <span class="text-status-error">✗</span>
-                </Show>
+                <span>
+                  exit {props.exitCode} {props.exitCode === 0 ? '\u2713' : '\u2717'}
+                </span>
               </Show>
             </span>
           </div>

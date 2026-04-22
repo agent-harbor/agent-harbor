@@ -229,7 +229,6 @@ export function UserCard(props: UserCardProps): JSX.Element {
             class={`
               relative
               px-3 py-2
-              bg-surface-page/30
               ${!props.isConfirmed && props.isConfirmed !== undefined ? 'opacity-70' : ''}
             `}
             data-testid="user-content-box"
