@@ -33,7 +33,6 @@ import {
   truncatePrompt,
 } from '../viewmodel/session-card-vm';
 import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
-import { ModifiedFiles } from '../components/task-details/ModifiedFiles';
 import { FileDiff } from '../components/task-details/FileDiff';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
 import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
@@ -652,8 +651,8 @@ const TaskDetailsContent = (props: {
   isTaskListVisible: boolean;
   isFilesVisible: boolean;
 }) => {
-  const [searchQuery, setSearchQuery] = createSignal('');
-  const [statusFilter, setStatusFilter] = createSignal('all');
+  const [isFileListOpen, setFileListOpen] = createSignal(false);
+  const [isFileListPinned, setFileListPinned] = createSignal(false);
   const docking = useHeroCardDocking();
   // Allow stories to force the docked state for visual review
   const isDocked = () => props.forceDocked ?? docking.isDocked();
@@ -663,11 +662,7 @@ const TaskDetailsContent = (props: {
   const fileRefs: Record<string, HTMLElement | undefined> = {};
   let diffScrollContainer: HTMLDivElement | undefined;
 
-  const filteredFiles = () => {
-    const filter = statusFilter();
-    if (filter === 'all') return mockFiles;
-    return mockFiles.filter(f => f.status === filter);
-  };
+  const filteredFiles = () => mockFiles;
 
   const scrollToFile = (path: string) => {
     const el = fileRefs[path];
@@ -773,36 +768,113 @@ const TaskDetailsContent = (props: {
         </div>
       </div>
 
-      {/* RIGHT: Modified files + Diff view (collapsible) */}
+      {/* RIGHT: Diff view (collapsible) */}
       <Show when={props.isFilesVisible}>
         <div class="flex-1 flex flex-col bg-surface-page">
-          {/* Diff header */}
+          {/* Diff header with clickable file summary */}
           <div class="sticky top-0 z-20 border-b border-default bg-surface-page px-4 py-3">
             <div class="flex items-center justify-between">
               <h2 class="text-lg font-medium text-heading">{props.session.prompt}</h2>
               <span class="text-sm text-orange-400">● running</span>
             </div>
-            {/* Diff summary bar */}
-            <div class="mt-2 flex items-center gap-4 text-xs font-mono text-secondary">
-              <span>{mockFiles.length} files changed</span>
-              <span class="text-status-success">
-                +{mockFiles.reduce((sum, f) => sum + f.linesAdded, 0)}
-              </span>
-              <span class="text-status-error">
-                -{mockFiles.reduce((sum, f) => sum + f.linesRemoved, 0)}
-              </span>
+            {/* Clickable diff summary — opens file list popup */}
+            <div class="relative mt-2">
+              <button
+                class="flex items-center gap-4 text-xs font-mono text-secondary hover:text-primary transition-colors cursor-pointer"
+                onClick={() => setFileListOpen(v => !v)}
+                title="Click to show changed files"
+              >
+                <span class="underline decoration-dotted underline-offset-2">
+                  {mockFiles.length} files changed
+                </span>
+                <span class="text-status-success">
+                  +{mockFiles.reduce((sum, f) => sum + f.linesAdded, 0)}
+                </span>
+                <span class="text-status-error">
+                  -{mockFiles.reduce((sum, f) => sum + f.linesRemoved, 0)}
+                </span>
+                <svg
+                  class={`w-3 h-3 transition-transform duration-150 ${isFileListOpen() ? 'rotate-180' : ''}`}
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M19 9l-7 7-7-7"
+                  />
+                </svg>
+              </button>
+
+              {/* File list popup */}
+              <Show when={isFileListOpen()}>
+                <div
+                  class={`
+                    ${isFileListPinned() ? '' : 'absolute left-0 right-0 z-30 shadow-lg shadow-black/30'}
+                    mt-2 rounded-lg border border-default bg-surface-overlay
+                  `}
+                >
+                  {/* Pin toggle */}
+                  <div class="flex items-center justify-between px-3 py-2 border-b border-default">
+                    <span class="text-[10px] text-muted uppercase tracking-wide font-bold">
+                      Changed files
+                    </span>
+                    <button
+                      onClick={() => setFileListPinned(v => !v)}
+                      class={`p-1 rounded transition-colors cursor-pointer ${isFileListPinned() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+                      title={isFileListPinned() ? 'Unpin file list' : 'Pin file list'}
+                    >
+                      <svg
+                        class="w-3.5 h-3.5"
+                        fill={isFileListPinned() ? 'currentColor' : 'none'}
+                        stroke="currentColor"
+                        viewBox="0 0 24 24"
+                      >
+                        <path
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          stroke-width="2"
+                          d="M5 5a2 2 0 012-2h10a2 2 0 012 2v16l-7-3.5L5 21V5z"
+                        />
+                      </svg>
+                    </button>
+                  </div>
+                  {/* Compact file list */}
+                  <div class="py-1">
+                    <For each={filteredFiles()}>
+                      {file => (
+                        <button
+                          class="w-full flex items-center justify-between px-3 py-1.5 text-xs font-mono text-secondary hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+                          onClick={() => {
+                            scrollToFile(file.path);
+                            if (!isFileListPinned()) setFileListOpen(false);
+                          }}
+                        >
+                          <span class="flex items-center gap-2 min-w-0">
+                            <span
+                              class={`w-1.5 h-1.5 rounded-full flex-shrink-0 ${
+                                file.status === 'added'
+                                  ? 'bg-status-success'
+                                  : file.status === 'deleted'
+                                    ? 'bg-status-error'
+                                    : 'bg-status-warning'
+                              }`}
+                            />
+                            <span class="truncate">{file.path}</span>
+                          </span>
+                          <span class="flex-shrink-0 ml-2">
+                            <span class="text-status-success">+{file.linesAdded}</span>{' '}
+                            <span class="text-status-error">-{file.linesRemoved}</span>
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
             </div>
-          </div>
-          {/* Modified files as a collapsible section at the top */}
-          <div class="border-b border-default">
-            <ModifiedFiles
-              files={filteredFiles()}
-              searchQuery={searchQuery()}
-              onSearchChange={setSearchQuery}
-              statusFilter={statusFilter()}
-              onStatusFilterChange={setStatusFilter}
-              onFileSelect={file => scrollToFile(file.path)}
-            />
           </div>
           {/* Unified diff view */}
           <div class="flex-1 overflow-y-auto" ref={diffScrollContainer}>
