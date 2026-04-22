@@ -158,8 +158,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   const accentColor = () => getCardAccentColor(props.type);
   const icon = () => getCardIcon(props.type);
 
-  // Alternating backgrounds: even cards get a slightly lighter surface
-  const bgClass = () => ((props.index ?? 0) % 2 === 0 ? 'bg-surface-overlay' : 'bg-surface-card');
+  // Alternating backgrounds for visual rhythm
+  const bgClass = () => ((props.index ?? 0) % 2 === 0 ? 'bg-surface-hover/20' : '');
 
   return (
     <article

@@ -234,7 +234,7 @@ function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element 
 function CommandDisplay(props: { command: string }): JSX.Element {
   return (
     <div
-      class="font-mono text-sm bg-surface-page rounded-md px-3 py-2 border border-default overflow-x-auto"
+      class="font-mono text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto"
       data-testid="command-display"
     >
       <span class="text-muted mr-2 select-none">$</span>

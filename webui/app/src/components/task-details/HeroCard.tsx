@@ -102,7 +102,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
       data-is-docked={props.isDocked ?? false}
       data-is-running={props.isRunning}
     >
-      {/* Hero wrapper — minimal accent: left border instead of full ring */}
+      {/* Hero wrapper — minimal left accent */}
       <div
         class={`
           relative
@@ -110,92 +110,49 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
           ${props.isRunning ? 'border-l-2 border-l-cyan-400/70' : 'border-l-2 border-l-cyan-400/30'}
         `}
       >
-        {/* Hero top bar: badge left, controls right */}
-        <div class="absolute -top-3 left-4 right-4 z-10 flex items-center justify-between">
-          {/* Badge with elapsed time */}
-          <div
-            class={`
-              inline-flex items-center gap-2
-              px-3 py-1 rounded-full
-              bg-surface-overlay border border-cyan-400/50
-              text-sm font-medium
-            `}
-            data-testid="hero-badge"
-          >
-            {/* Status indicator */}
+        {/* Inline status bar — no floating badge */}
+        <div class="flex items-center justify-between px-3 py-1.5">
+          {/* Status + elapsed time */}
+          <div class="flex items-center gap-2 text-xs" data-testid="hero-badge">
             <span
-              class={`
-                w-2 h-2 rounded-full
-                ${props.isRunning ? 'bg-cyan-400 animate-pulse' : 'bg-green-400'}
-              `}
+              class={`w-1.5 h-1.5 rounded-full ${props.isRunning ? 'bg-cyan-400 animate-pulse' : 'bg-green-400'}`}
               aria-hidden="true"
             />
-
-            {/* Label */}
-            <span class="text-brand-primary">{props.isRunning ? 'Active' : 'Completed'}</span>
-
-            {/* Elapsed time */}
-            <span class="font-mono text-heading" data-testid="elapsed-time">
+            <span class="text-muted uppercase tracking-wide font-bold text-[10px]">
+              {props.isRunning ? 'Active' : 'Completed'}
+            </span>
+            <span class="font-mono text-secondary" data-testid="elapsed-time">
               {formatElapsedTime(props.elapsedMs)}
             </span>
           </div>
 
-          {/* Control buttons */}
+          {/* Controls */}
           <div class="flex items-center gap-2">
-            {/* Stop button (only when running) */}
             <Show when={props.isRunning && props.onStop}>
               <button
                 onClick={e => {
                   e.stopPropagation();
                   props.onStop?.();
                 }}
-                class={`
-                inline-flex items-center gap-1.5
-                px-3 py-1 rounded-full
-                bg-red-500/20 border border-red-500/50
-                text-sm font-medium text-red-400
-                hover:bg-red-500/30 hover:border-red-500/70
-                transition-colors duration-200
-              `}
+                class="text-[10px] font-bold text-red-400 hover:text-red-300 uppercase tracking-wide transition-colors cursor-pointer"
                 title="Stop running action"
-                aria-label="Stop running action"
                 data-testid="hero-stop-button"
               >
-                <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
-                  <rect x="6" y="6" width="12" height="12" rx="1" />
-                </svg>
-                <span>Stop</span>
+                Stop
               </button>
             </Show>
 
-            {/* Undock button (only when docked) */}
             <Show when={props.isDocked && props.onUndock}>
               <button
                 onClick={e => {
                   e.stopPropagation();
                   props.onUndock?.();
                 }}
-                class={`
-                inline-flex items-center gap-1.5
-                px-3 py-1 rounded-full
-                bg-surface-hover border border-default
-                text-sm font-medium text-primary
-                hover:bg-surface-hover hover:border-default
-                transition-colors duration-200
-              `}
+                class="text-[10px] font-bold text-secondary hover:text-primary uppercase tracking-wide transition-colors cursor-pointer"
                 title="Return to position in timeline"
-                aria-label="Return to position in timeline"
                 data-testid="hero-undock-button"
               >
-                <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M5 10l7-7m0 0l7 7m-7-7v18"
-                  />
-                </svg>
-                <span>Jump</span>
+                Jump
               </button>
             </Show>
           </div>
