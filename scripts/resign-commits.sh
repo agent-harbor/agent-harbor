@@ -6,6 +6,7 @@
 #
 # Usage: ./scripts/resign-commits.sh [-n|--dry-run] [--reset-author] [base-ref]
 #        Default base-ref: merge-base of HEAD and main (where branch diverged)
+#        On main/master: uses origin/main (or origin/master) to include unpushed commits
 #        -n, --dry-run: List commits that would be affected without rebasing
 #        --reset-author: Reset author to current git user.name/user.email
 
@@ -80,26 +81,41 @@ if [[ -z "$BASE_REF" ]]; then
     fi
   }
 
-  # Try main branches first (origin/main vs main, then origin/master vs master)
-  MAIN_REF=$(pick_most_recent "origin/main" "main")
-  if [[ -z "$MAIN_REF" ]]; then
-    MAIN_REF=$(pick_most_recent "origin/master" "master")
+  # When on main/master itself, use origin/main (or origin/master) directly
+  # so that unpushed commits ahead of the remote are included.
+  if [[ "$CURRENT_BRANCH" == "main" || "$CURRENT_BRANCH" == "master" ]]; then
+    REMOTE_REF="origin/$CURRENT_BRANCH"
+    if git rev-parse --verify "$REMOTE_REF" >/dev/null 2>&1; then
+      BASE_REF="$REMOTE_REF"
+    fi
   fi
 
-  if [[ -n "$MAIN_REF" ]]; then
+  if [[ -z "$BASE_REF" ]]; then
+    # Try main branches first (origin/main vs main, then origin/master vs master)
+    MAIN_REF=$(pick_most_recent "origin/main" "main")
+    if [[ -z "$MAIN_REF" ]]; then
+      MAIN_REF=$(pick_most_recent "origin/master" "master")
+    fi
+  fi
+
+  if [[ -n "${MAIN_REF:-}" && -z "$BASE_REF" ]]; then
     # Find where current branch diverged from main using merge-base.
     BASE_REF=$(git merge-base "$MAIN_REF" HEAD)
-  elif git rev-parse --verify "origin/$CURRENT_BRANCH" >/dev/null 2>&1; then
-    # Fallback: use origin/<current-branch> if it exists
-    BASE_REF="origin/$CURRENT_BRANCH"
-  else
-    echo "Error: Cannot determine base reference."
-    echo "  - No 'origin/main', 'origin/master', 'main', or 'master' branch found"
-    echo "  - No 'origin/$CURRENT_BRANCH' remote tracking branch"
-    echo ""
-    echo "Please specify a base reference explicitly:"
-    echo "  $0 <base-commit-or-branch>"
-    exit 1
+  fi
+
+  if [[ -z "$BASE_REF" ]]; then
+    if git rev-parse --verify "origin/$CURRENT_BRANCH" >/dev/null 2>&1; then
+      # Fallback: use origin/<current-branch> if it exists
+      BASE_REF="origin/$CURRENT_BRANCH"
+    else
+      echo "Error: Cannot determine base reference."
+      echo "  - No 'origin/main', 'origin/master', 'main', or 'master' branch found"
+      echo "  - No 'origin/$CURRENT_BRANCH' remote tracking branch"
+      echo ""
+      echo "Please specify a base reference explicitly:"
+      echo "  $0 <base-commit-or-branch>"
+      exit 1
+    fi
   fi
 fi
 
