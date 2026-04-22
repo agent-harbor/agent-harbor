@@ -12,6 +12,41 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 
 import { StorybookProviders } from './MockProviders';
 import { PortalApiKeyManager } from '../components/portal';
+import type { PortalApiKeyListResponse } from '../services/portal/types';
+
+// =============================================================================
+// Mock data (prevents real API calls in Storybook)
+// =============================================================================
+
+const mockApiKeysData: PortalApiKeyListResponse = {
+  keys: [
+    {
+      id: 'key-001',
+      description: 'Production API',
+      key_prefix: 'ah_prod_',
+      is_active: true,
+      created_at: '2026-01-10T08:00:00Z',
+      last_used_at: '2026-01-26T09:30:00Z',
+    },
+    {
+      id: 'key-002',
+      description: 'CI/CD Pipeline',
+      key_prefix: 'ah_ci_pi',
+      is_active: true,
+      expires_at: '2026-06-01T00:00:00Z',
+      created_at: '2025-12-20T14:00:00Z',
+      last_used_at: '2026-01-25T18:00:00Z',
+    },
+    {
+      id: 'key-003',
+      description: 'Development (old)',
+      key_prefix: 'ah_dev_o',
+      is_active: false,
+      created_at: '2025-09-01T10:00:00Z',
+    },
+  ],
+  total: 3,
+};
 
 // =============================================================================
 // Layout wrapper
@@ -94,7 +129,7 @@ export const Default: Story = {
             Manage your API keys for programmatic access to Agent Harbor.
           </p>
         </div>
-        <PortalApiKeyManager />
+        <PortalApiKeyManager initialData={mockApiKeysData} />
       </div>
     </PortalPageLayout>
   ),

@@ -79,20 +79,11 @@ export const Default: Story = {
   ),
 };
 
-/**
- * Agent Settings tab focused.
- *
- * Since the Settings component manages its own tab state via createSignal,
- * we cannot programmatically set the initial tab from outside. This story
- * renders the same component — click the "Agent Settings" tab to view that
- * section. The Default story already covers all tabs; this story is named
- * to make the agent configuration section discoverable in the Storybook
- * sidebar.
- */
+/** Agent Settings tab focused — opens directly on the Agent Settings tab. */
 export const AgentSettings: Story = {
   render: () => (
     <AppPageLayout>
-      <Settings />
+      <Settings initialTab="agents" />
     </AppPageLayout>
   ),
 };
