@@ -11,6 +11,7 @@
 
 import type { Preview } from 'storybook-solidjs-vite';
 import { Router, Route } from '@solidjs/router';
+import { MetaProvider } from '@solidjs/meta';
 
 import { create } from 'storybook/theming';
 
@@ -33,6 +34,17 @@ const withRouter = (Story: () => any) => (
   <Router>
     <Route path="*" component={Story} />
   </Router>
+);
+
+/**
+ * MetaProvider decorator for components that use <Title> or <Meta> from @solidjs/meta.
+ * In production, MetaProvider wraps the entire app in app.tsx. Stories need the same
+ * context to avoid "<MetaProvider /> should be in the tree" errors.
+ */
+const withMetaProvider = (Story: () => any) => (
+  <MetaProvider>
+    <Story />
+  </MetaProvider>
 );
 
 /**
@@ -68,7 +80,7 @@ export const globalTypes = {
 };
 
 const preview: Preview = {
-  decorators: [withTheme, withRouter],
+  decorators: [withMetaProvider, withTheme, withRouter],
 
   parameters: {
     controls: {
@@ -93,7 +105,12 @@ const preview: Preview = {
     },
   },
 
-  tags: ['autodocs'],
+  // Note: Do NOT enable global autodocs via `tags: ['autodocs']` here.
+  // Stories that use 3-level titles (e.g., 'Components/Layout/Navbar') create
+  // intermediate sidebar group nodes. With global autodocs, Storybook generates
+  // docs pages for these group nodes too, but they have no stories — causing
+  // NoStoryMatchError when clicked. Individual stories can opt-in to autodocs
+  // by adding `tags: ['autodocs']` in their own meta.
 
   initialGlobals: {
     backgrounds: {

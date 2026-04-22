@@ -4,6 +4,80 @@ This guide describes the end-to-end process for adding a new user-facing feature
 the Agent Harbor WebUI. Follow these steps in order — each layer builds on the previous
 one, and skipping layers leads to gaps that are expensive to backfill.
 
+## Core vs Platform Features
+
+The WebUI codebase is split between two repositories:
+
+| Repository                 | Visibility                      | Purpose                                                                                                                                       |
+| -------------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `agent-harbor` (this repo) | Will be open-sourced            | Core dashboard — powers a locally running Agent Harbor server for end users                                                                   |
+| `platform` (git submodule) | Private, Agent Harbor team only | Commercial features — auth, billing, team management, managed executors ([Platform-Commercial.md](../../specs/Public/Platform-Commercial.md)) |
+
+The `platform/` directory is a **git submodule** (`git@github.com:agent-harbor/platform.git`).
+For Agent Harbor team members, `git submodule update --init` fetches it. For open-source
+users, the directory is empty and the dashboard works standalone.
+
+### Where does your code go?
+
+| If your feature is...                          | Code location           | Examples                                                           |
+| ---------------------------------------------- | ----------------------- | ------------------------------------------------------------------ |
+| Available in local mode (no auth, single-user) | `webui/app/src/`        | Task feed, session detail, executor summary, settings              |
+| A commercial platform feature                  | `platform/src/`         | Auth pages, billing, team management, subscription                 |
+| A route shell for a platform feature           | `webui/app/src/routes/` | Thin ~15-line files that lazy-import from `@agent-harbor/platform` |
+
+### How platform features integrate
+
+**Capability detection**: `PlatformContext` (`contexts/PlatformContext.tsx`) fetches
+`GET /api/v1/platform/capabilities` at startup. In local mode the endpoint doesn't
+exist, so all capabilities default to `false`.
+
+**Route shells**: Platform routes live in the open-source repo as thin wrappers.
+They lazy-import the real page from `@agent-harbor/platform` and wrap it with
+`<PlatformOnly>`, which renders the children when the capability is present or
+an `<UpgradeCTA>` when it isn't:
+
+```typescript
+// webui/app/src/routes/portal/team.tsx — stays in open-source repo
+import { lazy, Suspense } from 'solid-js';
+import { PlatformOnly } from '~/components/platform/PlatformOnly';
+
+const TeamPage = lazy(() =>
+  import('@agent-harbor/platform/team/TeamPage')
+    .catch(() => ({ default: () => null }))
+);
+
+export default function TeamRoute() {
+  return (
+    <PlatformOnly feature="teams" featureLabel="Team Management">
+      <Suspense><TeamPage /></Suspense>
+    </PlatformOnly>
+  );
+}
+```
+
+**Navigation**: The portal sidebar reads from `lib/nav-registry.ts`. Core items
+(Dashboard, API Keys, Usage) are always shown. Platform items (Team, Subscription,
+Billing) appear only when the corresponding capability is detected. Each `NavItem`
+and `NavSection` has an optional `requires` field gating it on a capability.
+
+**ViewModels**: Platform ViewModels live in `platform/src/viewmodel/`. Route shells
+import helpers and types from them (e.g., `formatCurrency` from `billing-vm.ts`).
+
+**Storybook**: Platform stories live in `platform/src/stories/`. The Storybook config
+(`webui/app/.storybook/main.ts`) conditionally includes them when the submodule is
+checked out — this means platform stories only appear for Agent Harbor team members.
+
+### Adding a platform feature
+
+Follow the same 8-step process below, but:
+
+1. Put ViewModels in `platform/src/viewmodel/`, not `webui/app/src/viewmodel/`
+2. Put ViewModel tests in `platform/src/viewmodel/__tests__/`
+3. Put Storybook stories in `platform/src/stories/`
+4. The route shell stays in `webui/app/src/routes/` (thin wrapper with `<PlatformOnly>`)
+5. Register navigation items in `platform/src/nav/platform-nav-items.ts` and mirror
+   them in `webui/app/src/lib/nav-registry.ts` with a `requires` gate
+
 ## Overview
 
 Adding a WebUI feature touches up to seven layers:
@@ -497,6 +571,7 @@ Here's how the Executor Dashboard (M1 of WebUI Backend Integration) was added:
 ## References
 
 - [WebUI PRD](../../specs/Public/WebUI-PRD.md) — Product requirements
+- [Platform-Commercial](../../specs/Public/Platform-Commercial.md) — Commercial platform features (auth, billing, teams)
 - [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md) — Test layers and patterns
 - [Mock Server Design](../../specs/Public/Mock-Server-Design.md) — Programmable mock server API
 - [WebUI Testing Docs](../webui-testing/) — How to run and write tests

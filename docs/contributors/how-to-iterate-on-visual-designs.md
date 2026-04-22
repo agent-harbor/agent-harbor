@@ -252,6 +252,41 @@ This project's design system and review briefs are at:
 - `TUI-Design-Brief.md` — Terminal UI
 - `Docs-Site-Design-Brief.md` — Documentation site
 
+### Platform stories in Storybook
+
+The Storybook config (`webui/app/.storybook/main.ts`) conditionally includes stories
+from the `platform/` git submodule when it is checked out. This means:
+
+- **Agent Harbor team members** (submodule checked out): Storybook shows both core
+  dashboard stories and platform stories (auth pages, billing, team management, etc.)
+- **Open-source contributors** (submodule not checked out): Storybook shows only
+  core dashboard stories. Platform stories are silently excluded.
+
+The detection uses `existsSync()` on `platform/src/` — no build errors or warnings
+when the submodule is absent. See [Platform-Commercial.md](../../specs/Public/Platform-Commercial.md)
+for which features belong to the platform layer.
+
+### Story health check
+
+Before starting visual iteration, verify all stories render without errors:
+
+```bash
+just webui-test-storybook
+```
+
+This runs every story in a headless Playwright browser and checks for:
+
+- Render failures (component throws during mount)
+- Console errors emitted during rendering
+
+Stories can opt out of specific checks with tags:
+
+- `skip-test` — skip the story entirely
+- `skip-console-errors` — allow console.error() without failing
+
+Run this after any batch of changes to catch regressions early, before spending
+time on visual review.
+
 ### Quick start — Storybook (component-level)
 
 1. Start Storybook: `just webui-storybook`
