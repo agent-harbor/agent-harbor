@@ -44,8 +44,9 @@ export class ApiClientError extends Error {
         this.status = status;
         this.apiError = apiError;
         // Maintains proper stack trace for where error was thrown (V8 engines)
-        if (Error.captureStackTrace) {
-            Error.captureStackTrace(this, ApiClientError);
+        const ErrorWithStackTrace = Error;
+        if (ErrorWithStackTrace.captureStackTrace) {
+            ErrorWithStackTrace.captureStackTrace(this, ApiClientError);
         }
     }
     /**
@@ -156,8 +157,9 @@ export class TimeoutError extends Error {
     constructor(message, timeoutMs) {
         super(message);
         this.timeoutMs = timeoutMs;
-        if (Error.captureStackTrace) {
-            Error.captureStackTrace(this, TimeoutError);
+        const ErrorWithStackTrace = Error;
+        if (ErrorWithStackTrace.captureStackTrace) {
+            ErrorWithStackTrace.captureStackTrace(this, TimeoutError);
         }
     }
 }
@@ -177,8 +179,9 @@ export class NetworkError extends Error {
     constructor(message, underlyingError = undefined) {
         super(message, underlyingError !== undefined ? { cause: underlyingError } : undefined);
         this.underlyingError = underlyingError;
-        if (Error.captureStackTrace) {
-            Error.captureStackTrace(this, NetworkError);
+        const ErrorWithStackTrace = Error;
+        if (ErrorWithStackTrace.captureStackTrace) {
+            ErrorWithStackTrace.captureStackTrace(this, NetworkError);
         }
     }
 }

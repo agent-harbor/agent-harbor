@@ -17,6 +17,7 @@
     "types": ["node"],
     "skipLibCheck": true,
     "baseUrl": ".",
+    "ignoreDeprecations": "6.0",
     "paths": {
       "playwright": ["../../../electron-app/node_modules/playwright/index.d.ts"],
       "playwright/*": ["../../../electron-app/node_modules/playwright/*"]

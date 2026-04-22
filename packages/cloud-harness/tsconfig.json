@@ -3,7 +3,7 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "baseUrl": ".",
+    "types": ["node"],
     "declaration": true,
     "declarationMap": true,
     "sourceMap": true,

@@ -3,9 +3,9 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "baseUrl": ".",
+    "types": ["node"],
     "paths": {
-      "orga": ["src/shims/orga.d.ts"]
+      "orga": ["./src/shims/orga.d.ts"]
     },
     "declaration": true,
     "declarationMap": true,
