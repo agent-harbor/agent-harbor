@@ -100,21 +100,27 @@
             ''CHROMIUM_EXECUTABLE="${pkgs.chromium}/bin/chromium"''
           else
             ''
-              # Detect the platform-specific chrome directory (chrome-mac-arm64, chrome-mac, chrome-mac-x64)
-              CHROME_MAC_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-mac* 2>/dev/null | head -1)
-              if [ -z "$CHROME_MAC_DIR" ]; then
-                echo "ERROR: Could not detect chrome-mac directory in playwright-driver.browsers" >&2
-                exit 1
-              fi
-              # Modern Playwright versions use "Google Chrome for Testing.app"
-              if [ -d "$CHROME_MAC_DIR/Google Chrome for Testing.app" ]; then
-                CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
-              # Fallback for older Playwright versions with Chromium.app
-              elif [ -d "$CHROME_MAC_DIR/Chromium.app" ]; then
-                CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
+              # On macOS, prefer system-installed Chrome over the Nix-provided binary.
+              # The Nix playwright-driver.browsers Chromium often crashes (SIGBUS) on
+              # macOS due to code signing, sandbox, or version incompatibilities.
+              SYSTEM_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+              if [ -x "$SYSTEM_CHROME" ]; then
+                CHROMIUM_EXECUTABLE="$SYSTEM_CHROME"
               else
-                echo "ERROR: Could not find Chromium or Google Chrome for Testing in $CHROME_MAC_DIR" >&2
-                exit 1
+                # Fall back to Nix-provided Chromium
+                CHROME_MAC_DIR=$(ls -d ${pkgs.playwright-driver.browsers}/chromium-$CHROMIUM_REV/chrome-mac* 2>/dev/null | head -1)
+                if [ -z "$CHROME_MAC_DIR" ]; then
+                  echo "ERROR: Could not detect chrome-mac directory in playwright-driver.browsers" >&2
+                  exit 1
+                fi
+                if [ -d "$CHROME_MAC_DIR/Google Chrome for Testing.app" ]; then
+                  CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing"
+                elif [ -d "$CHROME_MAC_DIR/Chromium.app" ]; then
+                  CHROMIUM_EXECUTABLE="$CHROME_MAC_DIR/Chromium.app/Contents/MacOS/Chromium"
+                else
+                  echo "ERROR: No usable Chrome found. Install Google Chrome or fix Nix playwright-driver." >&2
+                  exit 1
+                fi
               fi
             ''
         }
@@ -148,6 +154,19 @@
 
         # Set Playwright browsers path for the MCP server
         export PLAYWRIGHT_BROWSERS_PATH="${pkgs.playwright-driver.browsers}"
+
+        # Clear DYLD_LIBRARY_PATH on macOS — the Nix devshell sets this, but it causes
+        # Chrome to crash with SIGBUS ("Mach rendezvous failed") because it interferes
+        # with Chrome's Mach IPC child process bootstrapping.
+        ${
+          if !isLinux then
+            ''
+              unset DYLD_LIBRARY_PATH
+              unset DYLD_FALLBACK_LIBRARY_PATH
+            ''
+          else
+            ""
+        }
 
         # Create MCP configuration JSON
         MCP_CONFIG=$(cat <<EOF
