@@ -110,8 +110,8 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
           ${props.isRunning ? 'border-l-2 border-l-cyan-400/70' : 'border-l-2 border-l-cyan-400/30'}
         `}
       >
-        {/* Inline status bar — no floating badge */}
-        <div class="flex items-center justify-between px-3 py-1.5">
+        {/* Inline status bar with background strip */}
+        <div class="flex items-center justify-between px-3 py-2 bg-surface-hover/40">
           {/* Status + elapsed time */}
           <div class="flex items-center gap-2 text-xs" data-testid="hero-badge">
             <span

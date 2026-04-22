@@ -194,10 +194,7 @@ function DiffPreview(props: { content: string }): JSX.Element {
   const lines = () => props.content.split('\n');
 
   return (
-    <div
-      class="mt-2 rounded-md overflow-hidden bg-surface-page border border-default"
-      data-testid="diff-preview"
-    >
+    <div class="mt-1 overflow-hidden bg-surface-page/30" data-testid="diff-preview">
       <pre class="text-xs font-mono overflow-x-auto">
         <For each={lines()}>
           {(line, index) => {
@@ -241,7 +238,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
 
   return (
     <div
-      class="rounded-md bg-surface-page/50 border border-default overflow-hidden"
+      class="border-b border-default/30 last:border-b-0"
       data-testid={`edited-file-entry-${props.index}`}
     >
       {/* File header */}
@@ -357,10 +354,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
       <div data-testid="edited-card-content">
         {/* Total diff summary for multiple files */}
         <Show when={props.files.length > 1}>
-          <div
-            class="mb-3 px-3 py-2 rounded-md bg-surface-hover/50 border border-default"
-            data-testid="edited-total-summary"
-          >
+          <div class="mb-2 px-3 py-1.5 bg-surface-hover/30" data-testid="edited-total-summary">
             <div class="flex items-center justify-between">
               <span class="text-xs text-secondary">Total changes</span>
               <DiffStats added={totalAdded()} removed={totalRemoved()} />
@@ -369,7 +363,7 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
         </Show>
 
         {/* File list */}
-        <div class="space-y-2" data-testid="edited-file-list">
+        <div data-testid="edited-file-list">
           <For each={props.files}>{(file, index) => <FileEntry file={file} index={index()} />}</For>
         </div>
 

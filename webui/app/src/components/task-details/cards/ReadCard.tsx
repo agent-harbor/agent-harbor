@@ -169,10 +169,11 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
     <div
       class={`
         flex items-start gap-2
-        px-3 py-2 rounded-md
-        bg-surface-page/50 border border-default
-        hover:border-default hover:bg-surface-page
+        px-3 py-2
+        bg-surface-page/30
+        hover:bg-surface-page/50
         transition-colors duration-200
+        border-b border-default/20 last:border-b-0
       `}
       data-testid={`read-file-entry-${props.index}`}
     >

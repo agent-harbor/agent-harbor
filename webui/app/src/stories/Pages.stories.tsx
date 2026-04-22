@@ -54,6 +54,7 @@ import { EditedCard } from '../components/task-details/cards/EditedCard';
 import { UserCard } from '../components/task-details/cards/UserCard';
 import { HeroCard } from '../components/task-details/HeroCard';
 import { RanCard } from '../components/task-details/cards/RanCard';
+import { ReadCard } from '../components/task-details/cards/ReadCard';
 import { useHeroCardDocking } from '../hooks/useHeroCardDocking';
 
 // =============================================================================
@@ -706,6 +707,19 @@ const TaskDetailsContent = (props: {
               timestamp="10:23:15"
             />
             <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
+            <ReadCard
+              files={[
+                { path: 'src/auth/index.ts', startLine: 1, endLine: 45 },
+                { path: 'src/auth/token.ts', startLine: 12, endLine: 38 },
+              ]}
+              timestamp="10:23:30"
+            />
+            <BranchInsertionPoint position={2} onBranch={pos => console.log('Branch at', pos)} />
+            <ThoughtCard
+              thought="The existing token module handles basic JWT creation. I need to extend it with refresh token support and add a TokenStore for persistent storage."
+              timestamp="10:23:45"
+            />
+            <BranchInsertionPoint position={3} onBranch={pos => console.log('Branch at', pos)} />
             <EditedCard
               files={mockFiles.map(f => ({
                 path: f.path,
@@ -714,7 +728,9 @@ const TaskDetailsContent = (props: {
               }))}
               timestamp="10:24:00"
             />
-            <BranchInsertionPoint position={2} onBranch={pos => console.log('Branch at', pos)} />
+            <BranchInsertionPoint position={4} onBranch={pos => console.log('Branch at', pos)} />
+            <RanCard command="npx tsc --noEmit" exitCode={0} timestamp="10:24:15" />
+            <BranchInsertionPoint position={5} onBranch={pos => console.log('Branch at', pos)} />
             {/* Hero card: in-timeline when visible, hides when docked */}
             <div ref={registerHeroRef}>
               <Show when={!isDocked()}>
@@ -733,7 +749,7 @@ const TaskDetailsContent = (props: {
                 </HeroCard>
               </Show>
             </div>
-            <BranchInsertionPoint position={3} onBranch={pos => console.log('Branch at', pos)} />
+            <BranchInsertionPoint position={7} onBranch={pos => console.log('Branch at', pos)} />
           </div>
         </div>
         {/* Docked hero card: appears above InstructionsCard when scrolled out of timeline */}
