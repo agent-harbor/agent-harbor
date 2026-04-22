@@ -207,6 +207,20 @@ export interface CreateTaskRequest {
      * Omit this field to let the system choose automatically.
      */
     fromSnapshot?: string;
+    /**
+     * Client-selected context files (spec documents) to include in the
+     * manager agent's prompt context. When provided, the server merges
+     * these with its own semantic search results, giving client selections
+     * priority (score 1.0).
+     *
+     * Each entry is a workspace-relative file path (e.g., "specs/Public/Auth.md").
+     */
+    contextFiles?: string[];
+    /**
+     * Parent session ID for event fan-out. Child session events are
+     * automatically wrapped in SubAgent events and broadcast to the parent.
+     */
+    parentSessionId?: string;
 }
 /**
  * Response from task creation.
@@ -380,6 +394,37 @@ export interface SessionErrorEvent {
     /** ISO 8601 timestamp */
     ts: string;
 }
+/** Sub-agent event wrapping a regular SessionEvent with sub-agent identity */
+export interface SubAgentEvent {
+    type: 'sub_agent';
+    subAgentId: string;
+    parentSessionId: string;
+    /** The inner event from the sub-agent, same type as any SessionEvent */
+    innerEvent: SessionEvent;
+    timestamp: number;
+}
+/** Delegation lifecycle event */
+export interface DelegationEvent {
+    type: 'delegation';
+    kind: 'started' | 'step' | 'completed';
+    description?: string;
+    activeSubAgents: number;
+    totalSubAgents: number;
+    payload?: Record<string, unknown>;
+    timestamp: number;
+}
+/**
+ * Manager orchestration event.
+ * Each `kind` maps to a specific REST API action the manager harness took.
+ */
+export interface OrchestrationEvent {
+    type: 'orchestration';
+    kind: 'task_created' | 'session_created' | 'prompt_sent' | 'session_cancelled' | 'snapshot_created' | 'branch_created' | 'milestone_updated' | 'review_requested' | 'memory_updated' | 'specs_searched';
+    targetSessionId?: string;
+    description?: string;
+    payload?: Record<string, unknown>;
+    timestamp: number;
+}
 /**
  * Discriminated union for all session event types.
  *
@@ -387,7 +432,7 @@ export interface SessionErrorEvent {
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
-export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent;
+export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent;
 /**
  * Event indicating a session status change.
  */
@@ -699,6 +744,18 @@ export declare const isDiffEvent: (e: SessionEvent) => e is SessionDiffEvent;
  */
 export declare const isErrorEvent: (e: SessionEvent) => e is SessionErrorEvent;
 /**
+ * Type guard for SubAgentEvent.
+ */
+export declare const isSubAgentEvent: (e: SessionEvent) => e is SubAgentEvent;
+/**
+ * Type guard for DelegationEvent.
+ */
+export declare const isDelegationEvent: (e: SessionEvent) => e is DelegationEvent;
+/**
+ * Type guard for OrchestrationEvent.
+ */
+export declare const isOrchestrationEvent: (e: SessionEvent) => e is OrchestrationEvent;
+/**
  * A single log entry.
  */
 export interface LogEntry {
@@ -846,6 +903,8 @@ export interface FeedbackOption {
 export interface FeedbackRequest {
     /** Unique request identifier */
     id: string;
+    /** Session this feedback request belongs to */
+    sessionId: string;
     /** Type of feedback requested */
     type: FeedbackType;
     /** The question or information to present */
@@ -856,10 +915,16 @@ export interface FeedbackRequest {
     priority: FeedbackPriority;
     /** Available options (for 'options' type) */
     options?: FeedbackOption[];
+    /** Optional predefined response choices (simplified string list) */
+    choices?: string[];
     /** Timeout in milliseconds */
     timeoutMs?: number;
     /** ISO 8601 creation timestamp */
     createdAt: string;
+    /** ISO 8601 timestamp when a response was provided (undefined if still pending) */
+    respondedAt?: string;
+    /** The response text (undefined if still pending) */
+    response?: string;
 }
 /**
  * Response to a feedback request.
@@ -868,10 +933,1463 @@ export interface FeedbackResponse {
     /** ID of the request being responded to */
     requestId: string;
     /** The response value */
-    value: string;
+    response: string;
+    /** If user picked from choices, the selected choice text */
+    selectedChoice?: string;
     /** Additional notes or explanation */
     notes?: string;
     /** ISO 8601 response timestamp */
     respondedAt: string;
+}
+/**
+ * A workspace containing one or more VCS repositories.
+ *
+ * Workspaces are the primary organizational unit in Agent Harbor:
+ * tasks, sessions, and memory are scoped to a workspace.
+ */
+export interface Workspace {
+    /** Unique workspace identifier */
+    id: string;
+    /** Human-readable workspace name */
+    name: string;
+    /** URL-safe slug */
+    slug: string;
+    /** Number of repositories in this workspace */
+    repoCount: number;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+    /** Whether this is the default workspace */
+    isDefault: boolean;
+}
+/**
+ * Detailed workspace information including repository list.
+ */
+export interface WorkspaceDetail extends Workspace {
+    /** Repositories within this workspace */
+    repos: Array<{
+        /** Repository identifier */
+        id: string;
+        /** Repository name */
+        name: string;
+        /** Path relative to workspace root */
+        path: string;
+        /** Default branch name */
+        defaultBranch: string;
+    }>;
+}
+/**
+ * Request body for creating a new workspace.
+ */
+export interface CreateWorkspaceRequest {
+    /** Human-readable workspace name */
+    name: string;
+}
+/**
+ * Request body for user sign-up.
+ */
+export interface SignUpRequest {
+    /** User email address */
+    email: string;
+    /** User password */
+    password: string;
+    /** User display name */
+    name: string;
+}
+/**
+ * Request body for user sign-in.
+ */
+export interface SignInRequest {
+    /** User email address */
+    email: string;
+    /** User password */
+    password: string;
+}
+/**
+ * Response from successful sign-in.
+ */
+export interface SignInResponse {
+    /** JWT access token */
+    accessToken: string;
+    /** Refresh token for obtaining new access tokens */
+    refreshToken: string;
+    /** Authenticated user info */
+    user: {
+        id: string;
+        email: string;
+        name: string;
+    };
+}
+/**
+ * Request body for refreshing an access token.
+ */
+export interface RefreshTokenRequest {
+    /** Refresh token from a previous sign-in */
+    refreshToken: string;
+}
+/**
+ * Request body for initiating a password reset.
+ */
+export interface ResetPasswordRequest {
+    /** Email address to send the reset link to */
+    email: string;
+}
+/**
+ * Request body for confirming a password reset.
+ */
+export interface ResetPasswordConfirmRequest {
+    /** Password reset token from email link */
+    token: string;
+    /** New password */
+    newPassword: string;
+}
+/**
+ * Generic auth response with a message.
+ */
+export interface AuthMessageResponse {
+    /** Human-readable message */
+    message: string;
+    /** Optional user ID (e.g., after sign-up) */
+    userId?: string;
+}
+/**
+ * Request body for creating a new organization.
+ */
+export interface CreateOrgRequest {
+    /** Organization display name */
+    name: string;
+    /** URL-safe slug (lowercase alphanumeric + hyphens) */
+    slug: string;
+    /** Optional plan selection */
+    plan?: string;
+}
+/**
+ * Response from organization creation.
+ */
+export interface OrgResponse {
+    /** Unique organization identifier */
+    id: string;
+    /** Organization display name */
+    name: string;
+    /** URL-safe slug */
+    slug: string;
+    /** Selected plan */
+    plan: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Request body for inviting members to an organization.
+ */
+export interface InviteMembersRequest {
+    /** Array of invitations to send */
+    invitations: Array<{
+        email: string;
+        role: string;
+    }>;
+}
+/**
+ * An organization member with role information.
+ */
+export interface OrgMember {
+    /** User identifier */
+    userId: string;
+    /** User email address */
+    email: string;
+    /** User display name */
+    name: string;
+    /** Member role in the organization */
+    role: 'admin' | 'operator' | 'viewer';
+    /** ISO 8601 timestamp of when the user joined */
+    joinedAt: string;
+}
+/**
+ * Request body for changing a member's role.
+ */
+export interface ChangeRoleRequest {
+    /** New role to assign */
+    role: 'admin' | 'operator' | 'viewer';
+}
+/**
+ * An invitation to join an organization.
+ */
+export interface Invitation {
+    /** Unique invitation identifier */
+    id: string;
+    /** Invited email address */
+    email: string;
+    /** Role the invitee will receive */
+    role: string;
+    /** Name or ID of the user who sent the invitation */
+    invitedBy: string;
+    /** ISO 8601 expiration timestamp */
+    expiresAt: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Request body for sending a single invitation.
+ */
+export interface SendInvitationRequest {
+    /** Email address to invite */
+    email: string;
+    /** Role to assign to the invitee */
+    role: string;
+}
+/**
+ * Current subscription information for an organization.
+ */
+export interface SubscriptionInfo {
+    /** Unique subscription identifier */
+    id: string;
+    /** Active plan tier */
+    plan: 'free' | 'team' | 'enterprise';
+    /** Subscription status (e.g., 'active', 'trialing', 'past_due', 'canceled') */
+    status: string;
+    /** Number of seats currently in use */
+    seatsUsed: number;
+    /** Maximum seats allowed on the current plan */
+    seatsLimit: number;
+    /** ISO 8601 timestamp for end of current billing period */
+    currentPeriodEnd: string;
+    /** Whether the subscription will cancel at the end of the current period */
+    cancelAtPeriodEnd: boolean;
+}
+/**
+ * A saved payment method (card).
+ */
+export interface PaymentMethod {
+    /** Payment method identifier */
+    id: string;
+    /** Card brand (e.g., 'visa', 'mastercard') */
+    cardBrand: string;
+    /** Last 4 digits of the card number */
+    cardLast4: string;
+    /** Card expiration month (1-12) */
+    cardExpMonth: number;
+    /** Card expiration year */
+    cardExpYear: number;
+    /** Whether this is the default payment method */
+    isDefault: boolean;
+}
+/**
+ * Response from creating a Stripe Checkout session.
+ */
+export interface CheckoutSessionResponse {
+    /** URL to redirect the user to for checkout */
+    url: string;
+    /** Stripe Checkout session ID */
+    sessionId: string;
+}
+/**
+ * Response from creating a Stripe Customer Portal session.
+ */
+export interface PortalSessionResponse {
+    /** URL to redirect the user to for the customer portal */
+    url: string;
+}
+/**
+ * An invoice from Stripe.
+ */
+export interface Invoice {
+    /** Unique invoice identifier */
+    id: string;
+    /** Invoice number (e.g., "INV-0001") */
+    number: string | null;
+    /** Amount due in cents */
+    amountDue: number;
+    /** Amount paid in cents */
+    amountPaid: number;
+    /** Currency code (e.g., "usd") */
+    currency: string;
+    /** Invoice status */
+    status: 'draft' | 'open' | 'paid' | 'void' | 'uncollectible';
+    /** ISO 8601 timestamp for the start of the billing period */
+    periodStart: string;
+    /** ISO 8601 timestamp for the end of the billing period */
+    periodEnd: string;
+    /** URL to download the invoice PDF */
+    pdfUrl: string | null;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Summary of charges for the current billing period.
+ */
+export interface BillingPeriodSummary {
+    /** Seat-based charges */
+    seatCharges: {
+        count: number;
+        ratePerSeat: number;
+        total: number;
+    };
+    /** Executor-based charges */
+    executorCharges: Array<{
+        machineClass: string;
+        hours: number;
+        ratePerHour: number;
+        total: number;
+    }>;
+    /** Total estimated charges in cents */
+    totalEstimate: number;
+    /** ISO 8601 timestamp for the start of the billing period */
+    periodStart: string;
+    /** ISO 8601 timestamp for the end of the billing period */
+    periodEnd: string;
+}
+/**
+ * A single data point in a usage time series.
+ */
+export interface UsageDataPoint {
+    /** ISO 8601 date string (e.g., "2026-04-10") */
+    date: string;
+    /** Metric value for this date */
+    value: number;
+}
+/**
+ * Seat usage data over time.
+ */
+export interface SeatUsageData {
+    /** Time series of active seat counts */
+    dataPoints: UsageDataPoint[];
+    /** Number of seats currently in use */
+    currentSeats: number;
+    /** Maximum seats allowed on the current plan */
+    seatLimit: number;
+}
+/**
+ * Executor usage data over time with per-machine-class breakdown.
+ */
+export interface ExecutorUsageData {
+    /** Time series of total executor hours */
+    dataPoints: UsageDataPoint[];
+    /** Breakdown by machine class */
+    byMachineClass: Record<string, {
+        hours: number;
+        cost: number;
+    }>;
+}
+/**
+ * Parameters for exporting usage data.
+ */
+export interface UsageExportParams {
+    /** Start date (ISO 8601) */
+    startDate: string;
+    /** End date (ISO 8601) */
+    endDate: string;
+    /** Export format */
+    format: 'csv';
+}
+/**
+ * A machine class available for provisioning managed executors.
+ */
+export interface MachineClass {
+    /** Unique machine class identifier */
+    id: string;
+    /** Human-readable name */
+    name: string;
+    /** Number of virtual CPUs */
+    vcpus: number;
+    /** RAM in gigabytes */
+    ramGb: number;
+    /** Storage in gigabytes */
+    storageGb: number;
+    /** Storage type (e.g., 'SSD', 'NVMe') */
+    storageType: string;
+    /** Hourly rate in cents */
+    hourlyRateCents: number;
+    /** Available operating systems */
+    availableOs: string[];
+    /** Available deployment regions */
+    availableRegions: string[];
+}
+/**
+ * A managed executor instance.
+ */
+export interface ManagedExecutor {
+    /** Unique executor identifier */
+    id: string;
+    /** Machine class ID */
+    machineClass: string;
+    /** Operating system */
+    os: string;
+    /** Deployment region */
+    region: string;
+    /** Optional display name */
+    name: string | null;
+    /** Current executor status */
+    status: 'provisioning' | 'running' | 'stopped' | 'terminated';
+    /** ISO 8601 timestamp when the executor was provisioned */
+    provisionedAt: string | null;
+    /** ISO 8601 timestamp when the executor was terminated */
+    terminatedAt: string | null;
+    /** Hourly rate in cents */
+    hourlyRateCents: number;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Request body for provisioning a new managed executor.
+ */
+export interface ProvisionExecutorRequest {
+    /** Machine class ID */
+    machineClass: string;
+    /** Operating system */
+    os: string;
+    /** Deployment region */
+    region: string;
+    /** Optional display name */
+    name?: string;
+}
+/**
+ * Organization settings returned by GET /api/v1/orgs/:org_id.
+ */
+export interface OrgSettings {
+    /** Unique organization identifier */
+    id: string;
+    /** Organization display name */
+    name: string;
+    /** URL-safe slug */
+    slug: string;
+    /** Active plan tier */
+    plan: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Request body for updating organization settings.
+ */
+export interface UpdateOrgRequest {
+    /** New organization name (optional) */
+    name?: string;
+}
+/**
+ * Confirmation payload for deleting an organization.
+ * The caller must supply the org slug to confirm deletion.
+ */
+export interface DeleteOrgConfirmation {
+    /** Must match the organization slug exactly */
+    confirmSlug: string;
+}
+/**
+ * Admin view of a customer organization.
+ */
+export interface AdminCustomer {
+    /** Organization ID */
+    orgId: string;
+    /** Organization display name */
+    orgName: string;
+    /** URL-safe slug */
+    slug: string;
+    /** Plan tier (e.g., 'free', 'team', 'enterprise') */
+    plan: string;
+    /** Number of seats currently in use */
+    seatsUsed: number;
+    /** Monthly recurring revenue in cents */
+    mrr: number;
+    /** Executor spend in cents for the current period */
+    executorSpend: number;
+    /** Customer status (e.g., 'active', 'suspended', 'deleted') */
+    status: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Detailed admin view of a customer organization.
+ */
+export interface AdminCustomerDetail extends AdminCustomer {
+    /** Organization members */
+    members: OrgMember[];
+    /** Current subscription information (null if on free plan) */
+    subscriptionInfo: SubscriptionInfo | null;
+    /** Recent invoices for this organization */
+    recentInvoices: Invoice[];
+}
+/**
+ * An executor in the admin fleet overview.
+ */
+export interface AdminExecutorFleetItem {
+    /** Unique executor identifier */
+    executorId: string;
+    /** Organization name that owns this executor */
+    orgName: string;
+    /** Machine class (e.g., 'small (2 vCPU)') */
+    machineClass: string;
+    /** Operating system */
+    os: string;
+    /** Current executor status */
+    status: string;
+    /** Deployment region */
+    region: string;
+    /** Human-readable uptime (e.g., '3d 12h') */
+    uptime: string;
+}
+/**
+ * Aggregate revenue metrics for the admin dashboard.
+ */
+export interface RevenueMetrics {
+    /** Total monthly recurring revenue in cents */
+    mrr: number;
+    /** Total number of customer organizations */
+    totalCustomers: number;
+    /** Number of customers on paid plans */
+    paidCustomers: number;
+    /** Number of currently active executors */
+    activeExecutors: number;
+    /** Revenue from seat charges in cents */
+    seatRevenue: number;
+    /** Revenue from executor charges in cents */
+    executorRevenue: number;
+}
+/**
+ * Memory file type categories.
+ *
+ * Corresponds to the categorized files in `.ah/memory/`:
+ * - `preference`: User preferences and working patterns
+ * - `decision`: Architectural choices and design rationale
+ * - `procedure`: How-to knowledge for the workspace
+ * - `episode`: Narrative records of specific tasks/sessions
+ * - `context`: Project facts, technologies, and codebase layout
+ */
+export type MemoryType = 'preference' | 'decision' | 'procedure' | 'episode' | 'context';
+/**
+ * A memory file in a workspace's `.ah/memory/` directory.
+ */
+export interface MemoryFile {
+    /** Relative path within the memory directory */
+    path: string;
+    /** Human-readable file name */
+    name: string;
+    /** Memory type category */
+    type: MemoryType;
+    /** File size in bytes */
+    size: number;
+    /** ISO 8601 timestamp of last modification */
+    lastModified: string;
+}
+/**
+ * A memory file with its full content loaded.
+ */
+export interface MemoryFileContent extends MemoryFile {
+    /** Raw file content (markdown) */
+    content: string;
+}
+/**
+ * A search result from querying memory files.
+ */
+export interface MemorySearchResult {
+    /** The matching memory file */
+    file: MemoryFile;
+    /** Snippet of matching content */
+    snippet: string;
+    /** Relevance score (0-1) */
+    score: number;
+}
+/**
+ * Result type for semantic search across the workspace index.
+ */
+export type SearchResultType = 'spec' | 'milestone' | 'code_doc' | 'memory';
+/**
+ * A single result from a semantic search query.
+ */
+export interface SearchResult {
+    /** Type of the matched resource */
+    type: SearchResultType;
+    /** Human-readable title of the result */
+    title: string;
+    /** Path to the matched file or resource */
+    path: string;
+    /** Snippet of matching content */
+    snippet: string;
+    /** Relevance score (0-1) */
+    score: number;
+}
+/**
+ * Response from a semantic search query.
+ */
+export interface SearchResponse {
+    /** Matching results ordered by relevance */
+    results: SearchResult[];
+    /** Original query string */
+    query: string;
+    /** Total number of matches (may exceed returned results) */
+    totalCount: number;
+}
+/**
+ * Notification type from the Manager Agent.
+ */
+export type ManagerNotificationType = 'heartbeat' | 'decision' | 'alert' | 'completion' | 'issue';
+/**
+ * Severity level for a manager notification.
+ */
+export type NotificationSeverity = 'info' | 'warning' | 'error';
+/**
+ * A notification from the Manager Agent.
+ *
+ * Manager Agents send periodic heartbeat updates and proactive notifications
+ * about task progress, decisions, alerts, and issues.
+ */
+export interface ManagerNotification {
+    /** Unique notification identifier */
+    id: string;
+    /** Session this notification relates to (if any) */
+    sessionId?: string;
+    /** Notification type */
+    type: ManagerNotificationType;
+    /** Short notification title */
+    title: string;
+    /** Notification message body */
+    message: string;
+    /** Severity level */
+    severity: NotificationSeverity;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+    /** Whether the notification has been read */
+    read: boolean;
+}
+/**
+ * Response from listing notifications.
+ */
+export interface NotificationListResponse {
+    /** Array of notifications */
+    notifications: ManagerNotification[];
+    /** Number of unread notifications */
+    unreadCount: number;
+}
+/**
+ * Type of notification channel.
+ */
+export type ChannelType = 'slack' | 'email' | 'webhook' | 'desktop';
+/**
+ * Status of a notification channel connection.
+ */
+export type ChannelStatus = 'connected' | 'disconnected' | 'error';
+/**
+ * A configured notification channel for receiving alerts and updates.
+ */
+export interface NotificationChannel {
+    /** Unique channel identifier */
+    id: string;
+    /** Channel type */
+    type: ChannelType;
+    /** Human-readable channel name */
+    name: string;
+    /** Whether the channel is enabled */
+    enabled: boolean;
+    /** Channel-specific configuration (e.g., webhook URL, Slack channel) */
+    config: Record<string, string>;
+    /** ISO 8601 timestamp of last use (if any) */
+    lastUsed?: string;
+    /** Current connection status */
+    status: ChannelStatus;
+}
+/**
+ * Request body for updating a notification channel.
+ */
+export interface UpdateChannelRequest {
+    /** Whether the channel should be enabled */
+    enabled?: boolean;
+    /** Updated channel configuration */
+    config?: Record<string, string>;
+}
+/**
+ * Status of a stored credential.
+ */
+export type CredentialStatus = 'active' | 'expired' | 'invalid';
+/**
+ * A stored credential for an agent type.
+ *
+ * Credentials allow agents to authenticate with external services
+ * (e.g., GitHub, cloud providers) during task execution.
+ */
+export interface Credential {
+    /** Unique credential identifier */
+    id: string;
+    /** Agent type this credential is for (e.g., "Claude Code", "GitHub Copilot") */
+    agentType: string;
+    /** Human-readable account label */
+    accountLabel: string;
+    /** Credential status */
+    status: CredentialStatus;
+    /** ISO 8601 timestamp of last use (if any) */
+    lastUsed?: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Request body for creating a new credential.
+ */
+export interface CreateCredentialRequest {
+    /** Agent type this credential is for */
+    agentType: string;
+    /** Human-readable account label */
+    accountLabel: string;
+    /** The credential data (API key, token, etc.) */
+    credentialData: string;
+}
+/**
+ * Status of a desktop automation session.
+ */
+export type DesktopSessionStatus = 'active' | 'paused' | 'completed';
+/**
+ * A desktop automation session used for computer use / desktop automation.
+ *
+ * Desktop sessions allow agents to interact with native GUI applications
+ * through OS-level accessibility APIs and screenshot-based verification.
+ */
+export interface DesktopSession {
+    /** Unique desktop session identifier */
+    id: string;
+    /** Parent session ID */
+    sessionId: string;
+    /** Operating system platform (e.g., "linux", "macos", "windows") */
+    platform: string;
+    /** Current session status */
+    status: DesktopSessionStatus;
+    /** URL to the latest screenshot of the desktop session */
+    screenshotUrl?: string;
+    /** Currently focused application name */
+    currentApp?: string;
+    /** ISO 8601 timestamp of when the session started */
+    startedAt: string;
+}
+/**
+ * A node in the OS accessibility tree.
+ *
+ * Represents a single UI element as exposed by platform accessibility APIs
+ * (AT-SPI on Linux, UI Automation on Windows, NSAccessibility on macOS).
+ */
+export interface AccessibilityNode {
+    /** Unique node identifier */
+    id: string;
+    /** Accessibility role (e.g., "button", "text-field", "window") */
+    role: string;
+    /** Human-readable name of the element */
+    name: string;
+    /** Current value (for inputs, sliders, etc.) */
+    value?: string;
+    /** Child nodes in the accessibility tree */
+    children?: AccessibilityNode[];
+    /** Bounding rectangle in screen coordinates */
+    bounds: {
+        x: number;
+        y: number;
+        width: number;
+        height: number;
+    };
+}
+/**
+ * Status of a voice session.
+ */
+export type VoiceSessionStatus = 'idle' | 'listening' | 'processing' | 'speaking';
+/**
+ * Speaker identity in a voice transcript.
+ */
+export type VoiceSpeaker = 'user' | 'agent';
+/**
+ * A voice channel session for spoken interaction with Agent Harbor.
+ */
+export interface VoiceSession {
+    /** Unique voice session identifier */
+    id: string;
+    /** Parent session ID */
+    sessionId: string;
+    /** Current voice session status */
+    status: VoiceSessionStatus;
+    /** Latest transcription text */
+    transcription?: string;
+    /** Duration in seconds */
+    duration: number;
+}
+/**
+ * A segment of a voice transcript with speaker attribution.
+ */
+export interface VoiceTranscriptSegment {
+    /** Transcribed text */
+    text: string;
+    /** Who spoke this segment */
+    speaker: VoiceSpeaker;
+    /** Timestamp in seconds from session start */
+    timestamp: number;
+}
+/**
+ * Full transcript of a voice session.
+ */
+export interface VoiceTranscript {
+    /** Ordered list of transcript segments */
+    segments: VoiceTranscriptSegment[];
+}
+/**
+ * Source scope of a configuration value.
+ */
+export type ConfigSource = 'default' | 'system' | 'user' | 'repo' | 'env';
+/**
+ * Data type of a configuration entry.
+ */
+export type ConfigType = 'string' | 'number' | 'boolean' | 'enum';
+/**
+ * A single configuration entry with metadata about its source and editability.
+ */
+export interface ConfigEntry {
+    /** Configuration key (e.g., "database.pool-size") */
+    key: string;
+    /** Current value as a string */
+    value: string;
+    /** Which configuration layer this value comes from */
+    source: ConfigSource;
+    /** Whether this value can be edited by the current user */
+    editable: boolean;
+    /** Human-readable description of what this key controls */
+    description?: string;
+    /** Data type for validation */
+    type: ConfigType;
+    /** Allowed values when type is 'enum' */
+    enumValues?: string[];
+}
+/**
+ * Request body for updating a configuration value.
+ */
+export interface ConfigUpdateRequest {
+    /** Configuration key to update */
+    key: string;
+    /** New value as a string */
+    value: string;
+}
+/**
+ * Status of a milestone.
+ */
+export type MilestoneStatus = 'planned' | 'in_progress' | 'completed' | 'blocked';
+/**
+ * A deliverable item within a milestone.
+ */
+export interface MilestoneDeliverable {
+    /** Description of the deliverable */
+    text: string;
+    /** Whether the deliverable has been completed */
+    done: boolean;
+}
+/**
+ * A milestone in a project's implementation plan.
+ */
+export interface Milestone {
+    /** Unique milestone identifier */
+    id: string;
+    /** Milestone title */
+    title: string;
+    /** Current status */
+    status: MilestoneStatus;
+    /** ISO 8601 timestamp of completion (if completed) */
+    completedAt?: string;
+    /** List of deliverables for this milestone */
+    deliverables: MilestoneDeliverable[];
+    /** IDs of milestones this one depends on */
+    dependsOn?: string[];
+}
+/**
+ * Milestone tracker for a project, aggregating all milestones with progress.
+ */
+export interface MilestoneTracker {
+    /** All milestones in the project */
+    milestones: Milestone[];
+    /** ID of the currently active milestone */
+    currentMilestone?: string;
+    /** Overall progress as a percentage (0-100) */
+    progress: number;
+}
+/**
+ * Supported browser automation agent types.
+ */
+export type BrowserProfileAgent = 'chatgpt' | 'claude' | 'gemini' | 'grok' | 'custom';
+/**
+ * Authentication status of a browser profile.
+ */
+export type BrowserProfileStatus = 'authenticated' | 'expired' | 'unauthenticated' | 'unknown';
+/**
+ * A browser profile for AI agent web automation.
+ *
+ * Browser profiles store per-agent browser sessions with authentication state,
+ * enabling automated interactions with web-based AI services (ChatGPT, Claude, etc.).
+ */
+export interface BrowserProfile {
+    /** Unique profile identifier */
+    id: string;
+    /** Human-readable profile name */
+    name: string;
+    /** Agent type this profile is for */
+    agent: BrowserProfileAgent;
+    /** Path to the browser profile directory */
+    directory: string;
+    /** Current authentication status */
+    status: BrowserProfileStatus;
+    /** ISO 8601 timestamp of last use (if any) */
+    lastUsed?: string;
+    /** Login URL for the agent's web interface */
+    loginUrl: string;
+    /** Username or email associated with the profile */
+    username?: string;
+}
+/**
+ * Response from listing browser profiles.
+ */
+export interface BrowserProfileListResponse {
+    /** Array of browser profiles */
+    profiles: BrowserProfile[];
+}
+/**
+ * Filesystem snapshot provider type.
+ */
+export type FsSnapshotProvider = 'agentfs' | 'zfs' | 'btrfs' | 'git' | 'overlay' | 'copy';
+/**
+ * A filesystem snapshot within a session.
+ *
+ * Snapshots capture the state of the workspace at a point in time,
+ * enabling branching and rollback during agent execution.
+ */
+export interface FsSnapshot {
+    /** Unique snapshot identifier */
+    id: string;
+    /** Session this snapshot belongs to */
+    sessionId: string;
+    /** Human-readable snapshot label */
+    label: string;
+    /** Snapshot provider type */
+    provider: FsSnapshotProvider;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+    /** Snapshot size in bytes */
+    size?: number;
+    /** Whether this snapshot is a branch point */
+    isBranchPoint: boolean;
+    /** Parent snapshot ID (for tree construction) */
+    parentId?: string;
+    /** Additional metadata */
+    metadata?: Record<string, string>;
+}
+/**
+ * A branch in the snapshot tree.
+ */
+export interface FsBranch {
+    /** Unique branch identifier */
+    id: string;
+    /** Branch name */
+    name: string;
+    /** ID of the head snapshot on this branch */
+    headSnapshotId: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+    /** Number of snapshots on this branch */
+    snapshotCount: number;
+}
+/**
+ * Status of a filesystem snapshot provider.
+ */
+export interface FsProviderStatus {
+    /** Provider type */
+    provider: string;
+    /** Whether the provider is available and operational */
+    available: boolean;
+    /** Filesystem mount point */
+    mountPoint?: string;
+    /** Total storage space in bytes */
+    totalSpace?: number;
+    /** Used storage space in bytes */
+    usedSpace?: number;
+    /** Number of snapshots managed by this provider */
+    snapshotCount: number;
+}
+/**
+ * Aggregated snapshot browser data for a session.
+ */
+export interface SnapshotBrowserData {
+    /** All snapshots in the session */
+    snapshots: FsSnapshot[];
+    /** All branches in the session */
+    branches: FsBranch[];
+    /** Provider status information */
+    providerStatus: FsProviderStatus;
+    /** ID of the currently active snapshot */
+    currentSnapshotId?: string;
+}
+/**
+ * Arena category for segmented ELO tracking and leaderboards.
+ */
+export type ArenaCategory = 'coding' | 'chat' | 'research' | 'deep-thinking';
+/**
+ * Arena pairing mode that determines how two models are matched.
+ *
+ * - `high-effort`: Pairs top-tier models (highest ELO)
+ * - `balanced`: Pairs models with similar ELO ratings
+ * - `low-cost`: Pairs budget-friendly models
+ * - `random`: Truly random pairing with no ELO matching
+ */
+export type ArenaMode = 'high-effort' | 'balanced' | 'low-cost' | 'random';
+/**
+ * Result of an arena battle vote.
+ */
+export type ArenaBattleResult = 'model_a' | 'model_b' | 'tie' | 'both_bad';
+/**
+ * Thinking/reasoning depth level for arena queries.
+ *
+ * - `instant`: Standard speed, no extended reasoning
+ * - `think`: Moderate chain-of-thought
+ * - `xthink`: Extended reasoning budget
+ * - `deep-think`: Maximum reasoning depth (o3, DeepThink, Grok Heavy)
+ */
+export type ThinkingLevel = 'instant' | 'think' | 'xthink' | 'deep-think';
+/**
+ * An arena battle between two anonymized models.
+ *
+ * Model identities are concealed until the user votes.
+ */
+export interface ArenaBattle {
+    /** Unique battle identifier */
+    id: string;
+    /** Battle category */
+    category: ArenaCategory;
+    /** Pairing mode used */
+    mode: ArenaMode;
+    /** The prompt or question posed to both models */
+    prompt: string;
+    /** Thinking depth level */
+    thinkingLevel: ThinkingLevel;
+    /** Model A identity (revealed after vote) */
+    modelA: {
+        id: string;
+        name: string;
+        provider: string;
+    };
+    /** Model B identity (revealed after vote) */
+    modelB: {
+        id: string;
+        name: string;
+        provider: string;
+    };
+    /** Response from Model A */
+    responseA: string;
+    /** Response from Model B */
+    responseB: string;
+    /** Vote result (undefined if not yet voted) */
+    result?: ArenaBattleResult;
+    /** ISO 8601 timestamp of when the vote was cast */
+    votedAt?: string;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+}
+/**
+ * Request body for starting a new arena battle.
+ */
+export interface ArenaStartRequest {
+    /** The prompt or question to send to both models */
+    prompt: string;
+    /** Battle category */
+    category: ArenaCategory;
+    /** Pairing mode */
+    mode: ArenaMode;
+    /** Thinking depth level */
+    thinkingLevel: ThinkingLevel;
+    /** Programming language (for coding category) */
+    language?: string;
+}
+/**
+ * Request body for voting on an arena battle.
+ */
+export interface ArenaVoteRequest {
+    /** Battle ID to vote on */
+    battleId: string;
+    /** The vote result */
+    result: ArenaBattleResult;
+}
+/**
+ * Response from voting on an arena battle.
+ *
+ * Reveals the model identities and updated ELO ratings.
+ */
+export interface ArenaVoteResponse {
+    /** Model A display name */
+    modelA: string;
+    /** Model B display name */
+    modelB: string;
+    /** New ELO rating for Model A */
+    newEloA: number;
+    /** New ELO rating for Model B */
+    newEloB: number;
+}
+/**
+ * A model's rating and performance statistics within a category.
+ */
+export interface ModelRating {
+    /** Unique model identifier */
+    modelId: string;
+    /** Human-readable model name */
+    modelName: string;
+    /** Model provider (e.g., "Anthropic", "OpenAI") */
+    provider: string;
+    /** Current ELO rating */
+    elo: number;
+    /** Total number of battles */
+    battles: number;
+    /** Number of wins */
+    wins: number;
+    /** Number of losses */
+    losses: number;
+    /** Number of ties */
+    ties: number;
+    /** ELO change over the last 7 days */
+    trend: number;
+}
+/**
+ * Leaderboard response with ranked model ratings.
+ */
+export interface LeaderboardResponse {
+    /** The category this leaderboard covers */
+    category: ArenaCategory;
+    /** Model ratings sorted by ELO descending */
+    ratings: ModelRating[];
+    /** ISO 8601 timestamp of last update */
+    lastUpdated: string;
+    /** Total number of battles in this category */
+    totalBattles: number;
+}
+/**
+ * Filters for querying leaderboard data.
+ */
+export interface LeaderboardFilters {
+    /** Leaderboard category */
+    category: ArenaCategory;
+    /** Programming language filter (for coding category) */
+    language?: string;
+    /** Time range filter */
+    timeRange?: '7d' | '30d' | 'all';
+}
+/**
+ * Per-OS executor count for the summary badge.
+ */
+export interface OsExecutorCount {
+    /** Total executors registered for this OS */
+    total: number;
+    /** Executors currently available for this OS */
+    available: number;
+}
+/**
+ * Compact executor summary for dashboard badge display.
+ *
+ * Returned by `GET /api/v1/executors/summary`.
+ */
+export interface ExecutorSummaryResponse {
+    /** Total number of registered executors */
+    total: number;
+    /** Number of executors currently available for task assignment */
+    available: number;
+    /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
+    byOs: Record<string, OsExecutorCount>;
+}
+/**
+ * Availability information for a single operating system.
+ */
+export interface OsAvailability {
+    /** Operating system identifier (e.g., "linux", "macos", "windows") */
+    os: string;
+    /** Total number of registered hosts for this OS */
+    total: number;
+    /** Number of hosts currently available for assignment */
+    available: number;
+    /** List of available host names for this OS */
+    hosts?: string[];
+}
+/**
+ * Query parameters for filtering fleet availability.
+ */
+export interface FleetAvailabilityQuery {
+    /** Filter by operating system (linux, macos, windows) */
+    os?: string;
+    /** Filter by host status (available, unavailable) */
+    status?: string;
+    /** Filter by host tag (for future use) */
+    tag?: string;
+}
+/**
+ * Response from the fleet availability endpoint.
+ *
+ * Returned by `GET /api/v1/executors/fleet-availability`.
+ */
+export interface FleetAvailabilityResponse {
+    /** Total number of registered hosts across all OSes */
+    totalHosts: number;
+    /** Total number of hosts currently available for assignment */
+    availableHosts: number;
+    /** Per-OS availability breakdown */
+    byOs: OsAvailability[];
+}
+/**
+ * Counts of done vs total deliverables.
+ */
+export interface DeliverableCounts {
+    /** Number of completed deliverables */
+    done: number;
+    /** Total number of deliverables */
+    total: number;
+}
+/**
+ * Counts of verification test results.
+ */
+export interface VerificationCounts {
+    /** Tests with status: passing */
+    passing: number;
+    /** Tests with status: failing */
+    failing: number;
+    /** Tests with status: pending */
+    pending: number;
+}
+/**
+ * Progress for a single milestone.
+ */
+export interface MilestoneDetail {
+    /** Milestone identifier (e.g., "M0", "M1") */
+    id: string;
+    /** Milestone title */
+    title: string;
+    /** Milestone status (e.g., "completed", "planned", "in_progress") */
+    status: string;
+    /** Deliverable checkbox counts */
+    deliverables: DeliverableCounts;
+    /** Verification test result counts */
+    verifications: VerificationCounts;
+}
+/**
+ * Aggregated summary for a milestone file's progress.
+ */
+export interface MilestoneSummary {
+    /** Total number of milestones in the file */
+    totalMilestones: number;
+    /** Number of milestones with status: completed */
+    completedMilestones: number;
+    /** Overall progress percentage (0-100) */
+    progressPercent: number;
+    /** Title of the current milestone (if any) */
+    currentMilestoneTitle?: string;
+}
+/**
+ * Parsed progress from a single `.milestones.org` file.
+ */
+export interface MilestoneFileProgress {
+    /** Relative path of the file within the workspace */
+    path: string;
+    /** Document title */
+    title: string;
+    /** Current milestone ID */
+    currentMilestone?: string;
+    /** Document status */
+    status: string;
+    /** Last updated date */
+    lastUpdated?: string;
+    /** Individual milestone entries */
+    milestones: MilestoneDetail[];
+    /** Aggregated summary */
+    summary: MilestoneSummary;
+}
+/**
+ * Summary of a pending feedback request (for the "Feedback Required" badge).
+ */
+export interface PendingFeedbackItem {
+    /** Feedback request ID */
+    feedbackId: string;
+    /** Type of feedback */
+    feedbackType: string;
+    /** The question or prompt */
+    question: string;
+    /** When the feedback was requested (ISO 8601) */
+    createdAt: string;
+    /** Feedback status */
+    status: string;
+}
+/**
+ * Response for `GET /api/v1/tasks/{id}/milestones`.
+ */
+export interface MilestoneProgressResponse {
+    /** The task ID this progress belongs to */
+    taskId: string;
+    /** Progress parsed from each `.milestones.org` file */
+    files: MilestoneFileProgress[];
+    /** Pending feedback requests for this task */
+    pendingFeedback: PendingFeedbackItem[];
+}
+/**
+ * Status of a feedback request in its lifecycle.
+ */
+export type FeedbackStatus = 'pending' | 'answered' | 'expired' | 'withdrawn';
+/**
+ * Links for feedback request resources.
+ */
+export interface FeedbackLinks {
+    /** Link to this feedback request resource */
+    self: string;
+    /** Link to respond to this feedback request */
+    respond: string;
+    /** Link to HTML content (if content_dir is set) */
+    content?: string;
+}
+/**
+ * Feedback request details as returned by the REST API list/get endpoints.
+ *
+ * This is distinct from the existing `FeedbackRequest` type which represents
+ * the in-session feedback request structure.
+ */
+export interface FeedbackResponseItem {
+    /** Unique identifier */
+    id: string;
+    /** Task ID that owns this feedback request */
+    taskId: string;
+    /** Session ID that created this request */
+    sessionId?: string;
+    /** Type of feedback being requested */
+    type: FeedbackType;
+    /** The question or message */
+    question: string;
+    /** Options for multiple choice */
+    options?: FeedbackOption[];
+    /** Path to content directory */
+    contentDir?: string;
+    /** Current status */
+    status: FeedbackStatus;
+    /** User's response (if answered) */
+    response?: unknown;
+    /** ISO 8601 creation timestamp */
+    createdAt: string;
+    /** ISO 8601 last update timestamp */
+    updatedAt: string;
+    /** Optional expiration timestamp */
+    expiresAt?: string;
+    /** Links to related resources */
+    links: FeedbackLinks;
+}
+/**
+ * Response from listing feedback requests for a task.
+ *
+ * Returned by `GET /api/v1/tasks/{id}/feedback`.
+ */
+export interface FeedbackListResponse {
+    /** Task ID that owns these feedback requests */
+    taskId: string;
+    /** List of feedback requests */
+    items: FeedbackResponseItem[];
+    /** Total number of feedback requests for this task */
+    total: number;
+}
+/**
+ * Request body for submitting a response to a feedback request.
+ */
+export interface RespondToFeedbackRequest {
+    /** The user's response value */
+    response: unknown;
+}
+/**
+ * Response from submitting a feedback response.
+ *
+ * Returned by `POST /api/v1/tasks/{id}/feedback/{fid}/respond`.
+ */
+export interface RespondToFeedbackResponse {
+    /** Feedback request ID */
+    id: string;
+    /** Task ID */
+    taskId: string;
+    /** New status (should be "answered") */
+    status: FeedbackStatus;
+    /** Human-readable message */
+    message?: string;
+}
+/**
+ * Status of a workspace's semantic index.
+ *
+ * Returned by `GET /api/v1/semantic-search/status`.
+ */
+export interface SemanticSearchStatusResponse {
+    /** Whether the semantic index exists */
+    exists: boolean;
+    /** Number of indexed documents (if index exists) */
+    documentCount?: number;
+    /** Path to the database file */
+    dbPath: string;
+}
+/**
+ * Request body for semantic search.
+ */
+export interface SemanticSearchRequest {
+    /** Path to the workspace directory */
+    workspacePath: string;
+    /** Search query string */
+    query: string;
+    /** Optional document type filters */
+    docTypes?: string[];
+    /** Maximum number of results */
+    limit?: number;
+}
+/**
+ * Metadata about an indexed document.
+ */
+export interface DocumentMeta {
+    /** Unique identifier (typically the relative file path) */
+    id: string;
+    /** Path to the source file */
+    sourcePath: string;
+    /** Document type */
+    docType: string;
+    /** Human-readable title */
+    title: string;
+    /** ISO 8601 timestamp of last modification */
+    lastModified: string;
+    /** Optional tags */
+    tags: string[];
+}
+/**
+ * How a search result was matched.
+ */
+export type MatchType = 'keyword' | 'semantic' | 'hybrid';
+/**
+ * A search result with relevance scoring.
+ */
+export interface RankedResult {
+    /** The matched document's metadata */
+    document: DocumentMeta;
+    /** Fused relevance score (0.0-1.0) */
+    score: number;
+    /** Best-matching text excerpt */
+    snippet: string;
+    /** How this result was matched */
+    matchType: MatchType;
+}
+/**
+ * Response from semantic search.
+ *
+ * Returned by `POST /api/v1/semantic-search`.
+ */
+export interface SemanticSearchResponse {
+    /** Ranked search results */
+    results: RankedResult[];
+    /** The query that was searched */
+    query: string;
+    /** Total number of indexed documents */
+    documentCount: number;
+}
+/**
+ * Response for `GET /api/v1/tasks/{id}/diff`.
+ *
+ * Returns the accumulated git diff for a task's workspace.
+ */
+export interface TaskDiffResponse {
+    /** The task ID */
+    taskId: string;
+    /** Absolute path to the workspace directory */
+    workspacePath: string;
+    /** Full unified diff */
+    diff: string;
+    /** Short stat summary */
+    stat: string;
+    /** Number of files changed */
+    filesChanged: number;
+    /** Total lines added */
+    linesAdded: number;
+    /** Total lines removed */
+    linesRemoved: number;
+    /** List of untracked files */
+    untrackedFiles: string[];
 }
 //# sourceMappingURL=types.d.ts.map

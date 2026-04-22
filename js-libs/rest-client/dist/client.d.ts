@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AgentType, CreateTaskRequest, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, LogsResponse, RepositoriesListResponse, RepositoryItem, RuntimeType, Session, SessionEventHandler, SessionsListResponse, TaskExecutorRequest } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -345,6 +345,687 @@ export declare class ApiClient {
      * @param id - Draft ID
      */
     deleteDraft(id: string): Promise<void>;
+    /**
+     * Registers a new user account.
+     *
+     * @param data - Sign-up request data
+     * @returns Message response (may include userId)
+     */
+    signup(data: SignUpRequest): Promise<AuthMessageResponse>;
+    /**
+     * Signs in with email and password.
+     *
+     * @param data - Sign-in credentials
+     * @returns Access token, refresh token, and user info
+     */
+    signin(data: SignInRequest): Promise<SignInResponse>;
+    /**
+     * Refreshes an access token using a refresh token.
+     *
+     * @param data - Refresh token request
+     * @returns New access token, refresh token, and user info
+     */
+    refreshToken(data: RefreshTokenRequest): Promise<SignInResponse>;
+    /**
+     * Initiates a password reset flow.
+     *
+     * @param data - Email address to send the reset link to
+     * @returns Message response
+     */
+    resetPassword(data: ResetPasswordRequest): Promise<AuthMessageResponse>;
+    /**
+     * Confirms a password reset with a new password.
+     *
+     * @param data - Reset token and new password
+     * @returns Message response
+     */
+    confirmResetPassword(data: ResetPasswordConfirmRequest): Promise<AuthMessageResponse>;
+    /**
+     * Creates a new organization.
+     *
+     * @param data - Organization creation request data
+     * @returns Created organization details
+     */
+    createOrg(data: CreateOrgRequest): Promise<OrgResponse>;
+    /**
+     * Invites members to an organization.
+     *
+     * @param orgId - Organization ID
+     * @param data - Invitation request with email/role pairs
+     * @returns Message response
+     */
+    inviteMembers(orgId: string, data: InviteMembersRequest): Promise<AuthMessageResponse>;
+    /**
+     * Gets organization settings.
+     *
+     * @param orgId - Organization ID
+     * @returns Organization settings
+     */
+    getOrgSettings(orgId: string): Promise<OrgSettings>;
+    /**
+     * Updates organization settings.
+     *
+     * @param orgId - Organization ID
+     * @param data - Fields to update
+     * @returns Updated organization settings
+     */
+    updateOrgSettings(orgId: string, data: UpdateOrgRequest): Promise<OrgSettings>;
+    /**
+     * Deletes an organization.
+     *
+     * The caller must provide the org slug as confirmation.
+     *
+     * @param orgId - Organization ID
+     * @param confirmation - Deletion confirmation with slug
+     */
+    deleteOrg(orgId: string, confirmation: DeleteOrgConfirmation): Promise<void>;
+    /**
+     * Lists members of an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of organization members
+     */
+    listMembers(orgId: string): Promise<OrgMember[]>;
+    /**
+     * Changes a member's role in an organization.
+     *
+     * @param orgId - Organization ID
+     * @param userId - User ID of the member to update
+     * @param data - New role assignment
+     * @returns Updated member record
+     */
+    changeMemberRole(orgId: string, userId: string, data: ChangeRoleRequest): Promise<OrgMember>;
+    /**
+     * Removes a member from an organization.
+     *
+     * @param orgId - Organization ID
+     * @param userId - User ID of the member to remove
+     */
+    removeMember(orgId: string, userId: string): Promise<void>;
+    /**
+     * Lists pending invitations for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of pending invitations
+     */
+    listInvitations(orgId: string): Promise<Invitation[]>;
+    /**
+     * Sends a single invitation to join an organization.
+     *
+     * @param orgId - Organization ID
+     * @param data - Invitation details (email and role)
+     * @returns Created invitation
+     */
+    sendInvitation(orgId: string, data: SendInvitationRequest): Promise<Invitation>;
+    /**
+     * Revokes a pending invitation.
+     *
+     * @param orgId - Organization ID
+     * @param invitationId - Invitation ID to revoke
+     */
+    revokeInvitation(orgId: string, invitationId: string): Promise<void>;
+    /**
+     * Gets the current subscription for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Current subscription information
+     */
+    getSubscription(orgId: string): Promise<SubscriptionInfo>;
+    /**
+     * Creates a Stripe Checkout session for upgrading to a plan.
+     *
+     * @param orgId - Organization ID
+     * @param plan - Target plan tier (e.g., 'team')
+     * @returns Checkout session URL and ID
+     */
+    createCheckoutSession(orgId: string, plan: string): Promise<CheckoutSessionResponse>;
+    /**
+     * Cancels the current subscription at the end of the billing period.
+     *
+     * @param orgId - Organization ID
+     */
+    cancelSubscription(orgId: string): Promise<void>;
+    /**
+     * Lists saved payment methods for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of payment methods
+     */
+    listPaymentMethods(orgId: string): Promise<PaymentMethod[]>;
+    /**
+     * Creates a Stripe Customer Portal session for managing billing.
+     *
+     * @param orgId - Organization ID
+     * @returns Portal session URL
+     */
+    createPortalSession(orgId: string): Promise<PortalSessionResponse>;
+    /**
+     * Lists invoices for an organization.
+     *
+     * @param orgId - Organization ID
+     * @param params - Optional pagination parameters
+     * @returns Array of invoices
+     */
+    listInvoices(orgId: string, params?: {
+        limit?: number;
+        offset?: number;
+    }): Promise<Invoice[]>;
+    /**
+     * Gets the billing period summary for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Current billing period summary with estimated charges
+     */
+    getBillingPeriodSummary(orgId: string): Promise<BillingPeriodSummary>;
+    /**
+     * Adds a new payment method via Stripe SetupIntent.
+     *
+     * @param orgId - Organization ID
+     * @returns Client secret for Stripe.js confirmation
+     */
+    addPaymentMethod(orgId: string): Promise<{
+        clientSecret: string;
+    }>;
+    /**
+     * Removes a saved payment method.
+     *
+     * @param orgId - Organization ID
+     * @param paymentMethodId - Payment method ID to remove
+     */
+    removePaymentMethod(orgId: string, paymentMethodId: string): Promise<void>;
+    /**
+     * Sets a payment method as the default for an organization.
+     *
+     * @param orgId - Organization ID
+     * @param paymentMethodId - Payment method ID to set as default
+     */
+    setDefaultPaymentMethod(orgId: string, paymentMethodId: string): Promise<void>;
+    /**
+     * Gets seat usage data for an organization over time.
+     *
+     * @param orgId - Organization ID
+     * @param params - Optional query parameters
+     * @returns Seat usage time series and current/limit counts
+     */
+    getSeatUsage(orgId: string, params?: {
+        days?: number;
+    }): Promise<SeatUsageData>;
+    /**
+     * Gets executor usage data for an organization over time.
+     *
+     * @param orgId - Organization ID
+     * @param params - Optional query parameters
+     * @returns Executor usage time series and per-machine-class breakdown
+     */
+    getExecutorUsage(orgId: string, params?: {
+        days?: number;
+    }): Promise<ExecutorUsageData>;
+    /**
+     * Exports usage data as CSV for an organization.
+     *
+     * @param orgId - Organization ID
+     * @param params - Export parameters (date range, format)
+     * @returns CSV file as Blob
+     */
+    exportUsage(orgId: string, params: UsageExportParams): Promise<Blob>;
+    /**
+     * Lists available machine classes for provisioning executors.
+     *
+     * @returns Array of machine classes
+     */
+    listMachineClasses(): Promise<MachineClass[]>;
+    /**
+     * Lists managed executors for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of managed executors
+     */
+    listExecutors(orgId: string): Promise<ManagedExecutor[]>;
+    /**
+     * Provisions a new managed executor.
+     *
+     * @param orgId - Organization ID
+     * @param data - Provision request data
+     * @returns Created managed executor
+     */
+    provisionExecutor(orgId: string, data: ProvisionExecutorRequest): Promise<ManagedExecutor>;
+    /**
+     * Stops a running managed executor.
+     *
+     * @param orgId - Organization ID
+     * @param executorId - Executor ID
+     */
+    stopExecutor(orgId: string, executorId: string): Promise<void>;
+    /**
+     * Starts a stopped managed executor.
+     *
+     * @param orgId - Organization ID
+     * @param executorId - Executor ID
+     */
+    startExecutor(orgId: string, executorId: string): Promise<void>;
+    /**
+     * Terminates a managed executor permanently.
+     *
+     * @param orgId - Organization ID
+     * @param executorId - Executor ID
+     */
+    terminateExecutor(orgId: string, executorId: string): Promise<void>;
+    /**
+     * Gets executor summary for dashboard badge.
+     *
+     * Returns per-OS counts and totals for the WebUI executor badge.
+     *
+     * @returns Executor summary with total/available counts and per-OS breakdown
+     */
+    getExecutorSummary(): Promise<ExecutorSummaryResponse>;
+    /**
+     * Gets current executor fleet availability.
+     *
+     * Returns executor availability grouped by operating system.
+     *
+     * @param params - Optional filter parameters (os, status, tag)
+     * @returns Fleet availability response with per-OS breakdown
+     */
+    getFleetAvailability(params?: FleetAvailabilityQuery): Promise<FleetAvailabilityResponse>;
+    /**
+     * Lists feedback requests for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Feedback requests and pending count
+     */
+    listFeedbackRequests(sessionId: string): Promise<FeedbackListResponse>;
+    /**
+     * Responds to a feedback request (session-scoped).
+     *
+     * @param sessionId - Session ID
+     * @param requestId - Feedback request ID
+     * @param data - Response data
+     */
+    respondToSessionFeedback(sessionId: string, requestId: string, data: FeedbackResponse): Promise<void>;
+    /**
+     * Gets the number of pending feedback requests for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Number of pending feedback requests
+     */
+    getPendingFeedbackCount(sessionId: string): Promise<number>;
+    /**
+     * Lists feedback requests for a task.
+     *
+     * @param taskId - Task ID
+     * @param params - Optional filter parameters
+     * @returns Feedback list response
+     */
+    listFeedback(taskId: string, params?: {
+        status?: string;
+        type?: string;
+        limit?: number;
+        offset?: number;
+    }): Promise<FeedbackListResponse>;
+    /**
+     * Responds to a feedback request (task-scoped).
+     *
+     * @param taskId - Task ID
+     * @param feedbackId - Feedback request ID
+     * @param request - Response data
+     * @returns Response confirmation
+     */
+    respondToFeedback(taskId: string, feedbackId: string, request: RespondToFeedbackRequest): Promise<RespondToFeedbackResponse>;
+    /**
+     * Lists all workspaces registered with the server.
+     *
+     * @returns Array of workspaces
+     */
+    listWorkspaces(): Promise<Workspace[]>;
+    /**
+     * Gets detailed information about a specific workspace.
+     *
+     * @param id - Workspace ID
+     * @returns Workspace details including repository list
+     */
+    getWorkspace(id: string): Promise<WorkspaceDetail>;
+    /**
+     * Creates a new workspace.
+     *
+     * @param data - Workspace creation request data
+     * @returns Created workspace details
+     */
+    createWorkspace(data: CreateWorkspaceRequest): Promise<Workspace>;
+    /**
+     * Switches the active workspace context.
+     *
+     * @param id - Workspace ID to switch to
+     * @returns The activated workspace
+     */
+    switchWorkspace(id: string): Promise<Workspace>;
+    /**
+     * Lists memory files in a workspace's `.ah/memory/` directory.
+     *
+     * @param workspaceId - Workspace ID
+     * @returns Array of memory files
+     */
+    listMemoryFiles(workspaceId: string): Promise<MemoryFile[]>;
+    /**
+     * Gets a specific memory file with its content.
+     *
+     * @param workspaceId - Workspace ID
+     * @param path - Relative path within the memory directory
+     * @returns Memory file with content
+     */
+    getMemoryFile(workspaceId: string, path: string): Promise<MemoryFileContent>;
+    /**
+     * Searches memory files using the Semantic Index.
+     *
+     * @param workspaceId - Workspace ID
+     * @param query - Search query string
+     * @returns Array of search results with snippets and scores
+     */
+    searchMemory(workspaceId: string, query: string): Promise<MemorySearchResult[]>;
+    /**
+     * Searches the workspace index across specs, milestones, docs, and memory.
+     *
+     * @param query - Search query string
+     * @param filters - Optional type filters
+     * @returns Search response with results and total count
+     */
+    searchIndex(query: string, filters?: {
+        types?: string[];
+    }): Promise<SearchResponse>;
+    /**
+     * Gets the status of a workspace's semantic index.
+     *
+     * @param workspacePath - Path to the workspace directory
+     * @returns Semantic search status response
+     */
+    getSemanticSearchStatus(workspacePath: string): Promise<SemanticSearchStatusResponse>;
+    /**
+     * Performs a semantic search against a workspace's index.
+     *
+     * @param request - Search request with workspace path, query, and options
+     * @returns Search results with relevance scoring
+     */
+    semanticSearch(request: SemanticSearchRequest): Promise<SemanticSearchResponse>;
+    /**
+     * Lists all customer organizations for admin view.
+     *
+     * @param params - Optional filter parameters
+     * @returns Array of admin customer records
+     */
+    listAdminCustomers(params?: {
+        plan?: string;
+        search?: string;
+    }): Promise<AdminCustomer[]>;
+    /**
+     * Gets detailed information about a specific customer organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Detailed admin customer record with members, subscription, and invoices
+     */
+    getAdminCustomerDetail(orgId: string): Promise<AdminCustomerDetail>;
+    /**
+     * Lists the full executor fleet across all organizations.
+     *
+     * @returns Array of executor fleet items
+     */
+    listAdminExecutorFleet(): Promise<AdminExecutorFleetItem[]>;
+    /**
+     * Gets aggregate revenue metrics for the admin dashboard.
+     *
+     * @returns Revenue metrics including MRR, customer counts, and revenue split
+     */
+    getRevenueMetrics(): Promise<RevenueMetrics>;
+    /**
+     * Gets the milestone tracker for a project.
+     *
+     * @param projectId - Project ID
+     * @returns Milestone tracker with all milestones and progress
+     */
+    getMilestoneTracker(projectId: string): Promise<MilestoneTracker>;
+    /**
+     * Gets milestone progress for a task.
+     *
+     * Returns structured progress parsed from `.milestones.org` files
+     * in the task's workspace.
+     *
+     * @param taskId - Task ID
+     * @returns Milestone progress response
+     */
+    getTaskMilestones(taskId: string): Promise<MilestoneProgressResponse>;
+    /**
+     * Gets the accumulated git diff for a task's workspace.
+     *
+     * @param taskId - Task ID
+     * @returns Task diff response with diff content and statistics
+     */
+    getTaskDiff(taskId: string): Promise<TaskDiffResponse>;
+    /**
+     * Lists manager agent notifications.
+     *
+     * @param params - Optional filter parameters
+     * @returns Notification list with unread count
+     */
+    listNotifications(params?: {
+        unreadOnly?: boolean;
+        limit?: number;
+    }): Promise<NotificationListResponse>;
+    /**
+     * Marks a single notification as read.
+     *
+     * @param id - Notification ID
+     * @returns Updated notification
+     */
+    markNotificationRead(id: string): Promise<ManagerNotification>;
+    /**
+     * Marks all notifications as read.
+     */
+    markAllNotificationsRead(): Promise<void>;
+    /**
+     * Lists configured notification channels.
+     *
+     * @returns Array of notification channels
+     */
+    listChannels(): Promise<NotificationChannel[]>;
+    /**
+     * Updates a notification channel's configuration.
+     *
+     * @param id - Channel ID
+     * @param data - Fields to update
+     * @returns Updated channel
+     */
+    updateChannel(id: string, data: UpdateChannelRequest): Promise<NotificationChannel>;
+    /**
+     * Sends a test message through a notification channel.
+     *
+     * @param id - Channel ID
+     * @returns Success status
+     */
+    testChannel(id: string): Promise<{
+        success: boolean;
+        message: string;
+    }>;
+    /**
+     * Deletes a notification channel.
+     *
+     * @param id - Channel ID
+     */
+    deleteChannel(id: string): Promise<void>;
+    /**
+     * Lists stored credentials.
+     *
+     * @returns Array of credentials (without sensitive data)
+     */
+    listCredentials(): Promise<Credential[]>;
+    /**
+     * Adds a new credential.
+     *
+     * @param data - Credential creation data
+     * @returns Created credential (without sensitive data)
+     */
+    addCredential(data: CreateCredentialRequest): Promise<Credential>;
+    /**
+     * Deletes a credential.
+     *
+     * @param id - Credential ID
+     */
+    deleteCredential(id: string): Promise<void>;
+    /**
+     * Rotates a credential (generates new credential data).
+     *
+     * @param id - Credential ID
+     * @returns Updated credential
+     */
+    rotateCredential(id: string): Promise<Credential>;
+    /**
+     * Lists desktop sessions for a given parent session.
+     *
+     * @param sessionId - Parent session ID
+     * @returns Array of desktop sessions
+     */
+    listDesktopSessions(sessionId: string): Promise<DesktopSession[]>;
+    /**
+     * Gets the accessibility tree for a desktop session.
+     *
+     * @param desktopSessionId - Desktop session ID
+     * @returns Root accessibility node with children
+     */
+    getAccessibilityTree(desktopSessionId: string): Promise<AccessibilityNode>;
+    /**
+     * Gets the latest screenshot URL for a desktop session.
+     *
+     * @param desktopSessionId - Desktop session ID
+     * @returns Screenshot as a Blob
+     */
+    getDesktopScreenshot(desktopSessionId: string): Promise<Blob>;
+    /**
+     * Gets the voice session for a given parent session.
+     *
+     * @param sessionId - Parent session ID
+     * @returns Voice session details
+     */
+    getVoiceSession(sessionId: string): Promise<VoiceSession>;
+    /**
+     * Gets the full transcript for a voice session.
+     *
+     * @param sessionId - Parent session ID
+     * @returns Voice transcript with segments
+     */
+    getVoiceTranscript(sessionId: string): Promise<VoiceTranscript>;
+    /**
+     * Lists configuration entries, optionally filtered by scope.
+     *
+     * @param scope - Optional scope filter (e.g., "user", "repo")
+     * @returns Array of configuration entries
+     */
+    listConfig(scope?: string): Promise<ConfigEntry[]>;
+    /**
+     * Updates a configuration value.
+     *
+     * @param data - Configuration update request
+     * @returns Updated configuration entry
+     */
+    updateConfig(data: ConfigUpdateRequest): Promise<ConfigEntry>;
+    /**
+     * Resets a configuration key to its default value.
+     *
+     * @param key - Configuration key to reset
+     */
+    resetConfig(key: string): Promise<void>;
+    /**
+     * Lists all browser profiles.
+     *
+     * @returns List of browser profiles
+     */
+    listBrowserProfiles(): Promise<BrowserProfileListResponse>;
+    /**
+     * Creates a new browser profile.
+     *
+     * @param data - Profile creation data
+     * @returns Created browser profile
+     */
+    createBrowserProfile(data: Omit<BrowserProfile, 'id' | 'status' | 'lastUsed'>): Promise<BrowserProfile>;
+    /**
+     * Deletes a browser profile.
+     *
+     * @param id - Profile ID to delete
+     */
+    deleteBrowserProfile(id: string): Promise<void>;
+    /**
+     * Checks the authentication status of a browser profile.
+     *
+     * @param id - Profile ID
+     * @returns Updated profile with current status
+     */
+    checkProfileStatus(id: string): Promise<BrowserProfile>;
+    /**
+     * Launches the login flow for a browser profile.
+     *
+     * Opens a browser window for the user to authenticate.
+     *
+     * @param id - Profile ID
+     * @returns Status response
+     */
+    launchLoginFlow(id: string): Promise<{
+        status: string;
+    }>;
+    /**
+     * Gets snapshot browser data for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Snapshot browser data including snapshots, branches, and provider status
+     */
+    getSnapshotBrowser(sessionId: string): Promise<SnapshotBrowserData>;
+    /**
+     * Creates a branch from a snapshot.
+     *
+     * @param snapshotId - Snapshot ID to branch from
+     * @param branchName - Name for the new branch
+     * @returns Created branch
+     */
+    createBranchFromSnapshot(snapshotId: string, branchName: string): Promise<FsBranch>;
+    /**
+     * Lists branches for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Array of branches
+     */
+    listBranches(sessionId: string): Promise<FsBranch[]>;
+    /**
+     * Starts a new arena battle between two anonymized models.
+     *
+     * The server selects two models based on the arena mode and returns
+     * a battle object with anonymized identities. Model names are revealed
+     * only after voting.
+     *
+     * @param data - Arena start request with prompt, category, mode, and thinking level
+     * @returns The created arena battle
+     */
+    startArenaBattle(data: ArenaStartRequest): Promise<ArenaBattle>;
+    /**
+     * Submits a vote for an arena battle.
+     *
+     * Reveals the actual model identities and returns updated ELO ratings.
+     *
+     * @param data - Vote request with battle ID and result
+     * @returns Model reveals and new ELO ratings
+     */
+    voteArenaBattle(data: ArenaVoteRequest): Promise<ArenaVoteResponse>;
+    /**
+     * Gets leaderboard data for a category with optional filters.
+     *
+     * @param filters - Category, optional language, and time range
+     * @returns Leaderboard with ranked model ratings
+     */
+    getLeaderboard(filters: LeaderboardFilters): Promise<LeaderboardResponse>;
+    /**
+     * Gets arena battle history with optional filters.
+     *
+     * @param params - Optional limit and category filter
+     * @returns Array of past arena battles
+     */
+    getArenaBattleHistory(params?: {
+        limit?: number;
+        category?: ArenaCategory;
+    }): Promise<ArenaBattle[]>;
 }
 /**
  * Creates a new API client.

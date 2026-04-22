@@ -38,5 +38,5 @@ isElectronContext, getDefaultTaskExecutor, createNativeExecutor, createAgentHarb
 // Re-export error types
 export { ApiClientError, TimeoutError, NetworkError } from './errors.js';
 // Re-export type guards for session events
-export { isStatusEvent, isLogEvent, isProgressEvent, isThinkingEvent, isToolExecutionEvent, isFileEditEvent, isFileReadEvent, isUserInputEvent, isPlanEvent, isTurnCompleteEvent, isDiffEvent, isErrorEvent, } from './types.js';
+export { isStatusEvent, isLogEvent, isProgressEvent, isThinkingEvent, isToolExecutionEvent, isFileEditEvent, isFileReadEvent, isUserInputEvent, isPlanEvent, isTurnCompleteEvent, isDiffEvent, isErrorEvent, isSubAgentEvent, isDelegationEvent, isOrchestrationEvent, } from './types.js';
 //# sourceMappingURL=index.js.map

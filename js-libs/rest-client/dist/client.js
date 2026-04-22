@@ -482,6 +482,1116 @@ export class ApiClient {
             method: 'DELETE',
         });
     }
+    // ===========================================================================
+    // Auth Operations
+    // ===========================================================================
+    /**
+     * Registers a new user account.
+     *
+     * @param data - Sign-up request data
+     * @returns Message response (may include userId)
+     */
+    async signup(data) {
+        return this.request('/auth/signup', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Signs in with email and password.
+     *
+     * @param data - Sign-in credentials
+     * @returns Access token, refresh token, and user info
+     */
+    async signin(data) {
+        return this.request('/auth/signin', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Refreshes an access token using a refresh token.
+     *
+     * @param data - Refresh token request
+     * @returns New access token, refresh token, and user info
+     */
+    async refreshToken(data) {
+        return this.request('/auth/refresh', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Initiates a password reset flow.
+     *
+     * @param data - Email address to send the reset link to
+     * @returns Message response
+     */
+    async resetPassword(data) {
+        return this.request('/auth/reset-password', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Confirms a password reset with a new password.
+     *
+     * @param data - Reset token and new password
+     * @returns Message response
+     */
+    async confirmResetPassword(data) {
+        return this.request('/auth/reset-password/confirm', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    // ===========================================================================
+    // Organization Operations
+    // ===========================================================================
+    /**
+     * Creates a new organization.
+     *
+     * @param data - Organization creation request data
+     * @returns Created organization details
+     */
+    async createOrg(data) {
+        return this.request('/orgs', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Invites members to an organization.
+     *
+     * @param orgId - Organization ID
+     * @param data - Invitation request with email/role pairs
+     * @returns Message response
+     */
+    async inviteMembers(orgId, data) {
+        return this.request(`/orgs/${orgId}/invitations`, {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    // ===========================================================================
+    // Organization Settings Operations (M13)
+    // ===========================================================================
+    /**
+     * Gets organization settings.
+     *
+     * @param orgId - Organization ID
+     * @returns Organization settings
+     */
+    async getOrgSettings(orgId) {
+        return this.request(`/orgs/${orgId}`);
+    }
+    /**
+     * Updates organization settings.
+     *
+     * @param orgId - Organization ID
+     * @param data - Fields to update
+     * @returns Updated organization settings
+     */
+    async updateOrgSettings(orgId, data) {
+        return this.request(`/orgs/${orgId}`, {
+            method: 'PATCH',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Deletes an organization.
+     *
+     * The caller must provide the org slug as confirmation.
+     *
+     * @param orgId - Organization ID
+     * @param confirmation - Deletion confirmation with slug
+     */
+    async deleteOrg(orgId, confirmation) {
+        await this.request(`/orgs/${orgId}`, {
+            method: 'DELETE',
+            body: JSON.stringify(confirmation),
+        });
+    }
+    // ===========================================================================
+    // Team Management Operations (M5)
+    // ===========================================================================
+    /**
+     * Lists members of an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of organization members
+     */
+    async listMembers(orgId) {
+        return this.request(`/orgs/${orgId}/members`);
+    }
+    /**
+     * Changes a member's role in an organization.
+     *
+     * @param orgId - Organization ID
+     * @param userId - User ID of the member to update
+     * @param data - New role assignment
+     * @returns Updated member record
+     */
+    async changeMemberRole(orgId, userId, data) {
+        return this.request(`/orgs/${orgId}/members/${userId}/role`, {
+            method: 'PUT',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Removes a member from an organization.
+     *
+     * @param orgId - Organization ID
+     * @param userId - User ID of the member to remove
+     */
+    async removeMember(orgId, userId) {
+        await this.request(`/orgs/${orgId}/members/${userId}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Lists pending invitations for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of pending invitations
+     */
+    async listInvitations(orgId) {
+        return this.request(`/orgs/${orgId}/invitations`);
+    }
+    /**
+     * Sends a single invitation to join an organization.
+     *
+     * @param orgId - Organization ID
+     * @param data - Invitation details (email and role)
+     * @returns Created invitation
+     */
+    async sendInvitation(orgId, data) {
+        return this.request(`/orgs/${orgId}/invitations/send`, {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Revokes a pending invitation.
+     *
+     * @param orgId - Organization ID
+     * @param invitationId - Invitation ID to revoke
+     */
+    async revokeInvitation(orgId, invitationId) {
+        await this.request(`/orgs/${orgId}/invitations/${invitationId}`, {
+            method: 'DELETE',
+        });
+    }
+    // ===========================================================================
+    // Subscription & Billing Operations (M7)
+    // ===========================================================================
+    /**
+     * Gets the current subscription for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Current subscription information
+     */
+    async getSubscription(orgId) {
+        return this.request(`/orgs/${orgId}/subscription`);
+    }
+    /**
+     * Creates a Stripe Checkout session for upgrading to a plan.
+     *
+     * @param orgId - Organization ID
+     * @param plan - Target plan tier (e.g., 'team')
+     * @returns Checkout session URL and ID
+     */
+    async createCheckoutSession(orgId, plan) {
+        return this.request(`/orgs/${orgId}/subscription/checkout`, {
+            method: 'POST',
+            body: JSON.stringify({ plan }),
+        });
+    }
+    /**
+     * Cancels the current subscription at the end of the billing period.
+     *
+     * @param orgId - Organization ID
+     */
+    async cancelSubscription(orgId) {
+        await this.request(`/orgs/${orgId}/subscription`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Lists saved payment methods for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of payment methods
+     */
+    async listPaymentMethods(orgId) {
+        return this.request(`/orgs/${orgId}/payment-methods`);
+    }
+    /**
+     * Creates a Stripe Customer Portal session for managing billing.
+     *
+     * @param orgId - Organization ID
+     * @returns Portal session URL
+     */
+    async createPortalSession(orgId) {
+        return this.request(`/orgs/${orgId}/subscription/portal`, {
+            method: 'POST',
+        });
+    }
+    // ===========================================================================
+    // Billing & Invoice Operations (M8)
+    // ===========================================================================
+    /**
+     * Lists invoices for an organization.
+     *
+     * @param orgId - Organization ID
+     * @param params - Optional pagination parameters
+     * @returns Array of invoices
+     */
+    async listInvoices(orgId, params) {
+        const searchParams = new URLSearchParams();
+        if (params?.limit)
+            searchParams.set('limit', params.limit.toString());
+        if (params?.offset)
+            searchParams.set('offset', params.offset.toString());
+        const query = searchParams.toString();
+        return this.request(`/orgs/${orgId}/invoices${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets the billing period summary for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Current billing period summary with estimated charges
+     */
+    async getBillingPeriodSummary(orgId) {
+        return this.request(`/orgs/${orgId}/billing/summary`);
+    }
+    /**
+     * Adds a new payment method via Stripe SetupIntent.
+     *
+     * @param orgId - Organization ID
+     * @returns Client secret for Stripe.js confirmation
+     */
+    async addPaymentMethod(orgId) {
+        return this.request(`/orgs/${orgId}/payment-methods`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Removes a saved payment method.
+     *
+     * @param orgId - Organization ID
+     * @param paymentMethodId - Payment method ID to remove
+     */
+    async removePaymentMethod(orgId, paymentMethodId) {
+        await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Sets a payment method as the default for an organization.
+     *
+     * @param orgId - Organization ID
+     * @param paymentMethodId - Payment method ID to set as default
+     */
+    async setDefaultPaymentMethod(orgId, paymentMethodId) {
+        await this.request(`/orgs/${orgId}/payment-methods/${paymentMethodId}/default`, {
+            method: 'PUT',
+        });
+    }
+    // ===========================================================================
+    // Usage Dashboard Operations (M9)
+    // ===========================================================================
+    /**
+     * Gets seat usage data for an organization over time.
+     *
+     * @param orgId - Organization ID
+     * @param params - Optional query parameters
+     * @returns Seat usage time series and current/limit counts
+     */
+    async getSeatUsage(orgId, params) {
+        const searchParams = new URLSearchParams();
+        if (params?.days)
+            searchParams.set('days', params.days.toString());
+        const query = searchParams.toString();
+        return this.request(`/orgs/${orgId}/usage/seats${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets executor usage data for an organization over time.
+     *
+     * @param orgId - Organization ID
+     * @param params - Optional query parameters
+     * @returns Executor usage time series and per-machine-class breakdown
+     */
+    async getExecutorUsage(orgId, params) {
+        const searchParams = new URLSearchParams();
+        if (params?.days)
+            searchParams.set('days', params.days.toString());
+        const query = searchParams.toString();
+        return this.request(`/orgs/${orgId}/usage/executors${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Exports usage data as CSV for an organization.
+     *
+     * @param orgId - Organization ID
+     * @param params - Export parameters (date range, format)
+     * @returns CSV file as Blob
+     */
+    async exportUsage(orgId, params) {
+        const searchParams = new URLSearchParams();
+        searchParams.set('startDate', params.startDate);
+        searchParams.set('endDate', params.endDate);
+        searchParams.set('format', params.format);
+        const url = `${this.baseUrl}/orgs/${orgId}/usage/export?${searchParams.toString()}`;
+        const response = await this.fetchFn(url, {
+            headers: {
+                ...this.headers,
+            },
+        });
+        if (!response.ok) {
+            throw await ApiClientError.fromResponse(response);
+        }
+        return response.blob();
+    }
+    // ===========================================================================
+    // Managed Executor Operations (M11)
+    // ===========================================================================
+    /**
+     * Lists available machine classes for provisioning executors.
+     *
+     * @returns Array of machine classes
+     */
+    async listMachineClasses() {
+        return this.request('/machine-classes');
+    }
+    /**
+     * Lists managed executors for an organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Array of managed executors
+     */
+    async listExecutors(orgId) {
+        return this.request(`/orgs/${orgId}/executors`);
+    }
+    /**
+     * Provisions a new managed executor.
+     *
+     * @param orgId - Organization ID
+     * @param data - Provision request data
+     * @returns Created managed executor
+     */
+    async provisionExecutor(orgId, data) {
+        return this.request(`/orgs/${orgId}/executors`, {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Stops a running managed executor.
+     *
+     * @param orgId - Organization ID
+     * @param executorId - Executor ID
+     */
+    async stopExecutor(orgId, executorId) {
+        await this.request(`/orgs/${orgId}/executors/${executorId}/stop`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Starts a stopped managed executor.
+     *
+     * @param orgId - Organization ID
+     * @param executorId - Executor ID
+     */
+    async startExecutor(orgId, executorId) {
+        await this.request(`/orgs/${orgId}/executors/${executorId}/start`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Terminates a managed executor permanently.
+     *
+     * @param orgId - Organization ID
+     * @param executorId - Executor ID
+     */
+    async terminateExecutor(orgId, executorId) {
+        await this.request(`/orgs/${orgId}/executors/${executorId}/terminate`, {
+            method: 'POST',
+        });
+    }
+    // ===========================================================================
+    // Executor Operations (origin/main)
+    // ===========================================================================
+    /**
+     * Gets executor summary for dashboard badge.
+     *
+     * Returns per-OS counts and totals for the WebUI executor badge.
+     *
+     * @returns Executor summary with total/available counts and per-OS breakdown
+     */
+    async getExecutorSummary() {
+        return this.request('/executors/summary');
+    }
+    /**
+     * Gets current executor fleet availability.
+     *
+     * Returns executor availability grouped by operating system.
+     *
+     * @param params - Optional filter parameters (os, status, tag)
+     * @returns Fleet availability response with per-OS breakdown
+     */
+    async getFleetAvailability(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.os)
+            searchParams.set('os', params.os);
+        if (params?.status)
+            searchParams.set('status', params.status);
+        if (params?.tag)
+            searchParams.set('tag', params.tag);
+        const query = searchParams.toString();
+        return this.request(`/executors/fleet-availability${query ? `?${query}` : ''}`);
+    }
+    // ===========================================================================
+    // Feedback Operations (Human-in-the-Loop)
+    // ===========================================================================
+    /**
+     * Lists feedback requests for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Feedback requests and pending count
+     */
+    async listFeedbackRequests(sessionId) {
+        return this.request(`/sessions/${sessionId}/feedback`);
+    }
+    /**
+     * Responds to a feedback request (session-scoped).
+     *
+     * @param sessionId - Session ID
+     * @param requestId - Feedback request ID
+     * @param data - Response data
+     */
+    async respondToSessionFeedback(sessionId, requestId, data) {
+        await this.request(`/sessions/${sessionId}/feedback/${requestId}/respond`, {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Gets the number of pending feedback requests for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Number of pending feedback requests
+     */
+    async getPendingFeedbackCount(sessionId) {
+        const result = await this.request(`/sessions/${sessionId}/feedback/pending-count`);
+        return result.count;
+    }
+    // ===========================================================================
+    // Feedback Operations (REST API - Task-scoped)
+    // ===========================================================================
+    /**
+     * Lists feedback requests for a task.
+     *
+     * @param taskId - Task ID
+     * @param params - Optional filter parameters
+     * @returns Feedback list response
+     */
+    async listFeedback(taskId, params) {
+        const searchParams = new URLSearchParams();
+        if (params?.status)
+            searchParams.set('status', params.status);
+        if (params?.type)
+            searchParams.set('type', params.type);
+        if (params?.limit)
+            searchParams.set('limit', params.limit.toString());
+        if (params?.offset)
+            searchParams.set('offset', params.offset.toString());
+        const query = searchParams.toString();
+        return this.request(`/tasks/${taskId}/feedback${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Responds to a feedback request (task-scoped).
+     *
+     * @param taskId - Task ID
+     * @param feedbackId - Feedback request ID
+     * @param request - Response data
+     * @returns Response confirmation
+     */
+    async respondToFeedback(taskId, feedbackId, request) {
+        return this.request(`/tasks/${taskId}/feedback/${feedbackId}/respond`, {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    // ===========================================================================
+    // Workspace Operations
+    // ===========================================================================
+    /**
+     * Lists all workspaces registered with the server.
+     *
+     * @returns Array of workspaces
+     */
+    async listWorkspaces() {
+        return this.request('/workspaces');
+    }
+    /**
+     * Gets detailed information about a specific workspace.
+     *
+     * @param id - Workspace ID
+     * @returns Workspace details including repository list
+     */
+    async getWorkspace(id) {
+        return this.request(`/workspaces/${id}`);
+    }
+    /**
+     * Creates a new workspace.
+     *
+     * @param data - Workspace creation request data
+     * @returns Created workspace details
+     */
+    async createWorkspace(data) {
+        return this.request('/workspaces', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Switches the active workspace context.
+     *
+     * @param id - Workspace ID to switch to
+     * @returns The activated workspace
+     */
+    async switchWorkspace(id) {
+        return this.request(`/workspaces/${id}/activate`, {
+            method: 'POST',
+        });
+    }
+    // ===========================================================================
+    // Memory Operations
+    // ===========================================================================
+    /**
+     * Lists memory files in a workspace's `.ah/memory/` directory.
+     *
+     * @param workspaceId - Workspace ID
+     * @returns Array of memory files
+     */
+    async listMemoryFiles(workspaceId) {
+        return this.request(`/workspaces/${workspaceId}/memory`);
+    }
+    /**
+     * Gets a specific memory file with its content.
+     *
+     * @param workspaceId - Workspace ID
+     * @param path - Relative path within the memory directory
+     * @returns Memory file with content
+     */
+    async getMemoryFile(workspaceId, path) {
+        const encodedPath = encodeURIComponent(path);
+        return this.request(`/workspaces/${workspaceId}/memory/${encodedPath}`);
+    }
+    /**
+     * Searches memory files using the Semantic Index.
+     *
+     * @param workspaceId - Workspace ID
+     * @param query - Search query string
+     * @returns Array of search results with snippets and scores
+     */
+    async searchMemory(workspaceId, query) {
+        const searchParams = new URLSearchParams();
+        searchParams.set('q', query);
+        return this.request(`/workspaces/${workspaceId}/memory/search?${searchParams.toString()}`);
+    }
+    // ===========================================================================
+    // Semantic Search Operations
+    // ===========================================================================
+    /**
+     * Searches the workspace index across specs, milestones, docs, and memory.
+     *
+     * @param query - Search query string
+     * @param filters - Optional type filters
+     * @returns Search response with results and total count
+     */
+    async searchIndex(query, filters) {
+        const searchParams = new URLSearchParams();
+        searchParams.set('q', query);
+        if (filters?.types?.length) {
+            searchParams.set('types', filters.types.join(','));
+        }
+        return this.request(`/search?${searchParams.toString()}`);
+    }
+    /**
+     * Gets the status of a workspace's semantic index.
+     *
+     * @param workspacePath - Path to the workspace directory
+     * @returns Semantic search status response
+     */
+    async getSemanticSearchStatus(workspacePath) {
+        const searchParams = new URLSearchParams();
+        searchParams.set('workspace_path', workspacePath);
+        return this.request(`/semantic-search/status?${searchParams.toString()}`);
+    }
+    /**
+     * Performs a semantic search against a workspace's index.
+     *
+     * @param request - Search request with workspace path, query, and options
+     * @returns Search results with relevance scoring
+     */
+    async semanticSearch(request) {
+        return this.request('/semantic-search', {
+            method: 'POST',
+            body: JSON.stringify(request),
+        });
+    }
+    // ===========================================================================
+    // Admin Panel Operations (M12)
+    // ===========================================================================
+    /**
+     * Lists all customer organizations for admin view.
+     *
+     * @param params - Optional filter parameters
+     * @returns Array of admin customer records
+     */
+    async listAdminCustomers(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.plan)
+            searchParams.set('plan', params.plan);
+        if (params?.search)
+            searchParams.set('search', params.search);
+        const query = searchParams.toString();
+        return this.request(`/admin/customers${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Gets detailed information about a specific customer organization.
+     *
+     * @param orgId - Organization ID
+     * @returns Detailed admin customer record with members, subscription, and invoices
+     */
+    async getAdminCustomerDetail(orgId) {
+        return this.request(`/admin/customers/${orgId}`);
+    }
+    /**
+     * Lists the full executor fleet across all organizations.
+     *
+     * @returns Array of executor fleet items
+     */
+    async listAdminExecutorFleet() {
+        return this.request('/admin/executors');
+    }
+    /**
+     * Gets aggregate revenue metrics for the admin dashboard.
+     *
+     * @returns Revenue metrics including MRR, customer counts, and revenue split
+     */
+    async getRevenueMetrics() {
+        return this.request('/admin/revenue');
+    }
+    // ===========================================================================
+    // Milestone Operations
+    // ===========================================================================
+    /**
+     * Gets the milestone tracker for a project.
+     *
+     * @param projectId - Project ID
+     * @returns Milestone tracker with all milestones and progress
+     */
+    async getMilestoneTracker(projectId) {
+        return this.request(`/projects/${projectId}/milestones`);
+    }
+    /**
+     * Gets milestone progress for a task.
+     *
+     * Returns structured progress parsed from `.milestones.org` files
+     * in the task's workspace.
+     *
+     * @param taskId - Task ID
+     * @returns Milestone progress response
+     */
+    async getTaskMilestones(taskId) {
+        return this.request(`/tasks/${taskId}/milestones`);
+    }
+    // ===========================================================================
+    // Task Diff Operations
+    // ===========================================================================
+    /**
+     * Gets the accumulated git diff for a task's workspace.
+     *
+     * @param taskId - Task ID
+     * @returns Task diff response with diff content and statistics
+     */
+    async getTaskDiff(taskId) {
+        return this.request(`/tasks/${taskId}/diff`);
+    }
+    // ===========================================================================
+    // Notification Operations (Manager Agent)
+    // ===========================================================================
+    /**
+     * Lists manager agent notifications.
+     *
+     * @param params - Optional filter parameters
+     * @returns Notification list with unread count
+     */
+    async listNotifications(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.unreadOnly)
+            searchParams.set('unreadOnly', 'true');
+        if (params?.limit)
+            searchParams.set('limit', params.limit.toString());
+        const query = searchParams.toString();
+        return this.request(`/notifications${query ? `?${query}` : ''}`);
+    }
+    /**
+     * Marks a single notification as read.
+     *
+     * @param id - Notification ID
+     * @returns Updated notification
+     */
+    async markNotificationRead(id) {
+        return this.request(`/notifications/${id}/read`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Marks all notifications as read.
+     */
+    async markAllNotificationsRead() {
+        await this.request('/notifications/read-all', {
+            method: 'POST',
+        });
+    }
+    // ===========================================================================
+    // Communication Channel Operations
+    // ===========================================================================
+    /**
+     * Lists configured notification channels.
+     *
+     * @returns Array of notification channels
+     */
+    async listChannels() {
+        return this.request('/channels');
+    }
+    /**
+     * Updates a notification channel's configuration.
+     *
+     * @param id - Channel ID
+     * @param data - Fields to update
+     * @returns Updated channel
+     */
+    async updateChannel(id, data) {
+        return this.request(`/channels/${id}`, {
+            method: 'PATCH',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Sends a test message through a notification channel.
+     *
+     * @param id - Channel ID
+     * @returns Success status
+     */
+    async testChannel(id) {
+        return this.request(`/channels/${id}/test`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Deletes a notification channel.
+     *
+     * @param id - Channel ID
+     */
+    async deleteChannel(id) {
+        await this.request(`/channels/${id}`, {
+            method: 'DELETE',
+        });
+    }
+    // ===========================================================================
+    // Credential Operations
+    // ===========================================================================
+    /**
+     * Lists stored credentials.
+     *
+     * @returns Array of credentials (without sensitive data)
+     */
+    async listCredentials() {
+        return this.request('/credentials');
+    }
+    /**
+     * Adds a new credential.
+     *
+     * @param data - Credential creation data
+     * @returns Created credential (without sensitive data)
+     */
+    async addCredential(data) {
+        return this.request('/credentials', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Deletes a credential.
+     *
+     * @param id - Credential ID
+     */
+    async deleteCredential(id) {
+        await this.request(`/credentials/${id}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Rotates a credential (generates new credential data).
+     *
+     * @param id - Credential ID
+     * @returns Updated credential
+     */
+    async rotateCredential(id) {
+        return this.request(`/credentials/${id}/rotate`, {
+            method: 'POST',
+        });
+    }
+    // ===========================================================================
+    // Desktop Session / Computer Use Operations
+    // ===========================================================================
+    /**
+     * Lists desktop sessions for a given parent session.
+     *
+     * @param sessionId - Parent session ID
+     * @returns Array of desktop sessions
+     */
+    async listDesktopSessions(sessionId) {
+        return this.request(`/sessions/${sessionId}/desktop-sessions`);
+    }
+    /**
+     * Gets the accessibility tree for a desktop session.
+     *
+     * @param desktopSessionId - Desktop session ID
+     * @returns Root accessibility node with children
+     */
+    async getAccessibilityTree(desktopSessionId) {
+        return this.request(`/desktop-sessions/${desktopSessionId}/accessibility-tree`);
+    }
+    /**
+     * Gets the latest screenshot URL for a desktop session.
+     *
+     * @param desktopSessionId - Desktop session ID
+     * @returns Screenshot as a Blob
+     */
+    async getDesktopScreenshot(desktopSessionId) {
+        const response = await fetch(`${this.baseUrl}/desktop-sessions/${desktopSessionId}/screenshot`, {
+            headers: this.headers,
+        });
+        if (!response.ok) {
+            throw new ApiClientError(`Failed to get screenshot: ${response.statusText}`, response.status);
+        }
+        return response.blob();
+    }
+    // ===========================================================================
+    // Voice Channel Operations
+    // ===========================================================================
+    /**
+     * Gets the voice session for a given parent session.
+     *
+     * @param sessionId - Parent session ID
+     * @returns Voice session details
+     */
+    async getVoiceSession(sessionId) {
+        return this.request(`/sessions/${sessionId}/voice`);
+    }
+    /**
+     * Gets the full transcript for a voice session.
+     *
+     * @param sessionId - Parent session ID
+     * @returns Voice transcript with segments
+     */
+    async getVoiceTranscript(sessionId) {
+        return this.request(`/sessions/${sessionId}/voice/transcript`);
+    }
+    // ===========================================================================
+    // Configuration Management Operations
+    // ===========================================================================
+    /**
+     * Lists configuration entries, optionally filtered by scope.
+     *
+     * @param scope - Optional scope filter (e.g., "user", "repo")
+     * @returns Array of configuration entries
+     */
+    async listConfig(scope) {
+        const params = scope ? `?scope=${encodeURIComponent(scope)}` : '';
+        return this.request(`/config${params}`);
+    }
+    /**
+     * Updates a configuration value.
+     *
+     * @param data - Configuration update request
+     * @returns Updated configuration entry
+     */
+    async updateConfig(data) {
+        return this.request('/config', {
+            method: 'PUT',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Resets a configuration key to its default value.
+     *
+     * @param key - Configuration key to reset
+     */
+    async resetConfig(key) {
+        await this.request(`/config/${encodeURIComponent(key)}`, {
+            method: 'DELETE',
+        });
+    }
+    // ===========================================================================
+    // Browser Profile Operations
+    // ===========================================================================
+    /**
+     * Lists all browser profiles.
+     *
+     * @returns List of browser profiles
+     */
+    async listBrowserProfiles() {
+        return this.request('/browser-profiles');
+    }
+    /**
+     * Creates a new browser profile.
+     *
+     * @param data - Profile creation data
+     * @returns Created browser profile
+     */
+    async createBrowserProfile(data) {
+        return this.request('/browser-profiles', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Deletes a browser profile.
+     *
+     * @param id - Profile ID to delete
+     */
+    async deleteBrowserProfile(id) {
+        await this.request(`/browser-profiles/${id}`, {
+            method: 'DELETE',
+        });
+    }
+    /**
+     * Checks the authentication status of a browser profile.
+     *
+     * @param id - Profile ID
+     * @returns Updated profile with current status
+     */
+    async checkProfileStatus(id) {
+        return this.request(`/browser-profiles/${id}/status`, {
+            method: 'POST',
+        });
+    }
+    /**
+     * Launches the login flow for a browser profile.
+     *
+     * Opens a browser window for the user to authenticate.
+     *
+     * @param id - Profile ID
+     * @returns Status response
+     */
+    async launchLoginFlow(id) {
+        return this.request(`/browser-profiles/${id}/login`, {
+            method: 'POST',
+        });
+    }
+    // ===========================================================================
+    // Snapshot Browser Operations
+    // ===========================================================================
+    /**
+     * Gets snapshot browser data for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Snapshot browser data including snapshots, branches, and provider status
+     */
+    async getSnapshotBrowser(sessionId) {
+        return this.request(`/sessions/${sessionId}/snapshots`);
+    }
+    /**
+     * Creates a branch from a snapshot.
+     *
+     * @param snapshotId - Snapshot ID to branch from
+     * @param branchName - Name for the new branch
+     * @returns Created branch
+     */
+    async createBranchFromSnapshot(snapshotId, branchName) {
+        return this.request(`/snapshots/${snapshotId}/branch`, {
+            method: 'POST',
+            body: JSON.stringify({ name: branchName }),
+        });
+    }
+    /**
+     * Lists branches for a session.
+     *
+     * @param sessionId - Session ID
+     * @returns Array of branches
+     */
+    async listBranches(sessionId) {
+        return this.request(`/sessions/${sessionId}/branches`);
+    }
+    // ===========================================================================
+    // Arena Operations
+    // ===========================================================================
+    /**
+     * Starts a new arena battle between two anonymized models.
+     *
+     * The server selects two models based on the arena mode and returns
+     * a battle object with anonymized identities. Model names are revealed
+     * only after voting.
+     *
+     * @param data - Arena start request with prompt, category, mode, and thinking level
+     * @returns The created arena battle
+     */
+    async startArenaBattle(data) {
+        return this.request('/arena/battles', {
+            method: 'POST',
+            body: JSON.stringify(data),
+        });
+    }
+    /**
+     * Submits a vote for an arena battle.
+     *
+     * Reveals the actual model identities and returns updated ELO ratings.
+     *
+     * @param data - Vote request with battle ID and result
+     * @returns Model reveals and new ELO ratings
+     */
+    async voteArenaBattle(data) {
+        return this.request(`/arena/battles/${data.battleId}/vote`, {
+            method: 'POST',
+            body: JSON.stringify({ result: data.result }),
+        });
+    }
+    /**
+     * Gets leaderboard data for a category with optional filters.
+     *
+     * @param filters - Category, optional language, and time range
+     * @returns Leaderboard with ranked model ratings
+     */
+    async getLeaderboard(filters) {
+        const params = new URLSearchParams();
+        params.set('category', filters.category);
+        if (filters.language)
+            params.set('language', filters.language);
+        if (filters.timeRange)
+            params.set('timeRange', filters.timeRange);
+        return this.request(`/arena/leaderboard?${params.toString()}`);
+    }
+    /**
+     * Gets arena battle history with optional filters.
+     *
+     * @param params - Optional limit and category filter
+     * @returns Array of past arena battles
+     */
+    async getArenaBattleHistory(params) {
+        const searchParams = new URLSearchParams();
+        if (params?.limit)
+            searchParams.set('limit', params.limit.toString());
+        if (params?.category)
+            searchParams.set('category', params.category);
+        const query = searchParams.toString();
+        return this.request(`/arena/battles${query ? `?${query}` : ''}`);
+    }
 }
 // =============================================================================
 // Factory Functions

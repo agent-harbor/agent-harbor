@@ -60,4 +60,16 @@ export const isDiffEvent = (e) => e.type === 'diff';
  * Type guard for SessionErrorEvent.
  */
 export const isErrorEvent = (e) => e.type === 'error';
+/**
+ * Type guard for SubAgentEvent.
+ */
+export const isSubAgentEvent = (e) => e.type === 'sub_agent';
+/**
+ * Type guard for DelegationEvent.
+ */
+export const isDelegationEvent = (e) => e.type === 'delegation';
+/**
+ * Type guard for OrchestrationEvent.
+ */
+export const isOrchestrationEvent = (e) => e.type === 'orchestration';
 //# sourceMappingURL=types.js.map
