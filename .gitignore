@@ -241,3 +241,14 @@ dist/
 
 # Storybook PID file (per-worktree)
 .storybook.pid
+
+# Claude Code local state
+.claude/scheduled_tasks.lock
+.claude/worktrees/
+
+# Screenshots captured during testing
+screenshots/
+
+# E2E test dumps and recorded agent requests
+tests/unified-e2e/dumps/
+tests/e2e-tests/acp-client-runs-scenario/agent-requests/
