@@ -697,12 +697,8 @@ const TaskDetailsContent = (props: {
         class={`flex-1 min-w-0 flex flex-col bg-surface-overlay ${props.isFilesVisible ? 'border-r border-default' : ''}`}
       >
         {/* Activity timeline with fork insertion points */}
-        <div class="flex-1 overflow-y-auto p-4">
-          <div class="flex items-center gap-2 mb-3">
-            <div class="h-1.5 w-1.5 rounded-full bg-brand" />
-            <h3 class="text-sm font-medium text-heading">Agent Activity</h3>
-          </div>
-          <div class="space-y-0">
+        <div class="flex-1 overflow-y-auto">
+          <div>
             <UserCard
               content="Implement OAuth2 authentication with refresh tokens"
               inputType="text"

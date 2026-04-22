@@ -23,14 +23,7 @@
  * - Animations: 0.2s for interactions, 0.7s for decorative
  */
 
-import {
-  createSignal,
-  Show,
-  type JSX,
-  type ParentComponent,
-  createEffect,
-  onCleanup,
-} from 'solid-js';
+import { Show, type JSX, type ParentComponent } from 'solid-js';
 
 // =============================================================================
 // Types
@@ -94,22 +87,6 @@ export function formatElapsedTime(elapsedMs: number): string {
  * - Docking support for visibility when scrolled
  */
 export const HeroCard: ParentComponent<HeroCardProps> = props => {
-  // Animation pulse for running state
-  const [isPulsing, setIsPulsing] = createSignal(false);
-
-  // Set up pulse animation when running
-  createEffect(() => {
-    if (props.isRunning) {
-      setIsPulsing(true);
-      const interval = setInterval(() => {
-        setIsPulsing(p => !p);
-      }, 1000);
-      onCleanup(() => clearInterval(interval));
-    } else {
-      setIsPulsing(false);
-    }
-  });
-
   // When docked, the parent layout renders this component outside the scroll
   // container (between the activity timeline and InstructionsCard). No special
   // positioning needed — the layout handles placement.
@@ -125,18 +102,12 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
       data-is-docked={props.isDocked ?? false}
       data-is-running={props.isRunning}
     >
-      {/* Hero wrapper with accent styling */}
+      {/* Hero wrapper — minimal accent: left border instead of full ring */}
       <div
         class={`
           relative
-          rounded-xl
           transition-all duration-200
-          ${
-            props.isRunning
-              ? 'ring-2 ring-cyan-400/50 shadow-lg shadow-cyan-500/20'
-              : 'ring-1 ring-cyan-400/30'
-          }
-          ${isPulsing() ? 'ring-cyan-400/70' : ''}
+          ${props.isRunning ? 'border-l-2 border-l-cyan-400/70' : 'border-l-2 border-l-cyan-400/30'}
         `}
       >
         {/* Hero top bar: badge left, controls right */}

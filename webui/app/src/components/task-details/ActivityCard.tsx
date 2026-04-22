@@ -61,6 +61,8 @@ export interface ActivityCardProps {
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
+  /** Index in the timeline (used for alternating backgrounds) */
+  index?: number;
   /** Children content for the card body */
   children: JSX.Element;
   /** Callback when copy button is clicked */
@@ -121,30 +123,6 @@ function getCardAccentColor(type: ActivityCardTypeLabel): string {
   return colors[type] ?? 'text-secondary border-gray-400/30';
 }
 
-/**
- * Gets the background glow color for a card type.
- *
- * @param type - The card type
- * @returns Tailwind background class for subtle glow effect
- */
-function getCardGlowColor(type: ActivityCardTypeLabel): string {
-  const colors: Record<ActivityCardTypeLabel, string> = {
-    thought: 'hover:shadow-purple-500/10',
-    ran: 'hover:shadow-cyan-500/10',
-    edited: 'hover:shadow-green-500/10',
-    read: 'hover:shadow-blue-500/10',
-    deleted: 'hover:shadow-red-500/10',
-    plan: 'hover:shadow-yellow-500/10',
-    user: 'hover:shadow-orange-500/10',
-    completed: 'hover:shadow-emerald-500/10',
-    feedback: 'hover:shadow-teal-500/10',
-    'sub-agent': 'hover:shadow-indigo-500/10',
-    delegation: 'hover:shadow-teal-500/10',
-    orchestration: 'hover:shadow-amber-500/10',
-  };
-  return colors[type] ?? 'hover:shadow-gray-500/10';
-}
-
 // =============================================================================
 // Component
 // =============================================================================
@@ -178,112 +156,75 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
   };
 
   const accentColor = () => getCardAccentColor(props.type);
-  const glowColor = () => getCardGlowColor(props.type);
   const icon = () => getCardIcon(props.type);
+
+  // Alternating backgrounds: even cards get a slightly lighter surface
+  const bgClass = () => ((props.index ?? 0) % 2 === 0 ? 'bg-surface-overlay' : 'bg-surface-card');
 
   return (
     <article
       class={`
-        relative
-        bg-surface-overlay border border-default rounded-lg
-        transition-all duration-200
-        hover:border-default hover:shadow-lg
-        ${glowColor()}
+        relative group/card
+        ${bgClass()}
+        transition-colors duration-150
         ${props.isDimmed ? 'opacity-50 grayscale-[30%]' : ''}
       `}
-      classList={{
-        'ring-1 ring-default': isExpanded(),
-      }}
       data-testid="activity-card"
       data-card-type={props.type}
       aria-label={`${props.type} activity card: ${props.title}`}
     >
-      {/* Header with floating title and controls */}
-      <header class="flex items-start justify-between p-3 pb-2">
-        {/* Floating title box */}
-        <div
-          class={`
-            inline-flex items-center gap-1.5
-            px-2 py-1 rounded-md
-            bg-surface-hover/80 border
-            text-xs font-medium
-            ${accentColor()}
-          `}
-          data-testid="card-title-box"
-        >
-          <span aria-hidden="true">{icon()}</span>
-          <span class="capitalize">{props.type}</span>
+      {/* Compact header: type label left, controls right (controls visible on hover) */}
+      <header class="flex items-center justify-between px-3 pt-2 pb-1">
+        <div class="flex items-center gap-1.5 min-w-0">
+          <span
+            class={`text-[10px] font-bold uppercase tracking-wider ${accentColor().split(' ')[0]}`}
+          >
+            {icon()} {props.type}
+          </span>
+          <span class="text-muted text-[10px]">·</span>
+          <h4 class="text-xs text-secondary truncate" title={props.title} data-testid="card-title">
+            {props.title}
+          </h4>
         </div>
 
-        {/* Control box */}
-        <div class="flex items-center gap-2" data-testid="card-control-box">
-          {/* Copy button */}
+        {/* Controls — visible on hover */}
+        <div
+          class="flex items-center gap-1.5 opacity-0 group-hover/card:opacity-100 transition-opacity duration-150"
+          data-testid="card-control-box"
+        >
           <Show when={props.onCopy}>
             <button
               onClick={e => {
                 e.stopPropagation();
                 handleCopy();
               }}
-              class={`
-                p-1 rounded
-                text-muted hover:text-primary
-                hover:bg-surface-hover
-                transition-colors duration-200
-              `}
-              title={isCopied() ? 'Copied!' : 'Copy content'}
-              aria-label={isCopied() ? 'Content copied' : 'Copy content'}
+              class="p-0.5 rounded text-muted hover:text-primary transition-colors"
+              title={isCopied() ? 'Copied!' : 'Copy'}
               data-testid="card-copy-button"
             >
-              <Show
-                when={!isCopied()}
-                fallback={
-                  <svg
-                    class="w-4 h-4 text-green-400"
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M5 13l4 4L19 7"
-                    />
-                  </svg>
-                }
-              >
-                <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-                  />
-                </svg>
-              </Show>
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                />
+              </svg>
             </button>
           </Show>
-
-          {/* Expand button */}
           <Show when={props.onExpand}>
             <button
               onClick={e => {
                 e.stopPropagation();
                 handleExpand();
               }}
-              class={`
-                p-1 rounded
-                text-muted hover:text-primary
-                hover:bg-surface-hover
-                transition-colors duration-200
-              `}
+              class="p-0.5 rounded text-muted hover:text-primary transition-colors"
               title={isExpanded() ? 'Collapse' : 'Expand'}
-              aria-label={isExpanded() ? 'Collapse card' : 'Expand card'}
               aria-expanded={isExpanded()}
               data-testid="card-expand-button"
             >
               <svg
-                class={`w-4 h-4 transition-transform duration-200 ${isExpanded() ? 'rotate-180' : ''}`}
+                class={`w-3.5 h-3.5 transition-transform duration-200 ${isExpanded() ? 'rotate-180' : ''}`}
                 fill="none"
                 stroke="currentColor"
                 viewBox="0 0 24 24"
@@ -297,28 +238,15 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
               </svg>
             </button>
           </Show>
-
-          {/* Timestamp */}
-          <time class="text-xs text-muted font-mono" data-testid="card-timestamp">
+          <time class="text-[10px] text-muted font-mono" data-testid="card-timestamp">
             {props.timestamp}
           </time>
         </div>
       </header>
 
-      {/* Card title */}
-      <div class="px-3 pb-2">
-        <h4
-          class="text-sm font-medium text-heading truncate"
-          title={props.title}
-          data-testid="card-title"
-        >
-          {props.title}
-        </h4>
-      </div>
-
-      {/* Card body */}
+      {/* Card body — tight padding, content-focused */}
       <div
-        class="px-3 pb-3"
+        class="px-3 pb-2"
         classList={{
           'max-h-96 overflow-hidden': !isExpanded(),
         }}
@@ -327,15 +255,10 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
         {props.children}
       </div>
 
-      {/* Dimmed overlay indicator */}
+      {/* Dimmed indicator */}
       <Show when={props.isDimmed}>
         <div
-          class={`
-            absolute top-2 left-2
-            px-1.5 py-0.5 rounded
-            bg-surface-hover/90 border border-default
-            text-[10px] text-muted
-          `}
+          class="absolute top-1 left-1 px-1 py-0.5 rounded text-[9px] text-muted bg-surface-hover/80"
           data-testid="dimmed-indicator"
         >
           Forked
