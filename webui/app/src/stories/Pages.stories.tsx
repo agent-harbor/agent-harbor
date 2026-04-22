@@ -720,6 +720,14 @@ const TaskDetailsContent = (props: {
               timestamp="10:23:45"
             />
             <BranchInsertionPoint position={3} onBranch={pos => console.log('Branch at', pos)} />
+            <UserCard
+              content="Make sure to use PKCE flow instead of plain client credentials — we need it for the mobile app too"
+              inputType="text"
+              userName="Alice"
+              isConfirmed={true}
+              timestamp="10:23:50"
+            />
+            <BranchInsertionPoint position={4} onBranch={pos => console.log('Branch at', pos)} />
             <EditedCard
               files={mockFiles.map(f => ({
                 path: f.path,
@@ -729,8 +737,20 @@ const TaskDetailsContent = (props: {
               timestamp="10:24:00"
             />
             <BranchInsertionPoint position={4} onBranch={pos => console.log('Branch at', pos)} />
-            <RanCard command="npx tsc --noEmit" exitCode={0} timestamp="10:24:15" />
+            <RanCard
+              command="cat src/auth/oauth2.ts | grep -n 'async' | head -5"
+              exitCode={0}
+              timestamp="10:24:10"
+              pipelineStages={[
+                { command: 'cat', exitCode: 0, outputBytes: 1240, skipped: false },
+                { command: 'grep', exitCode: 0, outputBytes: 186, skipped: false },
+                { command: 'head', exitCode: 0, outputBytes: 186, skipped: false },
+              ]}
+              output={`4:export async function authenticate(config: AuthConfig): Promise<Token> {\n14:      const refreshed = await refreshToken(existing.refreshToken, config);\n22:  const response = await fetch(config.tokenUrl, {\n32:  const token = await createToken(response);\n33:  await tokenStore.save(token);`}
+            />
             <BranchInsertionPoint position={5} onBranch={pos => console.log('Branch at', pos)} />
+            <RanCard command="npx tsc --noEmit" exitCode={0} timestamp="10:24:15" />
+            <BranchInsertionPoint position={6} onBranch={pos => console.log('Branch at', pos)} />
             {/* Hero card: in-timeline when visible, hides when docked */}
             <div ref={registerHeroRef}>
               <Show when={!isDocked()}>

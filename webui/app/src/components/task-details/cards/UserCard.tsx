@@ -75,39 +75,6 @@ function generateTitle(inputType: UserInputType, userName?: string): string {
   return `${subject} ${verb}`;
 }
 
-/**
- * Gets the icon for input type.
- *
- * @param inputType - The type of input
- * @returns Icon string
- */
-function getInputIcon(inputType: UserInputType): JSX.Element {
-  if (inputType === 'audio') {
-    return (
-      <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          stroke-width="2"
-          d="M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z"
-        />
-      </svg>
-    );
-  }
-
-  // Text input icon (chat bubble)
-  return (
-    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-      <path
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        stroke-width="2"
-        d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"
-      />
-    </svg>
-  );
-}
-
 // =============================================================================
 // Sub-components
 // =============================================================================
@@ -148,33 +115,6 @@ function ConfirmedIndicator(): JSX.Element {
         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
       </svg>
       <span>Sent</span>
-    </div>
-  );
-}
-
-/**
- * User avatar component.
- */
-function UserAvatar(props: { userName?: string | undefined }): JSX.Element {
-  const initial = () => {
-    if (props.userName) {
-      return props.userName.charAt(0).toUpperCase();
-    }
-    return '?';
-  };
-
-  return (
-    <div
-      class={`
-        flex-shrink-0
-        w-8 h-8 rounded-full
-        flex items-center justify-center
-        bg-orange-500/20 border border-orange-500/30
-        text-orange-400 text-sm font-medium
-      `}
-      data-testid="user-avatar"
-    >
-      {initial()}
     </div>
   );
 }
@@ -284,45 +224,12 @@ export function UserCard(props: UserCardProps): JSX.Element {
         onCopy={handleCopy}
       >
         <div data-testid="user-card-content">
-          {/* Header with avatar and type indicator */}
-          <div class="flex items-start gap-3 mb-3">
-            {/* User avatar */}
-            <UserAvatar userName={props.userName} />
-
-            {/* Type indicator and status */}
-            <div class="flex-1 min-w-0">
-              {/* Input type with icon */}
-              <div class="flex items-center gap-2">
-                <span class="text-orange-400" aria-hidden="true" data-testid="input-type-icon">
-                  {getInputIcon(props.inputType)}
-                </span>
-                <span class="text-sm text-orange-300" data-testid="input-type-label">
-                  {props.inputType === 'audio' ? 'Voice message' : 'Text message'}
-                </span>
-              </div>
-
-              {/* Collaborative mode indicator */}
-              <Show when={props.userName}>
-                <div class="text-xs text-muted mt-0.5" data-testid="collaborative-indicator">
-                  from {props.userName}
-                </div>
-              </Show>
-            </div>
-
-            {/* Status indicator */}
-            <div class="flex-shrink-0" data-testid="status-indicator">
-              <Show when={props.isConfirmed !== false} fallback={<Spinner />}>
-                <ConfirmedIndicator />
-              </Show>
-            </div>
-          </div>
-
-          {/* Content */}
+          {/* Content — simple and direct, no avatar or type indicator chrome */}
           <div
             class={`
               relative
-              px-4 py-3 rounded-lg
-              bg-orange-950/20 border border-orange-800/30
+              px-3 py-2
+              bg-surface-page/30
               ${!props.isConfirmed && props.isConfirmed !== undefined ? 'opacity-70' : ''}
             `}
             data-testid="user-content-box"
@@ -333,14 +240,22 @@ export function UserCard(props: UserCardProps): JSX.Element {
             >
               {props.content}
             </p>
+          </div>
+
+          {/* Status + edit controls — inline below content */}
+          <div class="flex items-center justify-between px-3 pt-1">
+            <div class="flex-shrink-0" data-testid="status-indicator">
+              <Show when={props.isConfirmed !== false} fallback={<Spinner />}>
+                <ConfirmedIndicator />
+              </Show>
+            </div>
 
             {/* Edit-to-branch button - appears on hover (M14) */}
             <Show when={canEditToBranch()}>
               <div
                 class={`
-                  absolute -bottom-3 right-2
                   transition-all duration-200
-                  ${isHovered() ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1 pointer-events-none'}
+                  ${isHovered() ? 'opacity-100' : 'opacity-0 pointer-events-none'}
                 `}
                 data-testid="edit-to-branch-container"
               >
