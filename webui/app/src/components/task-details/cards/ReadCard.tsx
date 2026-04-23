@@ -169,7 +169,7 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
 
   return (
     <div
-      class="flex items-center justify-between px-3 py-2 border-b border-default/[0.06] last:border-b-0"
+      class="flex items-center justify-between px-3 py-2 border-b border-white/[0.04] last:border-b-0"
       data-testid={`read-file-entry-${props.index}`}
     >
       {/* Left side: icon + path */}

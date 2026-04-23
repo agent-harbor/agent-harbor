@@ -220,7 +220,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
 
   return (
     <div
-      class="border-b border-default/[0.06] last:border-b-0"
+      class="border-b border-white/[0.04] last:border-b-0"
       data-testid={`edited-file-entry-${props.index}`}
     >
       {/* File header */}
