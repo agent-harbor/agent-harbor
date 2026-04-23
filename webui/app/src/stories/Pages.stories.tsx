@@ -675,7 +675,7 @@ const TaskFeedContent = (props: {
                 </Show>
               </div>
             </div>
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
               <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
             </div>
           </Show>
@@ -1194,7 +1194,16 @@ export const DashboardPage: Story = {
     ];
 
     return (
-      <AppPageLayout>
+      <AppPageLayout
+        headerLeft={
+          <div class="flex items-center gap-2">
+            <div class="h-6 w-6 rounded bg-brand/20 flex items-center justify-center text-brand font-bold text-[9px]">
+              AH
+            </div>
+            <span class="text-xs font-semibold text-heading hidden sm:inline">Dashboard</span>
+          </div>
+        }
+      >
         <TaskFeedContent drafts={mockDrafts} sessions={mockSessions} />
       </AppPageLayout>
     );

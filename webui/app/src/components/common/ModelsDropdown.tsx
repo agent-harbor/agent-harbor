@@ -276,7 +276,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
-      class={`relative ${compact() ? 'w-fit min-w-[280px]' : 'w-fit min-w-[380px]'}`}
+      class={`relative ${compact() ? 'w-full' : 'w-fit min-w-[380px]'}`}
       onKeyDown={handleKeyDown}
     >
       {/* Control area — consistent height, clickable to open */}

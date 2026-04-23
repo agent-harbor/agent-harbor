@@ -213,7 +213,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           props.isForkMode
             ? 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : isFocused()
-              ? 'border-cyan-500/50 ring-1 ring-cyan-500/20'
+              ? 'border-cyan-500/30'
               : 'border-default hover:border-default'
         }
       `}
@@ -252,7 +252,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       {/* Text input area */}
-      <div class="relative p-3 pb-2">
+      <div class="relative px-3 py-2">
         <textarea
           ref={props.registerPromptTextarea}
           value={text()}
@@ -265,7 +265,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           onKeyDown={handleKeyDown}
           placeholder={props.placeholder ?? 'Enter your instructions...'}
           disabled={isDisabled()}
-          rows={3}
+          rows={2}
           class={`
             w-full bg-transparent text-primary text-[11px] font-mono
             placeholder-muted resize-none outline-none
@@ -311,7 +311,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </Show>
 
         {/* Right controls: save + context + options + GO/STOP */}
-        <div class="flex items-center gap-1.5 flex-shrink-0 ml-auto">
+        <div class="flex items-center gap-1.5 flex-shrink-0">
           <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
             <span
               class={`text-[9px] font-mono flex items-center gap-0.5 ${
