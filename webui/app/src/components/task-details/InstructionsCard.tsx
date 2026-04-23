@@ -291,7 +291,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         {/* Model selector */}
         <Show when={props.showModelSelector}>
           <div class="flex-1 min-w-0">
-            <ModelsDropdown />
+            <ModelsDropdown compact />
           </div>
         </Show>
 

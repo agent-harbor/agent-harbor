@@ -126,7 +126,7 @@ const ModelOption = (props: ModelItemProps) => (
   </li>
 );
 
-export const ModelsDropdown = () => {
+export const ModelsDropdown = (props: { compact?: boolean }) => {
   const [isOpen, setIsOpen] = createSignal(false);
   const [models, setModels] = createSignal<Model[]>([
     { count: 0, model: 'Claude 3.5 Sonnet' },
@@ -172,18 +172,23 @@ export const ModelsDropdown = () => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
-      class="relative w-fit min-w-[431px]"
+      class={`relative w-fit ${props.compact ? 'min-w-0' : 'min-w-[431px]'}`}
     >
       <div
         classList={{
           'items-start': hasSelectedModels(),
           'items-center': !hasSelectedModels(),
         }}
-        class="flex gap-2 rounded-lg border border-default bg-surface-card px-3 py-1"
+        class={`flex gap-2 rounded-lg border border-default bg-surface-card ${props.compact ? 'px-2 py-0.5' : 'px-3 py-1'}`}
         role="group"
         aria-label="Selected models"
       >
-        <Icon aria-hidden="true" variant="models" as="div" wrapperSize="md" />
+        <Icon
+          aria-hidden="true"
+          variant="models"
+          as="div"
+          wrapperSize={props.compact ? 'sm' : 'md'}
+        />
         <ul
           class="m-0 flex flex-1 list-none flex-wrap items-center gap-1 p-0"
           aria-label="Selected models"
@@ -193,7 +198,7 @@ export const ModelsDropdown = () => {
             fallback={
               <li
                 class={`
-                  text-[14px] leading-normal font-medium tracking-[-0.14px]
+                  ${props.compact ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium tracking-[-0.14px]
                   text-muted
                 `}
                 aria-hidden="true"

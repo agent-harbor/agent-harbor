@@ -94,14 +94,8 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
       data-is-docked={props.isDocked ?? false}
       data-is-running={props.isRunning}
     >
-      {/* Hero wrapper — minimal left accent, no status bar */}
-      <div
-        class={`
-          relative
-          transition-all duration-200
-          ${props.isRunning ? 'border-l-2 border-l-cyan-400/70' : 'border-l-2 border-l-cyan-400/30'}
-        `}
-      >
+      {/* Hero wrapper — no border, just the card content with hover controls */}
+      <div class="relative transition-all duration-200">
         {/* Card content — elapsed time injected into the inner card's hover area via CSS */}
         <div class="[&>*]:border-transparent">{props.children}</div>
 

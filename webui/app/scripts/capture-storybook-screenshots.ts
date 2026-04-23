@@ -252,9 +252,19 @@ async function main(): Promise<void> {
   // Launch browser
   const launchOptions: Record<string, unknown> = { headless: true };
 
-  // Use Nix-provided Chromium if available (same pattern as e2e tests)
+  // Prefer system Chrome on macOS (Nix-provided Chromium crashes with SIGBUS
+  // due to DYLD_LIBRARY_PATH interference with Chrome's Mach IPC).
   if (process.env['PLAYWRIGHT_CHROMIUM_EXECUTABLE']) {
     launchOptions['executablePath'] = process.env['PLAYWRIGHT_CHROMIUM_EXECUTABLE'];
+  } else if (
+    process.platform === 'darwin' &&
+    existsSync('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome')
+  ) {
+    launchOptions['executablePath'] =
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
+    // Clear DYLD vars that cause Chrome crashes in Nix devshells
+    delete process.env['DYLD_LIBRARY_PATH'];
+    delete process.env['DYLD_FALLBACK_LIBRARY_PATH'];
   }
 
   console.log('Launching browser...');

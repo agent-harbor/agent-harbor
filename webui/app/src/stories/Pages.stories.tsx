@@ -10,7 +10,7 @@
  * updates, and component refactors automatically propagate here.
  *
  * For the main app pages (TaskFeed, TaskDetails), the view-layer components
- * (SessionCardView, DraftTaskCardView) are used directly with mock props,
+ * (SessionCardView, InstructionsCard) are used directly with mock props,
  * since the full TaskFeed component requires live SSE connections.
  *
  * For admin/portal pages, the real route components are rendered directly
@@ -23,21 +23,17 @@ import { For, Show, createSignal, type JSX } from 'solid-js';
 import { StorybookProviders } from './MockProviders';
 import { TaskFeedHeader } from '../components/task-feed/TaskFeedHeader';
 import { SessionCardView } from '../components/task-feed/session/SessionCardView';
-import { DraftTaskCardView } from '../components/task-feed/draft/DraftTaskCardView';
 import type { SessionCardViewProps } from '../viewmodel/session-card-vm';
-import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';
 import {
   formatSessionDate,
   getRepoName,
   shouldShowActivity,
   truncatePrompt,
 } from '../viewmodel/session-card-vm';
-import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
 import { FileDiff } from '../components/task-details/FileDiff';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
 import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
 import { TaskListItem } from '../components/task-details/TaskListItem';
-import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
 // Admin/portal components
 import { TenantList } from '../components/admin/TenantList';
@@ -111,60 +107,6 @@ const createSessionViewProps = (
     onSelect: overrides?.onSelect ?? (() => {}),
     onStop: overrides?.onStop ?? (() => {}),
     onCancel: overrides?.onCancel ?? (() => {}),
-  };
-};
-
-const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardViewProps => {
-  const draftId = overrides?.draftId ?? 'draft-1';
-  const prompt = overrides?.prompt ?? '';
-  const saveStatus: SaveStatusType = overrides?.saveStatus ?? 'saved';
-  const agentSelections = overrides?.agentSelections ?? [];
-  const totalInstances = agentSelections.reduce((sum, sel) => sum + sel.instances, 0);
-  const canSubmit = overrides?.canSubmit ?? false;
-  const isSubmitting = overrides?.isSubmitting ?? false;
-
-  return {
-    draftId,
-    prompt,
-    truncatedPrompt: overrides?.truncatedPrompt ?? truncateDraftPrompt(prompt),
-    isPromptEmpty: overrides?.isPromptEmpty ?? prompt.trim().length === 0,
-    promptPlaceholder: overrides?.promptPlaceholder ?? 'Describe what you want the agent to do...',
-    saveStatus,
-    agentSelections,
-    hasAgentsSelected: overrides?.hasAgentsSelected ?? totalInstances > 0,
-    totalAgentInstances: overrides?.totalAgentInstances ?? totalInstances,
-    agentSummary:
-      overrides?.agentSummary ??
-      (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
-    selectedRepository: overrides?.selectedRepository ?? null,
-    selectedBranch: overrides?.selectedBranch ?? '',
-    canSubmit,
-    isSubmitting,
-    submitButtonText: overrides?.submitButtonText ?? (isSubmitting ? '...' : 'Go'),
-    isSelected: overrides?.isSelected ?? false,
-    onPromptInput: overrides?.onPromptInput ?? (() => {}),
-    onPromptKeyDown: overrides?.onPromptKeyDown ?? (() => {}),
-    onPromptFocus: overrides?.onPromptFocus ?? (() => {}),
-    registerPromptTextarea: overrides?.registerPromptTextarea ?? (() => {}),
-    onRepositoryChange: overrides?.onRepositoryChange ?? (() => {}),
-    onBranchChange: overrides?.onBranchChange ?? (() => {}),
-    onAgentSelectionsChange: overrides?.onAgentSelectionsChange ?? (() => {}),
-    onSubmit: overrides?.onSubmit ?? (() => {}),
-    onRemove: overrides?.onRemove ?? (() => {}),
-    validationErrors: overrides?.validationErrors ?? [],
-    specSuggestions: overrides?.specSuggestions ?? {
-      items: [],
-      status: 'idle' as const,
-      error: '',
-      hasManualOverrides: false,
-      isPanelVisible: false,
-      isCollapsed: true,
-      selectedCount: 0,
-      totalCount: 0,
-      onToggleCollapse: () => {},
-      onCycleFileState: () => {},
-      onClearOverrides: () => {},
-    },
   };
 };
 
@@ -410,15 +352,12 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
 /**
  * Task feed content using real presentational components.
  *
- * Note: We use SessionCardView/DraftTaskCardView directly rather than the full
+ * Note: We use SessionCardView/InstructionsCard directly rather than the full
  * TaskFeed component because TaskFeed requires live SSE connections and complex
  * context interactions (keyboard navigation, draft submission). The view
  * components render identically to what users see.
  */
-const TaskFeedContent = (props: {
-  drafts: DraftCardViewProps[];
-  sessions: SessionCardViewProps[];
-}) => {
+const TaskFeedContent = (props: { sessions: SessionCardViewProps[] }) => {
   return (
     <section
       data-testid="task-feed"
@@ -434,16 +373,20 @@ const TaskFeedContent = (props: {
         aria-label="Task list navigation"
       >
         <div class="p-4">
-          <Show when={props.drafts.length > 0}>
-            <div class="mb-6">
-              <h3 class="mb-3 text-sm font-medium text-secondary uppercase tracking-wide">
-                Drafts
-              </h3>
-              <div class="space-y-3">
-                <For each={props.drafts}>{draft => <DraftTaskCardView {...draft} />}</For>
-              </div>
-            </div>
-          </Show>
+          {/* Draft input — uses the same InstructionsCard as task details */}
+          <div class="mb-6">
+            <InstructionsCard
+              onSubmit={text => console.log('Submit draft:', text)}
+              onOptionsClick={() => console.log('Options')}
+              showWorkspaceControls={true}
+              showModelSelector={true}
+              workspaceName="agent-harbor-core"
+              branchName="main"
+              onWorkspaceClick={() => console.log('Workspace')}
+              onBranchClick={() => console.log('Branch')}
+              placeholder="Describe what you want the agent to do..."
+            />
+          </div>
           <Show when={props.sessions.length > 0}>
             <div>
               <h3 class="mb-3 text-sm font-medium text-secondary uppercase tracking-wide">
@@ -454,7 +397,7 @@ const TaskFeedContent = (props: {
               </div>
             </div>
           </Show>
-          <Show when={props.drafts.length === 0 && props.sessions.length === 0}>
+          <Show when={props.sessions.length === 0}>
             <div class="flex flex-col items-center justify-center py-24 text-center">
               <div class="mb-6 h-16 w-16 rounded-2xl bg-brand/10 border border-brand/20 flex items-center justify-center">
                 <svg
@@ -880,25 +823,9 @@ type Story = StoryObj<typeof PageStoryComponent>;
 // Main App Stories
 // =============================================================================
 
-/** Main dashboard with task feed showing sessions and drafts. */
+/** Main dashboard with task feed showing sessions and the shared InstructionsCard. */
 export const TaskFeedPage: Story = {
   render: () => {
-    const mockDrafts: DraftCardViewProps[] = [
-      createDraftViewProps({
-        draftId: 'draft-1',
-        prompt: 'Implement OAuth2 authentication with refresh token rotation',
-        agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
-        selectedRepository: {
-          id: '1',
-          name: 'agent-harbor-webui',
-          url: 'https://github.com/example/agent-harbor-webui.git',
-        },
-        selectedBranch: 'main',
-        canSubmit: true,
-        saveStatus: 'saved',
-      }),
-    ];
-
     const mockSessions: SessionCardViewProps[] = [
       createSessionViewProps({
         sessionId: 'session-1',
@@ -963,7 +890,7 @@ export const TaskFeedPage: Story = {
 
     return (
       <AppPageLayout>
-        <TaskFeedContent drafts={mockDrafts} sessions={mockSessions} />
+        <TaskFeedContent sessions={mockSessions} />
       </AppPageLayout>
     );
   },
@@ -1436,7 +1363,7 @@ export const EmptyStatePage: Story = {
   render: () => {
     return (
       <AppPageLayout>
-        <TaskFeedContent drafts={[]} sessions={[]} />
+        <TaskFeedContent sessions={[]} />
       </AppPageLayout>
     );
   },
