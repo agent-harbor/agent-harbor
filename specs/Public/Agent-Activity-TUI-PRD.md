@@ -102,7 +102,7 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
            - **Failure**: `color:failure` (red) if the command's exit code is non-zero.
            - **Skipped**: `color:muted` (gray) if the command was not executed (pipe broken by prior failure).
            - **Running**: `color:accent` with pulse animation if the command is currently executing.
-         - **Pipeline Byte Indicators**: For pipelines (`cmd1 | cmd2`), each pipe `|` symbol has a tiny byte count label positioned above it (e.g., `1.2K`), showing how much data flowed through that pipe.
+         - **Pipeline Byte Indicators**: For pipelines (`cmd1 |1.2K| cmd2`), byte count labels are rendered inline between doubled pipe characters (e.g., `|1.2K|`), showing how much data flowed through each pipe. This inline placement works correctly with multi-line pipelines.
            - **Content**: Shows the output size in **bytes** (e.g., `213B`, `1.2K`).
            - **Tooltip**: On mouse hover, displays detailed counts for **bytes**, **tokens**, and **lines**.
            - **Interaction**: Clicking the indicator opens the **Output Inspection Modal** (see [Output Inspection Modal](#output-inspection-modal)).

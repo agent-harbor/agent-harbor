@@ -337,7 +337,7 @@ Clicking on any task card navigates to a task-specific details page (route-linke
           - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
             - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
             - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, cyan pulsing for currently running
-            - **Pipeline Byte Indicators**: For pipelines (`cmd1 | cmd2`), each pipe `|` symbol has a tiny byte count label positioned above it (e.g., `1.2K`), showing how much data flowed through that pipe. This is a natural placement since the pipe is where data transfers between stages.
+            - **Pipeline Byte Indicators**: For pipelines (`cmd1 |1.2K| cmd2`), byte count labels are rendered inline between doubled pipe characters (e.g., `|1.2K|`), showing how much data flowed through each pipe. This inline placement works correctly with multi-line pipelines since it doesn't require vertical space between lines.
             - **No Redundancy**: The command is displayed exactly once — the syntax-highlighted command line with status-colored command names replaces the separate pipeline visualization and exit code display
             - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
             - **Output Display**: Truncated/expandable output with line numbers, inspect button showing total bytes and line count

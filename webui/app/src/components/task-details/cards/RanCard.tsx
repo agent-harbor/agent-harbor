@@ -227,19 +227,16 @@ function PipelineCommandDisplay(props: {
 
               return (
                 <>
-                  {/* Pipe with byte-count annotation (between segments) */}
+                  {/* Pipe with inline byte-count indicator */}
                   <Show when={i > 0}>
-                    <span class="relative inline-flex items-center">
-                      {/* Byte count positioned above the pipe */}
-                      <Show when={i > 0 && stages[i - 1]?.outputBytes}>
-                        <span class="absolute -top-3 left-1/2 -translate-x-1/2 text-[8px] text-muted whitespace-nowrap select-none">
-                          {formatBytes(stages[i - 1]!.outputBytes)}
-                        </span>
-                      </Show>
-                      <span class="text-purple-400 font-medium">
-                        {leadingWs}|{trailingWs || ' '}
+                    <span class="text-purple-400 font-medium">{leadingWs}|</span>
+                    <Show when={stages[i - 1]?.outputBytes}>
+                      <span class="text-[8px] text-muted mx-0.5 select-none">
+                        {formatBytes(stages[i - 1]!.outputBytes)}
                       </span>
-                    </span>
+                      <span class="text-purple-400 font-medium">|</span>
+                    </Show>
+                    <span>{trailingWs || ' '}</span>
                   </Show>
 
                   {/* Segment tokens with status-colored command name */}
