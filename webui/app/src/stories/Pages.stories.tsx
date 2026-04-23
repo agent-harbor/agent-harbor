@@ -48,7 +48,6 @@ import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { AccountMenu } from '../components/layout/AccountMenu';
-import { GlobalSearchPanel } from '../components/layout/GlobalSearchPanel';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -319,9 +318,7 @@ const AppPageLayout = (props: {
   headerCenter?: any;
   headerRight?: any;
 }) => {
-  const [searchOpen, setSearchOpen] = createSignal(false);
   const [searchQuery, setSearchQuery] = createSignal('');
-  const [semanticEnabled, setSemanticEnabled] = createSignal(false);
 
   return (
     <StorybookProviders>
@@ -330,26 +327,45 @@ const AppPageLayout = (props: {
           <div class="flex items-center">
             {/* Left: sidebar toggle */}
             <div class="flex items-center gap-2 flex-shrink-0">{props.headerLeft}</div>
-            {/* Center: search bar + breadcrumbs */}
+            {/* Center: inline search + breadcrumbs */}
             <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
               <div class="pointer-events-auto flex items-center gap-3">
-                <button
-                  class="flex items-center gap-2 rounded-lg border border-default bg-surface-hover/30 px-3 py-1 text-xs text-muted hover:text-secondary hover:border-brand/30 transition-colors cursor-pointer"
-                  onClick={() => setSearchOpen(true)}
-                >
-                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                {/* Inline search box */}
+                <div class="relative">
+                  <div class="flex items-center gap-1.5 rounded-lg border border-default bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
+                    <svg
+                      class="w-3.5 h-3.5 text-muted flex-shrink-0"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="2"
+                        d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                      />
+                    </svg>
+                    <input
+                      type="text"
+                      placeholder="Search specs, tasks, sessions..."
+                      class="w-48 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono focus:w-64 transition-all"
+                      value={searchQuery()}
+                      onInput={e => setSearchQuery(e.currentTarget.value)}
                     />
-                  </svg>
-                  <span class="hidden sm:inline">Search</span>
-                  <kbd class="hidden sm:inline rounded border border-default bg-surface-hover px-1 py-0.5 text-[9px] text-muted font-mono">
-                    ⌘K
-                  </kbd>
-                </button>
+                    <kbd class="hidden sm:inline rounded border border-default bg-surface-hover px-1 py-0.5 text-[8px] text-muted font-mono flex-shrink-0">
+                      ⌘K
+                    </kbd>
+                  </div>
+                  {/* Live results dropdown */}
+                  <Show when={searchQuery().length > 0}>
+                    <div class="absolute top-full left-0 right-0 mt-1 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 z-50 max-h-64 overflow-y-auto">
+                      <div class="p-3 text-xs text-muted text-center">
+                        Type to search across specs, tasks, and sessions...
+                      </div>
+                    </div>
+                  </Show>
+                </div>
                 {props.headerCenter}
               </div>
             </div>
@@ -360,17 +376,6 @@ const AppPageLayout = (props: {
             </div>
           </div>
         </header>
-        {/* Global search overlay */}
-        <GlobalSearchPanel
-          isOpen={searchOpen()}
-          results={[]}
-          query={searchQuery()}
-          onQueryChange={setSearchQuery}
-          onClose={() => setSearchOpen(false)}
-          semanticEnabled={semanticEnabled()}
-          onSemanticToggle={setSemanticEnabled}
-          indexingAvailable={true}
-        />
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>
@@ -493,12 +498,15 @@ const TaskFeedContent = (props: {
   drafts: DraftCardViewProps[];
   sessions: SessionCardViewProps[];
 }) => {
+  const [repoFilter, setRepoFilter] = createSignal('all');
+  const [statusFilter, setStatusFilter] = createSignal('all');
+
   return (
     <section
       data-testid="task-feed"
       class="flex h-full flex-col"
       role="region"
-      aria-label="Task feed"
+      aria-label="Dashboard"
     >
       <TaskFeedHeader />
       <section
@@ -508,6 +516,68 @@ const TaskFeedContent = (props: {
         aria-label="Task list navigation"
       >
         <div class="p-4">
+          {/* Filters — above InstructionsCard */}
+          <div class="flex items-center gap-2 mb-4 text-[10px]">
+            {/* Repo filter (WorkspaceSwitcher-style) */}
+            <button
+              class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
+              onClick={() => setRepoFilter(f => (f === 'all' ? 'agent-harbor' : 'all'))}
+            >
+              <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+                {repoFilter() === 'all' ? '✱' : repoFilter()[0]!.toUpperCase()}
+              </span>
+              <span>{repoFilter() === 'all' ? 'All repos' : repoFilter()}</span>
+              <svg
+                class="w-2.5 h-2.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </button>
+
+            {/* Status filter */}
+            <button
+              class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
+              onClick={() => {
+                const states = ['all', 'running', 'completed', 'failed'];
+                const i = states.indexOf(statusFilter());
+                setStatusFilter(states[(i + 1) % states.length]!);
+              }}
+            >
+              <span
+                class={`w-1.5 h-1.5 rounded-full ${
+                  statusFilter() === 'running'
+                    ? 'bg-orange-400'
+                    : statusFilter() === 'completed'
+                      ? 'bg-green-400'
+                      : statusFilter() === 'failed'
+                        ? 'bg-red-400'
+                        : 'bg-gray-400'
+                }`}
+              />
+              <span>{statusFilter() === 'all' ? 'All status' : statusFilter()}</span>
+              <svg
+                class="w-2.5 h-2.5 text-muted"
+                fill="none"
+                stroke="currentColor"
+                viewBox="0 0 24 24"
+              >
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M19 9l-7 7-7-7"
+                />
+              </svg>
+            </button>
+          </div>
           <Show when={props.drafts.length > 0}>
             <div class="mb-6">
               <div class="space-y-3">
