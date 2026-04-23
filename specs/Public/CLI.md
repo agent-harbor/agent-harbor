@@ -110,7 +110,7 @@ For example, `ah tui --name dev` starts a "dev" dashboard that runs alongside th
 
 **Implementation Status**: ✅ **IMPLEMENTED** (February 2026) — Arena mode is a TUI-level feature activated from draft cards in the dashboard. It has no dedicated CLI subcommand; instead, it is controlled via the dashboard UI and configuration keys.
 
-Arena mode launches two agents from different providers side by side on the same task, allowing the user to compare their work and select a winner. See [TUI-PRD.md § Arena Mode](TUI-PRD.md#arena-mode) for full product requirements.
+Arena mode launches two agents side by side on the same task for blind comparison and ELO-based ranking. See [ArenaMode.md](ArenaMode.md) for the full specification and [TUI-PRD.md § Arena Mode](TUI-PRD.md#arena-mode) for TUI-specific implementation.
 
 **Configuration** (applies to both TUI and programmatic launches):
 

@@ -176,7 +176,6 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
 export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const [text, setText] = createSignal(props.initialText ?? '');
   const [isFocused, setIsFocused] = createSignal(false);
-  const [arenaMode, setArenaMode] = createSignal(false);
   const [showOptions, setShowOptions] = createSignal(false);
 
   const isDisabled = () =>
@@ -326,28 +325,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
       {/* Execution controls — badge-style layout */}
       <div class="flex flex-wrap items-center gap-1.5 px-3 py-2 border-t border-default">
-        {/* Arena mode toggle (shown when model selector is visible) */}
-        <Show when={props.showModelSelector}>
-          <button
-            class={`
-              self-center flex items-center gap-1
-              rounded-md border px-1.5 py-1 h-7
-              text-[9px] font-bold
-              transition-colors duration-150 cursor-pointer
-              focus-visible:ring-2 focus-visible:ring-cyan-400
-            `}
-            classList={{
-              'text-brand border-brand/50 bg-brand/10': arenaMode(),
-              'text-muted border-default hover:text-secondary hover:border-default': !arenaMode(),
-            }}
-            aria-label="Toggle arena mode"
-            title="Arena mode: run two agents side-by-side"
-            onClick={() => setArenaMode(!arenaMode())}
-          >
-            ⚔ ARENA
-          </button>
-        </Show>
-
         {/* Repository badge-style selector (task-feed variant) */}
         <Show when={props.showWorkspaceControls}>
           <div class="flex items-center">
@@ -395,20 +372,12 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           </div>
         </Show>
 
-        {/* Model badge-style selector */}
+        {/* Model badge-style selector (arena options appear at top of dropdown) */}
         <Show when={props.showModelSelector}>
           <div class="flex items-center">
             <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
-              <span
-                class="px-1.5 py-1 flex items-center gap-1 border-r border-default"
-                classList={{
-                  'text-brand': arenaMode(),
-                  'text-purple-400': !arenaMode(),
-                }}
-              >
-                <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
-                  <span class="text-[9px] font-bold">1ST</span>
-                </Show>
+              <span class="px-1.5 py-1 flex items-center gap-1 text-purple-400 border-r border-default">
+                <Icon variant="cpu" size="xs" />
               </span>
               <ModelMultiSelect
                 availableModels={DEFAULT_MODEL_OPTIONS}
@@ -418,19 +387,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 testId="model-selector"
                 class="min-w-[200px] border-0 bg-transparent text-[10px]"
               />
-            </div>
-          </div>
-        </Show>
-
-        {/* Arena opponent selector */}
-        <Show when={arenaMode() && props.showModelSelector}>
-          <span class="text-muted text-[9px] font-bold self-center">VS</span>
-          <div class="flex items-center">
-            <div class="bg-surface-hover/80 rounded-md border border-red-900/30 flex items-center h-7">
-              <span class="px-1.5 py-1 flex items-center gap-1 text-red-400 border-r border-red-900/30 text-[9px] font-bold">
-                🆚
-              </span>
-              <span class="px-2 py-1 text-[10px] text-secondary">Select opponent...</span>
             </div>
           </div>
         </Show>

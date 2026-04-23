@@ -250,16 +250,18 @@ An empty task card is always visible at the top of the task feed for immediate t
 - **Model status**: Real-time availability indicators
 - **Model capabilities**: Hover tooltip with context window, pricing
 
-##### Arena Mode (Agent vs Agent)
+##### Arena Mode (Blind Model Comparison)
 
-When exactly two agents from different providers are selected, arena mode becomes available:
+Arena mode enables blind, head-to-head comparison of AI models with ELO-based
+pairing. See [ArenaMode.md](ArenaMode.md) for the full specification.
 
-- **Activation**: Toggle button (⚔ ARENA) in draft card controls
-- **Display**: Draft card shows PRIMARY and OPPONENT model selectors instead of single selector
-- **Auto-Selection**: System automatically pairs with a compatible opponent agent:
-  - Claude primary → prefers Codex/Copilot opponent
-  - Codex primary → prefers Claude opponent
-  - Falls back to best available from different provider
+- **Activation**: Arena options appear at the top of the model picker dropdown
+  (not as a separate toggle button). Options: Arena High Effort, Arena Balanced,
+  Arena Low Cost, Arena Random.
+- **Display**: When selected, model badge shows "Arena: Balanced" (or selected mode)
+  instead of specific model names. Models are revealed only after the user votes.
+- **Pairing**: Server-side, ELO-based pairing ensures comparable-strength models
+  compete. "Arena Random" disables ELO matching for truly random pairings.
 - **Active Card Display**: When running, card splits into side-by-side panes showing:
   - Left pane: Primary agent (name, status, elapsed time, token count, output)
   - Right pane: Opponent agent (same layout)
@@ -1022,6 +1024,8 @@ Provides a visual timeline and branch viewer for AgentFS filesystem snapshots wi
 - `GET /api/v1/sessions/:id/branches` — list branches for a session
 
 ### Arena & Leaderboard System
+
+> **Full specification**: [ArenaMode.md](ArenaMode.md)
 
 A competitive evaluation framework that lets users compare LLM outputs head-to-head and track model performance over time. The system has four pillars: a Chat/Research Arena for ad-hoc queries, unified arena integration in the model picker for coding tasks, an ELO rating engine, and leaderboard views.
 
