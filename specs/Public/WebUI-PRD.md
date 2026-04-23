@@ -760,13 +760,21 @@ The Copy ID action copies the identifier to the clipboard with a brief
 
 #### API Endpoints
 
+**Standard REST API** (available in local mode — see [REST-Service/API.md](REST-Service/API.md)):
+
 | Method | Path                        | Description                        |
 | ------ | --------------------------- | ---------------------------------- |
 | GET    | `/api/v1/executors/summary` | Executor counts by OS              |
 | GET    | `/api/v1/executors`         | List individual executors with IDs |
 | GET    | `/api/v1/manager/status`    | Manager agent online status        |
 | GET    | `/api/v1/manager/channels`  | Communication channel presence     |
-| GET    | `/api/v1/user/teams`        | Teams the current user belongs to  |
+
+**Platform API** (multi-user/team features — see [Platform-Commercial.md](Platform-Commercial.md)):
+
+| Method | Path                 | Description                       |
+| ------ | -------------------- | --------------------------------- |
+| GET    | `/api/v1/user/teams` | Teams the current user belongs to |
+| GET    | `/api/v1/user/me`    | Current user info (name, email)   |
 
 ### Visual Design & Theming
 

@@ -47,6 +47,8 @@ import type { TenantListResponse, AuditLogResponse } from '../services/admin/typ
 import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
+import { AccountMenu } from '../components/layout/AccountMenu';
+import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
 import { UserCard } from '../components/task-details/cards/UserCard';
@@ -279,6 +281,37 @@ const mockPortalDashboardData: PortalDashboardSummary = {
  * Storybook's Route-based rendering. The real Navbar and Footer have
  * their own dedicated stories (Layout/Navbar, Layout/Footer).
  */
+/** Mock account data for local mode. */
+const mockAccountData: AccountMenuData = {
+  mode: 'local',
+  teams: [
+    {
+      id: 'local',
+      name: 'Local',
+      role: 'admin',
+      executors: [
+        { id: 'mac-build-01', name: 'mac-build-01', os: 'macos', status: 'available' },
+        { id: 'mac-dev-02', name: 'mac-dev-02', os: 'macos', status: 'available' },
+        { id: 'linux-runner-1', name: 'linux-runner-1', os: 'linux', status: 'available' },
+        { id: 'linux-runner-2', name: 'linux-runner-2', os: 'linux', status: 'busy' },
+        { id: 'linux-gpu-01', name: 'linux-gpu-01', os: 'linux', status: 'available' },
+      ],
+      manager: {
+        isOnline: true,
+        channels: [
+          {
+            network: 'Slack',
+            handle: '@agent-harbor-bot',
+            status: 'online',
+            url: 'https://slack.com/app',
+          },
+          { network: 'Discord', handle: 'AgentHarbor#1234', status: 'online' },
+        ],
+      },
+    },
+  ],
+};
+
 const AppPageLayout = (props: { children: any; headerLeft?: any; headerRight?: any }) => {
   return (
     <StorybookProviders>
@@ -294,7 +327,10 @@ const AppPageLayout = (props: { children: any; headerLeft?: any; headerRight?: a
                 <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
               </div>
             </div>
-            {props.headerRight}
+            <div class="flex items-center gap-3">
+              {props.headerRight}
+              <AccountMenu data={mockAccountData} />
+            </div>
           </div>
         </header>
         <main id="main" class="flex-1 overflow-hidden">
@@ -907,6 +943,7 @@ type Story = StoryObj<typeof PageStoryComponent>;
 // =============================================================================
 
 /** Main dashboard with task feed showing sessions and drafts. */
+/** @deprecated Use DashboardPage */
 export const TaskFeedPage: Story = {
   render: () => {
     const mockDrafts: DraftCardViewProps[] = [
