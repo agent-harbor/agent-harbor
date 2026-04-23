@@ -312,24 +312,27 @@ const mockAccountData: AccountMenuData = {
   ],
 };
 
-const AppPageLayout = (props: { children: any; headerLeft?: any; headerRight?: any }) => {
+const AppPageLayout = (props: {
+  children: any;
+  headerLeft?: any;
+  headerCenter?: any;
+  headerRight?: any;
+}) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
-        <header class="border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center gap-3">
-              {props.headerLeft}
-              <div class="flex items-center space-x-3">
-                <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
-                  AH
-                </div>
-                <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
-              </div>
+        <header class="relative border-b border-white/10 bg-surface-page/80 px-4 py-2 backdrop-blur-md z-30">
+          <div class="flex items-center">
+            {/* Left: sidebar toggle */}
+            <div class="flex items-center gap-2 flex-shrink-0">{props.headerLeft}</div>
+            {/* Center: breadcrumbs (absolutely centered) */}
+            <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
+              <div class="pointer-events-auto">{props.headerCenter}</div>
             </div>
-            <div class="flex items-center gap-3">
-              {props.headerRight}
+            {/* Right: account menu, then rightmost sidebar toggle */}
+            <div class="flex items-center gap-2 ml-auto flex-shrink-0">
               <AccountMenu data={mockAccountData} />
+              {props.headerRight}
             </div>
           </div>
         </header>
@@ -339,10 +342,10 @@ const AppPageLayout = (props: { children: any; headerLeft?: any; headerRight?: a
         <footer class="flex items-center justify-between border-t border-default bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
           <span>
             <span class="text-secondary font-bold">Ctrl+N</span> New task
-          </span>
-          <span>
+            <span class="mx-2">·</span>
             <span class="text-secondary font-bold">↑↓</span> Navigate
           </span>
+          <span class="text-muted">Agent Harbor v0.7.0</span>
         </footer>
       </div>
     </StorybookProviders>
@@ -1068,29 +1071,29 @@ export const TaskDetailsPage: Story = {
             </svg>
           </button>
         }
+        headerCenter={
+          <SessionBreadcrumbs
+            workspaceName="agent-harbor-webui"
+            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+            siblings={[
+              { id: 'sibling-1', name: 'oauth2-auth-impl' },
+              { id: 'sibling-2', name: 'fix-token-refresh' },
+            ]}
+            onNavigate={id => console.log('Navigate to session:', id)}
+            onWorkspaceClick={() => console.log('Back to workspace')}
+          />
+        }
         headerRight={
-          <div class="flex items-center gap-3">
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-              siblings={[
-                { id: 'sibling-1', name: 'oauth2-auth-impl' },
-                { id: 'sibling-2', name: 'fix-token-refresh' },
-              ]}
-              onNavigate={id => console.log('Navigate to session:', id)}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-            <button
-              onClick={() => setFilesVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle files panel"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-          </div>
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
         }
       >
         <TaskDetailsContent
@@ -1136,29 +1139,29 @@ export const TaskDetailsLeftCollapsed: Story = {
             </svg>
           </button>
         }
+        headerCenter={
+          <SessionBreadcrumbs
+            workspaceName="agent-harbor-webui"
+            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+            siblings={[
+              { id: 'sibling-1', name: 'oauth2-auth-impl' },
+              { id: 'sibling-2', name: 'fix-token-refresh' },
+            ]}
+            onNavigate={id => console.log('Navigate to session:', id)}
+            onWorkspaceClick={() => console.log('Back to workspace')}
+          />
+        }
         headerRight={
-          <div class="flex items-center gap-3">
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-              siblings={[
-                { id: 'sibling-1', name: 'oauth2-auth-impl' },
-                { id: 'sibling-2', name: 'fix-token-refresh' },
-              ]}
-              onNavigate={id => console.log('Navigate to session:', id)}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-            <button
-              onClick={() => setFilesVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle files panel"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-          </div>
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
         }
       >
         <TaskDetailsContent
@@ -1204,29 +1207,29 @@ export const TaskDetailsRightCollapsed: Story = {
             </svg>
           </button>
         }
+        headerCenter={
+          <SessionBreadcrumbs
+            workspaceName="agent-harbor-webui"
+            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+            siblings={[
+              { id: 'sibling-1', name: 'oauth2-auth-impl' },
+              { id: 'sibling-2', name: 'fix-token-refresh' },
+            ]}
+            onNavigate={id => console.log('Navigate to session:', id)}
+            onWorkspaceClick={() => console.log('Back to workspace')}
+          />
+        }
         headerRight={
-          <div class="flex items-center gap-3">
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-              siblings={[
-                { id: 'sibling-1', name: 'oauth2-auth-impl' },
-                { id: 'sibling-2', name: 'fix-token-refresh' },
-              ]}
-              onNavigate={id => console.log('Navigate to session:', id)}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-            <button
-              onClick={() => setFilesVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle files panel"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-          </div>
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
         }
       >
         <TaskDetailsContent
@@ -1272,29 +1275,29 @@ export const TaskDetailsCenterOnly: Story = {
             </svg>
           </button>
         }
+        headerCenter={
+          <SessionBreadcrumbs
+            workspaceName="agent-harbor-webui"
+            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+            siblings={[
+              { id: 'sibling-1', name: 'oauth2-auth-impl' },
+              { id: 'sibling-2', name: 'fix-token-refresh' },
+            ]}
+            onNavigate={id => console.log('Navigate to session:', id)}
+            onWorkspaceClick={() => console.log('Back to workspace')}
+          />
+        }
         headerRight={
-          <div class="flex items-center gap-3">
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-              siblings={[
-                { id: 'sibling-1', name: 'oauth2-auth-impl' },
-                { id: 'sibling-2', name: 'fix-token-refresh' },
-              ]}
-              onNavigate={id => console.log('Navigate to session:', id)}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-            <button
-              onClick={() => setFilesVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle files panel"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-          </div>
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
         }
       >
         <TaskDetailsContent
@@ -1340,29 +1343,29 @@ export const TaskDetailsBranchHere: Story = {
             </svg>
           </button>
         }
+        headerCenter={
+          <SessionBreadcrumbs
+            workspaceName="agent-harbor-webui"
+            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+            siblings={[
+              { id: 'sibling-1', name: 'oauth2-auth-impl' },
+              { id: 'sibling-2', name: 'fix-token-refresh' },
+            ]}
+            onNavigate={id => console.log('Navigate to session:', id)}
+            onWorkspaceClick={() => console.log('Back to workspace')}
+          />
+        }
         headerRight={
-          <div class="flex items-center gap-3">
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-              siblings={[
-                { id: 'sibling-1', name: 'oauth2-auth-impl' },
-                { id: 'sibling-2', name: 'fix-token-refresh' },
-              ]}
-              onNavigate={id => console.log('Navigate to session:', id)}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-            <button
-              onClick={() => setFilesVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle files panel"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-          </div>
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
         }
       >
         <TaskDetailsContent
@@ -1439,16 +1442,14 @@ export const NewTaskPage: Story = {
             </svg>
           </button>
         }
-        headerRight={
-          <div class="flex items-center gap-3">
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[]}
-              siblings={[]}
-              onNavigate={() => {}}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-          </div>
+        headerCenter={
+          <SessionBreadcrumbs
+            workspaceName="agent-harbor-webui"
+            sessionPath={[]}
+            siblings={[]}
+            onNavigate={() => {}}
+            onWorkspaceClick={() => console.log('Back to workspace')}
+          />
         }
       >
         <div class="flex h-full bg-surface-page" data-testid="new-task-page">

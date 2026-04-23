@@ -185,7 +185,7 @@ export function AccountMenu(props: AccountMenuProps) {
   const isLocal = () => props.data.mode === 'local';
 
   return (
-    <div class="relative">
+    <div class="relative z-50">
       {/* Trigger button */}
       <button
         class="flex items-center gap-2 rounded-lg px-2 py-1.5 text-sm text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
