@@ -76,6 +76,13 @@ export interface ActivityCardProps {
 }
 
 // =============================================================================
+// Shared Style Constants
+// =============================================================================
+
+/** Tailwind class for subtle file-list separators (used by ReadCard and EditedCard). */
+export const FILE_LIST_SEPARATOR = 'border-b border-white/[0.1] last:border-b-0';
+
+// =============================================================================
 // Helper Functions
 // =============================================================================
 

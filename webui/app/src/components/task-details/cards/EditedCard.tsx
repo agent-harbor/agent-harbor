@@ -24,7 +24,7 @@
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
 
-import { ActivityCard } from '../ActivityCard';
+import { ActivityCard, FILE_LIST_SEPARATOR } from '../ActivityCard';
 import { FileIcon } from '~/components/common/FileIcon';
 
 // =============================================================================
@@ -219,10 +219,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
   const hasDiff = () => Boolean(props.file.diffPreview);
 
   return (
-    <div
-      class="border-b border-white/[0.04] last:border-b-0"
-      data-testid={`edited-file-entry-${props.index}`}
-    >
+    <div class={FILE_LIST_SEPARATOR} data-testid={`edited-file-entry-${props.index}`}>
       {/* File header */}
       <div
         class={`
