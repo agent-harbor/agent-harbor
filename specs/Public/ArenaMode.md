@@ -79,8 +79,8 @@ Standard ELO calculation, same as chess:
   - Winner: 1.0, Loser: 0.0
   - Tie: 0.5 each
   - "Both bad": 0.5 each (neither model performed well)
-- **Storage**: Personal ratings in localStorage; platform-wide aggregated
-  ratings on the server
+- **Storage**: All ELO ratings are tracked server-side by the platform.
+  Full AHR sessions are submitted for fraud analysis before scoring.
 - **History**: Rating snapshots over time for trend visualization
 
 ### ELO Formula
@@ -143,22 +143,21 @@ specification.
 
 ## API Endpoints
 
-**Standard REST API** (available locally — personal ELO and battle history):
+All arena and leaderboard APIs are **platform-only**. There is no local ELO
+tracking — full AHR (Agent Harbor Recording) sessions are submitted to the
+platform server for analysis (including fraud detection), and only the
+platform server tracks ELO ratings and maintains leaderboards.
 
-| Method | Path                             | Description                        |
-| ------ | -------------------------------- | ---------------------------------- |
-| POST   | `/api/v1/arena/battles`          | Start a new arena battle           |
-| POST   | `/api/v1/arena/battles/:id/vote` | Submit vote, returns model reveals |
-| GET    | `/api/v1/arena/battles`          | List personal battle history       |
-| GET    | `/api/v1/leaderboard/:category`  | Get personal leaderboard           |
+**Platform API** (see [platform/specs/Platform-API.md](../../platform/specs/Platform-API.md)):
 
-**Platform API** (aggregated across all users for public leaderboards):
-
-| Method | Path                                     | Description                         |
-| ------ | ---------------------------------------- | ----------------------------------- |
-| GET    | `/api/v1/platform/leaderboard/:category` | Aggregated public leaderboard       |
-| POST   | `/api/v1/platform/arena/submit-result`   | Submit arena result for aggregation |
-| GET    | `/api/v1/platform/arena/stats`           | Global arena statistics             |
+| Method | Path                               | Description                                      |
+| ------ | ---------------------------------- | ------------------------------------------------ |
+| POST   | `/api/v1/arena/battles`            | Start a new arena battle                         |
+| POST   | `/api/v1/arena/battles/:id/vote`   | Submit vote, returns model reveals               |
+| POST   | `/api/v1/arena/battles/:id/submit` | Submit full AHR session for analysis and scoring |
+| GET    | `/api/v1/arena/battles`            | List battle history                              |
+| GET    | `/api/v1/leaderboard/:category`    | Get leaderboard for a category                   |
+| GET    | `/api/v1/arena/stats`              | Global arena statistics                          |
 
 ## Cross-References
 
