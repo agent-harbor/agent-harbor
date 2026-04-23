@@ -66,8 +66,6 @@ import {
   mockFileDiffs,
   mockTaskList,
   mockAvailableModels,
-  mockAvailableRepositories,
-  mockAvailableBranches,
   groupEventsForTimeline,
   formatEventTimestamp,
   type TimelineEntry,
@@ -449,15 +447,15 @@ const TaskFeedContent = (props: {
                       onRemove={draft.onRemove}
                       showWorkspaceControls={true}
                       showModelSelector={true}
-                      availableRepositories={mockAvailableRepositories}
-                      availableBranches={mockAvailableBranches}
                       availableModels={mockAvailableModels}
-                      selectedRepository={draft.selectedRepository}
-                      selectedBranch={draft.selectedBranch}
-                      onRepositoryChange={draft.onRepositoryChange}
-                      onBranchChange={draft.onBranchChange}
-                      agentSelections={draft.agentSelections}
-                      onAgentSelectionsChange={draft.onAgentSelectionsChange}
+                      workspaceName={draft.selectedRepository?.name ?? 'Repo'}
+                      branchName={draft.selectedBranch || 'branch'}
+                      onWorkspaceClick={() => console.log('Workspace')}
+                      selectedModels={draft.agentSelections.map(a => ({
+                        model: a.model,
+                        count: a.instances,
+                      }))}
+                      onModelsChange={m => console.log('Models:', m)}
                       initialText={draft.prompt}
                       saveStatus={draft.saveStatus}
                       placeholder={draft.promptPlaceholder}
@@ -689,8 +687,8 @@ const TaskDetailsContent = (props: {
                           onStop={() => console.log('Stop')}
                           showModelSelector={true}
                           availableModels={mockAvailableModels}
-                          agentSelections={[{ model: 'Claude Opus 4.6', instances: 1 }]}
-                          onAgentSelectionsChange={s => console.log('Models:', s)}
+                          selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                          onModelsChange={s => console.log('Models:', s)}
                           isForkMode={true}
                           contextUsagePercent={42}
                           placeholder="Enter instructions for this branch..."
@@ -741,8 +739,8 @@ const TaskDetailsContent = (props: {
               onStop={() => console.log('Stop')}
               showModelSelector={true}
               availableModels={mockAvailableModels}
-              agentSelections={[{ model: 'Claude Opus 4.6', instances: 1 }]}
-              onAgentSelectionsChange={s => console.log('Models:', s)}
+              selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+              onModelsChange={s => console.log('Models:', s)}
               isProcessing={showHero()}
               contextUsagePercent={42}
               placeholder="Send follow-up instructions..."
@@ -1448,15 +1446,12 @@ export const NewTaskPage: Story = {
                 onSubmit={text => console.log('Submit new task:', text)}
                 showWorkspaceControls={true}
                 showModelSelector={true}
-                availableRepositories={mockAvailableRepositories}
-                availableBranches={mockAvailableBranches}
                 availableModels={mockAvailableModels}
-                selectedRepository={mockAvailableRepositories[0] ?? null}
-                selectedBranch="main"
-                onRepositoryChange={r => console.log('Repo:', r)}
-                onBranchChange={b => console.log('Branch:', b)}
-                agentSelections={[]}
-                onAgentSelectionsChange={s => console.log('Models:', s)}
+                workspaceName="agent-harbor"
+                branchName="main"
+                onWorkspaceClick={() => console.log('Workspace')}
+                selectedModels={[]}
+                onModelsChange={s => console.log('Models:', s)}
                 placeholder="Describe your task..."
               />
             </div>

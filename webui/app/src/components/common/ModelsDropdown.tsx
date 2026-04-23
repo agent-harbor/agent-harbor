@@ -1,29 +1,61 @@
 /**
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * ModelsDropdown — Model/agent selector with instance counters and arena modes.
+ *
+ * Features:
+ * - Multi-select with per-model instance counters (+/-)
+ * - Selected models shown as badges with inline +/-/x controls
+ * - Arena modes at the top of the dropdown (mutually exclusive with models)
+ * - Compact mode for use inside InstructionsCard action bar
+ * - Click outside to close
  */
 
 import { createEffect, createMemo, createSignal, For, Show, onCleanup } from 'solid-js';
 
 import { Icon } from './Icon';
 
-type Model = {
+// =============================================================================
+// Types
+// =============================================================================
+
+export type ModelEntry = {
   count: number;
   model: string;
 };
 
+export interface ModelsDropdownProps {
+  /** Available models (from API). Arena options should be prefixed with ⚔ */
+  availableModels?: string[];
+  /** Currently selected models with instance counts */
+  selectedModels?: ModelEntry[];
+  /** Callback when selection changes */
+  onSelectionChange?: (models: ModelEntry[]) => void;
+  /** Compact mode for InstructionsCard action bar */
+  compact?: boolean;
+  /** Placeholder text when no models selected */
+  placeholder?: string;
+}
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+const isArenaMode = (model: string) => model.startsWith('⚔');
+
+// =============================================================================
+// Sub-components
+// =============================================================================
+
 type ModelItemHandlers = {
-  increment: (model: Model) => void;
-  decrement: (model: Model) => void;
-  reset: (model: Model) => void;
+  increment: (model: ModelEntry) => void;
+  decrement: (model: ModelEntry) => void;
+  reset: (model: ModelEntry) => void;
 };
 
-type ModelItemProps = {
-  model: Model;
-} & ModelItemHandlers;
-
 type CountButtonProps = {
-  model: Model;
+  model: ModelEntry;
   size: 'sm' | 'md';
 } & Pick<ModelItemHandlers, 'increment' | 'decrement'>;
 
@@ -45,9 +77,7 @@ const CountButtons = (props: CountButtonProps) => (
     <output
       aria-label={`${props.model.count} selected count`}
       aria-live="polite"
-      class={`
-        font-manrope text-[12px] leading-normal font-medium text-brand
-      `}
+      class="font-manrope text-[12px] leading-normal font-medium text-brand"
     >
       {props.model.count}
     </output>
@@ -64,33 +94,33 @@ const CountButtons = (props: CountButtonProps) => (
   </>
 );
 
-const ModelBadge = (props: ModelItemProps) => (
+const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => (
   <li
     class={`
       flex items-center gap-1 rounded-full border border-brand/30
       bg-surface-overlay p-1
     `}
   >
-    <CountButtons
-      model={props.model}
-      size="sm"
-      increment={props.increment}
-      decrement={props.decrement}
-    />
-    <span
-      class={`
-        text-[12px] leading-normal font-semibold tracking-[-0.24px]
-        text-secondary
-      `}
+    <Show
+      when={!isArenaMode(props.model.model)}
+      fallback={<span class="px-1 text-[10px] font-bold text-yellow-400">⚔</span>}
     >
-      {props.model.model}
+      <CountButtons
+        model={props.model}
+        size="sm"
+        increment={props.increment}
+        decrement={props.decrement}
+      />
+    </Show>
+    <span class="text-[12px] leading-normal font-semibold tracking-[-0.24px] text-secondary">
+      {props.model.model.replace(/^⚔\s*/, '')}
     </span>
     <Icon
       as="button"
       variant="close"
       wrapperSize="sm"
       type="button"
-      aria-label="Reset model count"
+      aria-label="Remove model"
       iconProps={{ 'aria-hidden': 'true' }}
       onClick={() => props.reset(props.model)}
       wrapperClass="cursor-pointer rounded-full border border-red-500/50 hover:border-red-400"
@@ -98,73 +128,115 @@ const ModelBadge = (props: ModelItemProps) => (
   </li>
 );
 
-const ModelOption = (props: ModelItemProps) => (
+const ModelOption = (props: { model: ModelEntry; isArena: boolean } & ModelItemHandlers) => (
   <li
     role="option"
     aria-selected={props.model.count > 0}
     class={`
       group flex items-center gap-2 bg-surface-overlay p-2
-      first:rounded-t-lg
-      last:rounded-b-lg
-      hover:bg-surface-hover
+      first:rounded-t-lg last:rounded-b-lg
+      hover:bg-surface-hover cursor-pointer
     `}
   >
-    <CountButtons
-      model={props.model}
-      size="md"
-      increment={props.increment}
-      decrement={props.decrement}
-    />
-    <span
-      class={`
-        text-[14px] leading-normal font-medium text-secondary
-        group-hover:font-bold group-hover:text-primary
-      `}
+    <Show
+      when={!props.isArena}
+      fallback={<span class="w-8 text-center text-[12px] font-bold text-yellow-400">⚔</span>}
     >
-      {props.model.model}
+      <CountButtons
+        model={props.model}
+        size="md"
+        increment={props.increment}
+        decrement={props.decrement}
+      />
+    </Show>
+    <span
+      class="text-[14px] leading-normal font-medium text-secondary group-hover:font-bold group-hover:text-primary"
+      classList={{ 'text-yellow-400': props.isArena }}
+      onClick={() => {
+        if (props.isArena && props.model.count === 0) {
+          props.increment(props.model);
+        }
+      }}
+    >
+      {props.model.model.replace(/^⚔\s*/, '')}
     </span>
   </li>
 );
 
-export const ModelsDropdown = (props: { compact?: boolean }) => {
+// =============================================================================
+// Component
+// =============================================================================
+
+export const ModelsDropdown = (props: ModelsDropdownProps) => {
   const [isOpen, setIsOpen] = createSignal(false);
-  const [models, setModels] = createSignal<Model[]>([
-    { count: 0, model: 'Claude 3.5 Sonnet' },
-    { count: 0, model: 'Claude 3.5' },
-    { count: 0, model: 'Claude 3' },
-  ]);
+
+  // Internal state — initialized from props, then managed locally
+  const buildModels = () =>
+    (props.availableModels ?? ['Claude Opus 4.6', 'Claude Sonnet 4.6', 'Claude Haiku 4.5']).map(
+      m => {
+        const existing = props.selectedModels?.find(s => s.model === m);
+        return { count: existing?.count ?? 0, model: m };
+      },
+    );
+
+  const [models, setModels] = createSignal<ModelEntry[]>(buildModels());
+
   let dropdownRef: Element;
 
   const updateModel = (name: string, updater: (count: number) => number) => {
-    setModels(prev =>
-      prev.map(m => (m.model === name ? { ...m, count: Math.max(0, updater(m.count)) } : m)),
-    );
+    setModels(prev => {
+      const isArena = isArenaMode(name);
+      return prev.map(m => {
+        if (m.model === name) {
+          return { ...m, count: Math.max(0, updater(m.count)) };
+        }
+        // Arena exclusivity: selecting arena deselects all models, selecting a model deselects arena
+        if (isArena && !isArenaMode(m.model)) {
+          return { ...m, count: 0 };
+        }
+        if (!isArena && isArenaMode(m.model)) {
+          return { ...m, count: 0 };
+        }
+        return m;
+      });
+    });
+    // Notify parent
+    const selected = models().filter(m => m.count > 0);
+    props.onSelectionChange?.(selected);
   };
-  const incrementModelCount = (model: Model) => updateModel(model.model, c => c + 1);
-  const decrementModelCount = (model: Model) => updateModel(model.model, c => c - 1);
-  const resetModelCount = (model: Model) => updateModel(model.model, () => 0);
+
+  const incrementModelCount = (model: ModelEntry) => {
+    if (isArenaMode(model.model)) {
+      // Arena mode: toggle to 1 (exclusive)
+      updateModel(model.model, () => 1);
+    } else {
+      updateModel(model.model, c => c + 1);
+    }
+  };
+  const decrementModelCount = (model: ModelEntry) => updateModel(model.model, c => c - 1);
+  const resetModelCount = (model: ModelEntry) => updateModel(model.model, () => 0);
 
   const selectedModels = createMemo(() => models().filter(model => model.count > 0));
   const hasSelectedModels = createMemo(() => selectedModels().length > 0);
 
-  const toggleDropdown = () => {
-    setIsOpen(prev => !prev);
-  };
+  const arenaModels = createMemo(() => models().filter(m => isArenaMode(m.model)));
+  const regularModels = createMemo(() => models().filter(m => !isArenaMode(m.model)));
+
+  const toggleDropdown = () => setIsOpen(prev => !prev);
 
   createEffect(() => {
     if (!isOpen()) return;
-
     const handleClickOutside = (event: MouseEvent) => {
       if (!dropdownRef) return;
-      const path = event.composedPath();
-      if (!path.includes(dropdownRef)) {
+      if (!event.composedPath().includes(dropdownRef)) {
         setIsOpen(false);
       }
     };
-
     window.addEventListener('click', handleClickOutside);
     onCleanup(() => window.removeEventListener('click', handleClickOutside));
   });
+
+  const compact = () => props.compact ?? false;
 
   return (
     <section
@@ -172,23 +244,18 @@ export const ModelsDropdown = (props: { compact?: boolean }) => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
-      class={`relative w-fit ${props.compact ? 'min-w-0' : 'min-w-[431px]'}`}
+      class={`relative ${compact() ? 'w-full' : 'w-fit min-w-[431px]'}`}
     >
       <div
         classList={{
           'items-start': hasSelectedModels(),
           'items-center': !hasSelectedModels(),
         }}
-        class={`flex gap-2 rounded-lg border border-default bg-surface-card ${props.compact ? 'px-2 py-0.5' : 'px-3 py-1'}`}
+        class={`flex gap-2 rounded-lg border border-default bg-surface-card ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'}`}
         role="group"
         aria-label="Selected models"
       >
-        <Icon
-          aria-hidden="true"
-          variant="models"
-          as="div"
-          wrapperSize={props.compact ? 'sm' : 'md'}
-        />
+        <Icon aria-hidden="true" variant="models" as="div" wrapperSize={compact() ? 'sm' : 'md'} />
         <ul
           class="m-0 flex flex-1 list-none flex-wrap items-center gap-1 p-0"
           aria-label="Selected models"
@@ -197,13 +264,10 @@ export const ModelsDropdown = (props: { compact?: boolean }) => {
             when={hasSelectedModels()}
             fallback={
               <li
-                class={`
-                  ${props.compact ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium tracking-[-0.14px]
-                  text-muted
-                `}
+                class={`${compact() ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium tracking-[-0.14px] text-muted`}
                 aria-hidden="true"
               >
-                Models
+                {props.placeholder ?? 'Models'}
               </li>
             }
           >
@@ -222,7 +286,7 @@ export const ModelsDropdown = (props: { compact?: boolean }) => {
         <Icon
           as="button"
           variant="arrow-down"
-          wrapperSize="md"
+          wrapperSize={compact() ? 'sm' : 'md'}
           type="button"
           aria-label={isOpen() ? 'Hide model list' : 'Show model list'}
           aria-expanded={isOpen()}
@@ -237,22 +301,30 @@ export const ModelsDropdown = (props: { compact?: boolean }) => {
       </div>
       <Show when={isOpen()}>
         <ul
-          class={`
-            absolute right-0 left-0 z-10 mt-1 list-none rounded-lg border
-            border-default bg-surface-overlay p-0 shadow-lg shadow-black/30
-          `}
+          class="absolute right-0 left-0 z-10 mt-1 list-none rounded-lg border border-default bg-surface-overlay p-0 shadow-lg shadow-black/30"
           aria-label="Available models"
           role="listbox"
         >
+          {/* Arena modes section */}
+          <Show when={arenaModels().length > 0}>
+            <For each={arenaModels()}>
+              {model => (
+                <ModelOption
+                  model={model}
+                  isArena={true}
+                  increment={incrementModelCount}
+                  decrement={decrementModelCount}
+                  reset={resetModelCount}
+                />
+              )}
+            </For>
+            <li class="mx-2 border-t border-default" aria-hidden="true" />
+          </Show>
+          {/* Regular models */}
           <For
-            each={models()}
+            each={regularModels()}
             fallback={
-              <li
-                class={`
-                  p-2 text-[14px] leading-normal font-medium tracking-[-0.14px]
-                  text-muted
-                `}
-              >
+              <li class="p-2 text-[14px] leading-normal font-medium tracking-[-0.14px] text-muted">
                 No models found
               </li>
             }
@@ -260,6 +332,7 @@ export const ModelsDropdown = (props: { compact?: boolean }) => {
             {model => (
               <ModelOption
                 model={model}
+                isArena={false}
                 increment={incrementModelCount}
                 decrement={decrementModelCount}
                 reset={resetModelCount}
