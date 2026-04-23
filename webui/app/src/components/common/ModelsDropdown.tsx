@@ -62,13 +62,30 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => {
     <li
       class={`flex items-center gap-0.5 rounded-full px-1.5 py-0.5 ${isArena() ? 'border border-yellow-500/30 bg-yellow-900/10' : 'border border-brand/30 bg-surface-overlay'}`}
     >
-      {/* Model name first, then count */}
+      <button
+        type="button"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        onClick={() => props.decrement(props.model)}
+        aria-label="Decrease count"
+      >
+        −
+      </button>
+      <span class="text-[11px] font-bold text-brand min-w-[1ch] text-center">
+        {props.model.count}
+      </span>
+      <button
+        type="button"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        onClick={() => props.increment(props.model)}
+        aria-label="Increase count"
+      >
+        +
+      </button>
       <span
         class={`text-[11px] font-medium px-0.5 ${isArena() ? 'text-yellow-400' : 'text-secondary'}`}
       >
         {props.model.model.replace(/^⚔\s*/, '')}
       </span>
-      <span class="text-[10px] text-brand font-mono">×{props.model.count}</span>
       <button
         type="button"
         class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] text-muted hover:text-red-400 transition-colors cursor-pointer"
