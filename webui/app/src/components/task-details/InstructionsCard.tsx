@@ -357,7 +357,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           </div>
 
           {/* Branch selector */}
-          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
+          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0 max-w-[160px] overflow-hidden">
             <span class="px-1.5 flex items-center text-brand border-r border-default">
               <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -386,7 +386,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         {/* Model selector (arena options at top of dropdown) */}
         <Show when={props.showModelSelector}>
           <div class="relative flex-1 min-w-0">
-            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center min-h-[1.75rem]">
               <span class="px-1.5 flex items-center text-purple-400 border-r border-default flex-shrink-0">
                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path

@@ -48,6 +48,7 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
     tomSelectInstance = new TomSelect(selectRef, {
       create: false,
       maxItems: 1,
+      openOnFocus: false,
       placeholder: props.placeholder || 'Select...',
       searchField: props.getSearchTokens ? ['text', 'searchTokens'] : ['text'],
       maxOptions: 100,
@@ -93,6 +94,10 @@ export const TomSelectComponent = <T,>(props: TomSelectProps<T>) => {
     if (props.selectedItem) {
       tomSelectInstance.setValue(props.getKey(props.selectedItem), true);
     }
+
+    // Ensure dropdown is closed after initialization
+    tomSelectInstance.close();
+    tomSelectInstance.blur();
   });
 
   createEffect(() => {

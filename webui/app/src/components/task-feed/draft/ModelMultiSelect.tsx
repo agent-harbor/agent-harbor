@@ -321,6 +321,7 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
       labelField: 'label',
       searchField: ['label'],
       maxItems: null,
+      openOnFocus: false,
       closeAfterSelect: false,
       render: {
         option: (data: OptionTemplateData, escape: (value: string) => string) => {
@@ -329,11 +330,11 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
           const key = modelKey(data.value);
           return `
             <div class="flex items-center justify-between gap-3 min-w-[280px]">
-              <span class="model-label whitespace-nowrap">${escape(data.label)}</span>
+              <span class="model-label whitespace-nowrap text-gray-200">${escape(data.label)}</span>
               <div class="model-counter flex items-center gap-1" data-model-key="${key}">
                 <button
                   type="button"
-                  class="decrease-btn flex h-6 w-6 items-center justify-center rounded border border-gray-300 bg-white text-sm font-bold text-gray-700"
+                  class="decrease-btn flex h-6 w-6 items-center justify-center rounded border border-gray-600 bg-gray-800 text-sm font-bold text-gray-300 hover:border-cyan-500/50 hover:text-white"
                   data-model-action="decrease"
                   data-value="${escape(data.value)}"
                   aria-label="Decrease ${escape(data.label)} instances"
@@ -341,10 +342,10 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
                 >
                   −
                 </button>
-                <span class="count-display w-8 text-center text-sm font-medium" data-role="count">${count}</span>
+                <span class="count-display w-8 text-center text-sm font-medium text-cyan-400" data-role="count">${count}</span>
                 <button
                   type="button"
-                  class="increase-btn flex h-6 w-6 items-center justify-center rounded border border-gray-300 bg-white text-sm font-bold text-gray-700"
+                  class="increase-btn flex h-6 w-6 items-center justify-center rounded border border-gray-600 bg-gray-800 text-sm font-bold text-gray-300 hover:border-cyan-500/50 hover:text-white"
                   data-model-action="increase"
                   data-value="${escape(data.value)}"
                   aria-label="Increment ${escape(data.label)} instances"
@@ -359,13 +360,13 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
           const count = counts()[data.value] ?? MIN_SELECTED_INSTANCES;
           const key = modelKey(data.value);
           return `
-            <div class="model-badge item inline-flex items-center gap-1 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-sm whitespace-nowrap" data-model-key="${key}">
-              <span class="model-label whitespace-nowrap overflow-hidden text-ellipsis">${escape(data.label)}</span>
-              <span class="count-badge rounded bg-blue-100 px-1.5 py-0.5 text-xs font-semibold text-blue-700">×${count}</span>
-              <div class="badge-controls ml-1 flex items-center gap-0.5">
+            <div class="model-badge item inline-flex items-center gap-1 rounded border border-cyan-500/30 bg-gray-800 px-2 py-0.5 text-[10px] whitespace-nowrap" data-model-key="${key}">
+              <span class="model-label whitespace-nowrap overflow-hidden text-ellipsis text-gray-200">${escape(data.label)}</span>
+              <span class="count-badge rounded bg-cyan-900/40 px-1 py-0.5 text-[9px] font-semibold text-cyan-400">×${count}</span>
+              <div class="badge-controls ml-0.5 flex items-center gap-0.5">
                 <button
                   type="button"
-                  class="decrease-badge-btn flex h-4 w-4 items-center justify-center rounded border border-blue-300 bg-white text-xs font-bold leading-none text-blue-700"
+                  class="decrease-badge-btn flex h-3.5 w-3.5 items-center justify-center rounded border border-gray-600 bg-gray-700 text-[9px] font-bold leading-none text-gray-300 hover:border-cyan-500/50"
                   data-badge-action="decrease"
                   data-value="${escape(data.value)}"
                   aria-label="Decrease ${escape(data.label)} instances"
@@ -374,7 +375,7 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
                 </button>
                 <button
                   type="button"
-                  class="increase-badge-btn flex h-4 w-4 items-center justify-center rounded border border-blue-300 bg-white text-xs font-bold leading-none text-blue-700"
+                  class="increase-badge-btn flex h-3.5 w-3.5 items-center justify-center rounded border border-gray-600 bg-gray-700 text-[9px] font-bold leading-none text-gray-300 hover:border-cyan-500/50"
                   data-badge-action="increase"
                   data-value="${escape(data.value)}"
                   aria-label="Increment ${escape(data.label)} instances"
@@ -383,7 +384,7 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
                 </button>
                 <button
                   type="button"
-                  class="remove-badge-btn ml-0.5 flex h-4 w-4 items-center justify-center rounded text-xs font-bold leading-none text-red-600"
+                  class="remove-badge-btn ml-0.5 flex h-3.5 w-3.5 items-center justify-center rounded text-[9px] font-bold leading-none text-red-400 hover:text-red-300"
                   data-badge-action="remove"
                   data-value="${escape(data.value)}"
                   aria-label="Remove ${escape(data.label)}"
@@ -436,6 +437,10 @@ export const ModelMultiSelect = (props: ModelMultiSelectProps) => {
     }
 
     commitCounts(initialCounts, { notifyParent: false });
+
+    // Ensure dropdown is closed after initialization
+    tomSelect.close();
+    tomSelect.blur();
   });
 
   onCleanup(() => {
