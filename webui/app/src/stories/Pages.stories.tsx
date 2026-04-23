@@ -1000,6 +1000,7 @@ export const TaskDetailsPage: Story = {
   render: () => {
     const [isTaskListVisible, setTaskListVisible] = createSignal(true);
     const [isFilesVisible, setFilesVisible] = createSignal(true);
+    const [branchPos, setBranchPos] = createSignal<number | null>(null);
 
     const session = createSessionViewProps({
       sessionId: 'session-detail',
@@ -1059,6 +1060,8 @@ export const TaskDetailsPage: Story = {
           session={session}
           isTaskListVisible={isTaskListVisible()}
           isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
         />
       </AppPageLayout>
     );
@@ -1070,6 +1073,7 @@ export const TaskDetailsLeftCollapsed: Story = {
   render: () => {
     const [isTaskListVisible, setTaskListVisible] = createSignal(false);
     const [isFilesVisible, setFilesVisible] = createSignal(true);
+    const [branchPos, setBranchPos] = createSignal<number | null>(null);
 
     const session = createSessionViewProps({
       sessionId: 'session-detail',
@@ -1124,6 +1128,8 @@ export const TaskDetailsLeftCollapsed: Story = {
           session={session}
           isTaskListVisible={isTaskListVisible()}
           isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
         />
       </AppPageLayout>
     );
@@ -1135,6 +1141,7 @@ export const TaskDetailsRightCollapsed: Story = {
   render: () => {
     const [isTaskListVisible, setTaskListVisible] = createSignal(true);
     const [isFilesVisible, setFilesVisible] = createSignal(false);
+    const [branchPos, setBranchPos] = createSignal<number | null>(null);
 
     const session = createSessionViewProps({
       sessionId: 'session-detail',
@@ -1189,6 +1196,8 @@ export const TaskDetailsRightCollapsed: Story = {
           session={session}
           isTaskListVisible={isTaskListVisible()}
           isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
         />
       </AppPageLayout>
     );
@@ -1200,6 +1209,7 @@ export const TaskDetailsCenterOnly: Story = {
   render: () => {
     const [isTaskListVisible, setTaskListVisible] = createSignal(false);
     const [isFilesVisible, setFilesVisible] = createSignal(false);
+    const [branchPos, setBranchPos] = createSignal<number | null>(null);
 
     const session = createSessionViewProps({
       sessionId: 'session-detail',
@@ -1254,6 +1264,8 @@ export const TaskDetailsCenterOnly: Story = {
           session={session}
           isTaskListVisible={isTaskListVisible()}
           isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
         />
       </AppPageLayout>
     );

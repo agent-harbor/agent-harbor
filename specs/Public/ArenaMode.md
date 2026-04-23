@@ -36,12 +36,16 @@ winning, making the comparison informative and the user's time well-spent.
 
 ### Behavior
 
-- When an arena option is selected, the model selector badge shows
-  **"Arena: Balanced"** (or the selected mode name) instead of specific model names.
-- The actual model pairing is determined **server-side at task launch time**,
+- When an arena option is selected, the agent selector badge shows
+  **"Arena: Balanced ×2"** (or the selected mode name) instead of specific agent names.
+- **Minimum count of 2**: Arena mode spawns a pair of agents for comparison.
+  The count can be increased (e.g., 4 for two concurrent arena battles), but
+  decrementing below 2 removes the arena selection entirely.
+- Arena selection is **mutually exclusive** with individual agent selection.
+- The actual agent pairing is determined **server-side at task launch time**,
   using the latest ELO ratings for the relevant category.
-- Model identities are **revealed only after** the user picks a winner.
-- Deselecting the arena option returns to normal single/multi-model selection.
+- Agent identities are **revealed only after** the user picks a winner.
+- Deselecting the arena option returns to normal single/multi-agent selection.
 
 ## Categories
 

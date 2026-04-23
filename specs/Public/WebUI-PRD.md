@@ -192,15 +192,17 @@ An empty task card is always visible at the top of the task feed for immediate t
 
 - **Always-visible text area** for task description with markdown support
 - **Single line of compact controls** below the text area:
-  - Left side: Model Selector (ModelsDropdown with arena modes at the top)
+  - Left side: Agent Selector (displays agent software + model pairs, with arena modes)
   - Right side: Save status indicator, context usage %, "Options" button (≡), "Go" button
   - All controls fit on one row for a clean, horizontal layout
-- **Model Selector** (ModelsDropdown component):
+- **Agent Selector** (ModelsDropdown component):
+  - Displays agent/model pairs (e.g., "Claude Opus 4.6", "Codex", "GPT-4o")
   - Arena modes at the top of the dropdown, separated by a divider (see [ArenaMode.md](ArenaMode.md))
-  - Arena mode is mutually exclusive with individual model selection — but arena modes also have instance counters (indicating how many concurrent agents to spawn)
-  - Multi-select with per-model instance counters (+/-)
-  - Selected models appear as badges with inline +/-/× controls
+  - Arena mode is mutually exclusive with individual agent selection — arena modes have a minimum count of 2 (a pair of agents to compare)
+  - Multi-select with per-agent instance counters (+/-)
+  - Selected agents appear as badges with inline −/+/× controls
   - Consistent height whether empty or populated (no visual jumping)
+  - Width grows naturally as badges are added (w-fit), starts compact
   - **Keyboard Navigation** (matches TUI agent selector in [TUI-PRD.md](TUI-PRD.md)):
     - Clicking the control area or pressing any key opens the dropdown with focused filter input
     - Typing filters the dropdown list in real time (fuzzy matching)
@@ -209,8 +211,8 @@ An empty task card is always visible at the top of the task feed for immediate t
     - Left/Right arrows adjust instance count for the highlighted item
     - Escape closes the dropdown without changes
   - **Dynamic Dropdown Positioning**: Dropdown opens above the control when the InstructionsCard is near the bottom of the viewport (task details), and below when near the top (fork points). Position is calculated dynamically based on available space.
-  - **Save Status**: A small, unobtrusive indicator within the card (not a button-sized badge)
-  - **Persistent Selection**: Last-used model selection is persisted via `GET/PUT /api/v1/user/preferences/model-selection` so choices made in the TUI are reflected in the WebUI and vice versa. On first load, the selector pre-populates from this endpoint.
+  - **Save Status**: A small, unobtrusive indicator (not a button-sized badge) — shown only when unsaved/saving/error, hidden when saved
+  - **Persistent Selection**: Last-used agent selection is persisted via `GET/PUT /api/v1/user/preferences/agent-selection` so choices made in the TUI are reflected in the WebUI and vice versa. On first load, the selector pre-populates from this endpoint.
 - **TAB navigation** between controls
 - **Multiple draft tasks** supported - users can have several draft tasks in progress, new ones inserted at the top
 - **Auto-save drafts** to server and restore across sessions and devices (debounced, 500ms delay)
