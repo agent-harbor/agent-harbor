@@ -276,7 +276,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
-      class={`relative ${compact() ? 'max-w-[360px]' : 'w-fit min-w-[280px] max-w-[431px]'}`}
+      class={`relative ${compact() ? 'w-fit min-w-[280px]' : 'w-fit min-w-[380px]'}`}
       onKeyDown={handleKeyDown}
     >
       {/* Control area — consistent height, clickable to open */}
@@ -298,7 +298,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
               <li
                 class={`${compact() ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium text-muted`}
               >
-                {props.placeholder ?? 'Models'}
+                {props.placeholder ?? 'Agents'}
               </li>
             }
           >
@@ -363,18 +363,18 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 <li
                   role="option"
                   aria-selected={model.count > 0}
-                  class={`flex items-center gap-2 px-3 py-2 cursor-pointer transition-colors ${isHighlighted() ? 'bg-brand/10' : model.count > 0 ? 'bg-brand/5' : 'hover:bg-surface-hover'}`}
+                  class={`flex items-center px-3 py-1.5 cursor-pointer transition-colors ${isHighlighted() ? 'bg-brand/10' : model.count > 0 ? 'bg-brand/5' : 'hover:bg-surface-hover'}`}
                   onMouseEnter={() => setHighlightedIndex(index())}
                   onClick={() => {
                     if (model.count > 0) resetModelCount(model);
                     else incrementModelCount(model);
                   }}
                 >
-                  {/* Counter controls */}
-                  <div class="flex items-center gap-1 flex-shrink-0">
+                  {/* Counter group — visually grouped with tight spacing */}
+                  <div class="flex items-center gap-0.5 flex-shrink-0 mr-3">
                     <button
                       type="button"
-                      class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      class="flex h-5 w-5 items-center justify-center rounded border border-default bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
                       onClick={e => {
                         e.stopPropagation();
                         decrementModelCount(model);
@@ -382,12 +382,12 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                     >
                       −
                     </button>
-                    <span class="w-6 text-center text-sm font-medium text-brand">
+                    <span class="w-5 text-center text-xs font-medium text-brand">
                       {model.count}
                     </span>
                     <button
                       type="button"
-                      class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      class="flex h-5 w-5 items-center justify-center rounded border border-default bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
                       onClick={e => {
                         e.stopPropagation();
                         incrementModelCount(model);
@@ -397,17 +397,21 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                     </button>
                   </div>
 
-                  {/* Model name */}
+                  {/* Agent/model name — left-aligned text for all items */}
                   <span
-                    class={`text-sm font-medium ${isArena ? 'text-yellow-400' : isHighlighted() ? 'text-primary' : 'text-secondary'}`}
+                    class={`text-[13px] font-medium flex-1 ${isArena ? 'text-yellow-400' : isHighlighted() ? 'text-primary' : 'text-secondary'}`}
                   >
-                    {isArena ? '⚔ ' : ''}
                     {model.model.replace(/^⚔\s*/, '')}
                   </span>
 
+                  {/* Arena indicator — at end of line for alignment */}
+                  <Show when={isArena}>
+                    <span class="text-[10px] text-yellow-500/70 ml-1">arena</span>
+                  </Show>
+
                   {/* Selected indicator */}
-                  <Show when={model.count > 0}>
-                    <span class="ml-auto text-xs text-brand">✓</span>
+                  <Show when={model.count > 0 && !isArena}>
+                    <span class="text-xs text-brand ml-1">✓</span>
                   </Show>
                 </li>
               );

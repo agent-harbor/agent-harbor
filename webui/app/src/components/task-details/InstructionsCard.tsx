@@ -305,7 +305,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               {...(props.availableModels ? { availableModels: props.availableModels } : {})}
               {...(props.selectedModels ? { selectedModels: props.selectedModels } : {})}
               {...(props.onModelsChange ? { onSelectionChange: props.onModelsChange } : {})}
-              placeholder="Models"
+              placeholder="Agents"
             />
           </div>
         </Show>
