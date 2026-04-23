@@ -137,20 +137,20 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
 
   return (
     <div
-      class="relative flex items-center justify-center"
+      class="flex items-center gap-1"
       title={`Context: ${props.percent}% used`}
       aria-label={`Context window ${props.percent}% used`}
       data-testid="context-indicator"
     >
-      <svg class="w-5 h-5 -rotate-90" viewBox="0 0 24 24">
+      <svg class="w-4 h-4 -rotate-90" viewBox="0 0 24 24">
         <circle
           cx="12"
           cy="12"
           r={radius}
           fill="none"
           stroke="currentColor"
-          stroke-width="2"
-          class="text-surface-hover"
+          stroke-width="2.5"
+          class="text-gray-700"
         />
         <circle
           cx="12"
@@ -158,14 +158,14 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           r={radius}
           fill="none"
           stroke="currentColor"
-          stroke-width="2"
+          stroke-width="2.5"
           stroke-linecap="round"
           stroke-dasharray={String(circumference)}
           stroke-dashoffset={strokeDashoffset()}
           class={`${getColor()} transition-all duration-300`}
         />
       </svg>
-      <span class="sr-only">{props.percent}%</span>
+      <span class={`text-[9px] font-mono ${getColor()}`}>{props.percent}%</span>
     </div>
   );
 }
@@ -318,7 +318,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       {/* Execution controls */}
-      <div class="relative flex flex-wrap items-center gap-1.5 px-3 py-2 border-t border-default overflow-visible">
+      <div class="relative flex flex-wrap items-end gap-1.5 px-3 py-2 border-t border-default overflow-visible">
         {/* Repository selector (task-feed variant) */}
         <Show when={props.showWorkspaceControls}>
           <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
