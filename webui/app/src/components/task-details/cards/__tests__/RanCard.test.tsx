@@ -36,12 +36,13 @@ describe('M0.6: RanCard Component Tests', () => {
       expect(commandDisplay.textContent).toContain('test');
     });
 
-    it('renders with exit code badge', () => {
+    it('renders command with success-colored command name for exit 0', () => {
       render(() => <RanCard command="npm test" exitCode={0} timestamp="10:30:00" />);
 
-      const exitBadge = screen.getByTestId('exit-code-badge');
-      expect(exitBadge).toBeTruthy();
-      expect(exitBadge.textContent).toContain('exit 0');
+      const commandDisplay = screen.getByTestId('command-display');
+      const successElement = commandDisplay.querySelector('.text-status-success');
+      expect(successElement).toBeTruthy();
+      expect(successElement?.textContent).toBe('npm');
     });
 
     it('applies dimmed styling when isDimmed is true', () => {
@@ -53,36 +54,36 @@ describe('M0.6: RanCard Component Tests', () => {
   });
 
   describe('Exit Code Coloring', () => {
-    it('shows green color for exit code 0 (success)', () => {
+    it('shows green-colored command name for exit code 0 (success)', () => {
       render(() => <RanCard command="npm test" exitCode={0} timestamp="10:30:00" />);
 
-      const exitBadge = screen.getByTestId('exit-code-badge');
-      // Should have green styling
-      expect(exitBadge.classList.contains('text-status-success')).toBe(true);
-      expect(exitBadge.textContent).toContain('✓');
+      const commandDisplay = screen.getByTestId('command-display');
+      const successElement = commandDisplay.querySelector('.text-status-success');
+      expect(successElement).toBeTruthy();
+      expect(successElement?.textContent).toBe('npm');
     });
 
-    it('shows red color for non-zero exit code (failure)', () => {
+    it('shows red-colored command name for non-zero exit code (failure)', () => {
       render(() => <RanCard command="npm test" exitCode={1} timestamp="10:30:00" />);
 
-      const exitBadge = screen.getByTestId('exit-code-badge');
-      // Should have red styling
-      expect(exitBadge.classList.contains('text-status-error')).toBe(true);
-      expect(exitBadge.textContent).toContain('✗');
+      const commandDisplay = screen.getByTestId('command-display');
+      const errorElement = commandDisplay.querySelector('.text-status-error');
+      expect(errorElement).toBeTruthy();
+      expect(errorElement?.textContent).toBe('npm');
     });
 
-    it('shows cyan color for running state (no exit code)', () => {
+    it('shows pulsing dot for running state', () => {
       render(() => <RanCard command="npm test" isRunning={true} timestamp="10:30:00" />);
 
-      const exitBadge = screen.getByTestId('exit-code-badge');
-      // Should have cyan styling for running
-      expect(exitBadge.classList.contains('text-brand-primary')).toBe(true);
-      expect(exitBadge.textContent).toContain('Running');
+      const commandDisplay = screen.getByTestId('command-display');
+      // Should have a pulsing dot indicator
+      const pulsingDot = commandDisplay.querySelector('.animate-pulse');
+      expect(pulsingDot).toBeTruthy();
     });
   });
 
-  describe('Pipeline Visualization', () => {
-    it('shows pipeline visualization for multi-stage commands', () => {
+  describe('Pipeline Command Display', () => {
+    it('colors each command name by its stage status in pipeline', () => {
       const stages: PipelineStage[] = [
         { command: 'cat', exitCode: 0, outputBytes: 1024, skipped: false },
         { command: 'grep', exitCode: 0, outputBytes: 512, skipped: false },
@@ -98,17 +99,13 @@ describe('M0.6: RanCard Component Tests', () => {
         />
       ));
 
-      const pipeline = screen.getByTestId('pipeline-visualization');
-      expect(pipeline).toBeTruthy();
-
-      // Should show all stages
-      expect(screen.getByTestId('pipeline-stage-0')).toBeTruthy();
-      expect(screen.getByTestId('pipeline-stage-1')).toBeTruthy();
-      expect(screen.getByTestId('pipeline-stage-2')).toBeTruthy();
+      const commandDisplay = screen.getByTestId('command-display');
+      // All command names should be green (success)
+      const successElements = commandDisplay.querySelectorAll('.text-status-success');
+      expect(successElements.length).toBeGreaterThanOrEqual(3);
     });
 
-    it('shows green for successful pipeline stages', () => {
-      // Need at least 2 stages to show pipeline visualization
+    it('shows green-colored command name for successful stages', () => {
       const stages: PipelineStage[] = [
         { command: 'echo', exitCode: 0, outputBytes: 10, skipped: false },
         { command: 'cat', exitCode: 0, outputBytes: 10, skipped: false },
@@ -123,12 +120,12 @@ describe('M0.6: RanCard Component Tests', () => {
         />
       ));
 
-      const stage = screen.getByTestId('pipeline-stage-0');
-      expect(stage.classList.contains('text-status-success')).toBe(true);
+      const commandDisplay = screen.getByTestId('command-display');
+      const successElements = commandDisplay.querySelectorAll('.text-status-success');
+      expect(successElements.length).toBeGreaterThanOrEqual(2);
     });
 
-    it('shows red for failed pipeline stages', () => {
-      // Need at least 2 stages to show pipeline visualization
+    it('shows red-colored command name for failed stages', () => {
       const stages: PipelineStage[] = [
         { command: 'false', exitCode: 1, outputBytes: 0, skipped: false },
         { command: 'echo', exitCode: null, outputBytes: 0, skipped: true },
@@ -138,11 +135,13 @@ describe('M0.6: RanCard Component Tests', () => {
         <RanCard command="false | echo" pipelineStages={stages} exitCode={1} timestamp="10:30:00" />
       ));
 
-      const stage = screen.getByTestId('pipeline-stage-0');
-      expect(stage.classList.contains('text-status-error')).toBe(true);
+      const commandDisplay = screen.getByTestId('command-display');
+      const errorElement = commandDisplay.querySelector('.text-status-error');
+      expect(errorElement).toBeTruthy();
+      expect(errorElement?.textContent).toBe('false');
     });
 
-    it('shows gray for skipped pipeline stages', () => {
+    it('shows muted-colored command name for skipped stages', () => {
       const stages: PipelineStage[] = [
         { command: 'false', exitCode: 1, outputBytes: 0, skipped: false },
         { command: 'echo', exitCode: null, outputBytes: 0, skipped: true },
@@ -150,19 +149,21 @@ describe('M0.6: RanCard Component Tests', () => {
 
       render(() => (
         <RanCard
-          command="false && echo never"
+          command="false | echo never"
           pipelineStages={stages}
           exitCode={1}
           timestamp="10:30:00"
         />
       ));
 
-      const skippedStage = screen.getByTestId('pipeline-stage-1');
-      expect(skippedStage.classList.contains('text-muted')).toBe(true);
+      const commandDisplay = screen.getByTestId('command-display');
+      // The 'echo' command name should be muted (skipped)
+      const mutedElements = commandDisplay.querySelectorAll('.text-muted');
+      const hasSkippedCommand = Array.from(mutedElements).some(el => el.textContent === 'echo');
+      expect(hasSkippedCommand).toBe(true);
     });
 
-    it('shows output size in pipeline stages', () => {
-      // Need at least 2 stages to show pipeline visualization
+    it('shows byte count above pipe symbols', () => {
       const stages: PipelineStage[] = [
         { command: 'cat', exitCode: 0, outputBytes: 2048, skipped: false },
         { command: 'head', exitCode: 0, outputBytes: 100, skipped: false },
@@ -177,11 +178,12 @@ describe('M0.6: RanCard Component Tests', () => {
         />
       ));
 
-      const stage = screen.getByTestId('pipeline-stage-0');
-      expect(stage.textContent).toContain('2.0KB');
+      const commandDisplay = screen.getByTestId('command-display');
+      // Byte count should appear in the command display
+      expect(commandDisplay.textContent).toContain('2.0KB');
     });
 
-    it('does not show pipeline for single-stage commands', () => {
+    it('renders simple command without pipeline stages', () => {
       const stages: PipelineStage[] = [
         { command: 'ls', exitCode: 0, outputBytes: 100, skipped: false },
       ];
@@ -190,9 +192,10 @@ describe('M0.6: RanCard Component Tests', () => {
         <RanCard command="ls" pipelineStages={stages} exitCode={0} timestamp="10:30:00" />
       ));
 
-      // Single stage should not show pipeline visualization
-      const pipeline = screen.queryByTestId('pipeline-visualization');
-      expect(pipeline).toBeFalsy();
+      // Should just render a normal command display, no pipeline
+      const commandDisplay = screen.getByTestId('command-display');
+      expect(commandDisplay).toBeTruthy();
+      expect(commandDisplay.textContent).toContain('ls');
     });
   });
 
@@ -286,11 +289,12 @@ more output`;
   });
 
   describe('Running State', () => {
-    it('shows running indicator when isRunning is true', () => {
+    it('shows pulsing dot when isRunning is true', () => {
       render(() => <RanCard command="npm test" isRunning={true} timestamp="10:30:00" />);
 
-      const exitBadge = screen.getByTestId('exit-code-badge');
-      expect(exitBadge.textContent).toContain('Running');
+      const commandDisplay = screen.getByTestId('command-display');
+      const pulsingDot = commandDisplay.querySelector('.animate-pulse.rounded-full');
+      expect(pulsingDot).toBeTruthy();
     });
 
     it('shows stop button when running and onStop provided', () => {
@@ -337,13 +341,14 @@ more output`;
   });
 
   describe('Command Syntax Highlighting', () => {
-    it('highlights command name', () => {
-      render(() => <RanCard command="npm install" timestamp="10:30:00" />);
+    it('highlights command name with status color', () => {
+      render(() => <RanCard command="npm install" exitCode={0} timestamp="10:30:00" />);
 
       const commandDisplay = screen.getByTestId('command-display');
-      const cyanElement = commandDisplay.querySelector('.text-cyan-400');
-      expect(cyanElement).toBeTruthy();
-      expect(cyanElement?.textContent).toBe('npm');
+      // Command name should be colored by exit status (green for success)
+      const successElement = commandDisplay.querySelector('.text-status-success');
+      expect(successElement).toBeTruthy();
+      expect(successElement?.textContent).toBe('npm');
     });
 
     it('highlights flags with yellow', () => {

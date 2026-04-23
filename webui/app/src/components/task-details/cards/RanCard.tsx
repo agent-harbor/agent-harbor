@@ -29,7 +29,7 @@ import { createSignal, For, Show, type JSX } from 'solid-js';
 import { ActivityCard } from '../ActivityCard';
 import { OutputInspectionModal, type OutputLine } from '../OutputInspectionModal';
 import { Tooltip } from '~/components/common/Tooltip';
-import { highlightCommand } from '~/utils/commandSyntaxHighlight';
+import { tokenizeCommand, renderTokens, type Token } from '~/utils/commandSyntaxHighlight';
 
 // =============================================================================
 // Types
@@ -139,80 +139,142 @@ function isStderrLine(line: string): boolean {
 // =============================================================================
 
 /**
- * Pipeline visualization for multi-command pipelines.
+ * Renders tokens for a single command segment, overriding the color of the
+ * command name token with a status-based color.
  */
-function PipelineVisualization(props: { stages: PipelineStage[] }): JSX.Element {
+function renderSegmentTokens(tokens: Token[], statusColor: string): JSX.Element {
   return (
-    <div class="flex flex-wrap items-center gap-1 mb-3" data-testid="pipeline-visualization">
-      <For each={props.stages}>
-        {(stage, index) => (
-          <>
-            {/* Pipe symbol between stages */}
-            <Show when={index() > 0}>
-              <span class="text-muted mx-1">|</span>
-            </Show>
-
-            {/* Stage badge */}
-            <span
-              class={`
-                inline-flex items-center gap-1
-                text-xs font-mono
-                ${getStatusColor(stage.exitCode, stage.skipped)}
-              `}
-              title={
-                stage.skipped
-                  ? 'Skipped (previous command failed)'
-                  : stage.exitCode === null
-                    ? 'Running...'
-                    : `Exit code: ${stage.exitCode}`
-              }
-              data-testid={`pipeline-stage-${index()}`}
-            >
-              {/* Command (truncated) */}
-              <span class="truncate max-w-[120px]">{stage.command}</span>
-
-              {/* Output size */}
-              <Show when={stage.outputBytes > 0}>
-                <span class="text-muted text-[10px]">({formatBytes(stage.outputBytes)})</span>
-              </Show>
-
-              {/* Exit code indicator */}
-              <Show when={stage.exitCode !== null && !stage.skipped}>
-                <span class="text-[10px]">{stage.exitCode === 0 ? '✓' : `✗${stage.exitCode}`}</span>
-              </Show>
-
-              {/* Skipped indicator */}
-              <Show when={stage.skipped}>
-                <span class="text-muted">—</span>
-              </Show>
+    <>
+      {tokens.map(token => {
+        if (token.type === 'command') {
+          return (
+            <span class={`${statusColor} font-semibold`} data-token-type="command">
+              {token.value}
             </span>
-          </>
-        )}
-      </For>
-    </div>
+          );
+        }
+        // For non-command tokens, use standard rendering
+        return renderTokens([token]);
+      })}
+    </>
   );
 }
 
 /**
- * Command display with enhanced syntax highlighting.
+ * Unified command display that merges pipeline visualization, syntax
+ * highlighting, and exit status into a single line.
  *
- * Uses the commandSyntaxHighlight utility for comprehensive highlighting of:
- * - Command names (cyan)
- * - Flags and options (yellow)
- * - Quoted strings (green)
- * - File paths (blue)
- * - Shell operators (purple)
- * - Environment variables (orange)
- * - Redirections (pink)
+ * - Pipeline commands: each command name colored by its stage status,
+ *   pipe symbols annotated with byte-count indicators.
+ * - Simple commands: command name colored by overall exit code.
+ * - Running state: pulsing dot before the prompt.
+ * - Stop button inlined after the command.
  */
-function CommandDisplay(props: { command: string }): JSX.Element {
+function PipelineCommandDisplay(props: {
+  command: string;
+  pipelineStages?: PipelineStage[];
+  exitCode?: number;
+  isRunning?: boolean;
+  onStop?: () => void;
+}): JSX.Element {
   return (
     <div
-      class="font-mono text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto"
+      class="font-mono text-sm bg-surface-page/50 rounded px-3 py-2 overflow-x-auto flex items-center gap-2"
       data-testid="command-display"
     >
-      <span class="text-muted mr-2 select-none">$</span>
-      {highlightCommand(props.command)}
+      <div class="flex-1 min-w-0">
+        {/* Running indicator or prompt */}
+        <Show when={props.isRunning} fallback={<span class="text-muted mr-2 select-none">$</span>}>
+          <span class="inline-flex items-center mr-2 select-none">
+            <span class="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-pulse mr-1" />
+            <span class="text-muted">$</span>
+          </span>
+        </Show>
+
+        {/* Command rendering */}
+        <Show
+          when={props.pipelineStages && props.pipelineStages.length > 1}
+          fallback={(() => {
+            // Simple (non-pipeline) command: color the command name by exitCode
+            const tokens = tokenizeCommand(props.command);
+            const statusColor =
+              props.exitCode === undefined
+                ? 'text-brand-primary animate-pulse'
+                : props.exitCode === 0
+                  ? 'text-status-success'
+                  : 'text-status-error';
+            return renderSegmentTokens(tokens, statusColor);
+          })()}
+        >
+          {(() => {
+            // Pipeline command: split by pipe, match each segment to its stage
+            const segments = props.command.split('|');
+            const stages = props.pipelineStages!;
+
+            return segments.map((segment, i) => {
+              const trimmed = segment.trim();
+              const stage = stages[i];
+              const statusColor = stage
+                ? getStatusColor(stage.exitCode, stage.skipped)
+                : 'text-muted';
+              const tokens = tokenizeCommand(trimmed);
+
+              // Preserve leading whitespace from original segment
+              const leadingWs = segment.match(/^\s*/)?.[0] ?? '';
+              const trailingWs = segment.match(/\s*$/)?.[0] ?? '';
+
+              return (
+                <>
+                  {/* Pipe with byte-count annotation (between segments) */}
+                  <Show when={i > 0}>
+                    <span class="relative inline-flex items-center">
+                      {/* Byte count positioned above the pipe */}
+                      <Show when={i > 0 && stages[i - 1]?.outputBytes}>
+                        <span class="absolute -top-3 left-1/2 -translate-x-1/2 text-[8px] text-muted whitespace-nowrap select-none">
+                          {formatBytes(stages[i - 1]!.outputBytes)}
+                        </span>
+                      </Show>
+                      <span class="text-purple-400 font-medium">
+                        {leadingWs}|{trailingWs || ' '}
+                      </span>
+                    </span>
+                  </Show>
+
+                  {/* Segment tokens with status-colored command name */}
+                  <Show when={i === 0}>
+                    <span>{leadingWs}</span>
+                  </Show>
+                  {renderSegmentTokens(tokens, statusColor)}
+                </>
+              );
+            });
+          })()}
+        </Show>
+      </div>
+
+      {/* Inline stop button */}
+      <Show when={props.isRunning && props.onStop}>
+        <button
+          onClick={e => {
+            e.stopPropagation();
+            props.onStop?.();
+          }}
+          class={`
+            flex-shrink-0 inline-flex items-center gap-1
+            px-2 py-0.5 rounded
+            text-xs font-medium
+            bg-red-500/20 text-red-400 border border-red-500/30
+            hover:bg-red-500/30 hover:border-red-500/50
+            transition-colors duration-200
+          `}
+          title="Stop command"
+          aria-label="Stop running command"
+          data-testid="stop-button"
+        >
+          <span>⏹</span>
+          <span>Stop</span>
+        </button>
+      </Show>
     </div>
   );
 }
@@ -447,65 +509,14 @@ export function RanCard(props: RanCardProps): JSX.Element {
       onExpand={() => {}}
     >
       <div data-testid="ran-card-content">
-        {/* Pipeline visualization (if multi-stage) */}
-        <Show when={props.pipelineStages && props.pipelineStages.length > 1}>
-          <PipelineVisualization stages={props.pipelineStages!} />
-        </Show>
-
-        {/* Command display */}
-        <CommandDisplay command={props.command} />
-
-        {/* Exit code / Running status */}
-        <div class="flex items-center justify-between mt-2">
-          <div class="flex items-center gap-2">
-            {/* Exit code indicator */}
-            <span
-              class={`
-                text-xs font-mono
-                ${props.exitCode === undefined ? 'text-brand-primary' : props.exitCode === 0 ? 'text-status-success' : 'text-status-error'}
-              `}
-              data-testid="exit-code-badge"
-            >
-              <Show
-                when={props.exitCode !== undefined}
-                fallback={
-                  <>
-                    <span class="w-2 h-2 inline-block rounded-full bg-cyan-400 animate-pulse mr-1 align-middle" />
-                    <span>Running</span>
-                  </>
-                }
-              >
-                <span>
-                  exit {props.exitCode} {props.exitCode === 0 ? '\u2713' : '\u2717'}
-                </span>
-              </Show>
-            </span>
-          </div>
-
-          {/* Stop button for running commands */}
-          <Show when={props.isRunning && props.onStop}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onStop?.();
-              }}
-              class={`
-                inline-flex items-center gap-1
-                px-2 py-1 rounded
-                text-xs font-medium
-                bg-red-500/20 text-red-400 border border-red-500/30
-                hover:bg-red-500/30 hover:border-red-500/50
-                transition-colors duration-200
-              `}
-              title="Stop command"
-              aria-label="Stop running command"
-              data-testid="stop-button"
-            >
-              <span>⏹</span>
-              <span>Stop</span>
-            </button>
-          </Show>
-        </div>
+        {/* Unified command display with inline status and stop button */}
+        <PipelineCommandDisplay
+          command={props.command}
+          {...(props.pipelineStages ? { pipelineStages: props.pipelineStages } : {})}
+          {...(props.exitCode !== undefined ? { exitCode: props.exitCode } : {})}
+          {...(props.isRunning !== undefined ? { isRunning: props.isRunning } : {})}
+          {...(props.onStop ? { onStop: props.onStop } : {})}
+        />
 
         {/* Output display */}
         <Show when={props.output}>

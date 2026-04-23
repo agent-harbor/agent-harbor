@@ -95,19 +95,18 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
        ```
      - **Categories**: Uses specialized category labels.
      - **Tool Execution**:
-       - **Title**: Constructed dynamically to show the command status and pipeline details.
-         - **Format**: `RAN <command_1> <size_1> | <command_2> <size_2> ...`
-         - **"RAN" Label**:
-           - **Success**: Displayed in `color:success` if the final exit code is 0.
-           - **Failure**: Displayed in `color:failure` if the final exit code is non-zero.
-         - **Command Names**:
-           - **Pipelines**: For pipelines (e.g., `cmd1 | cmd2`), each command name is **individually colored** based on its specific exit code (Success/Failure).
-           - **Skipped Commands**: If a command fails, subsequent commands in the pipeline that are not executed are displayed in `color:muted` (Gray).
-         - **Output Size Indicator**: Displayed in a distinct dimmer color (`color:muted`) next to the command name (or the last command in a pipeline).
-           - **Content**: Shows the output size in **bytes** (e.g., `213B`, `12K`) or optionally **LLM tokens** (configurable via policy). Skipped commands do **not** show this indicator.
+       - **Title**: "RAN" label, colored by final exit code (`color:success` for 0, `color:failure` for non-zero).
+       - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines. The command is displayed exactly once.
+         - **Command Name Coloring**: Each command name in the command line is colored by its exit status:
+           - **Success**: `color:success` (green) if the command's exit code is 0.
+           - **Failure**: `color:failure` (red) if the command's exit code is non-zero.
+           - **Skipped**: `color:muted` (gray) if the command was not executed (pipe broken by prior failure).
+           - **Running**: `color:accent` with pulse animation if the command is currently executing.
+         - **Pipeline Byte Indicators**: For pipelines (`cmd1 | cmd2`), each pipe `|` symbol has a tiny byte count label positioned above it (e.g., `1.2K`), showing how much data flowed through that pipe.
+           - **Content**: Shows the output size in **bytes** (e.g., `213B`, `1.2K`).
            - **Tooltip**: On mouse hover, displays detailed counts for **bytes**, **tokens**, and **lines**.
            - **Interaction**: Clicking the indicator opens the **Output Inspection Modal** (see [Output Inspection Modal](#output-inspection-modal)).
-         - **Stop Button**: A stop button `■` is displayed for running commands or commands in a pipeline.
+         - **Stop Button**: A stop button `■` is displayed for running commands.
            - **Style**: `color:dim-error` (idle/completed) or `color:error` (active/hover).
            - **Interaction**: Clicking the button terminates the designated command.
      - **File Edits**:

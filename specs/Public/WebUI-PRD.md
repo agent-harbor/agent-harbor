@@ -334,12 +334,13 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Edit-to-Branch**: Previously sent instructions/prompts feature an edit button turning them into the standard chat box, allowing the prompt to be edited and resent. This is another way to start a sub-session.
         - **Activity Card Types**:
           - **THOUGHT Card**: "THOUGHT" label header, markdown-rendered agent thoughts, neutral border
-          - **RAN Card (Tool Execution)**: "RAN" + command name header, colored by exit status (green for success, red for failure), command line with `$` prefix, truncated/expandable output, output size indicator (bytes/tokens count)
-            - **Pipeline Display**: For multi-stage pipelines (e.g., `cat file | grep pattern | head -10`), show each stage with individual status indicators
-            - **Per-Stage Status**: Green checkmark for success, red X for failure, gray dash for skipped (pipe broken)
-            - **Output Metrics**: Display bytes/lines/tokens for each stage and total output
+          - **RAN Card (Tool Execution)**: "RAN" label header, single unified command display with `$` prefix, truncated/expandable output
+            - **Unified Command Display**: The command line itself conveys all status information — no separate pipeline badges or exit code lines
+            - **Command Name Coloring**: Each command name in the command line is colored by its exit status: green (`--status-success`) for exit 0, red (`--status-error`) for non-zero, gray (`--text-muted`) for skipped/not executed, cyan pulsing for currently running
+            - **Pipeline Byte Indicators**: For pipelines (`cmd1 | cmd2`), each pipe `|` symbol has a tiny byte count label positioned above it (e.g., `1.2K`), showing how much data flowed through that pipe. This is a natural placement since the pipe is where data transfers between stages.
+            - **No Redundancy**: The command is displayed exactly once — the syntax-highlighted command line with status-colored command names replaces the separate pipeline visualization and exit code display
             - **Stderr Differentiation**: Show stderr output with distinct styling (e.g., red prefix or separate section)
-            - **Exit Code Display**: Show exit code prominently when non-zero (e.g., "exit 1" badge)
+            - **Output Display**: Truncated/expandable output with line numbers, inspect button showing total bytes and line count
           - **EDITED Card (File Modifications)**: "EDITED" label in green, list of modified files with git-style summary (+A -D), click file to scroll to diff in right panel
           - **READ Card**: "READ" label header, filenames with line ranges (e.g., "lines 50-100"), subtle informational style
           - **DELETED Card**: "DELETED" label header, deleted filenames with removal summary, red accent
