@@ -131,11 +131,11 @@ function MobileCapabilities() {
 function DesktopCapabilities({
   sectionRef,
   activeIndex,
-  onPanelClick,
+  onPanelSelect,
 }: {
   sectionRef: React.RefObject<HTMLDivElement | null>;
   activeIndex: number;
-  onPanelClick: (index: number) => void;
+  onPanelSelect: (index: number) => void;
 }) {
   const active = capabilities[activeIndex];
 
@@ -157,23 +157,32 @@ function DesktopCapabilities({
             </h2>
             <ul className="space-y-5 xl:space-y-6 font-label">
               {capabilities.map((cap, i) => (
-                <li
-                  key={cap.title}
-                  onClick={() => onPanelClick(i)}
-                  className={`flex items-center gap-4 transition-colors cursor-pointer ${
-                    i === activeIndex
-                      ? 'text-primary'
-                      : 'text-on-surface-variant hover:text-on-surface'
-                  }`}
-                >
+                <li key={cap.title}>
                   <div
-                    className={`w-1 h-8 transition-colors ${
-                      i === activeIndex ? 'bg-primary' : 'bg-outline-variant/20'
+                    className={`flex items-center gap-4 transition-colors ${
+                      i === activeIndex
+                        ? 'text-primary'
+                        : 'text-on-surface-variant hover:text-on-surface'
                     }`}
-                  />
-                  <span className={`text-lg xl:text-xl ${i === activeIndex ? 'font-bold' : ''}`}>
-                    {cap.label}
-                  </span>
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onPanelSelect(i)}
+                      aria-pressed={i === activeIndex}
+                      className="flex w-full cursor-pointer items-center gap-4 text-left"
+                    >
+                      <div
+                        className={`w-1 h-8 transition-colors ${
+                          i === activeIndex ? 'bg-primary' : 'bg-outline-variant/20'
+                        }`}
+                      />
+                      <span
+                        className={`text-lg xl:text-xl ${i === activeIndex ? 'font-bold' : ''}`}
+                      >
+                        {cap.label}
+                      </span>
+                    </button>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -193,7 +202,6 @@ function DesktopCapabilities({
 export default function Capabilities({ layoutMode = 'responsive' }: CapabilitiesProps) {
   const sectionRef = React.useRef<HTMLDivElement>(null);
   const [activeIndex, setActiveIndex] = React.useState(0);
-  const scrollLockRef = React.useRef(false);
   const showMobile = layoutMode !== 'desktop';
   const showDesktop = layoutMode !== 'mobile';
 
@@ -204,8 +212,6 @@ export default function Capabilities({ layoutMode = 'responsive' }: Capabilities
     if (!section) return;
 
     const handleScroll = () => {
-      if (scrollLockRef.current) return;
-
       const rect = section.getBoundingClientRect();
       const sectionHeight = section.offsetHeight;
       const viewportHeight = window.innerHeight;
@@ -224,41 +230,18 @@ export default function Capabilities({ layoutMode = 'responsive' }: Capabilities
     return () => window.removeEventListener('scroll', handleScroll);
   }, [showDesktop]);
 
-  const scrollToPanel = React.useCallback(
-    (index: number) => {
-      if (!showDesktop) return;
-
-      const section = sectionRef.current;
-      if (!section) return;
-
-      // Immediately show the target panel, suppress scroll handler during animation
-      setActiveIndex(index);
-      scrollLockRef.current = true;
-
-      const sectionTop = section.offsetTop;
-      const sectionHeight = section.offsetHeight;
-      const viewportHeight = window.innerHeight;
-      const scrollableRange = sectionHeight - viewportHeight;
-
-      const targetScroll = sectionTop + (index / capabilities.length) * scrollableRange;
-      window.scrollTo({ top: targetScroll, behavior: 'smooth' });
-
-      // Re-enable scroll handler after animation settles
-      setTimeout(() => {
-        scrollLockRef.current = false;
-      }, 600);
-    },
-    [showDesktop],
-  );
+  const selectPanel = React.useCallback((index: number) => {
+    setActiveIndex(index);
+  }, []);
 
   return (
-    <div id="capabilities" className="relative">
+    <div id="capabilities" className="relative" data-matrix-boundary="end">
       {showMobile ? <MobileCapabilities /> : null}
       {showDesktop ? (
         <DesktopCapabilities
           sectionRef={sectionRef}
           activeIndex={activeIndex}
-          onPanelClick={scrollToPanel}
+          onPanelSelect={selectPanel}
         />
       ) : null}
     </div>

@@ -31,6 +31,9 @@ on:
         required: true
       NEXT_PUBLIC_GA_ID:
         required: false
+      PLATFORM_REPO_SSH_DEPLOY_KEY:
+        required: true
+        description: 'SSH deploy key for accessing private submodule repos'
     outputs:
       deployment-url:
         description: 'The URL of the deployed site'
@@ -45,6 +48,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
+        with:
+          submodules: true
+          ssh-key: ${{ secrets.PLATFORM_REPO_SSH_DEPLOY_KEY }}
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main

@@ -128,6 +128,7 @@ function calcStrength(
 
 export default function MatrixBackground() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const boundaryRef = useRef<HTMLElement | null>(null);
   const mouseRef = useRef({ x: -9999, y: -9999 });
   const prevMouseRef = useRef({ x: -9999, y: -9999 });
   const rafRef = useRef<number>(0);
@@ -148,10 +149,25 @@ export default function MatrixBackground() {
     const spacing = measureSpacing();
     gridRef.current.spacing = spacing;
 
+    const resolveBoundary = () => {
+      boundaryRef.current =
+        document.querySelector<HTMLElement>('[data-matrix-boundary="end"]') ?? null;
+    };
+
+    const getCanvasHeight = () => {
+      const boundary = boundaryRef.current;
+      if (!boundary) {
+        return Math.max(document.documentElement.scrollHeight, window.innerHeight);
+      }
+
+      const boundaryTop = boundary.getBoundingClientRect().top + window.scrollY;
+      return Math.max(Math.ceil(boundaryTop), window.innerHeight);
+    };
+
     const resize = () => {
       const dpr = window.devicePixelRatio || 1;
       const w = window.innerWidth;
-      const h = Math.max(document.documentElement.scrollHeight, window.innerHeight);
+      const h = getCanvasHeight();
       canvas.width = w * dpr;
       canvas.height = h * dpr;
       canvas.style.width = `${w}px`;
@@ -183,10 +199,14 @@ export default function MatrixBackground() {
       statesRef.current = states;
     };
 
+    resolveBoundary();
     resize();
 
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(document.documentElement);
+    if (boundaryRef.current) {
+      resizeObserver.observe(boundaryRef.current);
+    }
     window.addEventListener('resize', resize);
 
     let lastClientY = -9999;
@@ -201,6 +221,12 @@ export default function MatrixBackground() {
       mouseRef.current.x = e.clientX;
       lastClientY = e.clientY;
       mouseRef.current.y = lastClientY + window.scrollY;
+
+      if (mouseRef.current.y > canvas.height / (window.devicePixelRatio || 1)) {
+        mouseRef.current.x = -9999;
+        mouseRef.current.y = -9999;
+        lastClientY = -9999;
+      }
     };
     document.addEventListener('mousemove', handleMouseMove);
 

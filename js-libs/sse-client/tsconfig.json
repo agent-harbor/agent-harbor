@@ -3,9 +3,8 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "baseUrl": ".",
     "paths": {
-      "eventsource": ["src/shims/eventsource.d.ts"]
+      "eventsource": ["./src/shims/eventsource.d.ts"]
     },
     "declaration": true,
     "declarationMap": true,

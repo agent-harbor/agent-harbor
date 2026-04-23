@@ -164,8 +164,11 @@ export class StatusFileParseError extends Error {
   ) {
     super(line ? `Line ${line}: ${message}` : message);
 
-    if (Error.captureStackTrace) {
-      Error.captureStackTrace(this, StatusFileParseError);
+    const ErrorWithStackTrace = Error as ErrorConstructor & {
+      captureStackTrace?: (target: object, constructor: NewableFunction) => void;
+    };
+    if (ErrorWithStackTrace.captureStackTrace) {
+      ErrorWithStackTrace.captureStackTrace(this, StatusFileParseError);
     }
   }
 }

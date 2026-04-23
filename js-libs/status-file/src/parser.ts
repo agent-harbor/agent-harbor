@@ -160,7 +160,7 @@ function isCheckbox(node: OrgaNode): node is OrgaCheckbox {
   return node.type === 'list.item.checkbox';
 }
 
-function _isLinkPath(node: OrgaNode): node is OrgaLinkPath {
+function isLinkPath(node: OrgaNode): node is OrgaLinkPath {
   return node.type === 'link.path';
 }
 
