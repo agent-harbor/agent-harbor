@@ -1,0 +1,28 @@
+{/* Copyright 2025 Schelling Point Labs Inc */}
+{/* SPDX-License-Identifier: AGPL-3.0-only */}
+
+# ah claude
+
+Launch the Claude Code agent directly.
+
+```bash
+ah claude [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
+```
+
+This is a shorthand for `ah agent start --agent claude`. See [ah codex](../codex) for the full option reference -- all direct agent launchers share the same flags.
+
+## Examples
+
+```bash
+# Interactive session
+ah claude
+
+# With desktop automation and GitHub MCP
+ah claude --desktop --github "Automate the signup flow"
+
+# ACP mode with context7
+ah claude --acp --context7 "Implement the REST endpoint"
+
+# Pass flags to claude CLI
+ah claude "Fix the auth flow" -- --model opus
+```

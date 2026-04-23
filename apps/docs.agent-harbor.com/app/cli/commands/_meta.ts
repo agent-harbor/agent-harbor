@@ -37,4 +37,19 @@ export default {
   credentials: {
     title: 'credentials',
   },
+  codex: {
+    title: 'codex',
+  },
+  claude: {
+    title: 'claude',
+  },
+  code: {
+    title: 'code',
+  },
+  review: {
+    title: 'review',
+  },
+  milestone: {
+    title: 'milestone',
+  },
 };
