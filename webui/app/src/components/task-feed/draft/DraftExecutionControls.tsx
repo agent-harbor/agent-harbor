@@ -11,30 +11,70 @@ import { useDraftCardState } from '../../../contexts/DraftContext';
 export const DEFAULT_DRAFT_REPOSITORIES: DraftRepository[] = [
   {
     id: '1',
-    name: 'agent-harbor-webui',
-    url: 'https://github.com/example/agent-harbor-webui.git',
-    keywords: ['webui', 'ahwebui', 'awwebui', 'agentharborwebui'],
+    name: 'agent-harbor',
+    url: 'https://github.com/agent-harbor/agent-harbor.git',
+    keywords: ['ah', 'main', 'mono', 'monorepo'],
   },
   {
     id: '2',
-    name: 'agent-harbor-core',
-    url: 'https://github.com/example/agent-harbor-core.git',
-    keywords: ['core', 'ahcore', 'awcore', 'agentharborcore'],
+    name: 'platform',
+    url: 'https://github.com/agent-harbor/platform.git',
+    keywords: ['plat', 'commercial', 'billing', 'auth'],
   },
   {
     id: '3',
-    name: 'agent-harbor-cli',
-    url: 'https://github.com/example/agent-harbor-cli.git',
-    keywords: ['cli', 'ahcli', 'awcli', 'agentharborcli'],
+    name: 'agent-harbor.com',
+    url: 'https://github.com/agent-harbor/agent-harbor.com.git',
+    keywords: ['website', 'landing', 'marketing'],
+  },
+  {
+    id: '4',
+    name: 'docs',
+    url: 'https://github.com/agent-harbor/docs.git',
+    keywords: ['documentation', 'guides'],
   },
 ];
 
-export const DEFAULT_BRANCH_OPTIONS = ['main', 'develop', 'feature/new-ui', 'hotfix/bug-fix'];
+export const DEFAULT_BRANCH_OPTIONS = [
+  'main',
+  'develop',
+  'feature/oauth2-pkce',
+  'feature/arena-mode',
+  'fix/session-reconnect',
+  'release/v0.7',
+];
+
+/**
+ * Arena modes appear at the top of the model picker, separated by a divider.
+ * When selected, the server pairs two models of comparable ELO for blind comparison.
+ * See specs/Public/ArenaMode.md for the full specification.
+ */
+export const ARENA_MODEL_OPTIONS = [
+  '⚔ Arena: High Effort',
+  '⚔ Arena: Balanced',
+  '⚔ Arena: Low Cost',
+  '⚔ Arena: Random',
+];
+
 export const DEFAULT_MODEL_OPTIONS = [
-  'Claude 3.5 Sonnet',
-  'Claude 3 Haiku',
-  'GPT-4',
-  'GPT-3.5 Turbo',
+  // Arena modes (blind ELO-paired comparison)
+  ...ARENA_MODEL_OPTIONS,
+  // Anthropic
+  'Claude Opus 4.6',
+  'Claude Sonnet 4.6',
+  'Claude Haiku 4.5',
+  // OpenAI
+  'GPT-4o',
+  'GPT-4 Turbo',
+  'o3',
+  // Google
+  'Gemini 2.5 Pro',
+  'Gemini 2.5 Flash',
+  // Codex (OpenAI agent)
+  'Codex',
+  // Other agents
+  'Windsurf',
+  'Cursor',
 ];
 
 export const DraftExecutionControls = () => {

@@ -298,6 +298,77 @@ export const mockFileDiffs: Record<string, string> = {
 };
 
 // =============================================================================
+// Mock API data — models, repositories, branches
+// =============================================================================
+
+import type { DraftRepository } from '../../components/task-feed/draft/draftCardUtils';
+
+/**
+ * Available models from the API. Arena options appear at the top.
+ * These match the real agent/model names from the backend catalog.
+ */
+export const mockAvailableModels: string[] = [
+  // Arena modes (blind ELO-paired comparison)
+  '⚔ Arena: High Effort',
+  '⚔ Arena: Balanced',
+  '⚔ Arena: Low Cost',
+  '⚔ Arena: Random',
+  // Anthropic
+  'Claude Opus 4.6',
+  'Claude Sonnet 4.6',
+  'Claude Haiku 4.5',
+  // OpenAI
+  'GPT-4o',
+  'GPT-4 Turbo',
+  'o3',
+  // Google
+  'Gemini 2.5 Pro',
+  'Gemini 2.5 Flash',
+  // Agents
+  'Codex',
+  'Windsurf',
+  'Cursor',
+];
+
+/** Available repositories from the API. */
+export const mockAvailableRepositories: DraftRepository[] = [
+  {
+    id: '1',
+    name: 'agent-harbor',
+    url: 'https://github.com/agent-harbor/agent-harbor.git',
+    keywords: ['ah', 'main', 'mono', 'monorepo'],
+  },
+  {
+    id: '2',
+    name: 'platform',
+    url: 'https://github.com/agent-harbor/platform.git',
+    keywords: ['plat', 'commercial', 'billing', 'auth'],
+  },
+  {
+    id: '3',
+    name: 'agent-harbor.com',
+    url: 'https://github.com/agent-harbor/agent-harbor.com.git',
+    keywords: ['website', 'landing', 'marketing'],
+  },
+  {
+    id: '4',
+    name: 'docs',
+    url: 'https://github.com/agent-harbor/docs.git',
+    keywords: ['documentation', 'guides'],
+  },
+];
+
+/** Available branches from the API. */
+export const mockAvailableBranches: string[] = [
+  'main',
+  'develop',
+  'feature/oauth2-pkce',
+  'feature/arena-mode',
+  'fix/session-reconnect',
+  'release/v0.7',
+];
+
+// =============================================================================
 // Task list fixtures
 // =============================================================================
 

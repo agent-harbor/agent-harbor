@@ -36,11 +36,6 @@ import {
 } from '~/components/task-feed/draft/SpecSuggestionsPanel';
 import { LaunchOptionsModal } from '~/components/task-feed/draft/LaunchOptionsModal';
 import type { DraftRepository } from '~/components/task-feed/draft/draftCardUtils';
-import {
-  DEFAULT_DRAFT_REPOSITORIES,
-  DEFAULT_BRANCH_OPTIONS,
-  DEFAULT_MODEL_OPTIONS,
-} from '~/components/task-feed/draft/DraftExecutionControls';
 
 // =============================================================================
 // Types
@@ -71,10 +66,14 @@ export interface InstructionsCardProps {
   // -- Workspace/repo controls (task-feed / new-task variant) --
   /** Whether to show workspace/repo/branch selectors */
   showWorkspaceControls?: boolean;
+  /** Available repositories (from API) */
+  availableRepositories?: DraftRepository[];
   /** Selected repository */
   selectedRepository?: DraftRepository | null;
   /** Callback when repository changes */
   onRepositoryChange?: (repo: DraftRepository | null) => void;
+  /** Available branches (from API) */
+  availableBranches?: string[];
   /** Selected branch */
   selectedBranch?: string;
   /** Callback when branch changes */
@@ -83,6 +82,8 @@ export interface InstructionsCardProps {
   // -- Model selection --
   /** Whether to show the model selector */
   showModelSelector?: boolean;
+  /** Available models (from API — includes arena options at the top) */
+  availableModels?: string[];
   /** Selected models with instance counts */
   agentSelections?: AgentSelection[];
   /** Callback when model selection changes */
@@ -334,7 +335,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               </span>
               <TomSelectComponent<DraftRepository>
                 id="repo-select"
-                items={DEFAULT_DRAFT_REPOSITORIES}
+                items={props.availableRepositories ?? []}
                 selectedItem={props.selectedRepository ?? null}
                 onSelect={item => props.onRepositoryChange?.(item)}
                 getDisplayText={(r: DraftRepository) => r.name}
@@ -358,7 +359,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               </span>
               <TomSelectComponent
                 id="branch-select"
-                items={DEFAULT_BRANCH_OPTIONS}
+                items={props.availableBranches ?? []}
                 selectedItem={props.selectedBranch ?? ''}
                 onSelect={item => props.onBranchChange?.(item)}
                 getDisplayText={(b: string) => b}
@@ -380,7 +381,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 <Icon variant="cpu" size="xs" />
               </span>
               <ModelMultiSelect
-                availableModels={DEFAULT_MODEL_OPTIONS}
+                availableModels={props.availableModels ?? []}
                 selectedModels={props.agentSelections ?? []}
                 onSelectionChange={selections => props.onAgentSelectionsChange?.(selections)}
                 placeholder="Models"

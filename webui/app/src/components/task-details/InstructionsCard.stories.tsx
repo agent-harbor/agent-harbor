@@ -4,15 +4,29 @@
  *
  * Storybook stories for InstructionsCard — the unified task entry component.
  *
+ * Stories use realistic mock data: real model names (Claude Opus 4.6, GPT-4o,
+ * Gemini 2.5 Pro, etc.), real repository names, and arena mode options.
+ *
  * Covers all visual states across both task-feed and task-details contexts:
- * - Session context (simple): idle, text, processing, fork, context levels
- * - Task-feed context (full): repo/branch/model selectors, arena mode,
- *   save status, validation errors, spec suggestions
+ * - Session context: idle, text, processing, fork, context levels, model selector
+ * - Task-feed context: repo/branch/model selectors, save status, validation
  * - Combinations and edge cases
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { InstructionsCard } from './InstructionsCard';
+import {
+  mockAvailableModels,
+  mockAvailableRepositories,
+  mockAvailableBranches,
+} from '../../stories/fixtures/task-details';
+
+// Shorthand references to mock repos
+const REPO_AGENT_HARBOR = mockAvailableRepositories[0]!;
+const REPO_PLATFORM = mockAvailableRepositories[1]!;
+
+const noop = () => {};
+const log = (...args: unknown[]) => console.log(...args);
 
 export default {
   title: 'Task Details/InstructionsCard',
@@ -24,6 +38,12 @@ export default {
       </div>
     ),
   ],
+  args: {
+    // Default API data — available in all stories. Individual stories override selections.
+    availableModels: mockAvailableModels,
+    availableRepositories: mockAvailableRepositories,
+    availableBranches: mockAvailableBranches,
+  },
   parameters: { layout: 'centered' },
   globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof InstructionsCard>;
@@ -31,53 +51,54 @@ export default {
 type Story = StoryObj<typeof InstructionsCard>;
 
 // =============================================================================
-// Session context (task-details) — minimal controls
+// Session context (task-details) — no repo/branch, model selector visible
 // =============================================================================
 
-/** Session idle — empty input ready for follow-up instructions. */
+/** Session idle — empty input with model selector. */
 export const SessionIdle: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: s => log('Models:', s),
     contextUsagePercent: 42,
     placeholder: 'Send follow-up instructions...',
   },
 };
 
-/** Session with text entered — GO button active. */
+/** Session with text — GO button active. */
 export const SessionWithText: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: s => log('Models:', s),
     contextUsagePercent: 42,
     initialText: 'Please refactor the authentication module to use JWT tokens.',
   },
 };
 
-/** Session processing — STOP button visible. */
+/** Session processing — STOP button. */
 export const SessionProcessing: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
-    onStop: () => console.log('Stop'),
+    onSubmit: noop,
+    onStop: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: s => log('Models:', s),
     isProcessing: true,
     contextUsagePercent: 45,
     placeholder: 'Send follow-up instructions...',
   },
 };
 
-/** Session with model selector visible. */
-export const SessionWithModels: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    showModelSelector: true,
-    agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
-    onAgentSelectionsChange: s => console.log('Models:', s),
-    contextUsagePercent: 42,
-  },
-};
-
-/** Fork mode — yellow accent, positioned at fork point. */
+/** Fork mode — yellow accent. */
 export const ForkMode: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Sonnet 4.6', instances: 1 }],
+    onAgentSelectionsChange: s => log('Models:', s),
     isForkMode: true,
     contextUsagePercent: 42,
     placeholder: 'Enter instructions to fork from this point...',
@@ -88,86 +109,109 @@ export const ForkMode: Story = {
 // Context usage levels
 // =============================================================================
 
-/** Low context (cyan indicator). */
+/** Low context (cyan). */
 export const ContextLow: Story = {
-  args: { onSubmit: () => {}, contextUsagePercent: 25 },
+  args: {
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
+    contextUsagePercent: 25,
+  },
 };
 
-/** Medium context (yellow indicator). */
+/** Medium context (yellow). */
 export const ContextMedium: Story = {
-  args: { onSubmit: () => {}, contextUsagePercent: 78 },
+  args: {
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
+    contextUsagePercent: 78,
+  },
 };
 
-/** High context (red indicator). */
+/** High context (red). */
 export const ContextHigh: Story = {
-  args: { onSubmit: () => {}, contextUsagePercent: 95 },
+  args: {
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
+    contextUsagePercent: 95,
+  },
 };
 
 // =============================================================================
 // Task-feed context — full controls
 // =============================================================================
 
-/** Task feed — all selectors visible, empty prompt. */
+/** Task feed — all selectors, empty prompt. */
 export const TaskFeedEmpty: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
-    selectedRepository: {
-      id: '1',
-      name: 'agent-harbor-core',
-      url: 'https://github.com/example/agent-harbor-core.git',
-    },
+    selectedRepository: REPO_AGENT_HARBOR,
     selectedBranch: 'main',
-    onRepositoryChange: r => console.log('Repo:', r),
-    onBranchChange: b => console.log('Branch:', b),
+    onRepositoryChange: r => log('Repo:', r),
+    onBranchChange: b => log('Branch:', b),
     agentSelections: [],
-    onAgentSelectionsChange: s => console.log('Models:', s),
+    onAgentSelectionsChange: s => log('Models:', s),
     placeholder: 'Describe what you want the agent to do...',
   },
 };
 
-/** Task feed with text and model selected — GO button active. */
+/** Task feed ready — text + model selected, GO active. */
 export const TaskFeedReady: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
-    selectedRepository: {
-      id: '1',
-      name: 'agent-harbor-webui',
-      url: 'https://github.com/example/agent-harbor-webui.git',
-    },
-    selectedBranch: 'develop',
-    onRepositoryChange: r => console.log('Repo:', r),
-    onBranchChange: b => console.log('Branch:', b),
-    agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
-    onAgentSelectionsChange: s => console.log('Models:', s),
-    initialText: 'Implement OAuth2 with refresh token rotation',
+    selectedRepository: REPO_AGENT_HARBOR,
+    selectedBranch: 'feature/oauth2-pkce',
+    onRepositoryChange: r => log('Repo:', r),
+    onBranchChange: b => log('Branch:', b),
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: s => log('Models:', s),
+    initialText: 'Implement OAuth2 with PKCE flow and refresh token rotation',
     saveStatus: 'saved',
   },
 };
 
-/** Task feed with multiple models selected. */
+/** Task feed — multiple models. */
 export const TaskFeedMultiModel: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
-    selectedRepository: {
-      id: '2',
-      name: 'agent-harbor-core',
-      url: 'https://github.com/example/agent-harbor-core.git',
-    },
-    selectedBranch: 'main',
-    onRepositoryChange: r => console.log('Repo:', r),
-    onBranchChange: b => console.log('Branch:', b),
+    selectedRepository: REPO_PLATFORM,
+    selectedBranch: 'develop',
+    onRepositoryChange: r => log('Repo:', r),
+    onBranchChange: b => log('Branch:', b),
     agentSelections: [
-      { model: 'Claude 3.5 Sonnet', instances: 2 },
-      { model: 'GPT-4', instances: 1 },
+      { model: 'Claude Opus 4.6', instances: 2 },
+      { model: 'GPT-4o', instances: 1 },
     ],
-    onAgentSelectionsChange: s => console.log('Models:', s),
+    onAgentSelectionsChange: s => log('Models:', s),
     initialText: 'Run benchmark across multiple models',
+    saveStatus: 'saved',
+  },
+};
+
+/** Task feed — arena mode selected. */
+export const TaskFeedArenaMode: Story = {
+  args: {
+    onSubmit: noop,
+    showWorkspaceControls: true,
+    showModelSelector: true,
+    selectedRepository: REPO_AGENT_HARBOR,
+    selectedBranch: 'main',
+    onRepositoryChange: r => log('Repo:', r),
+    onBranchChange: b => log('Branch:', b),
+    agentSelections: [{ model: '⚔ Arena: Balanced', instances: 1 }],
+    onAgentSelectionsChange: s => log('Models:', s),
+    initialText: 'Add rate limiting middleware for API endpoints',
     saveStatus: 'saved',
   },
 };
@@ -179,7 +223,7 @@ export const TaskFeedMultiModel: Story = {
 /** Auto-save: unsaved. */
 export const SaveUnsaved: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
     initialText: 'Work in progress...',
@@ -190,7 +234,7 @@ export const SaveUnsaved: Story = {
 /** Auto-save: saving. */
 export const SaveSaving: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
     initialText: 'Work in progress...',
@@ -201,7 +245,7 @@ export const SaveSaving: Story = {
 /** Auto-save: saved. */
 export const SaveSaved: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
     initialText: 'Work in progress...',
@@ -212,7 +256,7 @@ export const SaveSaved: Story = {
 /** Auto-save: error. */
 export const SaveError: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
     initialText: 'Work in progress...',
@@ -224,13 +268,12 @@ export const SaveError: Story = {
 // Validation errors
 // =============================================================================
 
-/** Validation errors shown. */
+/** Validation errors. */
 export const WithValidationErrors: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
-    initialText: '',
     validationErrors: ['Repository is required', 'Select at least one model'],
   },
 };
@@ -239,13 +282,19 @@ export const WithValidationErrors: Story = {
 // Draft management
 // =============================================================================
 
-/** With remove button (draft card mode). */
+/** With remove button (draft mode). */
 export const WithRemoveButton: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
-    onRemove: () => console.log('Remove'),
+    onSubmit: noop,
+    onRemove: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
+    selectedRepository: REPO_AGENT_HARBOR,
+    selectedBranch: 'main',
+    onRepositoryChange: noop,
+    onBranchChange: noop,
+    agentSelections: [{ model: 'Claude Sonnet 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
     initialText: 'Draft task in progress...',
     saveStatus: 'saved',
   },
@@ -255,41 +304,29 @@ export const WithRemoveButton: Story = {
 // Submission states
 // =============================================================================
 
-/** Submitting — spinner and disabled. */
+/** Submitting. */
 export const Submitting: Story = {
-  args: {
-    onSubmit: () => {},
-    submissionState: 'submitting',
-    contextUsagePercent: 42,
-  },
+  args: { onSubmit: noop, submissionState: 'submitting', contextUsagePercent: 42 },
 };
 
-/** Unconfirmed — waiting for server. */
+/** Unconfirmed. */
 export const Unconfirmed: Story = {
-  args: {
-    onSubmit: () => {},
-    submissionState: 'unconfirmed',
-    contextUsagePercent: 42,
-  },
+  args: { onSubmit: noop, submissionState: 'unconfirmed', contextUsagePercent: 42 },
 };
 
-/** Confirmed — brief success. */
+/** Confirmed. */
 export const Confirmed: Story = {
-  args: {
-    onSubmit: () => {},
-    submissionState: 'confirmed',
-    contextUsagePercent: 42,
-  },
+  args: { onSubmit: noop, submissionState: 'confirmed', contextUsagePercent: 42 },
 };
 
 // =============================================================================
 // Disabled
 // =============================================================================
 
-/** Disabled state. */
+/** Disabled. */
 export const Disabled: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
     disabled: true,
     initialText: 'This input is disabled.',
     contextUsagePercent: 42,
@@ -300,10 +337,13 @@ export const Disabled: Story = {
 // Long text
 // =============================================================================
 
-/** Long text — tests textarea expansion. */
+/** Long text. */
 export const LongText: Story = {
   args: {
-    onSubmit: () => {},
+    onSubmit: noop,
+    showModelSelector: true,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
     contextUsagePercent: 55,
     initialText: `Please make the following changes:
 
@@ -321,37 +361,60 @@ Include unit tests for all new functionality.`,
 // Full-featured combinations
 // =============================================================================
 
-/** Full task-feed card with all features. */
+/** Full task-feed card. */
 export const FullFeaturedTaskFeed: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
-    onRemove: () => console.log('Remove'),
+    onSubmit: noop,
+    onRemove: noop,
     showWorkspaceControls: true,
     showModelSelector: true,
-    selectedRepository: {
-      id: '1',
-      name: 'agent-harbor-webui',
-      url: 'https://github.com/example/agent-harbor-webui.git',
-    },
-    selectedBranch: 'feature/auth',
-    onRepositoryChange: r => console.log('Repo:', r),
-    onBranchChange: b => console.log('Branch:', b),
-    agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
-    onAgentSelectionsChange: s => console.log('Models:', s),
+    selectedRepository: REPO_AGENT_HARBOR,
+    selectedBranch: 'feature/oauth2-pkce',
+    onRepositoryChange: noop,
+    onBranchChange: noop,
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
     initialText: 'Implement OAuth2 authentication with PKCE flow',
     saveStatus: 'saved',
   },
 };
 
-/** Full session card with context and model. */
+/** Full session card. */
 export const FullFeaturedSession: Story = {
   args: {
-    onSubmit: text => console.log('Submit:', text),
-    onStop: () => console.log('Stop'),
+    onSubmit: noop,
+    onStop: noop,
     showModelSelector: true,
-    agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
-    onAgentSelectionsChange: s => console.log('Models:', s),
+    agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
+    onAgentSelectionsChange: noop,
     contextUsagePercent: 52,
     initialText: 'Continue with the current implementation plan.',
+  },
+};
+
+/** New task page variant. */
+export const NewTaskPage: Story = {
+  decorators: [
+    (Story: () => any) => (
+      <div class="w-[700px] p-8 bg-surface-page min-h-[300px]">
+        <div class="text-center mb-6">
+          <h2 class="text-lg font-semibold text-heading mb-1">New Task</h2>
+          <p class="text-sm text-secondary">Describe what you want the agent to do.</p>
+        </div>
+        <Story />
+      </div>
+    ),
+  ],
+  args: {
+    onSubmit: noop,
+    showWorkspaceControls: true,
+    showModelSelector: true,
+    selectedRepository: REPO_AGENT_HARBOR,
+    selectedBranch: 'main',
+    onRepositoryChange: noop,
+    onBranchChange: noop,
+    agentSelections: [],
+    onAgentSelectionsChange: noop,
+    placeholder: 'Describe your task...',
   },
 };

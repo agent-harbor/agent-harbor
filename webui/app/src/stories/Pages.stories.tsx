@@ -65,6 +65,9 @@ import {
   mockModifiedFiles,
   mockFileDiffs,
   mockTaskList,
+  mockAvailableModels,
+  mockAvailableRepositories,
+  mockAvailableBranches,
   groupEventsForTimeline,
   formatEventTimestamp,
   type TimelineEntry,
@@ -446,6 +449,9 @@ const TaskFeedContent = (props: {
                       onRemove={draft.onRemove}
                       showWorkspaceControls={true}
                       showModelSelector={true}
+                      availableRepositories={mockAvailableRepositories}
+                      availableBranches={mockAvailableBranches}
+                      availableModels={mockAvailableModels}
                       selectedRepository={draft.selectedRepository}
                       selectedBranch={draft.selectedBranch}
                       onRepositoryChange={draft.onRepositoryChange}
@@ -681,7 +687,10 @@ const TaskDetailsContent = (props: {
                         <InstructionsCard
                           onSubmit={text => console.log('Fork submit:', text)}
                           onStop={() => console.log('Stop')}
-                          onOptionsClick={() => console.log('Options')}
+                          showModelSelector={true}
+                          availableModels={mockAvailableModels}
+                          agentSelections={[{ model: 'Claude Opus 4.6', instances: 1 }]}
+                          onAgentSelectionsChange={s => console.log('Models:', s)}
                           isForkMode={true}
                           contextUsagePercent={42}
                           placeholder="Enter instructions for this branch..."
@@ -730,7 +739,10 @@ const TaskDetailsContent = (props: {
             <InstructionsCard
               onSubmit={text => console.log('Submit:', text)}
               onStop={() => console.log('Stop')}
-              onOptionsClick={() => console.log('Options')}
+              showModelSelector={true}
+              availableModels={mockAvailableModels}
+              agentSelections={[{ model: 'Claude Opus 4.6', instances: 1 }]}
+              onAgentSelectionsChange={s => console.log('Models:', s)}
               isProcessing={showHero()}
               contextUsagePercent={42}
               placeholder="Send follow-up instructions..."
@@ -1436,11 +1448,10 @@ export const NewTaskPage: Story = {
                 onSubmit={text => console.log('Submit new task:', text)}
                 showWorkspaceControls={true}
                 showModelSelector={true}
-                selectedRepository={{
-                  id: '1',
-                  name: 'agent-harbor-core',
-                  url: 'https://github.com/example/agent-harbor-core.git',
-                }}
+                availableRepositories={mockAvailableRepositories}
+                availableBranches={mockAvailableBranches}
+                availableModels={mockAvailableModels}
+                selectedRepository={mockAvailableRepositories[0] ?? null}
                 selectedBranch="main"
                 onRepositoryChange={r => console.log('Repo:', r)}
                 onBranchChange={b => console.log('Branch:', b)}
