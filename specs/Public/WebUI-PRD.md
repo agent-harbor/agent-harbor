@@ -197,11 +197,20 @@ An empty task card is always visible at the top of the task feed for immediate t
   - All controls fit on one row for a clean, horizontal layout
 - **Model Selector** (ModelsDropdown component):
   - Arena modes at the top of the dropdown, separated by a divider (see [ArenaMode.md](ArenaMode.md))
-  - Arena mode is mutually exclusive with individual model selection
+  - Arena mode is mutually exclusive with individual model selection — but arena modes also have instance counters (indicating how many concurrent agents to spawn)
   - Multi-select with per-model instance counters (+/-)
   - Selected models appear as badges with inline +/-/× controls
-  - Clicking the control area opens the dropdown and focuses the text input for type-to-filter
-  - Compact mode for the action bar context
+  - Consistent height whether empty or populated (no visual jumping)
+  - **Keyboard Navigation** (matches TUI agent selector in [TUI-PRD.md](TUI-PRD.md)):
+    - Clicking the control area or pressing any key opens the dropdown with focused filter input
+    - Typing filters the dropdown list in real time (fuzzy matching)
+    - Up/Down arrows navigate through filtered options, highlighting the current item
+    - Enter adds the highlighted option as selected (or toggles arena mode)
+    - Left/Right arrows adjust instance count for the highlighted item
+    - Escape closes the dropdown without changes
+  - **Dynamic Dropdown Positioning**: Dropdown opens above the control when the InstructionsCard is near the bottom of the viewport (task details), and below when near the top (fork points). Position is calculated dynamically based on available space.
+  - **Save Status**: A small, unobtrusive indicator within the card (not a button-sized badge)
+  - **Persistent Selection**: Last-used model selection is persisted via `GET/PUT /api/v1/user/preferences/model-selection` so choices made in the TUI are reflected in the WebUI and vice versa. On first load, the selector pre-populates from this endpoint.
 - **TAB navigation** between controls
 - **Multiple draft tasks** supported - users can have several draft tasks in progress, new ones inserted at the top
 - **Auto-save drafts** to server and restore across sessions and devices (debounced, 500ms delay)
