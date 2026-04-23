@@ -2,23 +2,45 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * InstructionsCard -- Task entry card for user input with model selection,
- * optional workspace/branch selectors, and forking support.
+ * InstructionsCard -- Unified task entry component used across all contexts:
+ * task feed (with repo/branch/model selectors), task details (session chat),
+ * new task page, and fork points.
  *
- * Used in both task-feed (full controls) and task-details (session controls).
- *
- * **Design Guidelines**:
- * - Brand Cyan: #00fff7 (primary accent)
- * - Background: bg-surface-overlay
- * - Borders: border-default, cyan focus ring
- * - Typography: Manrope for UI, JetBrains Mono for code
- * - Animations: 0.2s for interactions
+ * Features (all optional, controlled by props):
+ * - Text area for user input with auto-save indicator
+ * - TomSelect-based repository and branch selectors
+ * - ModelMultiSelect with instance counters
+ * - Arena mode toggle
+ * - Validation error badges
+ * - Spec suggestions panel
+ * - LaunchOptionsModal for advanced settings
+ * - Fork mode styling
+ * - Context usage indicator
+ * - GO/STOP button
+ * - Remove button (for draft cards)
  */
 
-import { createSignal, Show, type JSX } from 'solid-js';
+import { createSignal, Show, For, type JSX } from 'solid-js';
 
-import { ModelsDropdown } from '~/components/common/ModelsDropdown';
+import {
+  ModelMultiSelect,
+  type AgentSelection,
+} from '~/components/task-feed/draft/ModelMultiSelect';
+import { TomSelectComponent } from '~/components/common/TomSelect';
 import { Icon } from '~/components/common/Icon';
+import { SaveStatus } from '~/components/task-feed/draft/SaveStatus';
+import type { SaveStatusType } from '~/components/task-feed/draft/SaveStatus';
+import {
+  SpecSuggestionsPanel,
+  type SpecSuggestionsPanelProps,
+} from '~/components/task-feed/draft/SpecSuggestionsPanel';
+import { LaunchOptionsModal } from '~/components/task-feed/draft/LaunchOptionsModal';
+import type { DraftRepository } from '~/components/task-feed/draft/draftCardUtils';
+import {
+  DEFAULT_DRAFT_REPOSITORIES,
+  DEFAULT_BRANCH_OPTIONS,
+  DEFAULT_MODEL_OPTIONS,
+} from '~/components/task-feed/draft/DraftExecutionControls';
 
 // =============================================================================
 // Types
@@ -46,25 +68,55 @@ export interface InstructionsCardProps {
   /** Whether the input is disabled */
   disabled?: boolean;
 
-  // -- Model selection --
-  /** Whether to show the inline model selector */
-  showModelSelector?: boolean;
-
-  // -- Workspace/repo controls (task-feed variant) --
+  // -- Workspace/repo controls (task-feed / new-task variant) --
   /** Whether to show workspace/repo/branch selectors */
   showWorkspaceControls?: boolean;
-  /** Selected workspace/repo name */
-  workspaceName?: string;
-  /** Callback when workspace selector is clicked */
-  onWorkspaceClick?: () => void;
-  /** Selected branch name */
-  branchName?: string;
-  /** Callback when branch selector is clicked */
-  onBranchClick?: () => void;
+  /** Selected repository */
+  selectedRepository?: DraftRepository | null;
+  /** Callback when repository changes */
+  onRepositoryChange?: (repo: DraftRepository | null) => void;
+  /** Selected branch */
+  selectedBranch?: string;
+  /** Callback when branch changes */
+  onBranchChange?: (branch: string | null) => void;
+
+  // -- Model selection --
+  /** Whether to show the model selector */
+  showModelSelector?: boolean;
+  /** Selected models with instance counts */
+  agentSelections?: AgentSelection[];
+  /** Callback when model selection changes */
+  onAgentSelectionsChange?: (selections: AgentSelection[]) => void;
+
+  // -- Auto-save --
+  /** Save status for auto-save indicator */
+  saveStatus?: SaveStatusType;
+
+  // -- Validation --
+  /** Validation error messages */
+  validationErrors?: string[];
+
+  // -- Spec suggestions --
+  /** Spec suggestions panel props */
+  specSuggestions?: SpecSuggestionsPanelProps;
 
   // -- Options --
-  /** Callback when options button is clicked */
+  /** Callback when options button is clicked (if not provided, uses built-in LaunchOptionsModal) */
   onOptionsClick?: () => void;
+
+  // -- Draft management --
+  /** Callback to remove this draft (shows remove button) */
+  onRemove?: () => void;
+
+  // -- Text input callbacks --
+  /** Callback on text input */
+  onPromptInput?: (text: string) => void;
+  /** Callback on keydown in textarea */
+  onPromptKeyDown?: (e: KeyboardEvent) => void;
+  /** Callback when textarea is focused */
+  onPromptFocus?: () => void;
+  /** Ref registration for textarea */
+  registerPromptTextarea?: (el: HTMLTextAreaElement) => void;
 }
 
 // =============================================================================
@@ -117,56 +169,6 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
   );
 }
 
-function Spinner(): JSX.Element {
-  return (
-    <svg class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" data-testid="spinner">
-      <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
-      <path
-        class="opacity-75"
-        fill="currentColor"
-        d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"
-      />
-    </svg>
-  );
-}
-
-/**
- * Badge-style selector button used for workspace and branch.
- */
-function SelectorBadge(props: {
-  icon: JSX.Element;
-  label: string;
-  onClick?: () => void;
-  accentClass?: string;
-}): JSX.Element {
-  return (
-    <button
-      onClick={e => {
-        e.stopPropagation();
-        props.onClick?.();
-      }}
-      class="flex items-center bg-surface-hover/80 rounded-md border border-default h-7 text-[10px] hover:border-brand/30 transition-colors cursor-pointer"
-    >
-      <span
-        class={`px-1.5 py-1 flex items-center gap-1 border-r border-default ${props.accentClass ?? 'text-muted'}`}
-      >
-        {props.icon}
-      </span>
-      <span class="px-2 py-1 text-secondary truncate max-w-[120px]">{props.label}</span>
-      <span class="pr-1.5 text-muted">
-        <svg class="w-2.5 h-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M19 9l-7 7-7-7"
-          />
-        </svg>
-      </span>
-    </button>
-  );
-}
-
 // =============================================================================
 // Component
 // =============================================================================
@@ -174,6 +176,8 @@ function SelectorBadge(props: {
 export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const [text, setText] = createSignal(props.initialText ?? '');
   const [isFocused, setIsFocused] = createSignal(false);
+  const [arenaMode, setArenaMode] = createSignal(false);
+  const [showOptions, setShowOptions] = createSignal(false);
 
   const isDisabled = () =>
     props.disabled ||
@@ -195,13 +199,19 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       e.preventDefault();
       handleSubmit();
     }
+    props.onPromptKeyDown?.(e);
+  };
+
+  const handleInput = (value: string) => {
+    setText(value);
+    props.onPromptInput?.(value);
   };
 
   const getButtonLabel = () => {
     if (props.isProcessing) return 'STOP';
     if (props.submissionState === 'submitting') return '...';
     if (props.submissionState === 'unconfirmed') return '...';
-    return 'GO';
+    return 'Go';
   };
 
   const getButtonClasses = () => {
@@ -219,6 +229,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       class={`
         relative
         bg-surface-overlay border rounded-lg
+        font-mono text-[10px] leading-relaxed
         transition-all duration-200
         ${
           props.isForkMode
@@ -250,80 +261,204 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </div>
       </Show>
 
+      {/* Remove button (draft mode) */}
+      <Show when={props.onRemove}>
+        <button
+          onClick={() => props.onRemove?.()}
+          class="absolute top-1 right-1 flex h-7 w-7 cursor-pointer items-center justify-center rounded text-muted text-[11px] transition-colors hover:bg-red-900/50 hover:text-red-400 focus-visible:ring-2 focus-visible:ring-cyan-400"
+          aria-label="Remove draft"
+          title="Remove draft task"
+        >
+          <Icon variant="close" size="xs" />
+        </button>
+      </Show>
+
       {/* Text input area */}
-      <div class="p-3 pb-2">
+      <div class="relative p-3 pb-2">
         <textarea
+          ref={props.registerPromptTextarea}
           value={text()}
-          onInput={e => setText(e.currentTarget.value)}
-          onFocus={() => setIsFocused(true)}
+          onInput={e => handleInput(e.currentTarget.value)}
+          onFocus={() => {
+            setIsFocused(true);
+            props.onPromptFocus?.();
+          }}
           onBlur={() => setIsFocused(false)}
           onKeyDown={handleKeyDown}
           placeholder={props.placeholder ?? 'Enter your instructions...'}
           disabled={isDisabled()}
           rows={3}
           class={`
-            w-full bg-transparent text-heading text-sm
+            w-full bg-transparent text-primary text-[11px] font-mono
             placeholder-muted resize-none outline-none
             ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
+            ${props.onRemove ? 'pr-8' : ''}
           `}
           data-testid="instructions-input"
           aria-label="Instructions input"
         />
+
+        {/* Save status indicator (bottom-right of textarea) */}
+        <Show when={props.saveStatus}>
+          <div class="absolute right-4 bottom-2">
+            <SaveStatus status={props.saveStatus!} />
+          </div>
+        </Show>
       </div>
 
-      {/* Action bar */}
+      {/* Spec suggestions panel */}
+      <Show when={props.specSuggestions?.isPanelVisible}>
+        <SpecSuggestionsPanel {...props.specSuggestions!} />
+      </Show>
+
+      {/* Validation errors */}
+      <Show when={props.validationErrors && props.validationErrors.length > 0}>
+        <div class="mx-3 mb-2 flex flex-wrap gap-1.5 text-[10px]" data-testid="validation-errors">
+          <For each={props.validationErrors}>
+            {error => (
+              <span class="rounded border border-red-900/50 bg-red-900/10 px-1.5 py-0.5 text-red-400">
+                {error}
+              </span>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      {/* Execution controls — badge-style layout */}
       <div class="flex flex-wrap items-center gap-1.5 px-3 py-2 border-t border-default">
-        {/* Workspace/repo badge (optional) */}
-        <Show when={props.showWorkspaceControls}>
-          <SelectorBadge
-            icon={<Icon variant="folder" size="xs" />}
-            label={props.workspaceName ?? 'Repository'}
-            {...(props.onWorkspaceClick ? { onClick: props.onWorkspaceClick } : {})}
-          />
-          <SelectorBadge
-            icon={<Icon variant="book" size="xs" />}
-            label={props.branchName ?? 'Branch'}
-            {...(props.onBranchClick ? { onClick: props.onBranchClick } : {})}
-            accentClass="text-brand"
-          />
+        {/* Arena mode toggle (shown when model selector is visible) */}
+        <Show when={props.showModelSelector}>
+          <button
+            class={`
+              self-center flex items-center gap-1
+              rounded-md border px-1.5 py-1 h-7
+              text-[9px] font-bold
+              transition-colors duration-150 cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-cyan-400
+            `}
+            classList={{
+              'text-brand border-brand/50 bg-brand/10': arenaMode(),
+              'text-muted border-default hover:text-secondary hover:border-default': !arenaMode(),
+            }}
+            aria-label="Toggle arena mode"
+            title="Arena mode: run two agents side-by-side"
+            onClick={() => setArenaMode(!arenaMode())}
+          >
+            ⚔ ARENA
+          </button>
         </Show>
 
-        {/* Model selector */}
+        {/* Repository badge-style selector (task-feed variant) */}
+        <Show when={props.showWorkspaceControls}>
+          <div class="flex items-center">
+            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+              <span class="px-1.5 py-1 flex items-center gap-1 text-muted border-r border-default">
+                <Icon variant="folder" size="xs" />
+              </span>
+              <TomSelectComponent<DraftRepository>
+                id="repo-select"
+                items={DEFAULT_DRAFT_REPOSITORIES}
+                selectedItem={props.selectedRepository ?? null}
+                onSelect={item => props.onRepositoryChange?.(item)}
+                getDisplayText={(r: DraftRepository) => r.name}
+                getKey={(r: DraftRepository) => r.id}
+                getSearchTokens={(r: DraftRepository) => {
+                  const base = r.name.replace(/[^a-z0-9]/gi, '');
+                  return [base, ...(r.keywords ?? [])];
+                }}
+                placeholder="Repository"
+                class="w-36 border-0 bg-transparent text-[10px] truncate"
+                testId="repo-selector"
+              />
+            </div>
+          </div>
+
+          {/* Branch badge-style selector */}
+          <div class="flex items-center">
+            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+              <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-default">
+                <Icon variant="book" size="xs" />
+              </span>
+              <TomSelectComponent
+                id="branch-select"
+                items={DEFAULT_BRANCH_OPTIONS}
+                selectedItem={props.selectedBranch ?? ''}
+                onSelect={item => props.onBranchChange?.(item)}
+                getDisplayText={(b: string) => b}
+                getKey={(b: string) => b}
+                getSearchTokens={(b: string) => [b.replace(/[^a-z0-9]/gi, '')]}
+                placeholder="Branch"
+                class="w-24 border-0 bg-transparent text-[10px]"
+                testId="branch-selector"
+              />
+            </div>
+          </div>
+        </Show>
+
+        {/* Model badge-style selector */}
         <Show when={props.showModelSelector}>
-          <div class="flex-1 min-w-0">
-            <ModelsDropdown compact />
+          <div class="flex items-center">
+            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+              <span
+                class="px-1.5 py-1 flex items-center gap-1 border-r border-default"
+                classList={{
+                  'text-brand': arenaMode(),
+                  'text-purple-400': !arenaMode(),
+                }}
+              >
+                <Show when={arenaMode()} fallback={<Icon variant="cpu" size="xs" />}>
+                  <span class="text-[9px] font-bold">1ST</span>
+                </Show>
+              </span>
+              <ModelMultiSelect
+                availableModels={DEFAULT_MODEL_OPTIONS}
+                selectedModels={props.agentSelections ?? []}
+                onSelectionChange={selections => props.onAgentSelectionsChange?.(selections)}
+                placeholder="Models"
+                testId="model-selector"
+                class="min-w-[200px] border-0 bg-transparent text-[10px]"
+              />
+            </div>
+          </div>
+        </Show>
+
+        {/* Arena opponent selector */}
+        <Show when={arenaMode() && props.showModelSelector}>
+          <span class="text-muted text-[9px] font-bold self-center">VS</span>
+          <div class="flex items-center">
+            <div class="bg-surface-hover/80 rounded-md border border-red-900/30 flex items-center h-7">
+              <span class="px-1.5 py-1 flex items-center gap-1 text-red-400 border-r border-red-900/30 text-[9px] font-bold">
+                🆚
+              </span>
+              <span class="px-2 py-1 text-[10px] text-secondary">Select opponent...</span>
+            </div>
           </div>
         </Show>
 
         {/* Right side: context + options + GO/STOP */}
-        <div class="ml-auto flex items-center gap-1.5">
+        <div class="ml-auto flex items-center gap-1.5 self-center">
           {/* Context indicator */}
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
           </Show>
 
           {/* Options button */}
-          <Show when={props.onOptionsClick}>
-            <button
-              onClick={e => {
-                e.stopPropagation();
-                props.onOptionsClick?.();
-              }}
-              class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
-              title="Options"
-              aria-label="Options"
-              data-testid="options-button"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M4 6h16M4 12h16M4 18h16"
-                />
-              </svg>
-            </button>
-          </Show>
+          <button
+            onClick={e => {
+              e.stopPropagation();
+              if (props.onOptionsClick) {
+                props.onOptionsClick();
+              } else {
+                setShowOptions(true);
+              }
+            }}
+            class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+            title="Advanced launch options"
+            aria-label="Launch options"
+            data-testid="options-button"
+          >
+            ≡
+          </button>
 
           {/* GO/STOP button */}
           <button
@@ -348,22 +483,40 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
             data-testid="submit-button"
           >
-            <Show
-              when={
-                props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
-              }
-            >
-              <Spinner />
-            </Show>
             <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
               <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
                 <rect x="6" y="6" width="12" height="12" rx="1" />
               </svg>
             </Show>
+            <Show
+              when={
+                props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
+              }
+            >
+              <span class="animate-pulse">...</span>
+            </Show>
+            <Show
+              when={
+                !props.isProcessing &&
+                props.submissionState !== 'submitting' &&
+                props.submissionState !== 'unconfirmed'
+              }
+            >
+              <span>⏎</span>
+            </Show>
             <span>{getButtonLabel()}</span>
           </button>
         </div>
       </div>
+
+      {/* Built-in LaunchOptionsModal */}
+      <Show when={!props.onOptionsClick}>
+        <LaunchOptionsModal
+          isOpen={showOptions()}
+          onClose={() => setShowOptions(false)}
+          onApply={options => console.log('Launch options:', options)}
+        />
+      </Show>
 
       {/* Submission state feedback */}
       <Show when={props.submissionState === 'unconfirmed'}>

@@ -10,7 +10,7 @@
  * updates, and component refactors automatically propagate here.
  *
  * For the main app pages (TaskFeed, TaskDetails), the view-layer components
- * (SessionCardView, DraftTaskCardView) are used directly with mock props,
+ * (SessionCardView, InstructionsCard) are used directly with mock props,
  * since the full TaskFeed component requires live SSE connections.
  *
  * For admin/portal pages, the real route components are rendered directly
@@ -23,7 +23,6 @@ import { For, Show, createSignal, type JSX } from 'solid-js';
 import { StorybookProviders } from './MockProviders';
 import { TaskFeedHeader } from '../components/task-feed/TaskFeedHeader';
 import { SessionCardView } from '../components/task-feed/session/SessionCardView';
-import { DraftTaskCardView } from '../components/task-feed/draft/DraftTaskCardView';
 import type { SessionCardViewProps } from '../viewmodel/session-card-vm';
 import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';
 import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
@@ -410,7 +409,7 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
 /**
  * Task feed content using real presentational components.
  *
- * Note: We use SessionCardView/DraftTaskCardView directly rather than the full
+ * Note: We use SessionCardView/InstructionsCard directly rather than the full
  * TaskFeed component because TaskFeed requires live SSE connections and complex
  * context interactions (keyboard navigation, draft submission). The view
  * components render identically to what users see.
@@ -436,11 +435,32 @@ const TaskFeedContent = (props: {
         <div class="p-4">
           <Show when={props.drafts.length > 0}>
             <div class="mb-6">
-              <h3 class="mb-3 text-sm font-medium text-secondary uppercase tracking-wide">
-                Drafts
-              </h3>
               <div class="space-y-3">
-                <For each={props.drafts}>{draft => <DraftTaskCardView {...draft} />}</For>
+                <For each={props.drafts}>
+                  {draft => (
+                    <InstructionsCard
+                      onSubmit={text => {
+                        draft.onSubmit();
+                        console.log('Submit draft:', text);
+                      }}
+                      onRemove={draft.onRemove}
+                      showWorkspaceControls={true}
+                      showModelSelector={true}
+                      selectedRepository={draft.selectedRepository}
+                      selectedBranch={draft.selectedBranch}
+                      onRepositoryChange={draft.onRepositoryChange}
+                      onBranchChange={draft.onBranchChange}
+                      agentSelections={draft.agentSelections}
+                      onAgentSelectionsChange={draft.onAgentSelectionsChange}
+                      initialText={draft.prompt}
+                      saveStatus={draft.saveStatus}
+                      placeholder={draft.promptPlaceholder}
+                      {...(draft.validationErrors.length > 0
+                        ? { validationErrors: draft.validationErrors }
+                        : {})}
+                    />
+                  )}
+                </For>
               </div>
             </div>
           </Show>
@@ -1414,13 +1434,18 @@ export const NewTaskPage: Story = {
               </div>
               <InstructionsCard
                 onSubmit={text => console.log('Submit new task:', text)}
-                onOptionsClick={() => console.log('Options')}
                 showWorkspaceControls={true}
                 showModelSelector={true}
-                workspaceName="agent-harbor-core"
-                branchName="main"
-                onWorkspaceClick={() => console.log('Workspace')}
-                onBranchClick={() => console.log('Branch')}
+                selectedRepository={{
+                  id: '1',
+                  name: 'agent-harbor-core',
+                  url: 'https://github.com/example/agent-harbor-core.git',
+                }}
+                selectedBranch="main"
+                onRepositoryChange={r => console.log('Repo:', r)}
+                onBranchChange={b => console.log('Branch:', b)}
+                agentSelections={[]}
+                onAgentSelectionsChange={s => console.log('Models:', s)}
                 placeholder="Describe your task..."
               />
             </div>
