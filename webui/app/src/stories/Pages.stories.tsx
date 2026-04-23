@@ -21,7 +21,6 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import { StorybookProviders } from './MockProviders';
-import { TaskFeedHeader } from '../components/task-feed/TaskFeedHeader';
 import { SessionCardView } from '../components/task-feed/session/SessionCardView';
 import type { SessionCardViewProps } from '../viewmodel/session-card-vm';
 import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';
@@ -508,78 +507,11 @@ const TaskFeedContent = (props: {
       role="region"
       aria-label="Dashboard"
     >
-      <TaskFeedHeader />
-      <section
-        class="flex-1 overflow-y-auto"
-        role="region"
-        tabindex="0"
-        aria-label="Task list navigation"
-      >
+      <section class="flex-1 overflow-y-auto" role="region" tabindex="0" aria-label="Dashboard">
         <div class="p-4">
-          {/* Filters — above InstructionsCard */}
-          <div class="flex items-center gap-2 mb-4 text-[10px]">
-            {/* Repo filter (WorkspaceSwitcher-style) */}
-            <button
-              class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
-              onClick={() => setRepoFilter(f => (f === 'all' ? 'agent-harbor' : 'all'))}
-            >
-              <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
-                {repoFilter() === 'all' ? '✱' : repoFilter()[0]!.toUpperCase()}
-              </span>
-              <span>{repoFilter() === 'all' ? 'All repos' : repoFilter()}</span>
-              <svg
-                class="w-2.5 h-2.5 text-muted"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M19 9l-7 7-7-7"
-                />
-              </svg>
-            </button>
-
-            {/* Status filter */}
-            <button
-              class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
-              onClick={() => {
-                const states = ['all', 'running', 'completed', 'failed'];
-                const i = states.indexOf(statusFilter());
-                setStatusFilter(states[(i + 1) % states.length]!);
-              }}
-            >
-              <span
-                class={`w-1.5 h-1.5 rounded-full ${
-                  statusFilter() === 'running'
-                    ? 'bg-orange-400'
-                    : statusFilter() === 'completed'
-                      ? 'bg-green-400'
-                      : statusFilter() === 'failed'
-                        ? 'bg-red-400'
-                        : 'bg-gray-400'
-                }`}
-              />
-              <span>{statusFilter() === 'all' ? 'All status' : statusFilter()}</span>
-              <svg
-                class="w-2.5 h-2.5 text-muted"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
-              >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M19 9l-7 7-7-7"
-                />
-              </svg>
-            </button>
-          </div>
+          {/* InstructionsCard (drafts) */}
           <Show when={props.drafts.length > 0}>
-            <div class="mb-6">
+            <div class="mb-4">
               <div class="space-y-3">
                 <For each={props.drafts}>
                   {draft => (
@@ -608,14 +540,69 @@ const TaskFeedContent = (props: {
               </div>
             </div>
           </Show>
+
+          {/* Filters — between InstructionsCard and session grid */}
           <Show when={props.sessions.length > 0}>
-            <div>
-              <h3 class="mb-3 text-sm font-medium text-secondary uppercase tracking-wide">
-                Sessions
-              </h3>
-              <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
-                <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
-              </div>
+            <div class="flex items-center gap-2 mb-3 text-[10px]">
+              <button
+                class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
+                onClick={() => setRepoFilter(f => (f === 'all' ? 'agent-harbor' : 'all'))}
+              >
+                <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+                  {repoFilter() === 'all' ? '✱' : repoFilter()[0]!.toUpperCase()}
+                </span>
+                <span>{repoFilter() === 'all' ? 'All repos' : repoFilter()}</span>
+                <svg
+                  class="w-2.5 h-2.5 text-muted"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M19 9l-7 7-7-7"
+                  />
+                </svg>
+              </button>
+              <button
+                class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
+                onClick={() => {
+                  const states = ['all', 'running', 'completed', 'failed'];
+                  const i = states.indexOf(statusFilter());
+                  setStatusFilter(states[(i + 1) % states.length]!);
+                }}
+              >
+                <span
+                  class={`w-1.5 h-1.5 rounded-full ${
+                    statusFilter() === 'running'
+                      ? 'bg-orange-400'
+                      : statusFilter() === 'completed'
+                        ? 'bg-green-400'
+                        : statusFilter() === 'failed'
+                          ? 'bg-red-400'
+                          : 'bg-gray-400'
+                  }`}
+                />
+                <span>{statusFilter() === 'all' ? 'All status' : statusFilter()}</span>
+                <svg
+                  class="w-2.5 h-2.5 text-muted"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                >
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M19 9l-7 7-7-7"
+                  />
+                </svg>
+              </button>
+            </div>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
             </div>
           </Show>
           <Show when={props.drafts.length === 0 && props.sessions.length === 0}>
@@ -1051,8 +1038,8 @@ type Story = StoryObj<typeof PageStoryComponent>;
 // =============================================================================
 
 /** Main dashboard with task feed showing sessions and drafts. */
-/** @deprecated Use DashboardPage */
-export const TaskFeedPage: Story = {
+/** Agent Harbor Dashboard — main page with InstructionsCard, filters, and session grid. */
+export const DashboardPage: Story = {
   render: () => {
     const mockDrafts: DraftCardViewProps[] = [
       createDraftViewProps({
