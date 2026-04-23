@@ -177,7 +177,16 @@ Active tasks show live streaming of agent activity (3 fixed-height lines):
 - Keyboard navigable: Arrow keys select, automatic focus on textarea
 - Enter key submits task when textarea is focused
 
-#### New Task Card
+#### Task Entry Card (InstructionsCard)
+
+A single unified task entry component is used across all contexts — task feed,
+new task page, session activity chat, and fork points. This ensures a consistent
+user experience everywhere. The only difference between contexts is which
+selectors are visible:
+
+- **Task feed / New task page**: Repository, Branch, and Model selectors are all visible
+- **Session activity (task details)**: Repository and Branch selectors are hidden (already bound to the session), Model selector remains visible
+- **Fork point**: Same as session activity, with additional "Fork Point" label and yellow accent
 
 An empty task card is always visible at the top of the task feed for immediate task creation:
 
