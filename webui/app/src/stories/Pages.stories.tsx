@@ -499,6 +499,11 @@ const TaskFeedContent = (props: {
 }) => {
   const [repoFilter, setRepoFilter] = createSignal('all');
   const [statusFilter, setStatusFilter] = createSignal('all');
+  const [repoDropdownOpen, setRepoDropdownOpen] = createSignal(false);
+  const [statusDropdownOpen, setStatusDropdownOpen] = createSignal(false);
+
+  const repos = ['all', 'agent-harbor', 'platform', 'agent-harbor.com'];
+  const statuses = ['all', 'running', 'completed', 'failed', 'paused'];
 
   return (
     <section
@@ -544,62 +549,131 @@ const TaskFeedContent = (props: {
           {/* Filters — between InstructionsCard and session grid */}
           <Show when={props.sessions.length > 0}>
             <div class="flex items-center gap-2 mb-3 text-[10px]">
-              <button
-                class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
-                onClick={() => setRepoFilter(f => (f === 'all' ? 'agent-harbor' : 'all'))}
-              >
-                <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
-                  {repoFilter() === 'all' ? '✱' : repoFilter()[0]!.toUpperCase()}
-                </span>
-                <span>{repoFilter() === 'all' ? 'All repos' : repoFilter()}</span>
-                <svg
-                  class="w-2.5 h-2.5 text-muted"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
+              {/* Repo filter dropdown */}
+              <div class="relative">
+                <button
+                  class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer border border-transparent hover:border-default"
+                  onClick={() => {
+                    setRepoDropdownOpen(v => !v);
+                    setStatusDropdownOpen(false);
+                  }}
                 >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M19 9l-7 7-7-7"
-                  />
-                </svg>
-              </button>
-              <button
-                class="flex items-center gap-1.5 rounded-lg px-2 py-1 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
-                onClick={() => {
-                  const states = ['all', 'running', 'completed', 'failed'];
-                  const i = states.indexOf(statusFilter());
-                  setStatusFilter(states[(i + 1) % states.length]!);
-                }}
-              >
-                <span
-                  class={`w-1.5 h-1.5 rounded-full ${
-                    statusFilter() === 'running'
-                      ? 'bg-orange-400'
-                      : statusFilter() === 'completed'
-                        ? 'bg-green-400'
-                        : statusFilter() === 'failed'
-                          ? 'bg-red-400'
-                          : 'bg-gray-400'
-                  }`}
-                />
-                <span>{statusFilter() === 'all' ? 'All status' : statusFilter()}</span>
-                <svg
-                  class="w-2.5 h-2.5 text-muted"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
+                  <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+                    {repoFilter() === 'all' ? '✱' : repoFilter()[0]!.toUpperCase()}
+                  </span>
+                  <span>{repoFilter() === 'all' ? 'All repos' : repoFilter()}</span>
+                  <svg
+                    class={`w-2.5 h-2.5 text-muted transition-transform ${repoDropdownOpen() ? 'rotate-180' : ''}`}
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M19 9l-7 7-7-7"
+                    />
+                  </svg>
+                </button>
+                <Show when={repoDropdownOpen()}>
+                  <div class="absolute top-full left-0 mt-1 z-50 w-48 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1">
+                    <For each={repos}>
+                      {repo => (
+                        <button
+                          class={`w-full text-left px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer ${repoFilter() === repo ? 'text-brand bg-brand/5' : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'}`}
+                          onClick={() => {
+                            setRepoFilter(repo);
+                            setRepoDropdownOpen(false);
+                          }}
+                        >
+                          <span class="flex items-center gap-2">
+                            <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+                              {repo === 'all' ? '✱' : repo[0]!.toUpperCase()}
+                            </span>
+                            {repo === 'all' ? 'All repos' : repo}
+                            <Show when={repoFilter() === repo}>
+                              <span class="ml-auto text-brand">✓</span>
+                            </Show>
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
+
+              {/* Status filter dropdown */}
+              <div class="relative">
+                <button
+                  class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer border border-transparent hover:border-default"
+                  onClick={() => {
+                    setStatusDropdownOpen(v => !v);
+                    setRepoDropdownOpen(false);
+                  }}
                 >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    d="M19 9l-7 7-7-7"
+                  <span
+                    class={`w-1.5 h-1.5 rounded-full ${
+                      statusFilter() === 'running'
+                        ? 'bg-orange-400'
+                        : statusFilter() === 'completed'
+                          ? 'bg-green-400'
+                          : statusFilter() === 'failed'
+                            ? 'bg-red-400'
+                            : 'bg-gray-400'
+                    }`}
                   />
-                </svg>
-              </button>
+                  <span>{statusFilter() === 'all' ? 'All status' : statusFilter()}</span>
+                  <svg
+                    class={`w-2.5 h-2.5 text-muted transition-transform ${statusDropdownOpen() ? 'rotate-180' : ''}`}
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M19 9l-7 7-7-7"
+                    />
+                  </svg>
+                </button>
+                <Show when={statusDropdownOpen()}>
+                  <div class="absolute top-full left-0 mt-1 z-50 w-40 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1">
+                    <For each={statuses}>
+                      {status => (
+                        <button
+                          class={`w-full text-left px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer ${statusFilter() === status ? 'text-brand bg-brand/5' : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'}`}
+                          onClick={() => {
+                            setStatusFilter(status);
+                            setStatusDropdownOpen(false);
+                          }}
+                        >
+                          <span class="flex items-center gap-2">
+                            <span
+                              class={`w-1.5 h-1.5 rounded-full ${
+                                status === 'running'
+                                  ? 'bg-orange-400'
+                                  : status === 'completed'
+                                    ? 'bg-green-400'
+                                    : status === 'failed'
+                                      ? 'bg-red-400'
+                                      : status === 'paused'
+                                        ? 'bg-yellow-400'
+                                        : 'bg-gray-400'
+                              }`}
+                            />
+                            {status === 'all' ? 'All status' : status}
+                            <Show when={statusFilter() === status}>
+                              <span class="ml-auto text-brand">✓</span>
+                            </Show>
+                          </span>
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
+              </div>
             </div>
             <div class="grid grid-cols-1 lg:grid-cols-2 gap-3">
               <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>

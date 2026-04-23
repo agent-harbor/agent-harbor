@@ -258,7 +258,8 @@ export function AccountMenu(props: AccountMenuProps) {
               fallback={
                 <a
                   href="/settings"
-                  class="block px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors"
+                  class="block px-3 py-1.5 text-xs text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer"
+                  onClick={() => setIsOpen(false)}
                 >
                   Settings
                 </a>
