@@ -24,7 +24,6 @@ import { createSignal, Show, For, type JSX } from 'solid-js';
 
 import { ModelsDropdown, type ModelEntry } from '~/components/common/ModelsDropdown';
 import { Icon } from '~/components/common/Icon';
-import { SaveStatus } from '~/components/task-feed/draft/SaveStatus';
 import type { SaveStatusType } from '~/components/task-feed/draft/SaveStatus';
 import {
   SpecSuggestionsPanel,
@@ -313,8 +312,19 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
         {/* Right controls: save + context + options + GO/STOP */}
         <div class="flex items-center gap-1.5 flex-shrink-0 ml-auto">
-          <Show when={props.saveStatus}>
-            <SaveStatus status={props.saveStatus!} />
+          <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
+            <span
+              class={`text-[9px] font-mono ${
+                props.saveStatus === 'error'
+                  ? 'text-red-400'
+                  : props.saveStatus === 'saving'
+                    ? 'text-yellow-400'
+                    : 'text-muted'
+              }`}
+              title={`Save: ${props.saveStatus}`}
+            >
+              {props.saveStatus === 'saving' ? '⟳' : props.saveStatus === 'error' ? '!' : '○'}
+            </span>
           </Show>
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />

@@ -2,14 +2,16 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * ModelsDropdown — Model/agent selector with instance counters and arena modes.
+ * ModelsDropdown — Model/agent selector with keyboard navigation,
+ * instance counters, arena modes, and dynamic dropdown positioning.
  *
- * Features:
- * - Multi-select with per-model instance counters (+/-)
- * - Selected models shown as badges with inline +/-/x controls
- * - Arena modes at the top of the dropdown (mutually exclusive with models)
- * - Compact mode for use inside InstructionsCard action bar
- * - Click outside to close
+ * Keyboard shortcuts (matching TUI agent selector):
+ * - Click or type to open dropdown with filter input
+ * - Type to filter models (fuzzy matching)
+ * - Up/Down arrows navigate highlighted item
+ * - Enter toggles highlighted model (adds with count 1, or removes)
+ * - Left/Right arrows decrement/increment count for highlighted item
+ * - Escape closes dropdown
  */
 
 import { createEffect, createMemo, createSignal, For, Show, onCleanup } from 'solid-js';
@@ -56,31 +58,25 @@ type ModelItemHandlers = {
 
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => (
   <li class="flex items-center gap-0.5 rounded-full border border-brand/30 bg-surface-overlay px-1.5 py-0.5">
-    <Show
-      when={!isArenaMode(props.model.model)}
-      fallback={<span class="text-[10px] font-bold text-yellow-400">⚔</span>}
+    <button
+      type="button"
+      class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+      onClick={() => props.decrement(props.model)}
+      aria-label="Decrease count"
     >
-      {/* Inline text-based counter for compact badge */}
-      <button
-        type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-        onClick={() => props.decrement(props.model)}
-        aria-label="Decrease count"
-      >
-        −
-      </button>
-      <span class="text-[11px] font-bold text-brand min-w-[1ch] text-center">
-        {props.model.count}
-      </span>
-      <button
-        type="button"
-        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
-        onClick={() => props.increment(props.model)}
-        aria-label="Increase count"
-      >
-        +
-      </button>
-    </Show>
+      −
+    </button>
+    <span class="text-[11px] font-bold text-brand min-w-[1ch] text-center">
+      {props.model.count}
+    </span>
+    <button
+      type="button"
+      class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+      onClick={() => props.increment(props.model)}
+      aria-label="Increase count"
+    >
+      +
+    </button>
     <span class="text-[11px] font-medium text-secondary px-0.5">
       {props.model.model.replace(/^⚔\s*/, '')}
     </span>
@@ -95,73 +91,21 @@ const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => (
   </li>
 );
 
-const ModelOption = (props: { model: ModelEntry; isArena: boolean } & ModelItemHandlers) => (
-  <li
-    role="option"
-    aria-selected={props.model.count > 0}
-    class={`
-      group flex items-center gap-2 bg-surface-overlay px-3 py-2
-      hover:bg-surface-hover cursor-pointer
-      ${props.model.count > 0 ? 'bg-brand/5' : ''}
-    `}
-    onClick={() => {
-      if (props.isArena) {
-        if (props.model.count === 0) props.increment(props.model);
-        else props.reset(props.model);
-      }
-    }}
-  >
-    <Show
-      when={!props.isArena}
-      fallback={
-        <span class="w-6 text-center text-[14px] font-bold text-yellow-400">
-          {props.model.count > 0 ? '⚔' : '○'}
-        </span>
-      }
-    >
-      {/* +/- counter for regular models */}
-      <div class="flex items-center gap-1">
-        <button
-          type="button"
-          class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
-          onClick={e => {
-            e.stopPropagation();
-            props.decrement(props.model);
-          }}
-          aria-label="Decrease count"
-        >
-          −
-        </button>
-        <span class="w-6 text-center text-sm font-medium text-brand">{props.model.count}</span>
-        <button
-          type="button"
-          class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
-          onClick={e => {
-            e.stopPropagation();
-            props.increment(props.model);
-          }}
-          aria-label="Increase count"
-        >
-          +
-        </button>
-      </div>
-    </Show>
-    <span
-      class={`text-sm font-medium ${props.isArena ? 'text-yellow-400' : 'text-secondary'} group-hover:text-primary`}
-    >
-      {props.model.model.replace(/^⚔\s*/, '')}
-    </span>
-  </li>
-);
-
 // =============================================================================
 // Component
 // =============================================================================
 
 export const ModelsDropdown = (props: ModelsDropdownProps) => {
   const [isOpen, setIsOpen] = createSignal(false);
+  const [filterText, setFilterText] = createSignal('');
+  const [highlightedIndex, setHighlightedIndex] = createSignal(0);
+  const [dropdownPosition, setDropdownPosition] = createSignal<'below' | 'above'>('below');
 
-  // Internal state — initialized from props, then managed locally
+  let filterInputRef: HTMLInputElement | undefined;
+  let controlRef: HTMLDivElement | undefined;
+  let dropdownRef: Element;
+
+  // Internal state — initialized from props
   const buildModels = () =>
     (props.availableModels ?? ['Claude Opus 4.6', 'Claude Sonnet 4.6', 'Claude Haiku 4.5']).map(
       m => {
@@ -172,8 +116,6 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
   const [models, setModels] = createSignal<ModelEntry[]>(buildModels());
 
-  let dropdownRef: Element;
-
   const updateModel = (name: string, updater: (count: number) => number) => {
     setModels(prev => {
       const isArena = isArenaMode(name);
@@ -181,44 +123,101 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         if (m.model === name) {
           return { ...m, count: Math.max(0, updater(m.count)) };
         }
-        // Arena exclusivity: selecting arena deselects all models, selecting a model deselects arena
-        if (isArena && !isArenaMode(m.model)) {
-          return { ...m, count: 0 };
-        }
-        if (!isArena && isArenaMode(m.model)) {
-          return { ...m, count: 0 };
-        }
+        if (isArena && !isArenaMode(m.model)) return { ...m, count: 0 };
+        if (!isArena && isArenaMode(m.model)) return { ...m, count: 0 };
         return m;
       });
     });
-    // Notify parent
-    const selected = models().filter(m => m.count > 0);
-    props.onSelectionChange?.(selected);
+    props.onSelectionChange?.(models().filter(m => m.count > 0));
   };
 
-  const incrementModelCount = (model: ModelEntry) => {
-    if (isArenaMode(model.model)) {
-      // Arena mode: toggle to 1 (exclusive)
-      updateModel(model.model, () => 1);
-    } else {
-      updateModel(model.model, c => c + 1);
-    }
-  };
+  const incrementModelCount = (model: ModelEntry) => updateModel(model.model, c => c + 1);
   const decrementModelCount = (model: ModelEntry) => updateModel(model.model, c => c - 1);
   const resetModelCount = (model: ModelEntry) => updateModel(model.model, () => 0);
 
-  const selectedModels = createMemo(() => models().filter(model => model.count > 0));
+  const selectedModels = createMemo(() => models().filter(m => m.count > 0));
   const hasSelectedModels = createMemo(() => selectedModels().length > 0);
 
-  const arenaModels = createMemo(() => models().filter(m => isArenaMode(m.model)));
-  const regularModels = createMemo(() => models().filter(m => !isArenaMode(m.model)));
+  // Filtered list (all models, filtered by text)
+  const filteredModels = createMemo(() =>
+    models().filter(m => m.model.toLowerCase().includes(filterText().toLowerCase())),
+  );
 
+  // Calculate dropdown position based on viewport space
+  const calculatePosition = () => {
+    if (!controlRef) return;
+    const rect = controlRef.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom;
+    const spaceAbove = rect.top;
+    const dropdownHeight = 320; // approximate max dropdown height
+    setDropdownPosition(spaceBelow < dropdownHeight && spaceAbove > spaceBelow ? 'above' : 'below');
+  };
+
+  const openDropdown = () => {
+    setIsOpen(true);
+    setFilterText('');
+    setHighlightedIndex(0);
+    calculatePosition();
+    requestAnimationFrame(() => filterInputRef?.focus());
+  };
+
+  const closeDropdown = () => {
+    setIsOpen(false);
+    setFilterText('');
+  };
+
+  // Keyboard handler for the dropdown
+  const handleKeyDown = (e: KeyboardEvent) => {
+    if (!isOpen()) return;
+
+    const filtered = filteredModels();
+
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault();
+        setHighlightedIndex(i => (i + 1) % Math.max(filtered.length, 1));
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        setHighlightedIndex(i => (i - 1 + filtered.length) % Math.max(filtered.length, 1));
+        break;
+      case 'ArrowRight':
+        e.preventDefault();
+        if (filtered[highlightedIndex()]) {
+          incrementModelCount(filtered[highlightedIndex()]!);
+        }
+        break;
+      case 'ArrowLeft':
+        e.preventDefault();
+        if (filtered[highlightedIndex()]) {
+          decrementModelCount(filtered[highlightedIndex()]!);
+        }
+        break;
+      case 'Enter':
+        e.preventDefault();
+        if (filtered[highlightedIndex()]) {
+          const model = filtered[highlightedIndex()]!;
+          if (model.count > 0) {
+            resetModelCount(model);
+          } else {
+            incrementModelCount(model);
+          }
+        }
+        break;
+      case 'Escape':
+        e.preventDefault();
+        closeDropdown();
+        break;
+    }
+  };
+
+  // Click outside to close
   createEffect(() => {
     if (!isOpen()) return;
     const handleClickOutside = (event: MouseEvent) => {
       if (!dropdownRef) return;
       if (!event.composedPath().includes(dropdownRef)) {
-        setIsOpen(false);
+        closeDropdown();
       }
     };
     window.addEventListener('click', handleClickOutside);
@@ -226,22 +225,6 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
   });
 
   const compact = () => props.compact ?? false;
-  const [filterText, setFilterText] = createSignal('');
-  let filterInputRef: HTMLInputElement | undefined;
-
-  const filteredArenaModels = createMemo(() =>
-    arenaModels().filter(m => m.model.toLowerCase().includes(filterText().toLowerCase())),
-  );
-  const filteredRegularModels = createMemo(() =>
-    regularModels().filter(m => m.model.toLowerCase().includes(filterText().toLowerCase())),
-  );
-
-  const openDropdown = () => {
-    setIsOpen(true);
-    setFilterText('');
-    // Focus input after DOM update
-    requestAnimationFrame(() => filterInputRef?.focus());
-  };
 
   return (
     <section
@@ -250,33 +233,30 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       }}
       aria-label="Model selection"
       class={`relative ${compact() ? 'w-full' : 'w-fit min-w-[431px]'}`}
+      onKeyDown={handleKeyDown}
     >
-      {/* Control area — clicking anywhere opens dropdown */}
+      {/* Control area — consistent height, clickable to open */}
       <div
+        ref={controlRef}
         classList={{
           'items-start': hasSelectedModels(),
           'items-center': !hasSelectedModels(),
         }}
-        class={`flex gap-2 rounded-lg border border-default bg-surface-card cursor-pointer ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'hover:border-default'}`}
+        class={`flex gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-default hover:border-default'}`}
         role="group"
         aria-label="Selected models"
         onClick={e => {
-          // Don't toggle if clicking a badge button
           if ((e.target as HTMLElement).closest('button')) return;
           if (!isOpen()) openDropdown();
         }}
       >
         <Icon aria-hidden="true" variant="models" as="div" wrapperSize={compact() ? 'sm' : 'md'} />
-        <ul
-          class="m-0 flex flex-1 list-none flex-wrap items-center gap-1 p-0"
-          aria-label="Selected models"
-        >
+        <ul class="m-0 flex flex-1 list-none flex-wrap items-center gap-1 p-0">
           <Show
             when={hasSelectedModels()}
             fallback={
               <li
-                class={`${compact() ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium tracking-[-0.14px] text-muted`}
-                aria-hidden="true"
+                class={`${compact() ? 'text-[10px]' : 'text-[14px]'} leading-normal font-medium text-muted`}
               >
                 {props.placeholder ?? 'Models'}
               </li>
@@ -299,72 +279,105 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           variant="arrow-down"
           wrapperSize={compact() ? 'sm' : 'md'}
           type="button"
-          aria-label={isOpen() ? 'Hide model list' : 'Show model list'}
+          aria-label={isOpen() ? 'Close' : 'Open model list'}
           aria-expanded={isOpen()}
           aria-haspopup="listbox"
           onClick={e => {
             e.stopPropagation();
-            if (isOpen()) setIsOpen(false);
+            if (isOpen()) closeDropdown();
             else openDropdown();
           }}
           iconProps={{ 'aria-hidden': 'true' }}
           wrapperClass="ml-auto transition-transform duration-200"
-          wrapperClassList={{
-            'rotate-180': isOpen(),
-          }}
+          wrapperClassList={{ 'rotate-180': isOpen() }}
         />
       </div>
+
+      {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class="absolute right-0 left-0 z-10 mt-1 list-none rounded-lg border border-default bg-surface-overlay p-0 shadow-lg shadow-black/30"
-          aria-label="Available models"
+          class={`absolute left-0 right-0 z-50 list-none rounded-lg border border-default bg-surface-overlay p-0 shadow-lg shadow-black/30 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
           role="listbox"
         >
           {/* Filter input */}
-          <li class="p-2 border-b border-default">
+          <li class="sticky top-0 z-10 p-2 bg-surface-overlay border-b border-default">
             <input
               ref={filterInputRef}
               type="text"
               value={filterText()}
-              onInput={e => setFilterText(e.currentTarget.value)}
+              onInput={e => {
+                setFilterText(e.currentTarget.value);
+                setHighlightedIndex(0);
+              }}
               placeholder="Type to filter..."
               class="w-full bg-surface-card border border-default rounded px-2 py-1 text-[12px] text-primary placeholder-muted outline-none focus:border-brand/50"
             />
           </li>
-          {/* Arena modes section */}
-          <Show when={filteredArenaModels().length > 0}>
-            <For each={filteredArenaModels()}>
-              {model => (
-                <ModelOption
-                  model={model}
-                  isArena={true}
-                  increment={incrementModelCount}
-                  decrement={decrementModelCount}
-                  reset={resetModelCount}
-                />
-              )}
-            </For>
-            <li class="mx-2 border-t border-default" aria-hidden="true" />
-          </Show>
-          {/* Regular models */}
-          <For
-            each={filteredRegularModels()}
-            fallback={
-              <li class="p-2 text-[14px] leading-normal font-medium tracking-[-0.14px] text-muted">
-                No models found
-              </li>
-            }
-          >
-            {model => (
-              <ModelOption
-                model={model}
-                isArena={false}
-                increment={incrementModelCount}
-                decrement={decrementModelCount}
-                reset={resetModelCount}
-              />
-            )}
+
+          {/* Model options */}
+          <For each={filteredModels()}>
+            {(model, index) => {
+              const isHighlighted = () => index() === highlightedIndex();
+              const isArena = isArenaMode(model.model);
+              return (
+                <li
+                  role="option"
+                  aria-selected={model.count > 0}
+                  class={`flex items-center gap-2 px-3 py-2 cursor-pointer transition-colors ${isHighlighted() ? 'bg-brand/10' : model.count > 0 ? 'bg-brand/5' : 'hover:bg-surface-hover'}`}
+                  onMouseEnter={() => setHighlightedIndex(index())}
+                  onClick={() => {
+                    if (model.count > 0) resetModelCount(model);
+                    else incrementModelCount(model);
+                  }}
+                >
+                  {/* Counter controls */}
+                  <div class="flex items-center gap-1 flex-shrink-0">
+                    <button
+                      type="button"
+                      class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      onClick={e => {
+                        e.stopPropagation();
+                        decrementModelCount(model);
+                      }}
+                    >
+                      −
+                    </button>
+                    <span class="w-6 text-center text-sm font-medium text-brand">
+                      {model.count}
+                    </span>
+                    <button
+                      type="button"
+                      class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      onClick={e => {
+                        e.stopPropagation();
+                        incrementModelCount(model);
+                      }}
+                    >
+                      +
+                    </button>
+                  </div>
+
+                  {/* Model name */}
+                  <span
+                    class={`text-sm font-medium ${isArena ? 'text-yellow-400' : isHighlighted() ? 'text-primary' : 'text-secondary'}`}
+                  >
+                    {isArena ? '⚔ ' : ''}
+                    {model.model.replace(/^⚔\s*/, '')}
+                  </span>
+
+                  {/* Selected indicator */}
+                  <Show when={model.count > 0}>
+                    <span class="ml-auto text-xs text-brand">✓</span>
+                  </Show>
+                </li>
+              );
+            }}
           </For>
+
+          {/* Empty state */}
+          <Show when={filteredModels().length === 0}>
+            <li class="px-3 py-4 text-center text-sm text-muted">No models match filter</li>
+          </Show>
         </ul>
       </Show>
     </section>
