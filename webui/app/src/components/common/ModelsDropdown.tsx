@@ -123,12 +123,19 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
 
   const [models, setModels] = createSignal<ModelEntry[]>(buildModels());
 
+  const ARENA_MIN_COUNT = 2; // Arena spawns a pair of agents minimum
+
   const updateModel = (name: string, updater: (count: number) => number) => {
     setModels(prev => {
       const isArena = isArenaMode(name);
       return prev.map(m => {
         if (m.model === name) {
-          return { ...m, count: Math.max(0, updater(m.count)) };
+          let newCount = updater(m.count);
+          // Arena: enforce minimum of 2 (a pair), or 0 (deselected)
+          if (isArenaMode(m.model) && newCount > 0 && newCount < ARENA_MIN_COUNT) {
+            newCount = ARENA_MIN_COUNT;
+          }
+          return { ...m, count: Math.max(0, newCount) };
         }
         if (isArena && !isArenaMode(m.model)) return { ...m, count: 0 };
         if (!isArena && isArenaMode(m.model)) return { ...m, count: 0 };
@@ -139,7 +146,14 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
   };
 
   const incrementModelCount = (model: ModelEntry) => updateModel(model.model, c => c + 1);
-  const decrementModelCount = (model: ModelEntry) => updateModel(model.model, c => c - 1);
+  const decrementModelCount = (model: ModelEntry) => {
+    if (isArenaMode(model.model) && model.count <= ARENA_MIN_COUNT) {
+      // Decrementing below minimum removes the arena selection entirely
+      updateModel(model.model, () => 0);
+    } else {
+      updateModel(model.model, c => c - 1);
+    }
+  };
   const resetModelCount = (model: ModelEntry) => updateModel(model.model, () => 0);
 
   const selectedModels = createMemo(() => models().filter(m => m.count > 0));
@@ -173,35 +187,56 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
     setFilterText('');
   };
 
+  // Get highlighted model name to preserve position across state changes
+  const highlightedModelName = () => {
+    const filtered = filteredModels();
+    return filtered[highlightedIndex()]?.model;
+  };
+
+  // After a model change, restore highlighted index to same model name
+  const restoreHighlight = (modelName: string | undefined) => {
+    if (!modelName) return;
+    const newIndex = filteredModels().findIndex(m => m.model === modelName);
+    if (newIndex >= 0) setHighlightedIndex(newIndex);
+  };
+
   // Keyboard handler for the dropdown
   const handleKeyDown = (e: KeyboardEvent) => {
     if (!isOpen()) return;
 
     const filtered = filteredModels();
+    const len = Math.max(filtered.length, 1);
 
     switch (e.key) {
       case 'ArrowDown':
         e.preventDefault();
-        setHighlightedIndex(i => (i + 1) % Math.max(filtered.length, 1));
+        setHighlightedIndex(i => (i + 1) % len);
         break;
       case 'ArrowUp':
         e.preventDefault();
-        setHighlightedIndex(i => (i - 1 + filtered.length) % Math.max(filtered.length, 1));
+        setHighlightedIndex(i => (i - 1 + len) % len);
         break;
-      case 'ArrowRight':
+      case 'ArrowRight': {
         e.preventDefault();
+        const name = highlightedModelName();
         if (filtered[highlightedIndex()]) {
           incrementModelCount(filtered[highlightedIndex()]!);
+          restoreHighlight(name);
         }
         break;
-      case 'ArrowLeft':
+      }
+      case 'ArrowLeft': {
         e.preventDefault();
+        const name = highlightedModelName();
         if (filtered[highlightedIndex()]) {
           decrementModelCount(filtered[highlightedIndex()]!);
+          restoreHighlight(name);
         }
         break;
-      case 'Enter':
+      }
+      case 'Enter': {
         e.preventDefault();
+        const name = highlightedModelName();
         if (filtered[highlightedIndex()]) {
           const model = filtered[highlightedIndex()]!;
           if (model.count > 0) {
@@ -209,8 +244,10 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           } else {
             incrementModelCount(model);
           }
+          restoreHighlight(name);
         }
         break;
+      }
       case 'Escape':
         e.preventDefault();
         closeDropdown();
@@ -239,17 +276,13 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
         dropdownRef = el;
       }}
       aria-label="Model selection"
-      class={`relative ${compact() ? 'w-full' : 'w-fit min-w-[431px]'}`}
+      class={`relative ${compact() ? 'max-w-[360px]' : 'w-fit min-w-[280px] max-w-[431px]'}`}
       onKeyDown={handleKeyDown}
     >
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        classList={{
-          'items-start': hasSelectedModels(),
-          'items-center': !hasSelectedModels(),
-        }}
-        class={`flex gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-default hover:border-default'}`}
+        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-default hover:border-default'}`}
         role="group"
         aria-label="Selected models"
         onClick={e => {

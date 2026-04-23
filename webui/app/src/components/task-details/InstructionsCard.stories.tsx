@@ -181,7 +181,7 @@ export const TaskFeedArenaMode: Story = {
   args: {
     onSubmit: noop,
     showModelSelector: true,
-    selectedModels: [{ model: '⚔ Arena: Balanced', count: 1 }],
+    selectedModels: [{ model: '⚔ Arena: Balanced', count: 2 }],
     onModelsChange: s => log('Models:', s),
     initialText: 'Add rate limiting middleware for API endpoints',
     saveStatus: 'saved',

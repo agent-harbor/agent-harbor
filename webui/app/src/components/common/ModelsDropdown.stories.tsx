@@ -59,7 +59,7 @@ export const MultipleModels: Story = {
 export const ArenaMode: Story = {
   args: {
     availableModels: mockAvailableModels,
-    selectedModels: [{ model: '⚔ Arena: Balanced', count: 1 }],
+    selectedModels: [{ model: '⚔ Arena: Balanced', count: 2 }],
     onSelectionChange: models => console.log('Selection:', models),
   },
 };
@@ -92,7 +92,7 @@ export const CompactArena: Story = {
   ],
   args: {
     availableModels: mockAvailableModels,
-    selectedModels: [{ model: '⚔ Arena: High Effort', count: 1 }],
+    selectedModels: [{ model: '⚔ Arena: High Effort', count: 2 }],
     onSelectionChange: models => console.log('Selection:', models),
     compact: true,
   },
