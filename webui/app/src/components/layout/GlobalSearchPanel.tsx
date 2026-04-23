@@ -33,6 +33,12 @@ export interface GlobalSearchPanelProps {
   isLoading?: boolean;
   /** The current search query (controlled) */
   query?: string;
+  /** Whether semantic search is enabled (affects specs and task titles) */
+  semanticEnabled?: boolean;
+  /** Called when semantic search toggle changes */
+  onSemanticToggle?: (enabled: boolean) => void;
+  /** Whether indexing is available for session content search */
+  indexingAvailable?: boolean;
   /** Called when the user types in the search input */
   onQueryChange?: (query: string) => void;
   /** Called when the user selects a result */
@@ -152,7 +158,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
             <input
               ref={inputRef}
               type="text"
-              placeholder="Search specs, milestones, docs, memory..."
+              placeholder="Search specs, tasks, sessions..."
               class="w-full bg-transparent py-4 text-base text-heading placeholder:text-muted focus:outline-none"
               value={props.query ?? ''}
               onInput={e => {
@@ -167,6 +173,33 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
             <kbd class="ml-3 shrink-0 rounded border border-subtle bg-surface-hover px-1.5 py-0.5 text-xs text-muted">
               ESC
             </kbd>
+          </div>
+
+          {/* Search controls */}
+          <div class="flex items-center gap-3 px-4 py-2 border-b border-subtle text-[10px]">
+            <span class="text-muted">Searches:</span>
+            <span class="text-secondary">specs</span>
+            <span class="text-muted">·</span>
+            <span class="text-secondary">tasks</span>
+            <span class="text-muted">·</span>
+            <span
+              class={`${props.indexingAvailable ? 'text-secondary' : 'text-muted line-through'}`}
+            >
+              sessions{props.indexingAvailable ? '' : ' (no index)'}
+            </span>
+            <div class="ml-auto flex items-center gap-1.5">
+              <button
+                class={`px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
+                  props.semanticEnabled
+                    ? 'bg-brand/10 text-brand border border-brand/30'
+                    : 'text-muted border border-default hover:text-secondary'
+                }`}
+                onClick={() => props.onSemanticToggle?.(!props.semanticEnabled)}
+                title="Semantic search uses AI to find conceptually related results (affects specs and task titles)"
+              >
+                ✧ Semantic
+              </button>
+            </div>
           </div>
 
           {/* Results area */}

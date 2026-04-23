@@ -43,6 +43,10 @@ export function getResultTypeIcon(type: SearchResultType): string {
       return 'code';
     case 'memory':
       return 'brain';
+    case 'task':
+      return 'check-circle';
+    case 'session':
+      return 'terminal';
   }
 }
 
@@ -62,6 +66,10 @@ export function getResultTypeLabel(type: SearchResultType): string {
       return 'Code Doc';
     case 'memory':
       return 'Memory';
+    case 'task':
+      return 'Task';
+    case 'session':
+      return 'Session';
   }
 }
 
@@ -81,6 +89,10 @@ export function getResultTypeColor(type: SearchResultType): string {
       return 'amber';
     case 'memory':
       return 'purple';
+    case 'task':
+      return 'cyan';
+    case 'session':
+      return 'orange';
   }
 }
 

@@ -48,6 +48,7 @@ import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { AccountMenu } from '../components/layout/AccountMenu';
+import { GlobalSearchPanel } from '../components/layout/GlobalSearchPanel';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -318,6 +319,10 @@ const AppPageLayout = (props: {
   headerCenter?: any;
   headerRight?: any;
 }) => {
+  const [searchOpen, setSearchOpen] = createSignal(false);
+  const [searchQuery, setSearchQuery] = createSignal('');
+  const [semanticEnabled, setSemanticEnabled] = createSignal(false);
+
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
@@ -325,9 +330,28 @@ const AppPageLayout = (props: {
           <div class="flex items-center">
             {/* Left: sidebar toggle */}
             <div class="flex items-center gap-2 flex-shrink-0">{props.headerLeft}</div>
-            {/* Center: breadcrumbs (absolutely centered) */}
+            {/* Center: search bar + breadcrumbs */}
             <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <div class="pointer-events-auto">{props.headerCenter}</div>
+              <div class="pointer-events-auto flex items-center gap-3">
+                <button
+                  class="flex items-center gap-2 rounded-lg border border-default bg-surface-hover/30 px-3 py-1 text-xs text-muted hover:text-secondary hover:border-brand/30 transition-colors cursor-pointer"
+                  onClick={() => setSearchOpen(true)}
+                >
+                  <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                    />
+                  </svg>
+                  <span class="hidden sm:inline">Search</span>
+                  <kbd class="hidden sm:inline rounded border border-default bg-surface-hover px-1 py-0.5 text-[9px] text-muted font-mono">
+                    ⌘K
+                  </kbd>
+                </button>
+                {props.headerCenter}
+              </div>
             </div>
             {/* Right: account menu, then rightmost sidebar toggle */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
@@ -336,6 +360,17 @@ const AppPageLayout = (props: {
             </div>
           </div>
         </header>
+        {/* Global search overlay */}
+        <GlobalSearchPanel
+          isOpen={searchOpen()}
+          results={[]}
+          query={searchQuery()}
+          onQueryChange={setSearchQuery}
+          onClose={() => setSearchOpen(false)}
+          semanticEnabled={semanticEnabled()}
+          onSemanticToggle={setSemanticEnabled}
+          indexingAvailable={true}
+        />
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>

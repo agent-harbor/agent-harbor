@@ -1718,7 +1718,7 @@ export interface MemorySearchResult {
 /**
  * Result type for semantic search across the workspace index.
  */
-export type SearchResultType = 'spec' | 'milestone' | 'code_doc' | 'memory';
+export type SearchResultType = 'spec' | 'milestone' | 'code_doc' | 'memory' | 'task' | 'session';
 
 /**
  * A single result from a semantic search query.

@@ -48,11 +48,20 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
 
-- **Header**: Agent Harbor logo, title "Agent Harbor" (without sub-title), navigation, and account menu.
+- **Header**: Navigation controls, centered search/breadcrumbs, and account menu.
+  - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
+    Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
+    - **Specs and milestones**: Specification documents and milestone progress
+    - **Task titles**: All task/session titles (current and historical)
+    - **Session contents**: Full coding session content (when indexing is enabled)
+    - **Semantic search toggle**: Enables AI-powered conceptual search for specs
+      and task titles (uses vector embeddings). Session content search always uses
+      keyword/full-text search regardless of this toggle.
   - **Account Menu** (upper-right corner):
     - **Platform version**: User avatar/name dropdown with team and executor info
     - **Local version**: Hamburger/settings icon (single user, no teams)
     - See [Account Menu](#account-menu) section below for full specification.
+  - **Footer**: Keyboard shortcuts on left, "Agent Harbor v{version}" on right.
 - **Tasks**: Chronological list of recent tasks (completed, active, merged) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
   - **Responsive Grid Layout**: On wider viewports, tasks display in a multi-column grid:
     - **Wide screens** (≥1200px): Up to 2 columns of task cards
