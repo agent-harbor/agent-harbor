@@ -177,9 +177,23 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       data-card-type={props.type}
       aria-label={`${props.type} activity card: ${props.title}`}
     >
-      {/* Chat-style header: sender name + action label left, controls right */}
+      {/* Chat-style header: avatar + sender name + action label left, controls right */}
       <header class="flex items-center justify-between px-3 pt-2 pb-1">
-        <div class="flex items-center gap-1.5 min-w-0">
+        <div class="flex items-center gap-2 min-w-0">
+          {/* Avatar */}
+          <Show when={props.senderName}>
+            <div
+              class={`
+                w-5 h-5 rounded-full flex-shrink-0
+                flex items-center justify-center
+                text-[9px] font-bold
+                ${props.type === 'user' ? 'bg-orange-500/20 text-orange-400' : 'bg-brand/20 text-brand'}
+              `}
+            >
+              {props.senderName!.charAt(0).toUpperCase()}
+            </div>
+          </Show>
+
           <Show
             when={props.senderName}
             fallback={

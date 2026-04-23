@@ -55,7 +55,6 @@ import { UserCard } from '../components/task-details/cards/UserCard';
 import { HeroCard } from '../components/task-details/HeroCard';
 import { RanCard } from '../components/task-details/cards/RanCard';
 import { ReadCard } from '../components/task-details/cards/ReadCard';
-import { useHeroCardDocking } from '../hooks/useHeroCardDocking';
 
 // =============================================================================
 // Mock data factories
@@ -650,16 +649,11 @@ const agentName = 'Opus 4.7';
 
 const TaskDetailsContent = (props: {
   session: SessionCardViewProps;
-  forceDocked?: boolean;
   isTaskListVisible: boolean;
   isFilesVisible: boolean;
 }) => {
   const [isFileListOpen, setFileListOpen] = createSignal(false);
   const [isFileListPinned, setFileListPinned] = createSignal(false);
-  const docking = useHeroCardDocking();
-  // Allow stories to force the docked state for visual review
-  const isDocked = () => props.forceDocked ?? docking.isDocked();
-  const { registerHeroRef, undock } = docking;
 
   // Refs for each file's diff section, keyed by file path
   const fileRefs: Record<string, HTMLElement | undefined> = {};
@@ -762,48 +756,19 @@ const TaskDetailsContent = (props: {
               timestamp="10:24:15"
               senderName={agentName}
             />
-            <BranchInsertionPoint position={6} onBranch={pos => console.log('Branch at', pos)} />
-            {/* Hero card: in-timeline when visible, hides when docked */}
-            <div ref={registerHeroRef}>
-              <Show when={!isDocked()}>
-                <HeroCard
-                  elapsedMs={45000}
-                  isRunning={true}
-                  onStop={() => {}}
-                  isDocked={false}
-                  onUndock={undock}
-                >
-                  <RanCard
-                    command="npx vitest run tests/auth.test.ts"
-                    exitCode={0}
-                    timestamp="10:24:30"
-                    senderName={agentName}
-                  />
-                </HeroCard>
-              </Show>
-            </div>
-            <BranchInsertionPoint position={7} onBranch={pos => console.log('Branch at', pos)} />
           </div>
         </div>
-        {/* Docked hero card: appears above InstructionsCard when scrolled out of timeline */}
-        <Show when={isDocked()}>
-          <div class="border-t border-default p-4">
-            <HeroCard
-              elapsedMs={45000}
-              isRunning={true}
-              onStop={() => {}}
-              isDocked={true}
-              onUndock={undock}
-            >
-              <RanCard
-                command="npx vitest run tests/auth.test.ts"
-                exitCode={0}
-                timestamp="10:24:30"
-                senderName={agentName}
-              />
-            </HeroCard>
-          </div>
-        </Show>
+        {/* Active card: always docked above InstructionsCard, outside scroll area */}
+        <div class="border-t border-default/30">
+          <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
+            <RanCard
+              command="npx vitest run tests/auth.test.ts"
+              exitCode={0}
+              timestamp="10:24:30"
+              senderName={agentName}
+            />
+          </HeroCard>
+        </div>
         {/* Instructions card: persistent input for providing instructions to the agent */}
         <div class="border-t border-default p-4">
           <InstructionsCard
@@ -1130,79 +1095,6 @@ export const TaskDetailsPage: Story = {
       >
         <TaskDetailsContent
           session={session}
-          isTaskListVisible={isTaskListVisible()}
-          isFilesVisible={isFilesVisible()}
-        />
-      </AppPageLayout>
-    );
-  },
-};
-
-/**
- * Task details with the HeroCard docked above the InstructionsCard.
- * Simulates the state where the user has scrolled the activity timeline
- * past the hero card, causing it to dock just above the input area.
- */
-export const TaskDetailsDockedHero: Story = {
-  render: () => {
-    const [isTaskListVisible, setTaskListVisible] = createSignal(true);
-    const [isFilesVisible, setFilesVisible] = createSignal(true);
-
-    const session = createSessionViewProps({
-      sessionId: 'session-docked',
-      prompt: 'Implement OAuth2 authentication with refresh token rotation',
-      sessionStatus: 'running',
-      repoName: 'agent-harbor-core',
-      branch: 'feature/oauth2',
-      activityLines: [
-        'Thoughts: Planning OAuth2 implementation',
-        'Tool usage: read src/auth/index.ts',
-        'File edits: src/auth/oauth2.ts (+25 -3)',
-      ],
-      canStop: true,
-      canCancel: true,
-    });
-
-    return (
-      <AppPageLayout
-        headerRight={
-          <div class="flex items-center gap-3">
-            <button
-              onClick={() => setTaskListVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle task list"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-            <SessionBreadcrumbs
-              workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-              siblings={[
-                { id: 'sibling-1', name: 'oauth2-auth-impl' },
-                { id: 'sibling-2', name: 'fix-token-refresh' },
-              ]}
-              onNavigate={id => console.log('Navigate to session:', id)}
-              onWorkspaceClick={() => console.log('Back to workspace')}
-            />
-            <button
-              onClick={() => setFilesVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle files panel"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
-          </div>
-        }
-      >
-        <TaskDetailsContent
-          session={session}
-          forceDocked={true}
           isTaskListVisible={isTaskListVisible()}
           isFilesVisible={isFilesVisible()}
         />

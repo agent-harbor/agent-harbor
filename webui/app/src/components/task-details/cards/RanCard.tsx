@@ -227,14 +227,19 @@ function PipelineCommandDisplay(props: {
 
               return (
                 <>
-                  {/* Pipe with inline byte-count indicator */}
+                  {/* Pipe with byte-count pill */}
                   <Show when={i > 0}>
-                    <span class="text-purple-400 font-medium">{leadingWs}|</span>
-                    <Show when={stages[i - 1]?.outputBytes}>
-                      <span class="text-[8px] text-muted mx-0.5 select-none">
+                    <Show
+                      when={stages[i - 1]?.outputBytes}
+                      fallback={<span class="text-purple-400 font-medium">{leadingWs}| </span>}
+                    >
+                      <span class="text-purple-400 font-medium">{leadingWs}</span>
+                      <span
+                        class="inline-flex items-center mx-0.5 px-1 rounded-sm bg-purple-500/10 text-[8px] text-purple-300 select-none"
+                        title={`${stages[i - 1]!.outputBytes} bytes`}
+                      >
                         {formatBytes(stages[i - 1]!.outputBytes)}
                       </span>
-                      <span class="text-purple-400 font-medium">|</span>
                     </Show>
                     <span>{trailingWs || ' '}</span>
                   </Show>
