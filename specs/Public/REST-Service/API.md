@@ -1084,6 +1084,145 @@ Endpoints for querying registered executor hosts and fleet availability.
   - This endpoint does not reserve executors; it only checks availability.
   - Use this before `POST /api/v1/tasks` with `fleet.mode: "multi-os"` to pre-validate fleet requirements.
 
+#### Manager Agent
+
+Endpoints for querying the manager agent's online status and managing
+communication channels (Slack, Discord, Email, Webhook) used for
+notifications and task updates.
+
+##### Manager Status
+
+- `GET /api/v1/manager/status`
+
+Response `200 OK`:
+
+```json
+{
+  "online": true,
+  "uptime": 3600,
+  "version": "0.5.0"
+}
+```
+
+##### List Channels
+
+- `GET /api/v1/manager/channels`
+
+Response `200 OK`:
+
+```json
+[
+  {
+    "id": "ch-01HVZ...",
+    "type": "slack",
+    "name": "Engineering Slack",
+    "enabled": true,
+    "config": {
+      "webhook_url": "https://hooks.slack.com/services/...",
+      "channel_name": "#dev-agents"
+    },
+    "lastUsed": "2026-04-22T10:30:00Z",
+    "status": "connected"
+  }
+]
+```
+
+##### Create Channel
+
+- `POST /api/v1/manager/channels`
+
+Registers a new communication channel. The `config` object varies by `type`:
+
+- **slack**: `webhook_url` (string, required), `bot_token` (string, optional), `channel_name` (string, required)
+- **discord**: `webhook_url` (string, required), `server_id` (string, optional)
+- **email**: `smtp_host` (string, required), `smtp_port` (string, required), `from_address` (string, required), `to_addresses` (string, required, comma-separated)
+- **webhook**: `url` (string, required), `secret` (string, optional), `method` (string, optional, defaults to `"POST"`)
+
+Request:
+
+```json
+{
+  "type": "slack",
+  "name": "Engineering Slack",
+  "config": {
+    "webhook_url": "https://hooks.slack.com/services/T00/B00/xxx",
+    "bot_token": "xoxb-...",
+    "channel_name": "#dev-agents"
+  }
+}
+```
+
+Response `201 Created`:
+
+```json
+{
+  "id": "ch-01HVZ...",
+  "type": "slack",
+  "name": "Engineering Slack",
+  "enabled": true,
+  "config": {
+    "webhook_url": "https://hooks.slack.com/services/T00/B00/xxx",
+    "channel_name": "#dev-agents"
+  },
+  "status": "connected"
+}
+```
+
+Note: Sensitive values (e.g., `bot_token`) are redacted in responses.
+
+##### Get Channel
+
+- `GET /api/v1/manager/channels/:id`
+
+Response `200 OK`: Same shape as a single item in the list response.
+
+##### Update Channel
+
+- `PATCH /api/v1/manager/channels/:id`
+
+Request (all fields optional):
+
+```json
+{
+  "enabled": false,
+  "config": {
+    "channel_name": "#dev-alerts"
+  }
+}
+```
+
+Response `200 OK`: Updated channel object.
+
+##### Delete Channel
+
+- `DELETE /api/v1/manager/channels/:id`
+
+Response `204 No Content`.
+
+##### Test Channel
+
+- `POST /api/v1/manager/channels/:id/test`
+
+Sends a test message through the channel to verify connectivity.
+
+Response `200 OK`:
+
+```json
+{
+  "success": true,
+  "message": "Test message delivered successfully"
+}
+```
+
+On failure:
+
+```json
+{
+  "success": false,
+  "message": "Connection refused: invalid webhook URL"
+}
+```
+
 #### Semantic Search
 
 Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search over project documentation stored in `.ah/semantic-index.db`).

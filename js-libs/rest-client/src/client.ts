@@ -100,6 +100,7 @@ import type {
   ManagerNotification,
   NotificationListResponse,
   NotificationChannel,
+  CreateChannelRequest,
   UpdateChannelRequest,
   Credential,
   CreateCredentialRequest,
@@ -1539,7 +1540,33 @@ export class ApiClient {
    * @returns Array of notification channels
    */
   async listChannels(): Promise<NotificationChannel[]> {
-    return this.request('/channels');
+    return this.request('/manager/channels');
+  }
+
+  /**
+   * Gets a specific notification channel by ID.
+   *
+   * @param id - Channel ID
+   * @returns Channel details
+   */
+  async getChannel(id: string): Promise<NotificationChannel> {
+    return this.request(`/manager/channels/${id}`);
+  }
+
+  /**
+   * Creates a new notification channel.
+   *
+   * Registers a communication channel (Slack, Discord, Email, or Webhook)
+   * for the manager agent to send notifications and task updates.
+   *
+   * @param data - Channel creation request with type, name, and config
+   * @returns Created channel
+   */
+  async createChannel(data: CreateChannelRequest): Promise<NotificationChannel> {
+    return this.request('/manager/channels', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    });
   }
 
   /**
@@ -1550,7 +1577,7 @@ export class ApiClient {
    * @returns Updated channel
    */
   async updateChannel(id: string, data: UpdateChannelRequest): Promise<NotificationChannel> {
-    return this.request(`/channels/${id}`, {
+    return this.request(`/manager/channels/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(data),
     });
@@ -1563,7 +1590,7 @@ export class ApiClient {
    * @returns Success status
    */
   async testChannel(id: string): Promise<{ success: boolean; message: string }> {
-    return this.request(`/channels/${id}/test`, {
+    return this.request(`/manager/channels/${id}/test`, {
       method: 'POST',
     });
   }
@@ -1574,9 +1601,18 @@ export class ApiClient {
    * @param id - Channel ID
    */
   async deleteChannel(id: string): Promise<void> {
-    await this.request(`/channels/${id}`, {
+    await this.request(`/manager/channels/${id}`, {
       method: 'DELETE',
     });
+  }
+
+  /**
+   * Gets the manager agent's online status.
+   *
+   * @returns Manager status including online state and uptime
+   */
+  async getManagerStatus(): Promise<{ online: boolean; uptime: number; version: string }> {
+    return this.request('/manager/status');
   }
 
   // ===========================================================================

@@ -727,6 +727,9 @@ A hamburger/settings icon (≡) opens a dropdown menu with:
     - Each channel: network name + status (e.g., "Slack — online", "Discord — offline")
     - Click to open the channel (network-specific URL) or copy the handle
   - "Onboard to new channel" option at the bottom — launches the channel onboarding wizard
+    (uses `POST /api/v1/manager/channels` with channel-type-specific config;
+    see [REST-Service/API.md](REST-Service/API.md) Manager Agent section for
+    request/response shapes and per-type config requirements)
 
 - **Settings** link
 - **About Agent Harbor** link
@@ -743,7 +746,7 @@ A user avatar/name button opens a dropdown menu with:
     - Click OS to see individual executors with Copy ID
   - **Manager Agent** sub-section (same as local mode, scoped to team):
     - Status indicator + channel presence list
-    - "Onboard to new channel" option
+    - "Onboard to new channel" option (same API as local mode: `POST /api/v1/manager/channels`)
 - **Account Settings** link
 - **Sign Out** link
 
@@ -762,12 +765,17 @@ The Copy ID action copies the identifier to the clipboard with a brief
 
 **Standard REST API** (available in local mode — see [REST-Service/API.md](REST-Service/API.md)):
 
-| Method | Path                        | Description                        |
-| ------ | --------------------------- | ---------------------------------- |
-| GET    | `/api/v1/executors/summary` | Executor counts by OS              |
-| GET    | `/api/v1/executors`         | List individual executors with IDs |
-| GET    | `/api/v1/manager/status`    | Manager agent online status        |
-| GET    | `/api/v1/manager/channels`  | Communication channel presence     |
+| Method | Path                                | Description                        |
+| ------ | ----------------------------------- | ---------------------------------- |
+| GET    | `/api/v1/executors/summary`         | Executor counts by OS              |
+| GET    | `/api/v1/executors`                 | List individual executors with IDs |
+| GET    | `/api/v1/manager/status`            | Manager agent online status        |
+| POST   | `/api/v1/manager/channels`          | Register a new channel             |
+| GET    | `/api/v1/manager/channels`          | List registered channels           |
+| GET    | `/api/v1/manager/channels/:id`      | Get channel details                |
+| PATCH  | `/api/v1/manager/channels/:id`      | Update channel config              |
+| DELETE | `/api/v1/manager/channels/:id`      | Unregister a channel               |
+| POST   | `/api/v1/manager/channels/:id/test` | Send test message                  |
 
 **Platform API** (multi-user/team features — see [Platform-Commercial.md](Platform-Commercial.md)):
 

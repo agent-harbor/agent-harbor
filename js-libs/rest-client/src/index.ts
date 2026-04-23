@@ -206,6 +206,11 @@ export type {
   ChannelType,
   ChannelStatus,
   NotificationChannel,
+  SlackChannelConfig,
+  DiscordChannelConfig,
+  EmailChannelConfig,
+  WebhookChannelConfig,
+  CreateChannelRequest,
   UpdateChannelRequest,
   // Credential types
   CredentialStatus,

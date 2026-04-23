@@ -1832,6 +1832,74 @@ export interface NotificationChannel {
 }
 
 /**
+ * Channel-specific configuration for Slack connections.
+ */
+export interface SlackChannelConfig {
+  /** Slack incoming webhook URL */
+  webhook_url: string;
+  /** Slack bot token (optional, for richer integrations) */
+  bot_token?: string;
+  /** Slack channel name (e.g., "#dev-agents") */
+  channel_name: string;
+}
+
+/**
+ * Channel-specific configuration for Discord connections.
+ */
+export interface DiscordChannelConfig {
+  /** Discord webhook URL */
+  webhook_url: string;
+  /** Discord server (guild) ID */
+  server_id?: string;
+}
+
+/**
+ * Channel-specific configuration for Email connections.
+ */
+export interface EmailChannelConfig {
+  /** SMTP server hostname */
+  smtp_host: string;
+  /** SMTP server port */
+  smtp_port: string;
+  /** Sender email address */
+  from_address: string;
+  /** Comma-separated recipient email addresses */
+  to_addresses: string;
+}
+
+/**
+ * Channel-specific configuration for generic Webhook connections.
+ */
+export interface WebhookChannelConfig {
+  /** Webhook endpoint URL */
+  url: string;
+  /** Shared secret for request signing */
+  secret?: string;
+  /** HTTP method (defaults to "POST") */
+  method?: string;
+}
+
+/**
+ * Request body for creating a new notification channel.
+ *
+ * The `config` object shape depends on `type`:
+ * - `slack`: {@link SlackChannelConfig}
+ * - `discord`: {@link DiscordChannelConfig} (mapped to Record<string, string>)
+ * - `email`: {@link EmailChannelConfig}
+ * - `webhook`: {@link WebhookChannelConfig}
+ *
+ * All config values are transmitted as `Record<string, string>` on the wire.
+ */
+export interface CreateChannelRequest {
+  /** Channel type */
+  type: ChannelType;
+  /** Human-readable channel name */
+  name: string;
+  /** Channel-specific configuration */
+  config: Record<string, string>;
+}
+
+/**
  * Request body for updating a notification channel.
  */
 export interface UpdateChannelRequest {
