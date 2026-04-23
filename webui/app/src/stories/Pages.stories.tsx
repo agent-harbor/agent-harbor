@@ -646,6 +646,8 @@ const mockTaskHistory: TaskListItemProps[] = [
   },
 ];
 
+const agentName = 'Opus 4.7';
+
 const TaskDetailsContent = (props: {
   session: SessionCardViewProps;
   forceDocked?: boolean;
@@ -705,6 +707,7 @@ const TaskDetailsContent = (props: {
             <ThoughtCard
               thought="I'll analyze the existing auth module and implement OAuth2 with PKCE flow and refresh token rotation..."
               timestamp="10:23:15"
+              senderName={agentName}
             />
             <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
             <ReadCard
@@ -713,11 +716,13 @@ const TaskDetailsContent = (props: {
                 { path: 'src/auth/token.ts', startLine: 12, endLine: 38 },
               ]}
               timestamp="10:23:30"
+              senderName={agentName}
             />
             <BranchInsertionPoint position={2} onBranch={pos => console.log('Branch at', pos)} />
             <ThoughtCard
               thought="The existing token module handles basic JWT creation. I need to extend it with refresh token support and add a TokenStore for persistent storage."
               timestamp="10:23:45"
+              senderName={agentName}
             />
             <BranchInsertionPoint position={3} onBranch={pos => console.log('Branch at', pos)} />
             <UserCard
@@ -735,12 +740,14 @@ const TaskDetailsContent = (props: {
                 linesRemoved: f.linesRemoved,
               }))}
               timestamp="10:24:00"
+              senderName={agentName}
             />
             <BranchInsertionPoint position={4} onBranch={pos => console.log('Branch at', pos)} />
             <RanCard
               command="cat src/auth/oauth2.ts | grep -n 'async' | head -5"
               exitCode={0}
               timestamp="10:24:10"
+              senderName={agentName}
               pipelineStages={[
                 { command: 'cat', exitCode: 0, outputBytes: 1240, skipped: false },
                 { command: 'grep', exitCode: 0, outputBytes: 186, skipped: false },
@@ -749,7 +756,12 @@ const TaskDetailsContent = (props: {
               output={`4:export async function authenticate(config: AuthConfig): Promise<Token> {\n14:      const refreshed = await refreshToken(existing.refreshToken, config);\n22:  const response = await fetch(config.tokenUrl, {\n32:  const token = await createToken(response);\n33:  await tokenStore.save(token);`}
             />
             <BranchInsertionPoint position={5} onBranch={pos => console.log('Branch at', pos)} />
-            <RanCard command="npx tsc --noEmit" exitCode={0} timestamp="10:24:15" />
+            <RanCard
+              command="npx tsc --noEmit"
+              exitCode={0}
+              timestamp="10:24:15"
+              senderName={agentName}
+            />
             <BranchInsertionPoint position={6} onBranch={pos => console.log('Branch at', pos)} />
             {/* Hero card: in-timeline when visible, hides when docked */}
             <div ref={registerHeroRef}>
@@ -765,6 +777,7 @@ const TaskDetailsContent = (props: {
                     command="npx vitest run tests/auth.test.ts"
                     exitCode={0}
                     timestamp="10:24:30"
+                    senderName={agentName}
                   />
                 </HeroCard>
               </Show>
@@ -786,6 +799,7 @@ const TaskDetailsContent = (props: {
                 command="npx vitest run tests/auth.test.ts"
                 exitCode={0}
                 timestamp="10:24:30"
+                senderName={agentName}
               />
             </HeroCard>
           </div>

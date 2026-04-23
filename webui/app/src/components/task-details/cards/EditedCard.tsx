@@ -55,6 +55,8 @@ export interface EditedCardProps {
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
+  /** Sender name for the activity card header */
+  senderName?: string;
 }
 
 // =============================================================================
@@ -347,6 +349,8 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
     <ActivityCard
       type="edited"
       title={title()}
+      senderName={props.senderName}
+      actionLabel={`edited ${props.files.length} file${props.files.length !== 1 ? 's' : ''}`}
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}

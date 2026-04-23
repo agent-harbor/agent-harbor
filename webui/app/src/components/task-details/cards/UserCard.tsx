@@ -69,11 +69,6 @@ export interface UserCardProps {
  * @param userName - Optional user name for collaborative mode
  * @returns Title string (e.g., "YOU WROTE", "JOHN SAID")
  */
-function generateTitle(inputType: UserInputType, userName?: string): string {
-  const verb = inputType === 'audio' ? 'SAID' : 'WROTE';
-  const subject = userName ? userName.toUpperCase() : 'YOU';
-  return `${subject} ${verb}`;
-}
 
 // =============================================================================
 // Sub-components
@@ -193,9 +188,6 @@ export function UserCard(props: UserCardProps): JSX.Element {
   // Track hover state for showing edit button
   const [isHovered, setIsHovered] = createSignal(false);
 
-  // Generate title
-  const title = () => generateTitle(props.inputType, props.userName);
-
   // Handle copy
   const handleCopy = () => {
     void navigator.clipboard.writeText(props.content);
@@ -218,7 +210,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
     <div onMouseEnter={() => setIsHovered(true)} onMouseLeave={() => setIsHovered(false)}>
       <ActivityCard
         type="user"
-        title={title()}
+        senderName={props.userName ?? 'You'}
         timestamp={props.timestamp}
         isDimmed={props.isDimmed ?? false}
         onCopy={handleCopy}

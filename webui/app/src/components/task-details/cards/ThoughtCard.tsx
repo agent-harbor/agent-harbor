@@ -41,6 +41,8 @@ export interface ThoughtCardProps {
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
+  /** Sender name for the activity card header */
+  senderName?: string;
 }
 
 /**
@@ -263,6 +265,8 @@ export function ThoughtCard(props: ThoughtCardProps): JSX.Element {
     <ActivityCard
       type="thought"
       title="Thinking..."
+      senderName={props.senderName}
+      actionLabel="thinking"
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}

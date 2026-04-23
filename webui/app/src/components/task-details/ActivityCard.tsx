@@ -56,7 +56,11 @@ export interface ActivityCardProps {
   /** Type of the card (determines title styling) */
   type: ActivityCardTypeLabel;
   /** Title text shown in the floating title box */
-  title: string;
+  title?: string;
+  /** Sender name displayed as the primary label (e.g., "You", "Opus 4.7", "Alice") */
+  senderName?: string | undefined;
+  /** Short action label shown after sender name (e.g., "thinking", "edited 3 files") */
+  actionLabel?: string | undefined;
   /** Timestamp string for display */
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
@@ -173,18 +177,35 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
       data-card-type={props.type}
       aria-label={`${props.type} activity card: ${props.title}`}
     >
-      {/* Compact header: type label left, controls right (controls visible on hover) */}
+      {/* Chat-style header: sender name + action label left, controls right */}
       <header class="flex items-center justify-between px-3 pt-2 pb-1">
         <div class="flex items-center gap-1.5 min-w-0">
-          <span
-            class={`text-[10px] font-bold uppercase tracking-wider ${accentColor().split(' ')[0]}`}
+          <Show
+            when={props.senderName}
+            fallback={
+              <>
+                <span
+                  class={`text-[10px] font-bold uppercase tracking-wider ${accentColor().split(' ')[0]}`}
+                >
+                  {icon()} {props.type}
+                </span>
+                <span class="text-muted text-[10px]">·</span>
+                <h4
+                  class="text-xs text-secondary truncate"
+                  title={props.title}
+                  data-testid="card-title"
+                >
+                  {props.title}
+                </h4>
+              </>
+            }
           >
-            {icon()} {props.type}
-          </span>
-          <span class="text-muted text-[10px]">·</span>
-          <h4 class="text-xs text-secondary truncate" title={props.title} data-testid="card-title">
-            {props.title}
-          </h4>
+            <span class="text-xs font-semibold text-primary">{props.senderName}</span>
+            <Show when={props.actionLabel}>
+              <span class="text-muted text-[10px]">·</span>
+              <span class="text-[10px] text-muted">{props.actionLabel}</span>
+            </Show>
+          </Show>
         </div>
 
         {/* Controls — visible on hover */}

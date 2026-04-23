@@ -69,6 +69,8 @@ export interface RanCardProps {
   isDimmed?: boolean;
   /** Callback when stop button is clicked */
   onStop?: () => void;
+  /** Sender name for the activity card header */
+  senderName?: string;
 }
 
 // =============================================================================
@@ -503,6 +505,12 @@ export function RanCard(props: RanCardProps): JSX.Element {
     <ActivityCard
       type="ran"
       title={title()}
+      senderName={props.senderName}
+      actionLabel={
+        props.pipelineStages
+          ? `ran ${(props.command.split('|')[0] ?? '').trim().split(' ')[0]}...`
+          : props.command
+      }
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
       onCopy={handleCopy}
