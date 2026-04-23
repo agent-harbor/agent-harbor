@@ -222,8 +222,6 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
   const arenaModels = createMemo(() => models().filter(m => isArenaMode(m.model)));
   const regularModels = createMemo(() => models().filter(m => !isArenaMode(m.model)));
 
-  const toggleDropdown = () => setIsOpen(prev => !prev);
-
   createEffect(() => {
     if (!isOpen()) return;
     const handleClickOutside = (event: MouseEvent) => {
@@ -237,6 +235,22 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
   });
 
   const compact = () => props.compact ?? false;
+  const [filterText, setFilterText] = createSignal('');
+  let filterInputRef: HTMLInputElement | undefined;
+
+  const filteredArenaModels = createMemo(() =>
+    arenaModels().filter(m => m.model.toLowerCase().includes(filterText().toLowerCase())),
+  );
+  const filteredRegularModels = createMemo(() =>
+    regularModels().filter(m => m.model.toLowerCase().includes(filterText().toLowerCase())),
+  );
+
+  const openDropdown = () => {
+    setIsOpen(true);
+    setFilterText('');
+    // Focus input after DOM update
+    requestAnimationFrame(() => filterInputRef?.focus());
+  };
 
   return (
     <section
@@ -246,14 +260,20 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       aria-label="Model selection"
       class={`relative ${compact() ? 'w-full' : 'w-fit min-w-[431px]'}`}
     >
+      {/* Control area — clicking anywhere opens dropdown */}
       <div
         classList={{
           'items-start': hasSelectedModels(),
           'items-center': !hasSelectedModels(),
         }}
-        class={`flex gap-2 rounded-lg border border-default bg-surface-card ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'}`}
+        class={`flex gap-2 rounded-lg border border-default bg-surface-card cursor-pointer ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'hover:border-default'}`}
         role="group"
         aria-label="Selected models"
+        onClick={e => {
+          // Don't toggle if clicking a badge button
+          if ((e.target as HTMLElement).closest('button')) return;
+          if (!isOpen()) openDropdown();
+        }}
       >
         <Icon aria-hidden="true" variant="models" as="div" wrapperSize={compact() ? 'sm' : 'md'} />
         <ul
@@ -291,7 +311,11 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           aria-label={isOpen() ? 'Hide model list' : 'Show model list'}
           aria-expanded={isOpen()}
           aria-haspopup="listbox"
-          onClick={toggleDropdown}
+          onClick={e => {
+            e.stopPropagation();
+            if (isOpen()) setIsOpen(false);
+            else openDropdown();
+          }}
           iconProps={{ 'aria-hidden': 'true' }}
           wrapperClass="ml-auto transition-transform duration-200"
           wrapperClassList={{
@@ -305,9 +329,20 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           aria-label="Available models"
           role="listbox"
         >
+          {/* Filter input */}
+          <li class="p-2 border-b border-default">
+            <input
+              ref={filterInputRef}
+              type="text"
+              value={filterText()}
+              onInput={e => setFilterText(e.currentTarget.value)}
+              placeholder="Type to filter..."
+              class="w-full bg-surface-card border border-default rounded px-2 py-1 text-[12px] text-primary placeholder-muted outline-none focus:border-brand/50"
+            />
+          </li>
           {/* Arena modes section */}
-          <Show when={arenaModels().length > 0}>
-            <For each={arenaModels()}>
+          <Show when={filteredArenaModels().length > 0}>
+            <For each={filteredArenaModels()}>
               {model => (
                 <ModelOption
                   model={model}
@@ -322,7 +357,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
           </Show>
           {/* Regular models */}
           <For
-            each={regularModels()}
+            each={filteredRegularModels()}
             fallback={
               <li class="p-2 text-[14px] leading-normal font-medium tracking-[-0.14px] text-muted">
                 No models found
