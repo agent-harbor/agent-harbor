@@ -54,77 +54,44 @@ type ModelItemHandlers = {
   reset: (model: ModelEntry) => void;
 };
 
-type CountButtonProps = {
-  model: ModelEntry;
-  size: 'sm' | 'md';
-} & Pick<ModelItemHandlers, 'increment' | 'decrement'>;
-
-const countIconClass =
-  'bg-surface-hover border border-default rounded-[110px] cursor-pointer hover:border-brand/30';
-
-const CountButtons = (props: CountButtonProps) => (
-  <>
-    <Icon
-      as="button"
-      variant="minus"
-      wrapperSize={props.size}
-      type="button"
-      aria-label="Decrease model count"
-      iconProps={{ 'aria-hidden': 'true' }}
-      onClick={() => props.decrement(props.model)}
-      wrapperClass={`${countIconClass} ${props.size === 'sm' ? 'p-1' : 'p-2'}`}
-    />
-    <output
-      aria-label={`${props.model.count} selected count`}
-      aria-live="polite"
-      class="font-manrope text-[12px] leading-normal font-medium text-brand"
-    >
-      {props.model.count}
-    </output>
-    <Icon
-      as="button"
-      variant="plus"
-      wrapperSize={props.size}
-      type="button"
-      aria-label="Increase model count"
-      iconProps={{ 'aria-hidden': 'true' }}
-      onClick={() => props.increment(props.model)}
-      wrapperClass={`${countIconClass} ${props.size === 'sm' ? 'p-1' : 'p-2'}`}
-    />
-  </>
-);
-
 const ModelBadge = (props: { model: ModelEntry } & ModelItemHandlers) => (
-  <li
-    class={`
-      flex items-center gap-1 rounded-full border border-brand/30
-      bg-surface-overlay p-1
-    `}
-  >
+  <li class="flex items-center gap-0.5 rounded-full border border-brand/30 bg-surface-overlay px-1.5 py-0.5">
     <Show
       when={!isArenaMode(props.model.model)}
-      fallback={<span class="px-1 text-[10px] font-bold text-yellow-400">⚔</span>}
+      fallback={<span class="text-[10px] font-bold text-yellow-400">⚔</span>}
     >
-      <CountButtons
-        model={props.model}
-        size="sm"
-        increment={props.increment}
-        decrement={props.decrement}
-      />
+      {/* Inline text-based counter for compact badge */}
+      <button
+        type="button"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        onClick={() => props.decrement(props.model)}
+        aria-label="Decrease count"
+      >
+        −
+      </button>
+      <span class="text-[11px] font-bold text-brand min-w-[1ch] text-center">
+        {props.model.count}
+      </span>
+      <button
+        type="button"
+        class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold text-muted hover:text-primary hover:bg-surface-hover transition-colors cursor-pointer"
+        onClick={() => props.increment(props.model)}
+        aria-label="Increase count"
+      >
+        +
+      </button>
     </Show>
-    <span class="text-[12px] leading-normal font-semibold tracking-[-0.24px] text-secondary">
+    <span class="text-[11px] font-medium text-secondary px-0.5">
       {props.model.model.replace(/^⚔\s*/, '')}
     </span>
-    <Icon
-      as="button"
-      variant="close"
-      wrapperSize="sm"
+    <button
       type="button"
-      aria-label="Remove model"
-      iconProps={{ 'aria-hidden': 'true' }}
+      class="flex h-4 w-4 items-center justify-center rounded-full text-[10px] text-muted hover:text-red-400 transition-colors cursor-pointer"
       onClick={() => props.reset(props.model)}
-      wrapperClass="cursor-pointer rounded-full border border-red-500/50 hover:border-red-400"
-    />
+      aria-label="Remove model"
+    >
+      ×
+    </button>
   </li>
 );
 
@@ -133,30 +100,54 @@ const ModelOption = (props: { model: ModelEntry; isArena: boolean } & ModelItemH
     role="option"
     aria-selected={props.model.count > 0}
     class={`
-      group flex items-center gap-2 bg-surface-overlay p-2
-      first:rounded-t-lg last:rounded-b-lg
+      group flex items-center gap-2 bg-surface-overlay px-3 py-2
       hover:bg-surface-hover cursor-pointer
+      ${props.model.count > 0 ? 'bg-brand/5' : ''}
     `}
+    onClick={() => {
+      if (props.isArena) {
+        if (props.model.count === 0) props.increment(props.model);
+        else props.reset(props.model);
+      }
+    }}
   >
     <Show
       when={!props.isArena}
-      fallback={<span class="w-8 text-center text-[12px] font-bold text-yellow-400">⚔</span>}
+      fallback={
+        <span class="w-6 text-center text-[14px] font-bold text-yellow-400">
+          {props.model.count > 0 ? '⚔' : '○'}
+        </span>
+      }
     >
-      <CountButtons
-        model={props.model}
-        size="md"
-        increment={props.increment}
-        decrement={props.decrement}
-      />
+      {/* +/- counter for regular models */}
+      <div class="flex items-center gap-1">
+        <button
+          type="button"
+          class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+          onClick={e => {
+            e.stopPropagation();
+            props.decrement(props.model);
+          }}
+          aria-label="Decrease count"
+        >
+          −
+        </button>
+        <span class="w-6 text-center text-sm font-medium text-brand">{props.model.count}</span>
+        <button
+          type="button"
+          class="flex h-6 w-6 items-center justify-center rounded border border-default bg-surface-hover text-sm font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+          onClick={e => {
+            e.stopPropagation();
+            props.increment(props.model);
+          }}
+          aria-label="Increase count"
+        >
+          +
+        </button>
+      </div>
     </Show>
     <span
-      class="text-[14px] leading-normal font-medium text-secondary group-hover:font-bold group-hover:text-primary"
-      classList={{ 'text-yellow-400': props.isArena }}
-      onClick={() => {
-        if (props.isArena && props.model.count === 0) {
-          props.increment(props.model);
-        }
-      }}
+      class={`text-sm font-medium ${props.isArena ? 'text-yellow-400' : 'text-secondary'} group-hover:text-primary`}
     >
       {props.model.model.replace(/^⚔\s*/, '')}
     </span>
