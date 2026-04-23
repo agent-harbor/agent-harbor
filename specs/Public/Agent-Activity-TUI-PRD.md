@@ -76,12 +76,10 @@ The Agent Activity interface moves beyond a simple log stream to a structured **
 
 2. **Hero Card (Active State)**: The active state is highlighted as a "Hero Card".
    - **Purpose**: Displays the **current, ongoing activity** of the agent (e.g. "Running tests...", "Thinking..."). It acts as a "Now Playing" indicator, ensuring the user always knows what the agent is doing right now, regardless of where they are in the history.
-   - **Position**: Normally positioned chronologically in the timeline. When scrolling would hide it from view, it docks/sticks to the bottom of the view, typically immediately above the Instructions Card.
-   - **Forking Behavior**: When the Instructions Card is moved up into the timeline to fork the session, the Hero Card takes the position at the **very bottom** of the view. It remains docked there even as the timeline is scrolled to track the position of the Instructions Card.
-   - **Behavior**: It remains visible by docking to the bottom only when scrolling would otherwise hide it from view, ensuring the current action is always visible while preserving the timeline's chronological order.
-   - **Style**: Uses color and bold text to draw attention.
-   - **Border**: `color:accent` on the border for active states.
-   - **Time Indicator**: While active, the time display shows the **elapsed duration** (e.g. `00:45`) since the action started. Upon completion, it freezes to show the static **end time** (e.g. `14:22`).
+   - **Position**: Always docked immediately above the Instructions Card, outside the scrollable timeline area. Not rendered inline in the timeline.
+   - **Forking Behavior**: When the Instructions Card is moved up into the timeline to fork the session, the Hero Card remains docked at the very bottom of the view.
+   - **Style**: Minimal left accent border (`color:accent`). No status bar or "ACTIVE" badge — the card's position outside the scroll area is sufficient to indicate it's the current action.
+   - **Time Indicator**: Elapsed duration (e.g. `00:45`) shown on hover in the card's control area alongside copy button and timestamp. Not always visible — appears with other controls on mouse hover. Upon completion, freezes to show the static **end time**.
 
 3. **Activity Cards**: Events are encapsulated in "Cards" (using box drawing characters).
    - **Borders**: Borders use a neutral/dim color (e.g., `color:border` or `color:muted`) to reduce visual noise.
