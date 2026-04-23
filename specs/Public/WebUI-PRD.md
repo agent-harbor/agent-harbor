@@ -43,11 +43,16 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 6. Receive non-intrusive error notifications for failed operations without workflow interruption.
 7. Get visual feedback on draft auto-save status for confidence in work persistence.
 
-### Simplified Task-Centric Layout
+### Dashboard Layout
 
-The WebUI follows a simple, task-focused design with two main areas:
+The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
+a simple, task-focused design with two main areas:
 
-- **Header**: Agent Harbor logo, title "Agent Harbor" (without sub-title) and navigation with Settings link.
+- **Header**: Agent Harbor logo, title "Agent Harbor" (without sub-title), navigation, and account menu.
+  - **Account Menu** (upper-right corner):
+    - **Platform version**: User avatar/name dropdown with team and executor info
+    - **Local version**: Hamburger/settings icon (single user, no teams)
+    - See [Account Menu](#account-menu) section below for full specification.
 - **Tasks**: Chronological list of recent tasks (completed, active, merged) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
   - **Responsive Grid Layout**: On wider viewports, tasks display in a multi-column grid:
     - **Wide screens** (≥1200px): Up to 2 columns of task cards
@@ -699,6 +704,69 @@ Filters and branch suggestion endpoints (restored technical details):
 - **Branch suggestions**:
   - Local mode: Use `git for-each-ref` against the local repo, cached in-memory per repo with debounce refresh.
   - Server mode: Query `/api/v1/repos/{id}/branches?query=<prefix>&limit=<n>` backed by the server's in-memory branch cache populated via standard git protocol.
+
+### Account Menu
+
+The account menu appears in the upper-right corner of the header. Its structure
+adapts based on whether the app runs in local mode or platform mode.
+
+#### Local Mode (Single User)
+
+A hamburger/settings icon (≡) opens a dropdown menu with:
+
+- **Executors Section**:
+  - Grouped by OS (macOS, Linux, Windows) with count per OS
+  - Example: `macOS (3)`, `Linux (5)`, `Windows (1)`
+  - Clicking an OS expands a sub-menu listing individual executors
+  - Each executor entry shows its name/hostname and a "Copy ID" action
+  - Executor IDs can be pasted in the chat to tell the manager agent which executors to use for a task
+
+- **Manager Agent Section**:
+  - Status indicator (● online / ○ offline)
+  - Sub-menu showing communication channel presence:
+    - Each channel: network name + status (e.g., "Slack — online", "Discord — offline")
+    - Click to open the channel (network-specific URL) or copy the handle
+  - "Onboard to new channel" option at the bottom — launches the channel onboarding wizard
+
+- **Settings** link
+- **About Agent Harbor** link
+
+#### Platform Mode (Multi-User, Multi-Team)
+
+A user avatar/name button opens a dropdown menu with:
+
+- **User Info**: Name, email, avatar
+- **Team Sections** (one per team the user belongs to):
+  - Team name as section header with role badge (Admin / Operator / Viewer)
+  - **Executors** sub-section (same as local mode, scoped to team):
+    - Grouped by OS with counts
+    - Click OS to see individual executors with Copy ID
+  - **Manager Agent** sub-section (same as local mode, scoped to team):
+    - Status indicator + channel presence list
+    - "Onboard to new channel" option
+- **Account Settings** link
+- **Sign Out** link
+
+#### Executor Identifiers
+
+Executor IDs are short, human-readable identifiers (e.g., `mac-build-01`,
+`linux-gpu-runner-2`) that users can reference in chat messages to direct
+the manager agent to use specific executors:
+
+> "Run the tests on `linux-gpu-runner-2` and build the release on `mac-build-01`"
+
+The Copy ID action copies the identifier to the clipboard with a brief
+"Copied!" tooltip confirmation.
+
+#### API Endpoints
+
+| Method | Path                        | Description                        |
+| ------ | --------------------------- | ---------------------------------- |
+| GET    | `/api/v1/executors/summary` | Executor counts by OS              |
+| GET    | `/api/v1/executors`         | List individual executors with IDs |
+| GET    | `/api/v1/manager/status`    | Manager agent online status        |
+| GET    | `/api/v1/manager/channels`  | Communication channel presence     |
+| GET    | `/api/v1/user/teams`        | Teams the current user belongs to  |
 
 ### Visual Design & Theming
 
