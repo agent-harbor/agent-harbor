@@ -223,25 +223,22 @@ function PipelineCommandDisplay(props: {
 
               // Preserve leading whitespace from original segment
               const leadingWs = segment.match(/^\s*/)?.[0] ?? '';
-              const trailingWs = segment.match(/\s*$/)?.[0] ?? '';
+              const _trailingWs = segment.match(/\s*$/)?.[0] ?? '';
 
               return (
                 <>
                   {/* Pipe with byte-count pill */}
                   <Show when={i > 0}>
-                    <Show
-                      when={stages[i - 1]?.outputBytes}
-                      fallback={<span class="text-purple-400 font-medium">{leadingWs}| </span>}
-                    >
-                      <span class="text-purple-400 font-medium">{leadingWs}</span>
+                    <span class="text-purple-400 font-medium">{leadingWs}| </span>
+                    <Show when={stages[i - 1]?.outputBytes}>
                       <span
-                        class="inline-flex items-center mx-0.5 px-1 rounded-sm bg-purple-500/10 text-[8px] text-purple-300 select-none"
+                        class="text-[8px] text-purple-300/70 select-none"
                         title={`${stages[i - 1]!.outputBytes} bytes`}
                       >
                         {formatBytes(stages[i - 1]!.outputBytes)}
                       </span>
+                      <span> </span>
                     </Show>
-                    <span>{trailingWs || ' '}</span>
                   </Show>
 
                   {/* Segment tokens with status-colored command name */}

@@ -134,7 +134,7 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
                   e.stopPropagation();
                   props.onStop?.();
                 }}
-                class="text-[10px] font-bold text-red-400 hover:text-red-300 uppercase tracking-wide transition-colors cursor-pointer"
+                class="text-[10px] font-bold text-muted hover:text-red-400 uppercase tracking-wide transition-colors cursor-pointer"
                 title="Stop running action"
                 data-testid="hero-stop-button"
               >

@@ -257,17 +257,20 @@ const mockPortalDashboardData: PortalDashboardSummary = {
  * Storybook's Route-based rendering. The real Navbar and Footer have
  * their own dedicated stories (Layout/Navbar, Layout/Footer).
  */
-const AppPageLayout = (props: { children: any; headerRight?: any }) => {
+const AppPageLayout = (props: { children: any; headerLeft?: any; headerRight?: any }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
         <header class="border-b border-white/10 bg-surface-page/80 px-6 py-3 backdrop-blur-md">
           <div class="flex items-center justify-between">
-            <div class="flex items-center space-x-3">
-              <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
-                AH
+            <div class="flex items-center gap-3">
+              {props.headerLeft}
+              <div class="flex items-center space-x-3">
+                <div class="h-8 w-8 rounded-lg bg-brand/20 flex items-center justify-center text-brand font-bold text-sm">
+                  AH
+                </div>
+                <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
               </div>
-              <h1 class="text-xl font-bold text-heading">Agent Harbor</h1>
             </div>
             {props.headerRight}
           </div>
@@ -673,9 +676,7 @@ const TaskDetailsContent = (props: {
       {/* LEFT: Task history sidebar (collapsible) */}
       <Show when={props.isTaskListVisible}>
         <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
-          <div class="px-3 py-3 border-b border-default">
-            <h3 class="text-xs font-bold text-secondary uppercase tracking-wide">Tasks</h3>
-          </div>
+          <div class="py-1" />
           <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
             <For each={mockTaskHistory}>
               {task => <TaskListItem {...task} onClick={id => console.log('Select task:', id)} />}
@@ -759,7 +760,7 @@ const TaskDetailsContent = (props: {
           </div>
         </div>
         {/* Active card: always docked above InstructionsCard, outside scroll area */}
-        <div class="border-t border-default/30">
+        <div class="">
           <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
             <RanCard
               command="npx vitest run tests/auth.test.ts"
@@ -1056,19 +1057,20 @@ export const TaskDetailsPage: Story = {
 
     return (
       <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
         headerRight={
           <div class="flex items-center gap-3">
-            {/* Sidebar toggle - left (task list) */}
-            <button
-              onClick={() => setTaskListVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle task list"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1079,7 +1081,6 @@ export const TaskDetailsPage: Story = {
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            {/* Sidebar toggle - right (files/diff) */}
             <button
               onClick={() => setFilesVisible(v => !v)}
               class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
@@ -1121,18 +1122,20 @@ export const TaskDetailsLeftCollapsed: Story = {
 
     return (
       <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
         headerRight={
           <div class="flex items-center gap-3">
-            <button
-              onClick={() => setTaskListVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle task list"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1184,18 +1187,20 @@ export const TaskDetailsRightCollapsed: Story = {
 
     return (
       <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
         headerRight={
           <div class="flex items-center gap-3">
-            <button
-              onClick={() => setTaskListVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle task list"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1247,18 +1252,20 @@ export const TaskDetailsCenterOnly: Story = {
 
     return (
       <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
         headerRight={
           <div class="flex items-center gap-3">
-            <button
-              onClick={() => setTaskListVisible(v => !v)}
-              class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
-              title="Toggle task list"
-            >
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
-                <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
-              </svg>
-            </button>
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}

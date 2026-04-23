@@ -32,9 +32,9 @@ export const FileDiff = (props: FileDiffProps) => {
         last:border-b-0
       `}
     >
-      <div class="sticky top-0 z-10 border-b border-default bg-surface-card backdrop-blur-sm p-4">
+      <div class="sticky top-0 z-10 border-b border-default bg-surface-card backdrop-blur-sm px-4 py-2">
         <div class="flex items-center justify-between">
-          <div class="flex items-center space-x-3">
+          <div class="flex items-center space-x-2">
             <span
               class={`
                 inline-flex items-center rounded-full border px-2 py-1 text-xs
@@ -48,7 +48,7 @@ export const FileDiff = (props: FileDiffProps) => {
             >
               {badge().icon} {badge().label}
             </span>
-            <h3 class="font-mono text-base font-semibold text-heading">{file().path}</h3>
+            <h3 class="font-mono text-sm font-semibold text-heading">{file().path}</h3>
             <span class="text-sm text-secondary">
               <span class="text-green-400">+{file().linesAdded}</span>{' '}
               <span class="text-red-400">-{file().linesRemoved}</span> <span>lines</span>
