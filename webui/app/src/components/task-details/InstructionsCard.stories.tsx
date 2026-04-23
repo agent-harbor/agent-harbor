@@ -139,6 +139,7 @@ export const ContextHigh: Story = {
     agentSelections: [{ model: 'Claude Opus 4.6', instances: 1 }],
     onAgentSelectionsChange: noop,
     contextUsagePercent: 95,
+    placeholder: 'Send follow-up instructions...',
   },
 };
 

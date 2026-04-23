@@ -318,132 +318,200 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       {/* Execution controls */}
-      <div class="relative flex flex-wrap items-end gap-1.5 px-3 py-2 border-t border-default overflow-visible">
-        {/* Repository selector (task-feed variant) */}
-        <Show when={props.showWorkspaceControls}>
-          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
-            <span class="px-1.5 flex items-center text-muted border-r border-default">
-              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
-                />
-              </svg>
-            </span>
-            <TomSelectComponent<DraftRepository>
-              id="repo-select"
-              items={props.availableRepositories ?? []}
-              selectedItem={props.selectedRepository ?? null}
-              onSelect={item => props.onRepositoryChange?.(item)}
-              getDisplayText={(r: DraftRepository) => r.name}
-              getKey={(r: DraftRepository) => r.id}
-              getSearchTokens={(r: DraftRepository) => {
-                const base = r.name.replace(/[^a-z0-9]/gi, '');
-                return [base, ...(r.keywords ?? [])];
-              }}
-              placeholder="Repo"
-              class="w-28 border-0 bg-transparent text-[10px]"
-              testId="repo-selector"
-            />
-          </div>
-
-          {/* Branch selector */}
-          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0 max-w-[160px] overflow-hidden">
-            <span class="px-1.5 flex items-center text-brand border-r border-default">
-              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M7 7h10M7 12h10M7 17h10"
-                />
-              </svg>
-            </span>
-            <TomSelectComponent
-              id="branch-select"
-              items={props.availableBranches ?? []}
-              selectedItem={props.selectedBranch ?? ''}
-              onSelect={item => props.onBranchChange?.(item)}
-              getDisplayText={(b: string) => b}
-              getKey={(b: string) => b}
-              getSearchTokens={(b: string) => [b.replace(/[^a-z0-9]/gi, '')]}
-              placeholder="Branch"
-              class="w-28 border-0 bg-transparent text-[10px]"
-              testId="branch-selector"
-            />
-          </div>
-        </Show>
-
-        {/* Model selector (arena options at top of dropdown) */}
-        <Show when={props.showModelSelector}>
-          <div class="relative flex-1 min-w-[180px]">
-            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center min-h-[1.75rem]">
-              <span class="px-1.5 flex items-center text-purple-400 border-r border-default flex-shrink-0">
+      <div class="px-3 py-2 border-t border-default overflow-visible">
+        {/* Row 1: Selectors (repo + branch + model) */}
+        <div class="relative flex items-center gap-1.5">
+          {/* Repository selector (task-feed variant) */}
+          <Show when={props.showWorkspaceControls}>
+            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
+              <span class="px-1.5 flex items-center text-muted border-r border-default">
                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                   <path
                     stroke-linecap="round"
                     stroke-linejoin="round"
                     stroke-width="2"
-                    d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
+                    d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
                   />
                 </svg>
               </span>
-              <ModelMultiSelect
-                availableModels={props.availableModels ?? []}
-                selectedModels={props.agentSelections ?? []}
-                onSelectionChange={selections => props.onAgentSelectionsChange?.(selections)}
-                placeholder="Models"
-                testId="model-selector"
-                class="flex-1 min-w-0 border-0 bg-transparent text-[10px]"
+              <TomSelectComponent<DraftRepository>
+                id="repo-select"
+                items={props.availableRepositories ?? []}
+                selectedItem={props.selectedRepository ?? null}
+                onSelect={item => props.onRepositoryChange?.(item)}
+                getDisplayText={(r: DraftRepository) => r.name}
+                getKey={(r: DraftRepository) => r.id}
+                getSearchTokens={(r: DraftRepository) => {
+                  const base = r.name.replace(/[^a-z0-9]/gi, '');
+                  return [base, ...(r.keywords ?? [])];
+                }}
+                placeholder="Repo"
+                class="w-28 border-0 bg-transparent text-[10px]"
+                testId="repo-selector"
               />
             </div>
-          </div>
-        </Show>
 
-        {/* Right side: save status + context + options + GO/STOP */}
-        <div class="flex items-center gap-1.5 flex-shrink-0">
-          {/* Save status (in action bar, not floating in textarea) */}
-          <Show when={props.saveStatus}>
-            <SaveStatus status={props.saveStatus!} />
+            {/* Branch selector */}
+            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0 max-w-[160px] overflow-hidden">
+              <span class="px-1.5 flex items-center text-brand border-r border-default">
+                <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M7 7h10M7 12h10M7 17h10"
+                  />
+                </svg>
+              </span>
+              <TomSelectComponent
+                id="branch-select"
+                items={props.availableBranches ?? []}
+                selectedItem={props.selectedBranch ?? ''}
+                onSelect={item => props.onBranchChange?.(item)}
+                getDisplayText={(b: string) => b}
+                getKey={(b: string) => b}
+                getSearchTokens={(b: string) => [b.replace(/[^a-z0-9]/gi, '')]}
+                placeholder="Branch"
+                class="w-28 border-0 bg-transparent text-[10px]"
+                testId="branch-selector"
+              />
+            </div>
           </Show>
 
-          {/* Context indicator */}
-          <Show when={props.contextUsagePercent !== undefined}>
-            <ContextIndicator percent={props.contextUsagePercent!} />
+          {/* Model selector (arena options at top of dropdown) */}
+          <Show when={props.showModelSelector}>
+            <div class="relative flex-1 min-w-0">
+              <div class="bg-surface-hover/80 rounded-md border border-default flex items-center min-h-[1.75rem]">
+                <span class="px-1.5 flex items-center text-purple-400 border-r border-default flex-shrink-0">
+                  <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
+                    />
+                  </svg>
+                </span>
+                <ModelMultiSelect
+                  availableModels={props.availableModels ?? []}
+                  selectedModels={props.agentSelections ?? []}
+                  onSelectionChange={selections => props.onAgentSelectionsChange?.(selections)}
+                  placeholder="Models"
+                  testId="model-selector"
+                  class="flex-1 min-w-0 border-0 bg-transparent text-[10px]"
+                />
+              </div>
+            </div>
           </Show>
 
-          {/* Options button */}
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              if (props.onOptionsClick) {
-                props.onOptionsClick();
-              } else {
-                setShowOptions(true);
-              }
-            }}
-            class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
-            title="Advanced launch options"
-            aria-label="Launch options"
-            data-testid="options-button"
-          >
-            ≡
-          </button>
+          {/* Right controls (session context — no workspace, single row) */}
+          <Show when={!props.showWorkspaceControls}>
+            <div class="flex items-center gap-1.5 flex-shrink-0 ml-auto">
+              <Show when={props.saveStatus}>
+                <SaveStatus status={props.saveStatus!} />
+              </Show>
+              <Show when={props.contextUsagePercent !== undefined}>
+                <ContextIndicator percent={props.contextUsagePercent!} />
+              </Show>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  if (props.onOptionsClick) {
+                    props.onOptionsClick();
+                  } else {
+                    setShowOptions(true);
+                  }
+                }}
+                class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+                title="Advanced launch options"
+                aria-label="Launch options"
+                data-testid="options-button"
+              >
+                ≡
+              </button>
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  if (props.isProcessing) {
+                    props.onStop?.();
+                  } else {
+                    handleSubmit();
+                  }
+                }}
+                disabled={!props.isProcessing && !canSubmit()}
+                class={`inline-flex items-center gap-1 px-2.5 h-7 rounded border text-[10px] font-bold transition-colors duration-200 cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400 ${getButtonClasses()}`}
+                title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                data-testid="submit-button"
+              >
+                <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
+                  <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                    <rect x="6" y="6" width="12" height="12" rx="1" />
+                  </svg>
+                </Show>
+                <Show
+                  when={
+                    props.submissionState === 'submitting' ||
+                    props.submissionState === 'unconfirmed'
+                  }
+                >
+                  <span class="animate-pulse">...</span>
+                </Show>
+                <Show
+                  when={
+                    !props.isProcessing &&
+                    props.submissionState !== 'submitting' &&
+                    props.submissionState !== 'unconfirmed'
+                  }
+                >
+                  <span>⏎</span>
+                </Show>
+                <span>{getButtonLabel()}</span>
+              </button>
+            </div>
+          </Show>
+        </div>
 
-          {/* GO/STOP button */}
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              if (props.isProcessing) {
-                props.onStop?.();
-              } else {
-                handleSubmit();
-              }
-            }}
-            disabled={!props.isProcessing && !canSubmit()}
-            class={`
+        {/* Row 2: Controls (task-feed context — separate row for save/options/go) */}
+        <Show when={props.showWorkspaceControls}>
+          <div class="flex items-center gap-1.5 mt-1.5">
+            <Show when={props.saveStatus}>
+              <SaveStatus status={props.saveStatus!} />
+            </Show>
+            <Show when={props.contextUsagePercent !== undefined}>
+              <ContextIndicator percent={props.contextUsagePercent!} />
+            </Show>
+            <div class="flex items-center gap-1.5">
+              {/* Options button */}
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  if (props.onOptionsClick) {
+                    props.onOptionsClick();
+                  } else {
+                    setShowOptions(true);
+                  }
+                }}
+                class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+                title="Advanced launch options"
+                aria-label="Launch options"
+                data-testid="options-button"
+              >
+                ≡
+              </button>
+
+              {/* GO/STOP button */}
+              <button
+                onClick={e => {
+                  e.stopPropagation();
+                  if (props.isProcessing) {
+                    props.onStop?.();
+                  } else {
+                    handleSubmit();
+                  }
+                }}
+                disabled={!props.isProcessing && !canSubmit()}
+                class={`
               inline-flex items-center gap-1
               px-2.5 h-7 rounded border
               text-[10px] font-bold
@@ -451,34 +519,37 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
               focus-visible:ring-2 focus-visible:ring-cyan-400
               ${getButtonClasses()}
             `}
-            title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
-            aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
-            data-testid="submit-button"
-          >
-            <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
-              <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
-                <rect x="6" y="6" width="12" height="12" rx="1" />
-              </svg>
-            </Show>
-            <Show
-              when={
-                props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
-              }
-            >
-              <span class="animate-pulse">...</span>
-            </Show>
-            <Show
-              when={
-                !props.isProcessing &&
-                props.submissionState !== 'submitting' &&
-                props.submissionState !== 'unconfirmed'
-              }
-            >
-              <span>⏎</span>
-            </Show>
-            <span>{getButtonLabel()}</span>
-          </button>
-        </div>
+                title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
+                data-testid="submit-button"
+              >
+                <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
+                  <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
+                    <rect x="6" y="6" width="12" height="12" rx="1" />
+                  </svg>
+                </Show>
+                <Show
+                  when={
+                    props.submissionState === 'submitting' ||
+                    props.submissionState === 'unconfirmed'
+                  }
+                >
+                  <span class="animate-pulse">...</span>
+                </Show>
+                <Show
+                  when={
+                    !props.isProcessing &&
+                    props.submissionState !== 'submitting' &&
+                    props.submissionState !== 'unconfirmed'
+                  }
+                >
+                  <span>⏎</span>
+                </Show>
+                <span>{getButtonLabel()}</span>
+              </button>
+            </div>
+          </div>
+        </Show>
       </div>
 
       {/* Built-in LaunchOptionsModal */}
