@@ -39,6 +39,7 @@ jobs:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+      PLATFORM_REPO_SSH_DEPLOY_KEY: ${{ secrets.PLATFORM_REPO_SSH_DEPLOY_KEY }}
 
   # Job 2: Deploy WebUI (runs immediately, no dependency on CI)
   deploy-webui:
@@ -57,6 +58,7 @@ jobs:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+      PLATFORM_REPO_SSH_DEPLOY_KEY: ${{ secrets.PLATFORM_REPO_SSH_DEPLOY_KEY }}
 
   # Job 3: Deploy WebUI Storybook (runs immediately, no dependency on CI)
   deploy-webui-storybook:
@@ -75,6 +77,7 @@ jobs:
       CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
+      PLATFORM_REPO_SSH_DEPLOY_KEY: ${{ secrets.PLATFORM_REPO_SSH_DEPLOY_KEY }}
 
   # Job 4: Deploy Website (runs immediately, no dependency on CI)
   deploy-website:
@@ -94,6 +97,7 @@ jobs:
       NEXT_PUBLIC_WORKER_URL: ${{ secrets.NEXT_PUBLIC_WORKER_URL }}
       NEXT_PUBLIC_API_KEY: ${{ secrets.NEXT_PUBLIC_API_KEY }}
       NEXT_PUBLIC_GA_ID: ${{ secrets.NEXT_PUBLIC_GA_ID }}
+      PLATFORM_REPO_SSH_DEPLOY_KEY: ${{ secrets.PLATFORM_REPO_SSH_DEPLOY_KEY }}
 
   # Note: Install script deployment has been moved to nix-ci.yml
 
