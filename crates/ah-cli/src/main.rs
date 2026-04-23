@@ -49,6 +49,17 @@ async fn main() -> Result<()> {
                 | AgentCommands::Workspace(_)
                 | AgentCommands::AskExpert(_)
         ),
+        // Direct agent launchers log to file (same as Agent Start)
+        Commands::Claude(_)
+        | Commands::Codex(_)
+        | Commands::Copilot(_)
+        | Commands::GeminiAgent(_)
+        | Commands::GooseAgent(_)
+        | Commands::AmpAgent(_)
+        | Commands::Cursor(_)
+        | Commands::OpencodeAgent(_)
+        | Commands::QwenAgent(_)
+        | Commands::Code(_) => true,
         _ => false,
     };
 
@@ -330,5 +341,20 @@ async fn main() -> Result<()> {
                 args.clone().run().await
             }
         },
+
+        // Direct agent launchers
+        Commands::Claude(args) => args.run().await,
+        Commands::Codex(args) => args.run().await,
+        Commands::Copilot(args) => args.run().await,
+        Commands::GeminiAgent(args) => args.run().await,
+        Commands::GooseAgent(args) => args.run().await,
+        Commands::AmpAgent(args) => args.run().await,
+        Commands::Cursor(args) => args.run().await,
+        Commands::OpencodeAgent(args) => args.run().await,
+        Commands::QwenAgent(args) => args.run().await,
+
+        // Workflow commands
+        Commands::Code(args) => args.run().await,
+        Commands::Review(args) => args.run().await,
     }
 }

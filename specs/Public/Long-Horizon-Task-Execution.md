@@ -1756,6 +1756,18 @@ External research uses [Browser Automation](Browser-Automation/README.md):
 - Playwright automation navigates research platforms.
 - Response extraction handles dynamic content.
 
+## CLI Integration
+
+Individual steps of the long-horizon execution loop are available as standalone CLI commands for manual invocation and debugging:
+
+- **`ah code`** — Launch an implementation agent (Step 1). Equivalent to `ah agent start` with native task executor. See [CLI.md § Code](CLI.md#21-code-ah-code).
+- **`ah review`** — Run automated code review agents on current changes or specific commits (Step 3). See [CLI.md § Review](CLI.md#22-review-ah-review).
+- **`ah milestone check`** — Verify milestone completion gates: structural lint, deliverable completeness, and verification criteria (Step 4 gates). See [CLI.md § Milestone Verification](CLI.md#23-milestone-verification-ah-milestone).
+- **`ah milestone list`** / **`ah milestone status`** — Inspect milestone progress without running the full loop.
+- **`ah codex`**, **`ah claude`**, etc. — Launch specific agents directly with MCP convenience flags (`--github`, `--puppeteer`, `--desktop`, etc.). See [CLI.md § Direct Agent Launchers](CLI.md#20-direct-agent-launchers-ah-codex-ah-claude-).
+
+These commands use the same agent infrastructure as the loop driver and can be composed to manually drive a long-horizon workflow step by step.
+
 ## Example: Executing a Plan.org Plan
 
 The following example demonstrates end-to-end long-horizon execution:

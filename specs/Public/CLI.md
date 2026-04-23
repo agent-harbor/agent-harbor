@@ -3908,6 +3908,211 @@ OPTIONS
   --name <NAME>              Friendly name for the workspace
 ```
 
+### 20) Direct Agent Launchers (`ah codex`, `ah claude`, …)
+
+Top-level commands that launch specific agents directly, avoiding the `ah agent start --agent <type>` boilerplate. Each agent gets its own subcommand.
+
+```text
+ah <agent> [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
+
+DESCRIPTION
+  Launch the specified agent directly. Equivalent to `ah agent start --agent <type>`
+  with a simplified flag surface. Options after `--` are passed verbatim to the
+  underlying agent CLI.
+
+SUPPORTED AGENTS
+  ah codex       OpenAI Codex
+  ah claude      Claude Code
+  ah copilot     GitHub Copilot
+  ah gemini      Google Gemini
+  ah goose       Goose
+  ah amp         Sourcegraph Amp
+  ah cursor      Cursor CLI
+  ah opencode    OpenCode
+  ah qwen        Qwen Code
+
+ARGUMENTS
+  PROMPT              Task prompt (optional in interactive mode, required with --non-interactive)
+
+COMMON OPTIONS
+  --model <MODEL>         Model to use
+  --prompt <TEXT>          Prompt text (alternative to positional PROMPT)
+  --acp                   Launch the ACP (Agent Control Protocol) flavour.
+                           Supported by: Codex, Claude, Opencode, Goose.
+                           Errors for agents without ACP support.
+  --sandbox               Enable sandbox mode
+  --account <NAME>        Credential account for authentication
+  --llm-api <URI>         Custom LLM API URI
+  --llm-api-key <KEY>     API key for custom LLM API
+  --non-interactive       Single-turn execution mode
+  --cwd <PATH>            Working directory
+  --mcp-config <PATH>     Path to MCP configuration file (JSON)
+
+  Web & Research:
+  --web                   Enable web search capabilities
+
+  Desktop & Browser:
+  --desktop [NAME]        Enable desktop automation session (auto-allocate or named)
+  --browser [PROFILE]     Enable browser automation with named profile (default: "default")
+
+  MCP Convenience Flags (inject well-known MCP servers):
+  --puppeteer             Puppeteer browser automation
+  --github                GitHub API
+  --context7              Context7 library documentation
+  --linear                Linear issue tracker
+  --jira                  Jira / Atlassian issue tracker
+  --slack                 Slack messaging
+  --discord               Discord messaging
+  --teams                 Microsoft Teams messaging
+
+EXAMPLES
+  # Start Claude interactively
+  ah claude
+
+  # Start Codex with a prompt in non-interactive mode
+  ah codex "Fix the failing test in auth.rs" --non-interactive
+
+  # Start Claude in ACP mode with GitHub MCP server
+  ah claude --acp --github
+
+  # Start Gemini with desktop automation and Puppeteer
+  ah gemini --desktop --puppeteer "Automate the signup flow"
+
+  # Pass extra flags to the underlying Codex CLI
+  ah codex "Refactor the parser" -- --full-auto
+```
+
+### 21) Code (`ah code`)
+
+```text
+ah code [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
+
+DESCRIPTION
+  Launch a coding/implementation agent. Like the direct agent launchers but
+  with an explicit --agent flag (defaulting to Claude) and task executor set
+  to native mode.
+
+ARGUMENTS
+  PROMPT              Task prompt
+
+OPTIONS
+  --agent <TYPE>      Agent software to use (default: claude)
+  (All common options from section 20 apply)
+
+EXAMPLES
+  ah code "Implement the REST endpoint for user creation"
+  ah code --agent codex "Fix the build" --non-interactive
+```
+
+### 22) Review (`ah review`)
+
+```text
+ah review [OPTIONS]
+
+DESCRIPTION
+  Review code changes using automated review agents. By default, reviews the
+  currently modified files. If the working tree is clean, reviews the last
+  commit. Use --commits to specify a VCS revision range.
+
+OPTIONS
+  --commits <RANGE>       VCS revision range in native syntax (e.g., HEAD~3..HEAD,
+                           a single SHA, or a branch name). When omitted: reviews
+                           staged changes > unstaged changes > last commit.
+  --reviewers <LIST>      Comma-separated reviewer types to run (default: all
+                           non-conditional reviewers)
+
+                           Available: goal-adherence, test-integrity, security,
+                           dependency-hygiene, architecture, duplication,
+                           performance, concurrency, idioms, compatibility,
+                           corner-cases, accessibility
+  --agent <TYPE>          Agent software for reviews (default: claude)
+  --model <MODEL>         Model override
+  --parallel              Run reviewers in parallel (default: sequential)
+  --output-dir <DIR>      Directory for review JSON outputs
+
+EXAMPLES
+  # Review current changes
+  ah review
+
+  # Review last 3 commits with security and test reviewers
+  ah review --commits HEAD~3..HEAD --reviewers security,test-integrity
+
+  # Review in parallel using Codex
+  ah review --agent codex --parallel
+```
+
+### 23) Milestone Verification (`ah milestone`)
+
+Extended milestone management with automated verification gates.
+
+#### ah milestone create
+
+```text
+ah milestone create <NAME> [OPTIONS]
+
+DESCRIPTION
+  Create a new milestone file with standard structure.
+
+OPTIONS
+  --dir <PATH>          Directory to create the file in (default: specs/Public)
+  --milestones <N>      Number of initial milestone stubs (default: 3)
+```
+
+#### ah milestone check
+
+```text
+ah milestone check [FILE] [OPTIONS]
+
+DESCRIPTION
+  Verify milestone file integrity and completion gates. Runs three automated
+  checks in sequence:
+  1. Structural lint (delegates to `ah lint`)
+  2. Completed milestones have all deliverable checkboxes checked
+  3. Verification criteria for completed milestones are met
+
+  Auto-discovers the milestone file if FILE is omitted (searches for
+  *.milestones.org in the repository).
+
+OPTIONS
+  --run-tests           Also run tests referenced by verification criteria
+
+EXIT CODES
+  0   All gates pass
+  1   One or more gates failed
+
+EXAMPLES
+  ah milestone check
+  ah milestone check specs/Public/MVP.milestones.org --run-tests
+```
+
+#### ah milestone list
+
+```text
+ah milestone list [FILE]
+
+DESCRIPTION
+  List milestones and their status in a table format. Shows milestone ID,
+  title, status, and deliverable progress (completed/total).
+
+EXAMPLES
+  ah milestone list
+  ah milestone list specs/Public/MVP.milestones.org
+```
+
+#### ah milestone status
+
+```text
+ah milestone status [FILE]
+
+DESCRIPTION
+  Show current milestone progress. Displays the current milestone (from
+  Document properties), overall completion, and deliverable details for the
+  active milestone.
+
+EXAMPLES
+  ah milestone status
+```
+
 ### Local State
 
 Local enumeration and management of running sessions is backed by the canonical state database described in [State-Persistence.md](State-Persistence.md). The SQLite database is authoritative; no PID files are used.

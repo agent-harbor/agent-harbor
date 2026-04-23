@@ -372,6 +372,13 @@ pub struct AgentStartArgs {
     /// best-practice usage guidelines for the desktop tools.
     #[arg(long)]
     pub use_desktop_skill: bool,
+
+    /// Extra MCP servers injected programmatically (not from CLI flags).
+    ///
+    /// Used by convenience commands (`ah codex --github`, etc.) to inject
+    /// well-known MCP servers without writing a temporary config file.
+    #[arg(skip)]
+    pub extra_mcp_servers: Vec<ah_domain_types::mcp::McpServerConfig>,
 }
 
 /// AH-internal env vars that must not leak to agent-spawned child processes.
@@ -1672,6 +1679,9 @@ impl AgentStartArgs {
                 }
             }
         }
+
+        // Merge programmatically injected MCP servers (from convenience flags)
+        mcp_servers.extend(self.extra_mcp_servers.iter().cloned());
 
         for server in &mcp_servers {
             if let Err(e) = server.validate() {
@@ -3798,6 +3808,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            extra_mcp_servers: vec![],
         };
 
         let result = args
@@ -3894,6 +3905,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            extra_mcp_servers: vec![],
         };
 
         let result = args

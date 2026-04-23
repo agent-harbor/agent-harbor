@@ -11,10 +11,13 @@ pub use version::{BuildInfo, build_info, version_string};
 
 pub mod acp;
 pub mod agent;
+pub mod agent_launchers;
 pub mod ask;
 pub mod branch;
 pub mod browser_profiles;
 pub mod cloud_coding;
+pub mod code;
+pub mod common_agent_flags;
 pub mod completions;
 pub mod config;
 pub mod config_commands;
@@ -31,6 +34,7 @@ pub(crate) mod parallel_query;
 pub(crate) mod provider_discovery;
 pub mod repo;
 pub mod research_cmd;
+pub mod review;
 pub mod sandbox;
 pub mod search;
 pub mod show_execution;
@@ -164,6 +168,37 @@ pub enum Commands {
     /// Desktop automation commands (accessibility tree, actions, OCR, …)
     #[command(name = "desktop")]
     Desktop(use_cmd::desktop::DesktopArgs),
+
+    // ----- Direct agent launchers -----
+    /// Launch Claude Code agent
+    Claude(agent_launchers::ClaudeArgs),
+    /// Launch OpenAI Codex agent
+    Codex(agent_launchers::CodexArgs),
+    /// Launch GitHub Copilot agent
+    Copilot(agent_launchers::CopilotArgs),
+    /// Launch Google Gemini agent
+    #[command(name = "gemini")]
+    GeminiAgent(agent_launchers::GeminiArgs),
+    /// Launch Goose agent
+    #[command(name = "goose")]
+    GooseAgent(agent_launchers::GooseArgs),
+    /// Launch Sourcegraph Amp agent
+    #[command(name = "amp")]
+    AmpAgent(agent_launchers::AmpArgs),
+    /// Launch Cursor CLI agent
+    Cursor(agent_launchers::CursorArgs),
+    /// Launch OpenCode agent
+    #[command(name = "opencode")]
+    OpencodeAgent(agent_launchers::OpencodeArgs),
+    /// Launch Qwen Code agent
+    #[command(name = "qwen")]
+    QwenAgent(agent_launchers::QwenArgs),
+
+    // ----- Workflow commands -----
+    /// Launch a coding/implementation agent
+    Code(code::CodeArgs),
+    /// Review code changes using automated review agents
+    Review(review::ReviewArgs),
 }
 
 #[derive(Subcommand)]
@@ -182,7 +217,7 @@ pub enum AgentCommands {
     /// (Hidden) Use `ah executor enroll` instead.
     #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
-    Start(agent::start::AgentStartArgs),
+    Start(Box<agent::start::AgentStartArgs>),
     /// List available models for an agent
     Models(agent::models::AgentModelsArgs),
     Record(ah_tui::record::RecordArgs),
@@ -296,6 +331,17 @@ impl Cli {
             Commands::Voice(_) => {}
             Commands::Workspace(_) => {}
             Commands::Desktop(_) => {}
+            Commands::Claude(_) => {}
+            Commands::Codex(_) => {}
+            Commands::Copilot(_) => {}
+            Commands::GeminiAgent(_) => {}
+            Commands::GooseAgent(_) => {}
+            Commands::AmpAgent(_) => {}
+            Commands::Cursor(_) => {}
+            Commands::OpencodeAgent(_) => {}
+            Commands::QwenAgent(_) => {}
+            Commands::Code(_) => {}
+            Commands::Review(_) => {}
         }
     }
 
