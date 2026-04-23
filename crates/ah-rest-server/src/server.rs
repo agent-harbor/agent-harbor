@@ -19,7 +19,7 @@ use axum::{
     Router,
     http::HeaderValue,
     middleware::from_fn,
-    routing::{delete, get, post, put},
+    routing::{delete, get, patch, post, put},
 };
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
@@ -325,6 +325,35 @@ impl Server {
             .route(
                 "/platform/capabilities",
                 get(handlers::platform::get_capabilities),
+            )
+            // Manager Agent communication channels
+            .route(
+                "/manager/status",
+                get(handlers::manager_channels::get_status),
+            )
+            .route(
+                "/manager/channels",
+                get(handlers::manager_channels::list_channels),
+            )
+            .route(
+                "/manager/channels",
+                post(handlers::manager_channels::create_channel),
+            )
+            .route(
+                "/manager/channels/:id",
+                get(handlers::manager_channels::get_channel),
+            )
+            .route(
+                "/manager/channels/:id",
+                patch(handlers::manager_channels::update_channel),
+            )
+            .route(
+                "/manager/channels/:id",
+                delete(handlers::manager_channels::delete_channel),
+            )
+            .route(
+                "/manager/channels/:id/test",
+                post(handlers::manager_channels::test_channel),
             );
 
         // Onboarding routes (separate from /api/v1 namespace)

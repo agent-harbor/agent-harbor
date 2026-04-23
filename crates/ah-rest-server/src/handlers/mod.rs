@@ -10,6 +10,7 @@ pub mod executors;
 pub mod feedback;
 pub mod health;
 pub mod manager_agent;
+pub mod manager_channels;
 pub mod milestones;
 pub mod onboard;
 pub mod openapi;
