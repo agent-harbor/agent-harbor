@@ -445,12 +445,8 @@ const TaskFeedContent = (props: {
                         console.log('Submit draft:', text);
                       }}
                       onRemove={draft.onRemove}
-                      showWorkspaceControls={true}
                       showModelSelector={true}
                       availableModels={mockAvailableModels}
-                      workspaceName={draft.selectedRepository?.name ?? 'Repo'}
-                      branchName={draft.selectedBranch || 'branch'}
-                      onWorkspaceClick={() => console.log('Workspace')}
                       selectedModels={draft.agentSelections.map(a => ({
                         model: a.model,
                         count: a.instances,
@@ -1444,12 +1440,7 @@ export const NewTaskPage: Story = {
               </div>
               <InstructionsCard
                 onSubmit={text => console.log('Submit new task:', text)}
-                showWorkspaceControls={true}
-                showModelSelector={true}
                 availableModels={mockAvailableModels}
-                workspaceName="agent-harbor"
-                branchName="main"
-                onWorkspaceClick={() => console.log('Workspace')}
                 selectedModels={[]}
                 onModelsChange={s => console.log('Models:', s)}
                 placeholder="Describe your task..."

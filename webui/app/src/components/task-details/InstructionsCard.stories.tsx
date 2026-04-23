@@ -141,12 +141,7 @@ export const ContextHigh: Story = {
 export const TaskFeedEmpty: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'main',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [],
     onModelsChange: s => log('Models:', s),
     placeholder: 'Describe what you want the agent to do...',
@@ -157,12 +152,7 @@ export const TaskFeedEmpty: Story = {
 export const TaskFeedReady: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'feature/oauth2-pkce',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Opus 4.6', count: 1 }],
     onModelsChange: s => log('Models:', s),
     initialText: 'Implement OAuth2 with PKCE flow and refresh token rotation',
@@ -174,12 +164,7 @@ export const TaskFeedReady: Story = {
 export const TaskFeedMultiModel: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'platform',
-    branchName: 'develop',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [
       { model: 'Claude Opus 4.6', count: 2 },
       { model: 'GPT-4o', count: 1 },
@@ -194,12 +179,7 @@ export const TaskFeedMultiModel: Story = {
 export const TaskFeedArenaMode: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'main',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: '⚔ Arena: Balanced', count: 1 }],
     onModelsChange: s => log('Models:', s),
     initialText: 'Add rate limiting middleware for API endpoints',
@@ -215,12 +195,7 @@ export const TaskFeedArenaMode: Story = {
 export const SaveUnsaved: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'develop',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Opus 4.6', count: 1 }],
     onModelsChange: noop,
     initialText: 'Work in progress...',
@@ -232,12 +207,7 @@ export const SaveUnsaved: Story = {
 export const SaveSaving: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'develop',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Opus 4.6', count: 1 }],
     onModelsChange: noop,
     initialText: 'Work in progress...',
@@ -249,12 +219,7 @@ export const SaveSaving: Story = {
 export const SaveSaved: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'main',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Sonnet 4.6', count: 1 }],
     onModelsChange: noop,
     initialText: 'Work in progress...',
@@ -266,12 +231,7 @@ export const SaveSaved: Story = {
 export const SaveError: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'develop',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Opus 4.6', count: 1 }],
     onModelsChange: noop,
     initialText: 'Work in progress...',
@@ -287,7 +247,6 @@ export const SaveError: Story = {
 export const WithValidationErrors: Story = {
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
     validationErrors: ['Repository is required', 'Select at least one model'],
   },
@@ -302,12 +261,7 @@ export const WithRemoveButton: Story = {
   args: {
     onSubmit: noop,
     onRemove: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'main',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Sonnet 4.6', count: 1 }],
     onModelsChange: noop,
     initialText: 'Draft task in progress...',
@@ -381,12 +335,7 @@ export const FullFeaturedTaskFeed: Story = {
   args: {
     onSubmit: noop,
     onRemove: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'feature/oauth2-pkce',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [{ model: 'Claude Opus 4.6', count: 1 }],
     onModelsChange: noop,
     initialText: 'Implement OAuth2 authentication with PKCE flow',
@@ -422,12 +371,7 @@ export const NewTaskPage: Story = {
   ],
   args: {
     onSubmit: noop,
-    showWorkspaceControls: true,
     showModelSelector: true,
-    workspaceName: 'agent-harbor',
-    branchName: 'main',
-    onWorkspaceClick: noop,
-    onBranchClick: noop,
     selectedModels: [],
     onModelsChange: noop,
     placeholder: 'Describe your task...',

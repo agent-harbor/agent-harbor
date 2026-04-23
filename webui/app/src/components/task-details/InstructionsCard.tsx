@@ -58,20 +58,8 @@ export interface InstructionsCardProps {
   /** Whether the input is disabled */
   disabled?: boolean;
 
-  // -- Workspace/repo controls (task-feed / new-task variant) --
-  /** Whether to show workspace/repo selector */
-  showWorkspaceControls?: boolean;
-  /** Selected workspace/repo name (displayed in trigger button) */
-  workspaceName?: string;
-  /** Callback when workspace button is clicked (opens workspace picker) */
-  onWorkspaceClick?: () => void;
-  /** Selected branch name */
-  branchName?: string;
-  /** Callback when branch button is clicked (opens branch picker) */
-  onBranchClick?: () => void;
-
   // -- Model selection --
-  /** Whether to show the model selector */
+  /** Whether to show the model selector (default: true) */
   showModelSelector?: boolean;
   /** Available models (from API — arena options prefixed with ⚔) */
   availableModels?: string[];
@@ -308,39 +296,10 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </div>
       </Show>
 
-      {/* Action bar — single row with all controls */}
+      {/* Action bar — single row: model selector + controls */}
       <div class="flex items-center gap-1.5 px-3 py-2 border-t border-default overflow-visible">
-        {/* Workspace button (WorkspaceSwitcher-style) */}
-        <Show when={props.showWorkspaceControls}>
-          <button
-            onClick={() => props.onWorkspaceClick?.()}
-            class="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[10px] font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer flex-shrink-0"
-            data-testid="workspace-selector"
-          >
-            <span class="flex h-5 w-5 items-center justify-center rounded bg-brand-primary/20 text-[8px] font-bold text-brand-primary">
-              {(props.workspaceName ?? 'R')[0]!.toUpperCase()}
-            </span>
-            <span class="truncate max-w-[80px]">{props.workspaceName ?? 'Repo'}</span>
-            <span class="text-muted">/</span>
-            <span class="truncate max-w-[80px] text-brand">{props.branchName ?? 'branch'}</span>
-            <svg
-              class="w-3 h-3 text-muted flex-shrink-0"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M19 9l-7 7-7-7"
-              />
-            </svg>
-          </button>
-        </Show>
-
         {/* Model selector (ModelsDropdown with arena modes) */}
-        <Show when={props.showModelSelector}>
+        <Show when={props.showModelSelector !== false}>
           <div class="flex-1 min-w-0">
             <ModelsDropdown
               compact

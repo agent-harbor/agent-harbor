@@ -181,29 +181,27 @@ Active tasks show live streaming of agent activity (3 fixed-height lines):
 
 A single unified task entry component is used across all contexts — task feed,
 new task page, session activity chat, and fork points. This ensures a consistent
-user experience everywhere. The only difference between contexts is which
-selectors are visible:
+user experience everywhere. The component is identical in all contexts, with
+only the "Fork Point" label and yellow accent added at fork points.
 
-- **Task feed / New task page**: Repository, Branch, and Model selectors are all visible
-- **Session activity (task details)**: Repository and Branch selectors are hidden (already bound to the session), Model selector remains visible
-- **Fork point**: Same as session activity, with additional "Fork Point" label and yellow accent
+Repository and branch selection is delegated to the manager agent and the
+Advanced Options Modal — not shown in the main action bar. This keeps the
+card clean and focused on the task description and model selection.
 
 An empty task card is always visible at the top of the task feed for immediate task creation:
 
 - **Always-visible text area** for task description with markdown support
 - **Single line of compact controls** below the text area:
-  - Left side: Repository Selector, Branch Selector, Model Selector (all compact, horizontally laid out)
-  - Right side: "Go" button (right-aligned) + "Options" button (⚙ icon)
-    - "Options" opens the Advanced Options Modal (execution strategy, delivery method, etc.)
+  - Left side: Model Selector (ModelsDropdown with arena modes at the top)
+  - Right side: Save status indicator, context usage %, "Options" button (≡), "Go" button
   - All controls fit on one row for a clean, horizontal layout
-- **TOM Select Integration** ([TOM Select](https://tom-select.js.org/) library):
-  - Repository Selector: Popup combo-box with text input for fuzzy matching
-  - Branch Selector: Popup combo-box with text input for fuzzy matching
-  - Model Selector: Multi-select combo with per-model instance counters:
-    - **Dropdown behavior**: Plus/minus buttons visible on ALL rows (including hovered rows) for adjusting instance counts
-    - **Selected badge behavior**: Selected models appear as badges in the input field with overlay plus/minus buttons for in-place editing
-    - Users can click +/- on badges to adjust instance counts or remove models (when count reaches zero)
-  - All TOM Select controls are compact (smaller text, reduced padding) to fit horizontally
+- **Model Selector** (ModelsDropdown component):
+  - Arena modes at the top of the dropdown, separated by a divider (see [ArenaMode.md](ArenaMode.md))
+  - Arena mode is mutually exclusive with individual model selection
+  - Multi-select with per-model instance counters (+/-)
+  - Selected models appear as badges with inline +/-/× controls
+  - Clicking the control area opens the dropdown and focuses the text input for type-to-filter
+  - Compact mode for the action bar context
 - **TAB navigation** between controls
 - **Multiple draft tasks** supported - users can have several draft tasks in progress, new ones inserted at the top
 - **Auto-save drafts** to server and restore across sessions and devices (debounced, 500ms delay)
