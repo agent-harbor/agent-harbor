@@ -169,7 +169,7 @@ function FileEntry(props: { file: ReadFileEntry; index: number }): JSX.Element {
 
   return (
     <div
-      class="flex items-center justify-between px-3 py-1.5 border-b border-default/20 last:border-b-0"
+      class="flex items-center justify-between px-3 py-2 border-b border-default/15 last:border-b-0"
       data-testid={`read-file-entry-${props.index}`}
     >
       {/* Left side: icon + path */}
@@ -249,7 +249,7 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
     >
       <div data-testid="read-card-content">
         {/* File list */}
-        <div class="space-y-2" data-testid="read-file-list">
+        <div data-testid="read-file-list">
           <For each={props.files}>{(file, index) => <FileEntry file={file} index={index()} />}</For>
         </div>
 
@@ -258,16 +258,6 @@ export function ReadCard(props: ReadCardProps): JSX.Element {
           <p class="text-sm text-muted italic py-2" data-testid="read-empty-state">
             No files read
           </p>
-        </Show>
-
-        {/* Summary for multiple files */}
-        <Show when={props.files.length > 1}>
-          <div
-            class="mt-2 pt-2 border-t border-default text-xs text-muted"
-            data-testid="read-summary"
-          >
-            {props.files.length} files
-          </div>
         </Show>
       </div>
     </ActivityCard>

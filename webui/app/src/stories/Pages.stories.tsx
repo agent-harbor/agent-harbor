@@ -18,7 +18,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import { StorybookProviders } from './MockProviders';
 import { TaskFeedHeader } from '../components/task-feed/TaskFeedHeader';
@@ -36,8 +36,7 @@ import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
 import { FileDiff } from '../components/task-details/FileDiff';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
 import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
-import { TaskListItem, type TaskListItemProps } from '../components/task-details/TaskListItem';
-import type { ModifiedFile } from '../components/task-details/file-types';
+import { TaskListItem } from '../components/task-details/TaskListItem';
 import type { SaveStatusType } from '../components/task-feed/draft/SaveStatus';
 
 // Admin/portal components
@@ -55,6 +54,29 @@ import { UserCard } from '../components/task-details/cards/UserCard';
 import { HeroCard } from '../components/task-details/HeroCard';
 import { RanCard } from '../components/task-details/cards/RanCard';
 import { ReadCard } from '../components/task-details/cards/ReadCard';
+import {
+  OutputInspectionModal,
+  type OutputLine,
+} from '../components/task-details/OutputInspectionModal';
+
+// Fixture data — mock API responses using REST client types
+import {
+  mockEvents,
+  mockActiveEvent,
+  mockModifiedFiles,
+  mockFileDiffs,
+  mockTaskList,
+  groupEventsForTimeline,
+  formatEventTimestamp,
+  type TimelineEntry,
+} from './fixtures/task-details';
+import type {
+  ThinkingEvent,
+  ToolExecutionEvent,
+  FileEditEvent,
+  SessionFileReadEvent,
+  SessionUserInputEvent,
+} from '@agent-harbor/rest-client';
 
 // =============================================================================
 // Mock data factories
@@ -465,210 +487,134 @@ const TaskFeedContent = (props: {
   );
 };
 
-/**
- * Mock data for the task details story.
- */
-const mockFiles: ModifiedFile[] = [
-  { id: '1', path: 'src/auth/oauth2.ts', status: 'modified', linesAdded: 25, linesRemoved: 3 },
-  { id: '2', path: 'src/config.ts', status: 'modified', linesAdded: 5, linesRemoved: 1 },
-  { id: '3', path: 'tests/auth.test.ts', status: 'added', linesAdded: 120, linesRemoved: 0 },
-];
+// =============================================================================
+// Event-to-card rendering
+// =============================================================================
 
-// Per-file diffs matching mockFiles — each diff corresponds to the file at the same index.
-// Line counts align with linesAdded/linesRemoved in mockFiles.
-const mockDiffs: Record<string, string> = {
-  'src/auth/oauth2.ts': `@@ -1,10 +1,32 @@
- import { AuthConfig } from './config';
--import { createToken } from './token';
-+import { createToken, refreshToken } from './token';
-+import { TokenStore } from './store';
-
--export function authenticate(config: AuthConfig) {
--  const token = createToken(config.clientId, config.secret);
--  return token;
-+export async function authenticate(config: AuthConfig): Promise<Token> {
-+  const tokenStore = new TokenStore(config.storePath);
-+  const existing = await tokenStore.load();
-+
-+  if (existing && !existing.isExpired()) {
-+    return existing;
-+  }
-+
-+  if (existing?.refreshToken) {
-+    try {
-+      const refreshed = await refreshToken(existing.refreshToken, config);
-+      await tokenStore.save(refreshed);
-+      return refreshed;
-+    } catch {
-+      // Refresh failed, fall through to full auth
-+    }
-+  }
-+
-+  const response = await fetch(config.tokenUrl, {
-+    method: 'POST',
-+    headers: { 'Content-Type': 'application/json' },
-+    body: JSON.stringify({
-+      grant_type: 'client_credentials',
-+      client_id: config.clientId,
-+      client_secret: config.secret,
-+    }),
-+  });
-+
-+  const token = await createToken(response);
-+  await tokenStore.save(token);
-+  return token;
- }`,
-
-  'src/config.ts': `@@ -5,7 +5,11 @@
- export interface AuthConfig {
-   clientId: string;
-   secret: string;
--  tokenUrl: string;
-+  tokenUrl: string;
-+  /** Path to persistent token storage */
-+  storePath: string;
-+  /** Token refresh window in seconds (default: 300) */
-+  refreshWindow?: number;
- }`,
-
-  'tests/auth.test.ts': `@@ -0,0 +1,120 @@
-+import { describe, it, expect, vi } from 'vitest';
-+import { authenticate } from '../src/auth/oauth2';
-+import { TokenStore } from '../src/auth/store';
-+
-+describe('OAuth2 Authentication', () => {
-+  const baseConfig = {
-+    clientId: 'test-client',
-+    secret: 'test-secret',
-+    tokenUrl: 'https://auth.example.com/token',
-+    storePath: '/tmp/test-tokens',
-+  };
-+
-+  it('should authenticate with client credentials', async () => {
-+    global.fetch = vi.fn().mockResolvedValue({
-+      ok: true,
-+      json: () => Promise.resolve({
-+        access_token: 'new-token',
-+        expires_in: 3600,
-+        refresh_token: 'refresh-123',
-+      }),
-+    });
-+
-+    const token = await authenticate(baseConfig);
-+    expect(token.accessToken).toBe('new-token');
-+    expect(fetch).toHaveBeenCalledWith(
-+      baseConfig.tokenUrl,
-+      expect.objectContaining({ method: 'POST' }),
-+    );
-+  });
-+
-+  it('should reuse cached token when not expired', async () => {
-+    const mockToken = {
-+      accessToken: 'cached-token',
-+      isExpired: () => false,
-+      refreshToken: 'refresh-456',
-+    };
-+    vi.spyOn(TokenStore.prototype, 'load').mockResolvedValue(mockToken);
-+
-+    const token = await authenticate(baseConfig);
-+    expect(token.accessToken).toBe('cached-token');
-+    expect(fetch).not.toHaveBeenCalled();
-+  });
-+
-+  it('should refresh expired token', async () => {
-+    const expiredToken = {
-+      accessToken: 'expired',
-+      isExpired: () => true,
-+      refreshToken: 'refresh-789',
-+    };
-+    vi.spyOn(TokenStore.prototype, 'load').mockResolvedValue(expiredToken);
-+    global.fetch = vi.fn().mockResolvedValue({
-+      ok: true,
-+      json: () => Promise.resolve({
-+        access_token: 'refreshed-token',
-+        expires_in: 3600,
-+        refresh_token: 'refresh-new',
-+      }),
-+    });
-+
-+    const token = await authenticate(baseConfig);
-+    expect(token.accessToken).toBe('refreshed-token');
-+  });
-+});`,
-};
-
-/**
- * Mock task history for the compact left sidebar.
- */
-const mockTaskHistory: TaskListItemProps[] = [
-  {
-    sessionId: 'session-detail',
-    prompt: 'Implement OAuth2 authentication with refresh token rotation',
-    status: 'running',
-    isSelected: true,
-    progressPercent: 40,
-    progressLabel: '2/5',
-  },
-  {
-    sessionId: 'session-2',
-    prompt: 'Fix TypeScript compilation errors in dashboard component',
-    status: 'completed',
-  },
-  {
-    sessionId: 'session-3',
-    prompt: 'Add rate limiting middleware for API endpoints',
-    status: 'completed',
-  },
-  {
-    sessionId: 'session-4',
-    prompt: 'Refactor database queries for better performance',
-    status: 'queued',
-  },
-  {
-    sessionId: 'session-5',
-    prompt: 'Update CI pipeline for ARM64 builds',
-    status: 'running',
-    progressPercent: 75,
-    progressLabel: '3/4',
-  },
-  {
-    sessionId: 'session-6',
-    prompt: 'Fix memory leak in WebSocket connection handler',
-    status: 'failed',
-  },
-  {
-    sessionId: 'session-7',
-    prompt: 'Add unit tests for credential encryption module',
-    status: 'completed',
-  },
-  {
-    sessionId: 'session-8',
-    prompt: 'Implement workspace snapshot restore from timeline',
-    status: 'paused',
-  },
-];
-
+/** Agent model name shown as sender in card headers. */
 const agentName = 'Opus 4.7';
+
+/**
+ * Renders a TimelineEntry (grouped events) as the appropriate card component.
+ * This is the view-layer mapping from API events → card components,
+ * mirroring what the real app does via ViewModels.
+ */
+function renderTimelineEntry(entry: TimelineEntry, _index: number): JSX.Element {
+  const ts = formatEventTimestamp(entry.ts);
+
+  switch (entry.type) {
+    case 'user_input': {
+      const event = entry.events[0] as SessionUserInputEvent;
+      return (
+        <UserCard
+          content={event.content}
+          inputType={event.input_type}
+          {...(event.user_name ? { userName: event.user_name } : {})}
+          isConfirmed={true}
+          timestamp={ts}
+        />
+      );
+    }
+    case 'thinking': {
+      const event = entry.events[0] as ThinkingEvent;
+      return <ThoughtCard thought={event.thought} timestamp={ts} senderName={agentName} />;
+    }
+    case 'read_group': {
+      const files = (entry.events as SessionFileReadEvent[]).map(e => ({
+        path: e.file_path,
+        startLine: e.start_line ?? 1,
+        endLine: e.end_line ?? 0,
+      }));
+      return <ReadCard files={files} timestamp={ts} senderName={agentName} />;
+    }
+    case 'edit_group': {
+      const files = (entry.events as FileEditEvent[]).map(e => ({
+        path: e.file_path,
+        linesAdded: e.lines_added ?? 0,
+        linesRemoved: e.lines_removed ?? 0,
+      }));
+      return <EditedCard files={files} timestamp={ts} senderName={agentName} />;
+    }
+    case 'tool_execution': {
+      const event = entry.events[0] as ToolExecutionEvent;
+      const command = (event.tool_args['command'] as string | undefined) ?? event.tool_name;
+      return (
+        <RanCard
+          command={command}
+          exitCode={event.exit_code ?? 0}
+          {...(event.tool_output ? { output: event.tool_output } : {})}
+          timestamp={ts}
+          senderName={agentName}
+          {...(event.pipeline_stages
+            ? {
+                pipelineStages: event.pipeline_stages.map(s => ({
+                  command: s.command,
+                  exitCode: s.exit_code,
+                  outputBytes: s.output_bytes,
+                  skipped: s.skipped,
+                })),
+              }
+            : {})}
+        />
+      );
+    }
+    default:
+      return <></>;
+  }
+}
+
+/** Pre-computed timeline entries from the fixture events. */
+const timelineEntries = groupEventsForTimeline(mockEvents);
 
 const TaskDetailsContent = (props: {
   session: SessionCardViewProps;
   isTaskListVisible: boolean;
   isFilesVisible: boolean;
+  /** Position where InstructionsCard is inserted (null = bottom) */
+  branchPosition?: number | null;
+  /** Callback when branch is clicked */
+  onBranch?: (pos: number) => void;
+  /** Whether to show the hero card */
+  showHero?: boolean;
+  /** Whether to show the output inspector modal on the pipeline RanCard */
+  showOutputInspector?: boolean;
 }) => {
   const [isFileListOpen, setFileListOpen] = createSignal(false);
   const [isFileListPinned, setFileListPinned] = createSignal(false);
+
+  // Scroll shadow state
+  const [scrollTop, setScrollTop] = createSignal(0);
+  const [scrollHeight, setScrollHeight] = createSignal(0);
+  const [clientHeight, setClientHeight] = createSignal(0);
+
+  const canScrollUp = () => scrollTop() > 0;
+  const canScrollDown = () => scrollTop() + clientHeight() < scrollHeight() - 1;
+
+  const handleScroll = (e: Event) => {
+    const el = e.currentTarget as HTMLDivElement;
+    setScrollTop(el.scrollTop);
+    setScrollHeight(el.scrollHeight);
+    setClientHeight(el.clientHeight);
+  };
 
   // Refs for each file's diff section, keyed by file path
   const fileRefs: Record<string, HTMLElement | undefined> = {};
   let diffScrollContainer: HTMLDivElement | undefined;
 
-  const filteredFiles = () => mockFiles;
+  const filteredFiles = () => mockModifiedFiles;
 
   const scrollToFile = (path: string) => {
     const el = fileRefs[path];
     if (el && diffScrollContainer) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
+  };
+
+  const showHero = () => props.showHero !== false;
+  const branchPos = () => props.branchPosition ?? null;
+
+  const handleBranch = (pos: number) => {
+    props.onBranch?.(pos);
   };
 
   return (
@@ -678,7 +624,7 @@ const TaskDetailsContent = (props: {
         <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
           <div class="py-1" />
           <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
-            <For each={mockTaskHistory}>
+            <For each={mockTaskList}>
               {task => <TaskListItem {...task} onClick={id => console.log('Select task:', id)} />}
             </For>
           </div>
@@ -690,98 +636,77 @@ const TaskDetailsContent = (props: {
         class={`flex-1 min-w-0 flex flex-col bg-surface-overlay ${props.isFilesVisible ? 'border-r border-default' : ''}`}
       >
         {/* Activity timeline with fork insertion points */}
-        <div class="flex-1 overflow-y-auto">
-          <div>
-            <UserCard
-              content="Implement OAuth2 authentication with refresh tokens"
-              inputType="text"
-              isConfirmed={true}
-              timestamp="10:22:00"
-            />
-            <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
-            <ThoughtCard
-              thought="I'll analyze the existing auth module and implement OAuth2 with PKCE flow and refresh token rotation..."
-              timestamp="10:23:15"
-              senderName={agentName}
-            />
-            <BranchInsertionPoint position={1} onBranch={pos => console.log('Branch at', pos)} />
-            <ReadCard
-              files={[
-                { path: 'src/auth/index.ts', startLine: 1, endLine: 45 },
-                { path: 'src/auth/token.ts', startLine: 12, endLine: 38 },
-              ]}
-              timestamp="10:23:30"
-              senderName={agentName}
-            />
-            <BranchInsertionPoint position={2} onBranch={pos => console.log('Branch at', pos)} />
-            <ThoughtCard
-              thought="The existing token module handles basic JWT creation. I need to extend it with refresh token support and add a TokenStore for persistent storage."
-              timestamp="10:23:45"
-              senderName={agentName}
-            />
-            <BranchInsertionPoint position={3} onBranch={pos => console.log('Branch at', pos)} />
-            <UserCard
-              content="Make sure to use PKCE flow instead of plain client credentials — we need it for the mobile app too"
-              inputType="text"
-              userName="Alice"
-              isConfirmed={true}
-              timestamp="10:23:50"
-            />
-            <BranchInsertionPoint position={4} onBranch={pos => console.log('Branch at', pos)} />
-            <EditedCard
-              files={mockFiles.map(f => ({
-                path: f.path,
-                linesAdded: f.linesAdded,
-                linesRemoved: f.linesRemoved,
-              }))}
-              timestamp="10:24:00"
-              senderName={agentName}
-            />
-            <BranchInsertionPoint position={4} onBranch={pos => console.log('Branch at', pos)} />
-            <RanCard
-              command="cat src/auth/oauth2.ts | grep -n 'async' | head -5"
-              exitCode={0}
-              timestamp="10:24:10"
-              senderName={agentName}
-              pipelineStages={[
-                { command: 'cat', exitCode: 0, outputBytes: 1240, skipped: false },
-                { command: 'grep', exitCode: 0, outputBytes: 186, skipped: false },
-                { command: 'head', exitCode: 0, outputBytes: 186, skipped: false },
-              ]}
-              output={`4:export async function authenticate(config: AuthConfig): Promise<Token> {\n14:      const refreshed = await refreshToken(existing.refreshToken, config);\n22:  const response = await fetch(config.tokenUrl, {\n32:  const token = await createToken(response);\n33:  await tokenStore.save(token);`}
-            />
-            <BranchInsertionPoint position={5} onBranch={pos => console.log('Branch at', pos)} />
-            <RanCard
-              command="npx tsc --noEmit"
-              exitCode={0}
-              timestamp="10:24:15"
-              senderName={agentName}
-            />
+        <div class="relative flex-1">
+          <div class="absolute inset-0 overflow-y-auto" onScroll={handleScroll}>
+            <div>
+              <For each={timelineEntries}>
+                {(entry, index) => (
+                  <>
+                    {renderTimelineEntry(entry, index())}
+                    {/* Insert InstructionsCard at branch position */}
+                    <Show when={branchPos() === index()}>
+                      <div class="border-y border-yellow-500/30 bg-yellow-500/5 p-4">
+                        <InstructionsCard
+                          onSubmit={text => console.log('Fork submit:', text)}
+                          onStop={() => console.log('Stop')}
+                          onModelsClick={() => console.log('Models')}
+                          onOptionsClick={() => console.log('Options')}
+                          isForkMode={true}
+                          contextUsagePercent={42}
+                          placeholder="Enter instructions for this branch..."
+                        />
+                      </div>
+                    </Show>
+                    {/* Branch insertion point (dimmed after fork) */}
+                    <Show when={branchPos() === null || index() < (branchPos() ?? Infinity)}>
+                      <BranchInsertionPoint position={index()} onBranch={handleBranch} />
+                    </Show>
+                  </>
+                )}
+              </For>
+            </div>
           </div>
-        </div>
-        {/* Active card: always docked above InstructionsCard, outside scroll area */}
-        <div class="">
-          <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
-            <RanCard
-              command="npx vitest run tests/auth.test.ts"
-              exitCode={0}
-              timestamp="10:24:30"
-              senderName={agentName}
-            />
-          </HeroCard>
-        </div>
-        {/* Instructions card: persistent input for providing instructions to the agent */}
-        <div class="border-t border-default p-4">
-          <InstructionsCard
-            onSubmit={text => console.log('Submit:', text)}
-            onStop={() => console.log('Stop')}
-            onModelsClick={() => console.log('Models')}
-            onOptionsClick={() => console.log('Options')}
-            isProcessing={true}
-            contextUsagePercent={42}
-            placeholder="Send follow-up instructions..."
+          {/* Scroll shadow — top */}
+          <div
+            class={`pointer-events-none absolute top-0 inset-x-0 h-8 bg-gradient-to-b from-surface-overlay to-transparent transition-opacity duration-200 z-10 ${canScrollUp() ? 'opacity-100' : 'opacity-0'}`}
+            aria-hidden="true"
+          />
+          {/* Scroll shadow — bottom */}
+          <div
+            class={`pointer-events-none absolute bottom-0 inset-x-0 h-8 bg-gradient-to-t from-surface-overlay to-transparent transition-opacity duration-200 z-10 ${canScrollDown() ? 'opacity-100' : 'opacity-0'}`}
+            aria-hidden="true"
           />
         </div>
+        {/* Active card: always docked above InstructionsCard, outside scroll area */}
+        <Show when={showHero()}>
+          <div>
+            <HeroCard elapsedMs={45000} isRunning={true} onStop={() => {}}>
+              <RanCard
+                command={
+                  (mockActiveEvent.tool_args['command'] as string | undefined) ??
+                  mockActiveEvent.tool_name
+                }
+                exitCode={mockActiveEvent.exit_code ?? 0}
+                timestamp={formatEventTimestamp(mockActiveEvent.ts)}
+                senderName={agentName}
+              />
+            </HeroCard>
+          </div>
+        </Show>
+        {/* Instructions card: at bottom when not branched */}
+        <Show when={branchPos() === null}>
+          <div class="border-t border-default p-4">
+            <InstructionsCard
+              onSubmit={text => console.log('Submit:', text)}
+              onStop={() => console.log('Stop')}
+              onModelsClick={() => console.log('Models')}
+              onOptionsClick={() => console.log('Options')}
+              isProcessing={showHero()}
+              contextUsagePercent={42}
+              placeholder="Send follow-up instructions..."
+            />
+          </div>
+        </Show>
       </div>
 
       {/* RIGHT: Diff view (collapsible) */}
@@ -801,13 +726,13 @@ const TaskDetailsContent = (props: {
                 title="Click to show changed files"
               >
                 <span class="underline decoration-dotted underline-offset-2">
-                  {mockFiles.length} files changed
+                  {mockModifiedFiles.length} files changed
                 </span>
                 <span class="text-status-success">
-                  +{mockFiles.reduce((sum, f) => sum + f.linesAdded, 0)}
+                  +{mockModifiedFiles.reduce((sum, f) => sum + f.linesAdded, 0)}
                 </span>
                 <span class="text-status-error">
-                  -{mockFiles.reduce((sum, f) => sum + f.linesRemoved, 0)}
+                  -{mockModifiedFiles.reduce((sum, f) => sum + f.linesRemoved, 0)}
                 </span>
                 <svg
                   class={`w-3 h-3 transition-transform duration-150 ${isFileListOpen() ? 'rotate-180' : ''}`}
@@ -913,7 +838,7 @@ const TaskDetailsContent = (props: {
                           : Math.max(currentIndex - 1, 0);
                       scrollToFile(files[targetIdx]!.path);
                     }}
-                    diffContent={mockDiffs[file.path] ?? ''}
+                    diffContent={mockFileDiffs[file.path] ?? ''}
                   />
                 </div>
               )}
@@ -1294,6 +1219,202 @@ export const TaskDetailsCenterOnly: Story = {
           isTaskListVisible={isTaskListVisible()}
           isFilesVisible={isFilesVisible()}
         />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with branch-here InstructionsCard inserted at position 3. */
+export const TaskDetailsBranchHere: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(false);
+    const [isFilesVisible, setFilesVisible] = createSignal(true);
+    const [branchPos, setBranchPos] = createSignal<number | null>(3);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
+        headerRight={
+          <div class="flex items-center gap-3">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              siblings={[
+                { id: 'sibling-1', name: 'oauth2-auth-impl' },
+                { id: 'sibling-2', name: 'fix-token-refresh' },
+              ]}
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <button
+              onClick={() => setFilesVisible(v => !v)}
+              class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+              title="Toggle files panel"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+                <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+              </svg>
+            </button>
+          </div>
+        }
+      >
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
+          showHero={false}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/** Task details with output inspector modal visible over the page. */
+export const TaskDetailsOutputInspector: Story = {
+  render: () => {
+    const [isOpen, setIsOpen] = createSignal(true);
+
+    const inspectorLines: OutputLine[] = [
+      {
+        content: '4:export async function authenticate(config: AuthConfig): Promise<Token> {',
+        isStderr: false,
+      },
+      {
+        content: '14:      const refreshed = await refreshToken(existing.refreshToken, config);',
+        isStderr: false,
+      },
+      { content: '22:  const response = await fetch(config.tokenUrl, {', isStderr: false },
+      { content: '32:  const token = await createToken(response);', isStderr: false },
+      { content: '33:  await tokenStore.save(token);', isStderr: false },
+    ];
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout>
+        <TaskDetailsContent session={session} isTaskListVisible={false} isFilesVisible={false} />
+        <OutputInspectionModal
+          isOpen={isOpen()}
+          onClose={() => setIsOpen(false)}
+          command="cat src/auth/oauth2.ts | grep -n 'async' | head -5"
+          lines={inspectorLines}
+          totalBytes={186}
+          exitCode={0}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/**
+ * New Task button — Design A: clicking opens a fresh center column with InstructionsCard.
+ * The task list shows tasks, center column shows only the InstructionsCard for a new task.
+ */
+export const NewTaskDesignA: Story = {
+  render: () => {
+    return (
+      <AppPageLayout
+        headerLeft={
+          <button
+            class="p-1.5 rounded transition-colors cursor-pointer text-brand"
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
+        headerRight={
+          <div class="flex items-center gap-3">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[]}
+              siblings={[]}
+              onNavigate={() => {}}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+          </div>
+        }
+      >
+        <div class="flex h-full bg-surface-page" data-testid="new-task-design-a">
+          {/* LEFT: Task list with New Task button */}
+          <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
+            <div class="p-2">
+              <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-brand/10 border border-brand/30 text-brand text-xs font-bold hover:bg-brand/20 transition-colors cursor-pointer">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M12 4v16m8-8H4"
+                  />
+                </svg>
+                New Task
+              </button>
+            </div>
+            <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
+              <For each={mockTaskList}>
+                {task => (
+                  <TaskListItem
+                    {...task}
+                    isSelected={false}
+                    onClick={id => console.log('Select task:', id)}
+                  />
+                )}
+              </For>
+            </div>
+          </div>
+
+          {/* CENTER: Fresh InstructionsCard for new task */}
+          <div class="flex-1 min-w-0 flex flex-col items-center justify-center bg-surface-overlay">
+            <div class="w-full max-w-2xl px-8">
+              <div class="text-center mb-8">
+                <h2 class="text-lg font-semibold text-heading mb-2">New Task</h2>
+                <p class="text-sm text-secondary">Describe what you want the agent to do.</p>
+              </div>
+              <InstructionsCard
+                onSubmit={text => console.log('Submit new task:', text)}
+                onModelsClick={() => console.log('Models')}
+                onOptionsClick={() => console.log('Options')}
+                contextUsagePercent={0}
+                placeholder="Describe your task..."
+              />
+            </div>
+          </div>
+        </div>
       </AppPageLayout>
     );
   },

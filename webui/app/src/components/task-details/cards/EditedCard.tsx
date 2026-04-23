@@ -128,26 +128,6 @@ function getFileTypeColor(path: string): string {
   return colorMap[ext ?? ''] ?? 'text-primary';
 }
 
-/**
- * Calculates the total lines added across all files.
- *
- * @param files - Array of edited file entries
- * @returns Total lines added
- */
-function getTotalAdded(files: EditedFileEntry[]): number {
-  return files.reduce((sum, file) => sum + file.linesAdded, 0);
-}
-
-/**
- * Calculates the total lines removed across all files.
- *
- * @param files - Array of edited file entries
- * @returns Total lines removed
- */
-function getTotalRemoved(files: EditedFileEntry[]): number {
-  return files.reduce((sum, file) => sum + file.linesRemoved, 0);
-}
-
 // =============================================================================
 // Sub-components
 // =============================================================================
@@ -240,7 +220,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
 
   return (
     <div
-      class="border-b border-default/30 last:border-b-0"
+      class="border-b border-default/15 last:border-b-0"
       data-testid={`edited-file-entry-${props.index}`}
     >
       {/* File header */}
@@ -333,10 +313,6 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
     return `Edited ${count} files`;
   };
 
-  // Calculate totals
-  const totalAdded = () => getTotalAdded(props.files);
-  const totalRemoved = () => getTotalRemoved(props.files);
-
   // Handle copy - copy file paths with diff stats
   const handleCopy = () => {
     const lines = props.files.map(file => {
@@ -356,16 +332,6 @@ export function EditedCard(props: EditedCardProps): JSX.Element {
       onCopy={handleCopy}
     >
       <div data-testid="edited-card-content">
-        {/* Total diff summary for multiple files */}
-        <Show when={props.files.length > 1}>
-          <div class="mb-2 px-3 py-1.5 bg-surface-hover/30" data-testid="edited-total-summary">
-            <div class="flex items-center justify-between">
-              <span class="text-xs text-secondary">Total changes</span>
-              <DiffStats added={totalAdded()} removed={totalRemoved()} />
-            </div>
-          </div>
-        </Show>
-
         {/* File list */}
         <div data-testid="edited-file-list">
           <For each={props.files}>{(file, index) => <FileEntry file={file} index={index()} />}</For>

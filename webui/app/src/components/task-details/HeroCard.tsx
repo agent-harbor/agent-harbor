@@ -87,22 +87,14 @@ export function formatElapsedTime(elapsedMs: number): string {
  * - Docking support for visibility when scrolled
  */
 export const HeroCard: ParentComponent<HeroCardProps> = props => {
-  // When docked, the parent layout renders this component outside the scroll
-  // container (between the activity timeline and InstructionsCard). No special
-  // positioning needed — the layout handles placement.
-  const dockedClasses = () => 'relative';
-
   return (
     <div
-      class={`
-        group
-        ${dockedClasses()}
-      `}
+      class="group relative"
       data-testid="hero-card"
       data-is-docked={props.isDocked ?? false}
       data-is-running={props.isRunning}
     >
-      {/* Hero wrapper — minimal left accent */}
+      {/* Hero wrapper — minimal left accent, no status bar */}
       <div
         class={`
           relative
@@ -110,57 +102,46 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
           ${props.isRunning ? 'border-l-2 border-l-cyan-400/70' : 'border-l-2 border-l-cyan-400/30'}
         `}
       >
-        {/* Inline status bar with background strip */}
-        <div class="flex items-center justify-between px-3 py-2 bg-surface-hover/40">
-          {/* Status + elapsed time */}
-          <div class="flex items-center gap-2 text-xs" data-testid="hero-badge">
-            <span
-              class={`w-1.5 h-1.5 rounded-full ${props.isRunning ? 'bg-cyan-400 animate-pulse' : 'bg-green-400'}`}
-              aria-hidden="true"
-            />
-            <span class="text-muted uppercase tracking-wide font-bold text-[10px]">
-              {props.isRunning ? 'Active' : 'Completed'}
-            </span>
-            <span class="font-mono text-secondary" data-testid="elapsed-time">
-              {formatElapsedTime(props.elapsedMs)}
-            </span>
-          </div>
+        {/* Card content — elapsed time injected into the inner card's hover area via CSS */}
+        <div class="[&>*]:border-transparent">{props.children}</div>
 
-          {/* Controls */}
-          <div class="flex items-center gap-2">
-            <Show when={props.isRunning && props.onStop}>
-              <button
-                onClick={e => {
-                  e.stopPropagation();
-                  props.onStop?.();
-                }}
-                class="text-[10px] font-bold text-muted hover:text-red-400 uppercase tracking-wide transition-colors cursor-pointer"
-                title="Stop running action"
-                data-testid="hero-stop-button"
-              >
-                Stop
-              </button>
-            </Show>
+        {/* Elapsed time + controls — shown on hover in top-right area */}
+        <div
+          class="absolute top-0 right-0 flex items-center gap-2 px-3 pt-2 opacity-0 group-hover:opacity-100 transition-opacity duration-150 z-10"
+          data-testid="hero-controls"
+        >
+          <span class="font-mono text-[10px] text-muted" data-testid="elapsed-time">
+            {formatElapsedTime(props.elapsedMs)}
+          </span>
 
-            <Show when={props.isDocked && props.onUndock}>
-              <button
-                onClick={e => {
-                  e.stopPropagation();
-                  props.onUndock?.();
-                }}
-                class="text-[10px] font-bold text-secondary hover:text-primary uppercase tracking-wide transition-colors cursor-pointer"
-                title="Return to position in timeline"
-                data-testid="hero-undock-button"
-              >
-                Jump
-              </button>
-            </Show>
-          </div>
+          <Show when={props.isRunning && props.onStop}>
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                props.onStop?.();
+              }}
+              class="text-[10px] font-bold text-muted hover:text-red-400 uppercase tracking-wide transition-colors cursor-pointer"
+              title="Stop running action"
+              data-testid="hero-stop-button"
+            >
+              Stop
+            </button>
+          </Show>
+
+          <Show when={props.isDocked && props.onUndock}>
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                props.onUndock?.();
+              }}
+              class="text-[10px] font-bold text-secondary hover:text-primary uppercase tracking-wide transition-colors cursor-pointer"
+              title="Return to position in timeline"
+              data-testid="hero-undock-button"
+            >
+              Jump
+            </button>
+          </Show>
         </div>
-
-        {/* Card content */}
-        {/* Suppress inner card border — the HeroCard ring provides the visual boundary */}
-        <div class="pt-2 [&>*]:border-transparent">{props.children}</div>
 
         {/* Bottom accent line */}
         <div
@@ -172,18 +153,6 @@ export const HeroCard: ParentComponent<HeroCardProps> = props => {
           aria-hidden="true"
         />
       </div>
-
-      {/* Docked indicator overlay */}
-      <Show when={props.isDocked}>
-        <div
-          class={`
-            absolute inset-0 -z-10
-            bg-surface-page/80 backdrop-blur-sm
-            rounded-xl
-          `}
-          aria-hidden="true"
-        />
-      </Show>
     </div>
   );
 };
