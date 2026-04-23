@@ -170,6 +170,7 @@ export const TaskFeedMultiModel: Story = {
       { model: 'GPT-4o', count: 1 },
     ],
     onModelsChange: s => log('Models:', s),
+    contextUsagePercent: 38,
     initialText: 'Run benchmark across multiple models',
     saveStatus: 'saved',
   },
