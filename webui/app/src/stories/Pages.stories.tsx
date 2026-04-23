@@ -1440,9 +1440,9 @@ export const NewTaskPage: Story = {
           {/* CENTER: Fresh InstructionsCard for new task */}
           <div class="flex-1 min-w-0 flex flex-col items-center justify-center bg-surface-overlay">
             <div class="w-full max-w-2xl px-8">
-              <div class="text-center mb-8">
+              <div class="text-center mb-8 font-mono">
                 <h2 class="text-lg font-semibold text-heading mb-2">New Task</h2>
-                <p class="text-sm text-secondary">Describe what you want the agent to do.</p>
+                <p class="text-xs text-secondary">Describe what you want the agent to do.</p>
               </div>
               <InstructionsCard
                 onSubmit={text => console.log('Submit new task:', text)}

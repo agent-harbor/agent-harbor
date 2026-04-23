@@ -396,10 +396,10 @@ export const FullFeaturedSession: Story = {
 export const NewTaskPage: Story = {
   decorators: [
     (Story: () => any) => (
-      <div class="w-[700px] p-8 bg-surface-page min-h-[300px]">
+      <div class="w-[700px] p-8 bg-surface-page min-h-[300px] font-mono">
         <div class="text-center mb-6">
           <h2 class="text-lg font-semibold text-heading mb-1">New Task</h2>
-          <p class="text-sm text-secondary">Describe what you want the agent to do.</p>
+          <p class="text-xs text-secondary">Describe what you want the agent to do.</p>
         </div>
         <Story />
       </div>

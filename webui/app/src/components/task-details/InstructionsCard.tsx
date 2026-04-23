@@ -297,13 +297,6 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           data-testid="instructions-input"
           aria-label="Instructions input"
         />
-
-        {/* Save status indicator (bottom-right of textarea) */}
-        <Show when={props.saveStatus}>
-          <div class="absolute right-4 bottom-2">
-            <SaveStatus status={props.saveStatus!} />
-          </div>
-        </Show>
       </div>
 
       {/* Spec suggestions panel */}
@@ -324,8 +317,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </div>
       </Show>
 
-      {/* Execution controls — single row, no wrapping */}
-      <div class="relative flex items-center gap-1.5 px-3 py-2 border-t border-default overflow-visible">
+      {/* Execution controls */}
+      <div class="relative flex flex-wrap items-center gap-1.5 px-3 py-2 border-t border-default overflow-visible">
         {/* Repository selector (task-feed variant) */}
         <Show when={props.showWorkspaceControls}>
           <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
@@ -351,7 +344,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 return [base, ...(r.keywords ?? [])];
               }}
               placeholder="Repo"
-              class="w-32 border-0 bg-transparent text-[10px]"
+              class="w-28 border-0 bg-transparent text-[10px]"
               testId="repo-selector"
             />
           </div>
@@ -385,7 +378,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
         {/* Model selector (arena options at top of dropdown) */}
         <Show when={props.showModelSelector}>
-          <div class="relative flex-1 min-w-0">
+          <div class="relative flex-1 min-w-[180px]">
             <div class="bg-surface-hover/80 rounded-md border border-default flex items-center min-h-[1.75rem]">
               <span class="px-1.5 flex items-center text-purple-400 border-r border-default flex-shrink-0">
                 <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -409,8 +402,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           </div>
         </Show>
 
-        {/* Right side: context + options + GO/STOP */}
+        {/* Right side: save status + context + options + GO/STOP */}
         <div class="flex items-center gap-1.5 flex-shrink-0">
+          {/* Save status (in action bar, not floating in textarea) */}
+          <Show when={props.saveStatus}>
+            <SaveStatus status={props.saveStatus!} />
+          </Show>
+
           {/* Context indicator */}
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
