@@ -105,17 +105,6 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton).toBeTruthy();
     });
 
-    it('calls onModelsClick when models button clicked', async () => {
-      const onModelsClick = vi.fn();
-
-      render(() => <InstructionsCard onSubmit={() => {}} onModelsClick={onModelsClick} />);
-
-      const modelsButton = screen.getByTestId('models-button');
-      await fireEvent.click(modelsButton);
-
-      expect(onModelsClick).toHaveBeenCalledTimes(1);
-    });
-
     it('calls onOptionsClick when options button clicked', async () => {
       const onOptionsClick = vi.fn();
 
@@ -401,17 +390,9 @@ describe('M0.6: InstructionsCard Component Tests', () => {
 
       render(() => (
         <div onClick={onParentClick}>
-          <InstructionsCard
-            onSubmit={() => {}}
-            onModelsClick={() => {}}
-            onOptionsClick={() => {}}
-          />
+          <InstructionsCard onSubmit={() => {}} onOptionsClick={() => {}} />
         </div>
       ));
-
-      const modelsButton = screen.getByTestId('models-button');
-      await fireEvent.click(modelsButton);
-      expect(onParentClick).toHaveBeenCalledTimes(0);
 
       const optionsButton = screen.getByTestId('options-button');
       await fireEvent.click(optionsButton);

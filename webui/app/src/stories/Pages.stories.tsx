@@ -622,7 +622,19 @@ const TaskDetailsContent = (props: {
       {/* LEFT: Task history sidebar (collapsible) */}
       <Show when={props.isTaskListVisible}>
         <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
-          <div class="py-1" />
+          <div class="p-2">
+            <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-brand/10 border border-brand/30 text-brand text-xs font-bold hover:bg-brand/20 transition-colors cursor-pointer">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M12 4v16m8-8H4"
+                />
+              </svg>
+              New Task
+            </button>
+          </div>
           <div class="flex-1 overflow-y-auto p-2 space-y-0.5">
             <For each={mockTaskList}>
               {task => <TaskListItem {...task} onClick={id => console.log('Select task:', id)} />}
@@ -649,7 +661,6 @@ const TaskDetailsContent = (props: {
                         <InstructionsCard
                           onSubmit={text => console.log('Fork submit:', text)}
                           onStop={() => console.log('Stop')}
-                          onModelsClick={() => console.log('Models')}
                           onOptionsClick={() => console.log('Options')}
                           isForkMode={true}
                           contextUsagePercent={42}
@@ -699,7 +710,6 @@ const TaskDetailsContent = (props: {
             <InstructionsCard
               onSubmit={text => console.log('Submit:', text)}
               onStop={() => console.log('Stop')}
-              onModelsClick={() => console.log('Models')}
               onOptionsClick={() => console.log('Options')}
               isProcessing={showHero()}
               contextUsagePercent={42}
@@ -1338,11 +1348,8 @@ export const TaskDetailsOutputInspector: Story = {
   },
 };
 
-/**
- * New Task button — Design A: clicking opens a fresh center column with InstructionsCard.
- * The task list shows tasks, center column shows only the InstructionsCard for a new task.
- */
-export const NewTaskDesignA: Story = {
+/** New Task page — fresh center column with InstructionsCard for creating a new task. */
+export const NewTaskPage: Story = {
   render: () => {
     return (
       <AppPageLayout
@@ -1369,7 +1376,7 @@ export const NewTaskDesignA: Story = {
           </div>
         }
       >
-        <div class="flex h-full bg-surface-page" data-testid="new-task-design-a">
+        <div class="flex h-full bg-surface-page" data-testid="new-task-page">
           {/* LEFT: Task list with New Task button */}
           <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
             <div class="p-2">
@@ -1407,9 +1414,13 @@ export const NewTaskDesignA: Story = {
               </div>
               <InstructionsCard
                 onSubmit={text => console.log('Submit new task:', text)}
-                onModelsClick={() => console.log('Models')}
                 onOptionsClick={() => console.log('Options')}
-                contextUsagePercent={0}
+                showWorkspaceControls={true}
+                showModelSelector={true}
+                workspaceName="agent-harbor-core"
+                branchName="main"
+                onWorkspaceClick={() => console.log('Workspace')}
+                onBranchClick={() => console.log('Branch')}
                 placeholder="Describe your task..."
               />
             </div>

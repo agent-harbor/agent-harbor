@@ -4,267 +4,311 @@
  *
  * Storybook stories for InstructionsCard.
  *
- * These stories render InstructionsCard directly with hardcoded props,
- * requiring NO context providers or decorators. Each story exercises a
- * specific visual state of the user input card.
- *
- * States covered:
- * - Idle (default)
- * - With initial text
- * - Fork mode (at fork point)
- * - Submitting state
- * - Unconfirmed state (optimistic)
- * - Confirmed state
- * - Processing (agent running)
- * - With context usage
+ * Covers all visual states:
+ * - Idle, focused, with text
+ * - Submission states (submitting, unconfirmed, confirmed)
+ * - Processing (agent running, STOP button)
+ * - Fork mode (yellow accent)
+ * - Context usage levels (low, medium, high)
+ * - With model selector (ModelsDropdown)
+ * - With workspace/branch controls (task-feed variant)
+ * - Full-featured combinations
  * - Disabled state
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { InstructionsCard } from './InstructionsCard';
 
-// =============================================================================
-// Meta
-// =============================================================================
-
 export default {
   title: 'Task Details/InstructionsCard',
   component: InstructionsCard,
-
   decorators: [
     (Story: () => any) => (
-      <div class="w-[600px] p-4 bg-surface-page min-h-[200px]">
+      <div class="w-[640px] p-6 bg-surface-page min-h-[200px]">
         <Story />
       </div>
     ),
   ],
-
-  parameters: {
-    layout: 'centered',
-    backgrounds: {
-      options: {
-        dark: { name: 'dark', value: '#030712' },
-      },
-    },
-  },
-
-  globals: {
-    backgrounds: {
-      value: 'dark',
-    },
-  },
+  parameters: { layout: 'centered' },
+  globals: { backgrounds: { value: 'dark' } },
 } satisfies Meta<typeof InstructionsCard>;
 
 type Story = StoryObj<typeof InstructionsCard>;
 
 // =============================================================================
-// Stories
+// Base states
 // =============================================================================
 
-/**
- * Idle state (default).
- * Empty input ready for user instructions.
- */
+/** Idle — empty input ready for instructions (task-details context). */
 export const Idle: Story = {
   args: {
     onSubmit: text => console.log('Submit:', text),
-    onModelsClick: () => console.log('Models clicked'),
-    onOptionsClick: () => console.log('Options clicked'),
-    submissionState: 'idle',
+    onOptionsClick: () => console.log('Options'),
+    contextUsagePercent: 42,
   },
 };
 
-/**
- * With placeholder text.
- * Custom placeholder message.
- */
-export const WithCustomPlaceholder: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    placeholder: 'Describe what you want the agent to do...',
-    submissionState: 'idle',
-  },
-};
-
-/**
- * With initial text.
- * Pre-filled input for editing.
- */
+/** With initial text — pre-filled for editing. */
 export const WithInitialText: Story = {
   args: {
     onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
     initialText: 'Please refactor the authentication module to use JWT tokens.',
-    submissionState: 'idle',
+    contextUsagePercent: 42,
   },
 };
 
-/**
- * Fork mode.
- * Positioned at a fork point with yellow styling.
- */
-export const ForkMode: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    isForkMode: true,
-    submissionState: 'idle',
-    placeholder: 'Enter new instructions to fork from this point...',
-  },
-};
-
-/**
- * Submitting state.
- * Shows spinner and "Sending..." label.
- */
-export const Submitting: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    submissionState: 'submitting',
-  },
-};
-
-/**
- * Unconfirmed state.
- * Optimistic UI waiting for server confirmation.
- */
-export const Unconfirmed: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    submissionState: 'unconfirmed',
-  },
-};
-
-/**
- * Confirmed state.
- * Shows success indicator briefly after confirmation.
- */
-export const Confirmed: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    submissionState: 'confirmed',
-  },
-};
-
-/**
- * Processing (agent running).
- * Shows STOP button instead of GO.
- */
-export const Processing: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    onStop: () => console.log('Stop clicked'),
-    isProcessing: true,
-    submissionState: 'idle',
-  },
-};
-
-/**
- * With context usage - low.
- * Green context indicator (under 70%).
- */
-export const ContextUsageLow: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    contextUsagePercent: 35,
-    submissionState: 'idle',
-  },
-};
-
-/**
- * With context usage - medium.
- * Yellow context indicator (70-89%).
- */
-export const ContextUsageMedium: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    contextUsagePercent: 78,
-    submissionState: 'idle',
-  },
-};
-
-/**
- * With context usage - high.
- * Red context indicator (90%+).
- */
-export const ContextUsageHigh: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    contextUsagePercent: 95,
-    submissionState: 'idle',
-  },
-};
-
-/**
- * Disabled state.
- * Input disabled (e.g., during certain operations).
- */
-export const Disabled: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    disabled: true,
-    submissionState: 'idle',
-    initialText: 'This input is currently disabled.',
-  },
-};
-
-/**
- * Fork mode with context usage.
- * Combination of fork styling and context indicator.
- */
-export const ForkModeWithContext: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    isForkMode: true,
-    contextUsagePercent: 62,
-    submissionState: 'idle',
-  },
-};
-
-/**
- * Processing with context.
- * Agent running with visible context usage.
- */
-export const ProcessingWithContext: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    onStop: () => console.log('Stop clicked'),
-    isProcessing: true,
-    contextUsagePercent: 45,
-    submissionState: 'idle',
-  },
-};
-
-/**
- * Full featured.
- * All features enabled for comprehensive testing.
- */
-export const FullFeatured: Story = {
-  args: {
-    onSubmit: text => console.log('Submit:', text),
-    onStop: () => console.log('Stop clicked'),
-    onModelsClick: () => console.log('Models clicked'),
-    onOptionsClick: () => console.log('Options clicked'),
-    contextUsagePercent: 52,
-    initialText: 'Continue with the current implementation plan.',
-    submissionState: 'idle',
-  },
-};
-
-/**
- * Long initial text.
- * Tests textarea expansion with long content.
- */
+/** Long text — tests textarea expansion. */
 export const LongInitialText: Story = {
   args: {
     onSubmit: text => console.log('Submit:', text),
-    initialText: `Please make the following changes to the codebase:
+    onOptionsClick: () => console.log('Options'),
+    initialText: `Please make the following changes:
 
 1. Refactor the authentication module to use JWT tokens
 2. Add proper error handling to all API endpoints
 3. Implement rate limiting for sensitive operations
 4. Update the database schema to support soft deletes
-5. Add comprehensive logging for debugging purposes
+5. Add comprehensive logging for debugging
 
-Make sure to include unit tests for all new functionality.`,
-    submissionState: 'idle',
+Include unit tests for all new functionality.`,
+    contextUsagePercent: 55,
+  },
+};
+
+/** Custom placeholder. */
+export const WithCustomPlaceholder: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    placeholder: 'Describe what you want the agent to do...',
+  },
+};
+
+// =============================================================================
+// Submission states
+// =============================================================================
+
+/** Submitting — spinner and disabled input. */
+export const Submitting: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    submissionState: 'submitting',
+    contextUsagePercent: 42,
+  },
+};
+
+/** Unconfirmed — optimistic UI waiting for server. */
+export const Unconfirmed: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    submissionState: 'unconfirmed',
+    contextUsagePercent: 42,
+  },
+};
+
+/** Confirmed — brief success indicator. */
+export const Confirmed: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    submissionState: 'confirmed',
+    contextUsagePercent: 42,
+  },
+};
+
+// =============================================================================
+// Processing state
+// =============================================================================
+
+/** Processing — STOP button visible, agent is running. */
+export const Processing: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onStop: () => console.log('Stop'),
+    onOptionsClick: () => console.log('Options'),
+    isProcessing: true,
+    contextUsagePercent: 45,
+  },
+};
+
+/** Processing with high context. */
+export const ProcessingHighContext: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onStop: () => console.log('Stop'),
+    isProcessing: true,
+    contextUsagePercent: 92,
+  },
+};
+
+// =============================================================================
+// Fork mode
+// =============================================================================
+
+/** Fork mode — yellow accent, positioned at fork point. */
+export const ForkMode: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    isForkMode: true,
+    placeholder: 'Enter instructions to fork from this point...',
+    contextUsagePercent: 42,
+  },
+};
+
+/** Fork mode with context. */
+export const ForkModeWithContext: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    isForkMode: true,
+    contextUsagePercent: 78,
+  },
+};
+
+// =============================================================================
+// Context usage levels
+// =============================================================================
+
+/** Low context usage — cyan indicator. */
+export const ContextUsageLow: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    contextUsagePercent: 25,
+  },
+};
+
+/** Medium context usage — yellow indicator. */
+export const ContextUsageMedium: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    contextUsagePercent: 78,
+  },
+};
+
+/** High context usage — red indicator. */
+export const ContextUsageHigh: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    contextUsagePercent: 95,
+  },
+};
+
+// =============================================================================
+// Model selector
+// =============================================================================
+
+/** With model selector — ModelsDropdown inline in action bar. */
+export const WithModelSelector: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    showModelSelector: true,
+    contextUsagePercent: 42,
+  },
+};
+
+/** Model selector + initial text. */
+export const ModelSelectorWithText: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    showModelSelector: true,
+    initialText: 'Add unit tests for the authentication module.',
+    contextUsagePercent: 55,
+  },
+};
+
+// =============================================================================
+// Workspace controls (task-feed / new-task variant)
+// =============================================================================
+
+/** With workspace controls — repo + branch selectors visible. */
+export const WithWorkspaceControls: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    showWorkspaceControls: true,
+    workspaceName: 'agent-harbor-core',
+    branchName: 'feature/oauth2',
+    onWorkspaceClick: () => console.log('Workspace clicked'),
+    onBranchClick: () => console.log('Branch clicked'),
+    contextUsagePercent: 42,
+  },
+};
+
+/** Full task-feed variant — workspace + models + context. */
+export const TaskFeedVariant: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    showWorkspaceControls: true,
+    showModelSelector: true,
+    workspaceName: 'agent-harbor-core',
+    branchName: 'main',
+    onWorkspaceClick: () => console.log('Workspace clicked'),
+    onBranchClick: () => console.log('Branch clicked'),
+    contextUsagePercent: 0,
+    placeholder: 'Describe what you want the agent to do...',
+  },
+};
+
+/** Task-feed with text entered — GO button active. */
+export const TaskFeedWithText: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onOptionsClick: () => console.log('Options'),
+    showWorkspaceControls: true,
+    showModelSelector: true,
+    workspaceName: 'agent-harbor-webui',
+    branchName: 'develop',
+    onWorkspaceClick: () => console.log('Workspace clicked'),
+    onBranchClick: () => console.log('Branch clicked'),
+    initialText: 'Implement OAuth2 with refresh token rotation',
+  },
+};
+
+// =============================================================================
+// Disabled
+// =============================================================================
+
+/** Disabled state. */
+export const Disabled: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    disabled: true,
+    initialText: 'This input is currently disabled.',
+    contextUsagePercent: 42,
+  },
+};
+
+// =============================================================================
+// Full-featured combinations
+// =============================================================================
+
+/** Session context — model selector + context + processing. */
+export const SessionProcessing: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onStop: () => console.log('Stop'),
+    onOptionsClick: () => console.log('Options'),
+    showModelSelector: true,
+    isProcessing: true,
+    contextUsagePercent: 67,
+    placeholder: 'Send follow-up instructions...',
+  },
+};
+
+/** Full-featured session card. */
+export const FullFeatured: Story = {
+  args: {
+    onSubmit: text => console.log('Submit:', text),
+    onStop: () => console.log('Stop'),
+    onOptionsClick: () => console.log('Options'),
+    showModelSelector: true,
+    contextUsagePercent: 52,
+    initialText: 'Continue with the current implementation plan.',
   },
 };

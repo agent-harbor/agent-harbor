@@ -2,49 +2,35 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * InstructionsCard -- Task entry card for user input with forking support.
+ * InstructionsCard -- Task entry card for user input with model selection,
+ * optional workspace/branch selectors, and forking support.
  *
- * The InstructionsCard is where users provide instructions to the agent. Features include:
- * - Text area for user input
- * - Action bar with model selector, GO/STOP button, and options
- * - Submission states (idle, submitting, unconfirmed, confirmed)
- * - Fork positioning support (can be placed at fork point)
- * - Context indicator showing token usage
- *
- * **M0.6 Implementation**: User input card for task instructions.
+ * Used in both task-feed (full controls) and task-details (session controls).
  *
  * **Design Guidelines**:
  * - Brand Cyan: #00fff7 (primary accent)
- * - Background Primary: #030712 (bg-surface-page)
- * - Background Tertiary: #111827 (bg-surface-overlay)
- * - Surface: #1f2937 (bg-gray-850)
+ * - Background: bg-surface-overlay
+ * - Borders: border-default, cyan focus ring
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */
 
 import { createSignal, Show, type JSX } from 'solid-js';
 
+import { ModelsDropdown } from '~/components/common/ModelsDropdown';
+import { Icon } from '~/components/common/Icon';
+
 // =============================================================================
 // Types
 // =============================================================================
 
-/**
- * Submission state for the instructions card.
- */
 export type SubmissionState = 'idle' | 'submitting' | 'unconfirmed' | 'confirmed';
 
-/**
- * Props for the InstructionsCard component.
- */
 export interface InstructionsCardProps {
   /** Callback when instructions are submitted */
   onSubmit: (text: string) => void;
-  /** Callback when stop button is clicked (during agent execution) */
+  /** Callback when stop button is clicked */
   onStop?: () => void;
-  /** Callback when models button is clicked */
-  onModelsClick?: () => void;
-  /** Callback when options button is clicked */
-  onOptionsClick?: () => void;
   /** Whether an agent is currently processing */
   isProcessing?: boolean;
   /** Current submission state */
@@ -59,22 +45,37 @@ export interface InstructionsCardProps {
   initialText?: string;
   /** Whether the input is disabled */
   disabled?: boolean;
+
+  // -- Model selection --
+  /** Whether to show the inline model selector */
+  showModelSelector?: boolean;
+
+  // -- Workspace/repo controls (task-feed variant) --
+  /** Whether to show workspace/repo/branch selectors */
+  showWorkspaceControls?: boolean;
+  /** Selected workspace/repo name */
+  workspaceName?: string;
+  /** Callback when workspace selector is clicked */
+  onWorkspaceClick?: () => void;
+  /** Selected branch name */
+  branchName?: string;
+  /** Callback when branch selector is clicked */
+  onBranchClick?: () => void;
+
+  // -- Options --
+  /** Callback when options button is clicked */
+  onOptionsClick?: () => void;
 }
 
 // =============================================================================
 // Helper Components
 // =============================================================================
 
-/**
- * Context window indicator circle.
- */
 function ContextIndicator(props: { percent: number }): JSX.Element {
-  // Circle parameters
   const radius = 8;
   const circumference = 2 * Math.PI * radius;
   const strokeDashoffset = () => circumference - (props.percent / 100) * circumference;
 
-  // Color based on usage level
   const getColor = () => {
     if (props.percent >= 90) return 'text-red-400';
     if (props.percent >= 70) return 'text-yellow-400';
@@ -88,8 +89,7 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
       aria-label={`Context window ${props.percent}% used`}
       data-testid="context-indicator"
     >
-      <svg class="w-6 h-6 -rotate-90" viewBox="0 0 24 24">
-        {/* Background circle */}
+      <svg class="w-5 h-5 -rotate-90" viewBox="0 0 24 24">
         <circle
           cx="12"
           cy="12"
@@ -97,9 +97,8 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           fill="none"
           stroke="currentColor"
           stroke-width="2"
-          class="text-muted"
+          class="text-surface-hover"
         />
-        {/* Progress circle */}
         <circle
           cx="12"
           cy="12"
@@ -113,18 +112,14 @@ function ContextIndicator(props: { percent: number }): JSX.Element {
           class={`${getColor()} transition-all duration-300`}
         />
       </svg>
-      {/* Percentage text (hidden for small sizes) */}
       <span class="sr-only">{props.percent}%</span>
     </div>
   );
 }
 
-/**
- * Spinner component for loading states.
- */
 function Spinner(): JSX.Element {
   return (
-    <svg class="w-4 h-4 animate-spin" fill="none" viewBox="0 0 24 24" data-testid="spinner">
+    <svg class="w-3.5 h-3.5 animate-spin" fill="none" viewBox="0 0 24 24" data-testid="spinner">
       <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4" />
       <path
         class="opacity-75"
@@ -135,27 +130,51 @@ function Spinner(): JSX.Element {
   );
 }
 
+/**
+ * Badge-style selector button used for workspace and branch.
+ */
+function SelectorBadge(props: {
+  icon: JSX.Element;
+  label: string;
+  onClick?: () => void;
+  accentClass?: string;
+}): JSX.Element {
+  return (
+    <button
+      onClick={e => {
+        e.stopPropagation();
+        props.onClick?.();
+      }}
+      class="flex items-center bg-surface-hover/80 rounded-md border border-default h-7 text-[10px] hover:border-brand/30 transition-colors cursor-pointer"
+    >
+      <span
+        class={`px-1.5 py-1 flex items-center gap-1 border-r border-default ${props.accentClass ?? 'text-muted'}`}
+      >
+        {props.icon}
+      </span>
+      <span class="px-2 py-1 text-secondary truncate max-w-[120px]">{props.label}</span>
+      <span class="pr-1.5 text-muted">
+        <svg class="w-2.5 h-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M19 9l-7 7-7-7"
+          />
+        </svg>
+      </span>
+    </button>
+  );
+}
+
 // =============================================================================
 // Component
 // =============================================================================
 
-/**
- * InstructionsCard component for user input.
- *
- * Features:
- * - Text area for entering instructions
- * - Model selector button
- * - GO/STOP button based on state
- * - Options button
- * - Submission state feedback
- * - Fork mode styling
- * - Context usage indicator
- */
 export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
   const [text, setText] = createSignal(props.initialText ?? '');
   const [isFocused, setIsFocused] = createSignal(false);
 
-  // Derived state
   const isDisabled = () =>
     props.disabled ||
     props.submissionState === 'submitting' ||
@@ -163,17 +182,14 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
   const canSubmit = () => text().trim().length > 0 && !isDisabled();
 
-  // Handle submission
   const handleSubmit = () => {
     if (!canSubmit()) return;
     props.onSubmit(text().trim());
-    // Clear text on successful initiation (optimistic)
     if (props.submissionState !== 'submitting') {
       setText('');
     }
   };
 
-  // Handle key press (Ctrl+Enter or Cmd+Enter to submit)
   const handleKeyDown = (e: KeyboardEvent) => {
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
@@ -181,15 +197,13 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     }
   };
 
-  // Get button label based on state
   const getButtonLabel = () => {
     if (props.isProcessing) return 'STOP';
-    if (props.submissionState === 'submitting') return 'Sending...';
-    if (props.submissionState === 'unconfirmed') return 'Confirming...';
+    if (props.submissionState === 'submitting') return '...';
+    if (props.submissionState === 'unconfirmed') return '...';
     return 'GO';
   };
 
-  // Get button style based on state
   const getButtonClasses = () => {
     if (props.isProcessing) {
       return 'bg-red-500/20 border-red-500/50 text-red-400 hover:bg-red-500/30';
@@ -197,7 +211,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     if (!canSubmit()) {
       return 'bg-surface-hover border-default text-muted cursor-not-allowed';
     }
-    return 'bg-cyan-500/20 border-cyan-500/50 text-brand-primary hover:bg-cyan-500/30';
+    return 'bg-green-900/10 border-green-900/50 text-green-400 hover:bg-green-900/20';
   };
 
   return (
@@ -221,13 +235,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       {/* Fork mode indicator */}
       <Show when={props.isForkMode}>
         <div
-          class={`
-            absolute -top-3 left-4 z-10
-            inline-flex items-center gap-1.5
-            px-2 py-0.5 rounded-full
-            bg-surface-overlay border border-yellow-500/50
-            text-xs font-medium text-yellow-400
-          `}
+          class="absolute -top-3 left-4 z-10 inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-surface-overlay border border-yellow-500/50 text-xs font-medium text-yellow-400"
           data-testid="fork-indicator"
         >
           <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -254,12 +262,8 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           disabled={isDisabled()}
           rows={3}
           class={`
-            w-full
-            bg-transparent
-            text-heading text-sm
-            placeholder-muted
-            resize-none
-            outline-none
+            w-full bg-transparent text-heading text-sm
+            placeholder-muted resize-none outline-none
             ${isDisabled() ? 'opacity-50 cursor-not-allowed' : ''}
           `}
           data-testid="instructions-input"
@@ -268,72 +272,58 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </div>
 
       {/* Action bar */}
-      <div
-        class={`
-          flex items-center justify-between
-          px-3 py-2
-          border-t border-default
-        `}
-      >
-        {/* Left side: Model selector */}
-        <div class="flex items-center gap-2">
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              props.onModelsClick?.();
-            }}
-            class={`
-              inline-flex items-center gap-1.5
-              px-2 py-1 rounded
-              text-xs font-medium
-              bg-surface-hover border border-default
-              text-primary
-              hover:bg-surface-hover hover:text-heading
-              transition-colors duration-200
-            `}
-            title="Select model"
-            aria-label="Select model"
-            data-testid="models-button"
-          >
-            <span>MODELS</span>
-          </button>
-        </div>
+      <div class="flex flex-wrap items-center gap-1.5 px-3 py-2 border-t border-default">
+        {/* Workspace/repo badge (optional) */}
+        <Show when={props.showWorkspaceControls}>
+          <SelectorBadge
+            icon={<Icon variant="folder" size="xs" />}
+            label={props.workspaceName ?? 'Repository'}
+            {...(props.onWorkspaceClick ? { onClick: props.onWorkspaceClick } : {})}
+          />
+          <SelectorBadge
+            icon={<Icon variant="book" size="xs" />}
+            label={props.branchName ?? 'Branch'}
+            {...(props.onBranchClick ? { onClick: props.onBranchClick } : {})}
+            accentClass="text-brand"
+          />
+        </Show>
 
-        {/* Right side: Context indicator, Options, GO/STOP */}
-        <div class="flex items-center gap-2">
+        {/* Model selector */}
+        <Show when={props.showModelSelector}>
+          <div class="flex-1 min-w-0">
+            <ModelsDropdown />
+          </div>
+        </Show>
+
+        {/* Right side: context + options + GO/STOP */}
+        <div class="ml-auto flex items-center gap-1.5">
           {/* Context indicator */}
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
           </Show>
 
           {/* Options button */}
-          <button
-            onClick={e => {
-              e.stopPropagation();
-              props.onOptionsClick?.();
-            }}
-            class={`
-              inline-flex items-center
-              px-2 py-1 rounded
-              text-xs font-medium
-              bg-surface-hover border border-default
-              text-primary
-              hover:bg-surface-hover hover:text-heading
-              transition-colors duration-200
-            `}
-            title="Options"
-            aria-label="Options"
-            data-testid="options-button"
-          >
-            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M4 6h16M4 12h16M4 18h16"
-              />
-            </svg>
-          </button>
+          <Show when={props.onOptionsClick}>
+            <button
+              onClick={e => {
+                e.stopPropagation();
+                props.onOptionsClick?.();
+              }}
+              class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+              title="Options"
+              aria-label="Options"
+              data-testid="options-button"
+            >
+              <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M4 6h16M4 12h16M4 18h16"
+                />
+              </svg>
+            </button>
+          </Show>
 
           {/* GO/STOP button */}
           <button
@@ -347,18 +337,17 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             }}
             disabled={!props.isProcessing && !canSubmit()}
             class={`
-              inline-flex items-center gap-1.5
-              px-3 py-1 rounded
-              text-xs font-bold
-              border
-              transition-colors duration-200
+              inline-flex items-center gap-1
+              px-2.5 h-7 rounded border
+              text-[10px] font-bold
+              transition-colors duration-200 cursor-pointer
+              focus-visible:ring-2 focus-visible:ring-cyan-400
               ${getButtonClasses()}
             `}
             title={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
             aria-label={props.isProcessing ? 'Stop agent' : 'Submit instructions'}
             data-testid="submit-button"
           >
-            {/* Loading spinner */}
             <Show
               when={
                 props.submissionState === 'submitting' || props.submissionState === 'unconfirmed'
@@ -366,14 +355,11 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             >
               <Spinner />
             </Show>
-
-            {/* Stop icon */}
             <Show when={props.isProcessing && props.submissionState !== 'submitting'}>
               <svg class="w-3 h-3" fill="currentColor" viewBox="0 0 24 24">
                 <rect x="6" y="6" width="12" height="12" rx="1" />
               </svg>
             </Show>
-
             <span>{getButtonLabel()}</span>
           </button>
         </div>
@@ -382,12 +368,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       {/* Submission state feedback */}
       <Show when={props.submissionState === 'unconfirmed'}>
         <div
-          class={`
-            absolute bottom-full left-1/2 -translate-x-1/2 mb-2
-            px-2 py-1 rounded
-            bg-yellow-500/20 border border-yellow-500/30
-            text-xs text-yellow-400
-          `}
+          class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-yellow-500/20 border border-yellow-500/30 text-xs text-yellow-400"
           data-testid="unconfirmed-indicator"
         >
           Waiting for server confirmation...
@@ -396,12 +377,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
 
       <Show when={props.submissionState === 'confirmed'}>
         <div
-          class={`
-            absolute bottom-full left-1/2 -translate-x-1/2 mb-2
-            px-2 py-1 rounded
-            bg-green-500/20 border border-green-500/30
-            text-xs text-green-400
-          `}
+          class="absolute bottom-full left-1/2 -translate-x-1/2 mb-2 px-2 py-1 rounded bg-green-500/20 border border-green-500/30 text-xs text-green-400"
           data-testid="confirmed-indicator"
         >
           Submitted successfully
@@ -410,9 +386,5 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
     </div>
   );
 }
-
-// =============================================================================
-// Exports
-// =============================================================================
 
 export default InstructionsCard;
