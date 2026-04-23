@@ -324,61 +324,78 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         </div>
       </Show>
 
-      {/* Execution controls — badge-style layout */}
-      <div class="flex flex-wrap items-center gap-1.5 px-3 py-2 border-t border-default">
-        {/* Repository badge-style selector (task-feed variant) */}
+      {/* Execution controls — single row, no wrapping */}
+      <div class="relative flex items-center gap-1.5 px-3 py-2 border-t border-default overflow-visible">
+        {/* Repository selector (task-feed variant) */}
         <Show when={props.showWorkspaceControls}>
-          <div class="flex items-center">
-            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
-              <span class="px-1.5 py-1 flex items-center gap-1 text-muted border-r border-default">
-                <Icon variant="folder" size="xs" />
-              </span>
-              <TomSelectComponent<DraftRepository>
-                id="repo-select"
-                items={props.availableRepositories ?? []}
-                selectedItem={props.selectedRepository ?? null}
-                onSelect={item => props.onRepositoryChange?.(item)}
-                getDisplayText={(r: DraftRepository) => r.name}
-                getKey={(r: DraftRepository) => r.id}
-                getSearchTokens={(r: DraftRepository) => {
-                  const base = r.name.replace(/[^a-z0-9]/gi, '');
-                  return [base, ...(r.keywords ?? [])];
-                }}
-                placeholder="Repository"
-                class="w-36 border-0 bg-transparent text-[10px] truncate"
-                testId="repo-selector"
-              />
-            </div>
+          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
+            <span class="px-1.5 flex items-center text-muted border-r border-default">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+                />
+              </svg>
+            </span>
+            <TomSelectComponent<DraftRepository>
+              id="repo-select"
+              items={props.availableRepositories ?? []}
+              selectedItem={props.selectedRepository ?? null}
+              onSelect={item => props.onRepositoryChange?.(item)}
+              getDisplayText={(r: DraftRepository) => r.name}
+              getKey={(r: DraftRepository) => r.id}
+              getSearchTokens={(r: DraftRepository) => {
+                const base = r.name.replace(/[^a-z0-9]/gi, '');
+                return [base, ...(r.keywords ?? [])];
+              }}
+              placeholder="Repo"
+              class="w-32 border-0 bg-transparent text-[10px]"
+              testId="repo-selector"
+            />
           </div>
 
-          {/* Branch badge-style selector */}
-          <div class="flex items-center">
-            <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
-              <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-default">
-                <Icon variant="book" size="xs" />
-              </span>
-              <TomSelectComponent
-                id="branch-select"
-                items={props.availableBranches ?? []}
-                selectedItem={props.selectedBranch ?? ''}
-                onSelect={item => props.onBranchChange?.(item)}
-                getDisplayText={(b: string) => b}
-                getKey={(b: string) => b}
-                getSearchTokens={(b: string) => [b.replace(/[^a-z0-9]/gi, '')]}
-                placeholder="Branch"
-                class="w-24 border-0 bg-transparent text-[10px]"
-                testId="branch-selector"
-              />
-            </div>
+          {/* Branch selector */}
+          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7 flex-shrink-0">
+            <span class="px-1.5 flex items-center text-brand border-r border-default">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M7 7h10M7 12h10M7 17h10"
+                />
+              </svg>
+            </span>
+            <TomSelectComponent
+              id="branch-select"
+              items={props.availableBranches ?? []}
+              selectedItem={props.selectedBranch ?? ''}
+              onSelect={item => props.onBranchChange?.(item)}
+              getDisplayText={(b: string) => b}
+              getKey={(b: string) => b}
+              getSearchTokens={(b: string) => [b.replace(/[^a-z0-9]/gi, '')]}
+              placeholder="Branch"
+              class="w-28 border-0 bg-transparent text-[10px]"
+              testId="branch-selector"
+            />
           </div>
         </Show>
 
-        {/* Model badge-style selector (arena options appear at top of dropdown) */}
+        {/* Model selector (arena options at top of dropdown) */}
         <Show when={props.showModelSelector}>
-          <div class="flex items-center">
+          <div class="relative flex-1 min-w-0">
             <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
-              <span class="px-1.5 py-1 flex items-center gap-1 text-purple-400 border-r border-default">
-                <Icon variant="cpu" size="xs" />
+              <span class="px-1.5 flex items-center text-purple-400 border-r border-default flex-shrink-0">
+                <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z"
+                  />
+                </svg>
               </span>
               <ModelMultiSelect
                 availableModels={props.availableModels ?? []}
@@ -386,14 +403,14 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 onSelectionChange={selections => props.onAgentSelectionsChange?.(selections)}
                 placeholder="Models"
                 testId="model-selector"
-                class="min-w-[200px] border-0 bg-transparent text-[10px]"
+                class="flex-1 min-w-0 border-0 bg-transparent text-[10px]"
               />
             </div>
           </div>
         </Show>
 
         {/* Right side: context + options + GO/STOP */}
-        <div class="ml-auto flex items-center gap-1.5 self-center">
+        <div class="flex items-center gap-1.5 flex-shrink-0">
           {/* Context indicator */}
           <Show when={props.contextUsagePercent !== undefined}>
             <ContextIndicator percent={props.contextUsagePercent!} />
