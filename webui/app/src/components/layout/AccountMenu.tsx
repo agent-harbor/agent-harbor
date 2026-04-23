@@ -19,6 +19,7 @@ import {
   groupExecutorsByOs,
   getRoleLabel,
 } from '~/viewmodel/account-menu-vm';
+import { ChannelOnboardingWizard } from './ChannelOnboardingWizard';
 
 // =============================================================================
 // Props
@@ -73,7 +74,7 @@ function ExecutorOsGroup(props: {
   );
 }
 
-function ManagerSection(props: { manager: ManagerStatus }) {
+function ManagerSection(props: { manager: ManagerStatus; onOnboard?: () => void }) {
   const [isExpanded, setIsExpanded] = createSignal(false);
 
   return (
@@ -124,7 +125,10 @@ function ManagerSection(props: { manager: ManagerStatus }) {
               </div>
             )}
           </For>
-          <button class="w-full px-3 py-1.5 text-[10px] text-brand hover:bg-surface-hover/50 text-left transition-colors cursor-pointer">
+          <button
+            class="w-full px-3 py-1.5 text-[10px] text-brand hover:bg-surface-hover/50 text-left transition-colors cursor-pointer"
+            onClick={() => props.onOnboard?.()}
+          >
             + Onboard to new channel
           </button>
         </div>
@@ -133,7 +137,7 @@ function ManagerSection(props: { manager: ManagerStatus }) {
   );
 }
 
-function TeamSection(props: { team: Team; showHeader: boolean }) {
+function TeamSection(props: { team: Team; showHeader: boolean; onOnboard?: () => void }) {
   const osGroups = () => groupExecutorsByOs(props.team.executors);
 
   return (
@@ -169,7 +173,10 @@ function TeamSection(props: { team: Team; showHeader: boolean }) {
 
       {/* Manager Agent */}
       <div class="border-t border-white/[0.1] py-1">
-        <ManagerSection manager={props.team.manager} />
+        <ManagerSection
+          manager={props.team.manager}
+          {...(props.onOnboard ? { onOnboard: props.onOnboard } : {})}
+        />
       </div>
     </div>
   );
@@ -181,6 +188,7 @@ function TeamSection(props: { team: Team; showHeader: boolean }) {
 
 export function AccountMenu(props: AccountMenuProps) {
   const [isOpen, setIsOpen] = createSignal(false);
+  const [showWizard, setShowWizard] = createSignal(false);
 
   const isLocal = () => props.data.mode === 'local';
 
@@ -230,7 +238,14 @@ export function AccountMenu(props: AccountMenuProps) {
             <For each={props.data.teams}>
               {(team, index) => (
                 <div classList={{ 'border-t border-white/[0.1]': index() > 0 }}>
-                  <TeamSection team={team} showHeader={!isLocal()} />
+                  <TeamSection
+                    team={team}
+                    showHeader={!isLocal()}
+                    onOnboard={() => {
+                      setIsOpen(false);
+                      setShowWizard(true);
+                    }}
+                  />
                 </div>
               )}
             </For>
@@ -265,6 +280,16 @@ export function AccountMenu(props: AccountMenuProps) {
           </div>
         </div>
       </Show>
+
+      {/* Channel onboarding wizard */}
+      <ChannelOnboardingWizard
+        isOpen={showWizard()}
+        onClose={() => setShowWizard(false)}
+        onConnect={channel => {
+          console.log('Channel connected:', channel);
+          setShowWizard(false);
+        }}
+      />
     </div>
   );
 }
