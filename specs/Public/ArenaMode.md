@@ -143,12 +143,22 @@ specification.
 
 ## API Endpoints
 
+**Standard REST API** (available locally — personal ELO and battle history):
+
 | Method | Path                             | Description                        |
 | ------ | -------------------------------- | ---------------------------------- |
 | POST   | `/api/v1/arena/battles`          | Start a new arena battle           |
 | POST   | `/api/v1/arena/battles/:id/vote` | Submit vote, returns model reveals |
-| GET    | `/api/v1/arena/battles`          | List battle history                |
-| GET    | `/api/v1/leaderboard/:category`  | Get leaderboard for a category     |
+| GET    | `/api/v1/arena/battles`          | List personal battle history       |
+| GET    | `/api/v1/leaderboard/:category`  | Get personal leaderboard           |
+
+**Platform API** (aggregated across all users for public leaderboards):
+
+| Method | Path                                     | Description                         |
+| ------ | ---------------------------------------- | ----------------------------------- |
+| GET    | `/api/v1/platform/leaderboard/:category` | Aggregated public leaderboard       |
+| POST   | `/api/v1/platform/arena/submit-result`   | Submit arena result for aggregation |
+| GET    | `/api/v1/platform/arena/stats`           | Global arena statistics             |
 
 ## Cross-References
 
