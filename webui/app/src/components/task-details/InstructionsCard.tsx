@@ -314,16 +314,22 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
         <div class="flex items-center gap-1.5 flex-shrink-0 ml-auto">
           <Show when={props.saveStatus && props.saveStatus !== 'saved'}>
             <span
-              class={`text-[9px] font-mono ${
+              class={`text-[9px] font-mono flex items-center gap-0.5 ${
                 props.saveStatus === 'error'
                   ? 'text-red-400'
                   : props.saveStatus === 'saving'
-                    ? 'text-yellow-400'
+                    ? 'text-yellow-400 animate-pulse'
                     : 'text-muted'
               }`}
               title={`Save: ${props.saveStatus}`}
             >
-              {props.saveStatus === 'saving' ? '⟳' : props.saveStatus === 'error' ? '!' : '○'}
+              {props.saveStatus === 'saving'
+                ? '● saving'
+                : props.saveStatus === 'error'
+                  ? '✗ error'
+                  : props.saveStatus === 'unsaved'
+                    ? '○ draft'
+                    : ''}
             </span>
           </Show>
           <Show when={props.contextUsagePercent !== undefined}>
