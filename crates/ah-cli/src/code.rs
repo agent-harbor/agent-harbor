@@ -14,7 +14,6 @@ use crate::common_agent_flags::CommonAgentFlags;
 
 /// Launch a coding/implementation agent
 #[derive(Args, Clone)]
-#[command(trailing_var_arg = true)]
 pub struct CodeArgs {
     /// Task prompt (optional in interactive mode, required with --non-interactive)
     pub prompt: Option<String>,

@@ -56,8 +56,19 @@ pub fn resolve_llm_api_proxy_bin() -> PathBuf {
 }
 
 /// Resolve the `ah` binary from the workspace build output.
+///
+/// Resolution order:
+/// 1. `AH_BIN` environment variable (explicit override)
+/// 2. `CARGO_BIN_EXE_ah` (set by cargo for workspace binaries in integration tests)
+/// 3. PATH lookup for `ah` in the target directory
+/// 4. Fallback to bare `ah` (relies on PATH)
 pub fn resolve_ah_bin() -> PathBuf {
     if let Ok(bin) = std::env::var("AH_BIN") {
+        return PathBuf::from(bin);
+    }
+
+    // Cargo sets CARGO_BIN_EXE_<name> for binaries in the same workspace
+    if let Ok(bin) = std::env::var("CARGO_BIN_EXE_ah") {
         return PathBuf::from(bin);
     }
 
@@ -76,6 +87,7 @@ pub fn resolve_ah_bin() -> PathBuf {
         }
     }
 
+    // Fall back to PATH, which works inside nix develop shells
     PathBuf::from("ah")
 }
 

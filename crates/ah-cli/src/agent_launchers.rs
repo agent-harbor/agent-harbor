@@ -41,7 +41,6 @@ macro_rules! define_agent_launcher {
     ($struct_name:ident, $agent:expr, $doc:literal) => {
         #[doc = $doc]
         #[derive(Args, Clone)]
-        #[command(trailing_var_arg = true)]
         pub struct $struct_name {
             /// Task prompt (optional in interactive mode, required with --non-interactive)
             pub prompt: Option<String>,
