@@ -89,21 +89,25 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
       onClick={() => props.onNavigate(r.segmentIds?.[r.segmentIds.length - 1] ?? r.sessionId ?? '')}
       class={`
         relative flex items-center w-full text-left font-mono cursor-pointer
-        transition-colors hover:bg-surface-hover/30
-        ${r.isCurrent ? 'bg-cyan-400/8 text-cyan-300' : 'text-secondary'}
+        transition-colors
+        ${
+          r.isCurrent
+            ? 'bg-cyan-400/12 text-cyan-200 border-l-2 border-l-cyan-400'
+            : 'text-secondary hover:bg-surface-hover/30 border-l-2 border-l-transparent'
+        }
       `}
       style={{
         height: `${ROW_HEIGHT}px`,
-        'padding-left': `${r.isForked ? FORK_INDENT : SPINE_X + 10}px`,
+        'padding-left': `${(r.isForked ? FORK_INDENT : SPINE_X + 10) - 2}px`,
         'padding-right': `${GRAPH_PADDING}px`,
       }}
       title={`${r.name} (${r.status ?? 'unknown'})${r.isMerge ? ` — merges: ${r.mergeParentNames?.join(', ')}` : ''}`}
       data-testid={`graph-node-${r.sessionId}`}
     >
-      {/* Spine rail — always visible for vertical continuity */}
+      {/* Spine rail */}
       <span class="absolute top-0 bottom-0 w-px bg-gray-700" style={{ left: `${SPINE_X}px` }} />
 
-      {/* Fork rail — only for forked children */}
+      {/* Fork rail */}
       {r.isForked && (
         <span class="absolute top-0 bottom-0 w-px bg-gray-600" style={{ left: `${FORK_X}px` }} />
       )}
@@ -137,6 +141,13 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
       <Show when={r.isMerge}>
         <span class="text-[8px] text-yellow-400/80 flex-shrink-0 ml-1 font-bold">
           ⟨{r.mergeParentNames?.length}⟩
+        </span>
+      </Show>
+
+      {/* "Viewing" indicator for current session */}
+      <Show when={r.isCurrent}>
+        <span class="text-[7px] text-cyan-400/80 flex-shrink-0 ml-1 uppercase tracking-wider">
+          viewing
         </span>
       </Show>
     </button>

@@ -384,6 +384,14 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       | Hover over a status dot in the dropdown                                 | Tooltip shows status text (e.g., "Running", "Completed")                        |
       | Click a role group header in the dropdown                               | Collapse/expand that role group (optional, for large session counts)            |
 
+      ##### Session Graph as History Navigator
+
+      The Session Graph is not just a status display — it is the primary tool for examining development history and forking from any point. The currently viewed session determines what the activity timeline and file diff panel show.
+      - **Current session highlight**: The session whose activity and file state are currently displayed has a strong visual highlight — left cyan accent border, cyan-tinted background, and a "viewing" label. This makes it immediately obvious which point in the execution history the user is examining.
+      - **Click to navigate**: Clicking any session in the graph switches the activity timeline and diff panel to show that session's agent activity and corresponding file state (filesystem snapshot at that point in time).
+      - **Fork from any point**: After navigating to a historical session, the user can fork — creating a new session branch from that point with a new prompt. This enables trying alternative approaches without losing the original execution history.
+      - **Parallel implementations side by side**: When multiple agents run the full execution loop independently (e.g., arena mode), their histories are displayed in side-by-side columns sharing the Manager root. The user can click sessions in either column to compare their approaches, file states, and review outcomes.
+
       ##### Session Data Model (for Navigation)
 
       Each session exposed via `GET /api/v1/tasks/{id}/sessions` includes:
