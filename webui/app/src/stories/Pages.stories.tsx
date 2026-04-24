@@ -505,9 +505,37 @@ const TaskFeedContent = (props: {
   const [statusFilter, setStatusFilter] = createSignal('all');
   const [repoDropdownOpen, setRepoDropdownOpen] = createSignal(false);
   const [statusDropdownOpen, setStatusDropdownOpen] = createSignal(false);
+  const [_selectedCardIndex, setSelectedCardIndex] = createSignal(-1);
 
   const repos = ['all', 'agent-harbor', 'platform', 'agent-harbor.com'];
   const statuses = ['all', 'running', 'completed', 'failed', 'paused'];
+
+  const totalCards = () => props.drafts.length + props.sessions.length;
+
+  // Keyboard navigation handler
+  const handleKeyDown = (e: KeyboardEvent) => {
+    // Ctrl+N — create new draft (log for now)
+    if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
+      e.preventDefault();
+      console.log('Ctrl+N: Create new draft task');
+      return;
+    }
+    // Escape — close any open dropdowns
+    if (e.key === 'Escape') {
+      setRepoDropdownOpen(false);
+      setStatusDropdownOpen(false);
+      return;
+    }
+    // ↑↓ — navigate cards
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSelectedCardIndex(i => Math.min(i + 1, totalCards() - 1));
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSelectedCardIndex(i => Math.max(i - 1, -1));
+    }
+  };
 
   return (
     <section
@@ -515,6 +543,8 @@ const TaskFeedContent = (props: {
       class="flex h-full flex-col"
       role="region"
       aria-label="Dashboard"
+      tabindex="0"
+      onKeyDown={handleKeyDown}
     >
       <section class="flex-1 overflow-y-auto" role="region" tabindex="0" aria-label="Dashboard">
         <div class="p-4">
