@@ -48,16 +48,45 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
 
-- **Header**: Navigation controls, centered search/breadcrumbs, feedback inbox, and account menu.
-  - **Feedback Inbox** (header bar, before account menu): A bell/inbox icon with a counter badge showing the number of pending feedback requests across all tasks. Clicking opens a dropdown panel listing all pending requests. Each request shows:
-    - Task name and session context
-    - The agent's question
-    - Response form (text, options, or confirmation depending on request type)
-    - **Rich content**: When the agent provides an HTML content URL (via `contentDir`), a "View details" toggle shows the content in a sandboxed iframe inline within the request. This allows agents to present comparison screenshots, mockups, architecture diagrams, or live previews directly in the feedback inbox without opening a separate browser tab.
-    - Answering dismisses the request from the inbox; the response is delivered to the agent and appears in the activity timeline
-    - Empty state: "No pending feedback" when all requests are answered
-    - Badge hidden when count is zero
-    - SSE-driven: new requests appear in real-time via `feedback_request` events
+- **Header**: Navigation controls, centered search/breadcrumbs, input required indicator, watching mode toggle, and account menu.
+  - **Input Required Indicator** (header bar): A notification icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
+    - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
+    - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
+    - Clicking the indicator opens the **Input Required Modal** (see below).
+  - **Watching Mode Toggle** (header bar): A toggle button (eye icon) that enables "watching" mode. When active:
+    - Any new task that requires input immediately displays the Input Required Modal
+    - The indicator glows to show watching is active
+    - After the user addresses all pending input, the modal closes but watching mode stays on — it re-opens automatically for the next request
+    - The user can turn watching mode off at any time via the header toggle
+
+  #### Input Required Modal
+
+  A focused, full-screen modal for addressing all tasks that need user input. Designed like a mail inbox with next/prev navigation.
+  - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via watching mode
+  - **Content**:
+    - The modal shows one task at a time, starting with the task that was clicked (or the most urgent)
+    - **Context panel**: Recent agent activity for the task (last ~10 activity events) so the user can understand what the agent was doing before requesting input
+    - **Input form**: The feedback request (question, options, confirmation) with media attachments
+    - **Navigation**: "← Prev" and "Next →" buttons to cycle through all tasks requiring input, sorted by urgency (blocked first, then feedback requests, each group sorted by creation time)
+    - **Quick nav to full details**: A "View full task details" link that navigates to the TaskDetails page for deeper investigation
+    - **Progress indicator**: "2 of 5 tasks need input" with dots showing position
+  - **Dismissal**:
+    - After answering the current task's input, the modal automatically advances to the next task requiring input
+    - When all tasks are addressed, the modal closes. If watching mode is on, it enters the watching state (no modal, but ready to re-open)
+    - The user can close the modal at any time without answering (the tasks remain in the requiring-input state)
+  - **Voice input**: The modal supports voice input with three user-selectable modes (configured in settings, remembered per session):
+    - **Click to talk**: Press a microphone button to start recording, press again to stop and send
+    - **Hold to talk**: Press and hold the microphone button to record, release to stop and send
+    - **Always on**: Microphone continuously listens while the modal is open; silence detection auto-segments utterances
+    - The voice mode selector is shown in the modal header. Spoken input is transcribed and sent to the active task as text. The audio goes through the domain error correction pipeline described in [Voice-Channel.md](Voice-Channel.md) — which uses the Semantic Index and the currently visible screen context to improve speech-to-text accuracy.
+  - **Level-triggered**: Feedback requests persist until answered or dismissed. They are not transient notifications — they remain visible across page loads and browser sessions.
+
+  ##### Task Card Input States
+
+  Task cards (on the dashboard and in the task sidebar on the TaskDetails page) display input-required state prominently:
+  - **Blocked (agent stopped)**: Card has a strong visual highlight — amber/red pulsing border, "Needs your input" label, and the card is sorted to the top of the list. Clicking opens the Input Required Modal focused on this task.
+  - **Feedback requested (agent still working)**: Card shows a subtle feedback badge (existing "Needs Follow-up" badge) with the question preview. Clicking opens the Input Required Modal.
+  - **No input needed**: Standard card appearance.
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
     - **Specs and milestones**: Specification documents and milestone progress
@@ -71,6 +100,7 @@ a simple, task-focused design with two main areas:
     - **Local version**: Hamburger/settings icon (single user, no teams)
     - See [Account Menu](#account-menu) section below for full specification.
   - **Footer**: Keyboard shortcuts on left, "Agent Harbor v{version}" on right.
+
 - **Tasks**: Chronological list of recent tasks (completed, active, merged) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
   - **Responsive Grid Layout**: On wider viewports, tasks display in a multi-column grid:
     - **Wide screens** (≥1200px): Up to 2 columns of task cards

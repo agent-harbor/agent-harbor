@@ -50,8 +50,10 @@ import { AccountMenu } from '../components/layout/AccountMenu';
 import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
-import { FeedbackInbox, type FeedbackRequest } from '../components/common/FeedbackInbox';
 import { TaskPhaseIndicator } from '../components/common/TaskPhaseIndicator';
+import { InputRequiredIndicator } from '../components/common/InputRequiredIndicator';
+import type { InputRequiredItem } from '../components/common/InputRequiredModal';
+import type { FeedbackRequest } from '../components/common/FeedbackInbox';
 import type { SessionInfo } from '../viewmodel/session-breadcrumbs-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -400,6 +402,17 @@ const mockFeedbackRequests: FeedbackRequest[] = [
   },
 ];
 
+// InputRequiredItem type is used by the modal (shown via indicator click)
+const _mockInputItems: InputRequiredItem[] = mockFeedbackRequests.map((req, i) => ({
+  request: req,
+  urgency: i === 0 ? ('feedback' as const) : ('blocked' as const),
+  recentActivity: [
+    { type: 'thinking', summary: 'Analyzing security implications...', timestamp: '10:25' },
+    { type: 'tool', summary: 'Reviewed OWASP guidelines', timestamp: '10:28' },
+    { type: 'file_edit', summary: 'Updated src/auth/config.ts', timestamp: '10:30' },
+  ],
+}));
+
 const AppPageLayout = (props: {
   children: any;
   headerLeft?: any;
@@ -456,11 +469,13 @@ const AppPageLayout = (props: {
                   </div>
                 </Show>
               </div>
-              {/* Feedback inbox */}
-              <FeedbackInbox
-                requests={mockFeedbackRequests}
-                onRespond={(id, resp) => console.log('Feedback respond:', id, resp)}
-                onDismiss={id => console.log('Feedback dismiss:', id)}
+              {/* Input required indicator + watching toggle */}
+              <InputRequiredIndicator
+                blockedCount={1}
+                feedbackCount={1}
+                isWatching={false}
+                onToggleWatching={() => console.log('Toggle watching')}
+                onOpenModal={() => console.log('Open input modal')}
               />
               {props.headerRight}
             </div>
