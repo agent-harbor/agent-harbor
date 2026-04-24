@@ -38,7 +38,7 @@ Each project's features live in their own `features/` directory under the projec
 
 Each feature is a small Emacs Org-mode file with the following structure:
 
-- `#+TITLE:` -- Feature name
+- `#+TITLE:` -- Feature name (**max 50 characters** — must fit in a compact table row)
 - `* Feature` section with a PROPERTIES drawer containing:
   - `:status:` -- `proposed` | `approved` | `in_progress` | `completed` | `deferred`
   - `:priority:` -- `critical` | `high` | `medium` | `low` | `deferred`
@@ -46,10 +46,23 @@ Each feature is a small Emacs Org-mode file with the following structure:
   - `:depends_on:` -- space-separated feature file basenames (without `.org`)
   - `:milestone:` -- milestone ID this feature is assigned to (optional)
   - `:estimated_effort:` -- rough effort estimate (optional)
-- A description paragraph after the properties drawer
-- `* Acceptance Criteria` section with checklist items
+- A **short description** paragraph after the properties drawer (**max 280 characters** — one concise paragraph summarizing what the feature does and why)
+- `* Acceptance Criteria` section with checklist items (**5-10 items**, each **max 120 characters**)
 - `* Related Specs` section (optional) with links to detailed specs
-- `* Notes` section (optional) for research findings
+- `* Notes` section (optional) for research findings (**max 500 characters**)
+
+### Size Guidelines
+
+Feature files are intentionally small — they are index entries, not full specifications. Detailed technical designs belong in separate spec documents linked from the `* Related Specs` section.
+
+| Field                | Max Length | Rationale                                       |
+| -------------------- | ---------- | ----------------------------------------------- |
+| Title (name)         | 50 chars   | Must fit in one table column without truncation |
+| Description          | 280 chars  | One concise paragraph; fits in a detail panel   |
+| Acceptance criterion | 120 chars  | One line; must be objectively testable          |
+| Criteria count       | 5-10 items | Enough to verify, not a full test plan          |
+| Notes                | 500 chars  | Brief research context, not a research report   |
+| Total file size      | ~2 KB      | Feature files should load instantly             |
 
 ### Example Feature File
 

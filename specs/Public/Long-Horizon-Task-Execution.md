@@ -247,11 +247,11 @@ a comprehensive list of features that a project of the requested type would need
 
 Produce a structured feature list in the following format. Each feature must have:
 - A short, unique kebab-case identifier (e.g., `real-time-collaboration`)
-- A concise display name (e.g., "Real-Time Collaboration")
-- A 1-2 sentence description
+- A concise display name (max 50 characters, e.g., "Real-Time Collaboration")
+- A short description (max 280 characters — one paragraph summarizing what and why)
 - A complexity estimate: trivial, low, medium, high, or very_high
 - A list of dependency identifiers (other features that must exist first)
-- 3-5 acceptance criteria as checklist items
+- 5-10 acceptance criteria (max 120 characters each, must be objectively testable)
 
 Write your output as a YAML document:
 

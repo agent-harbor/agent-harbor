@@ -164,13 +164,12 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
             class="flex items-center px-3 text-[8px] font-bold uppercase tracking-wider text-muted border-b border-white/[0.04] sticky top-0 bg-surface-page z-10"
             style={{ height: `${ROW_HEIGHT}px` }}
           >
-            <span class="w-5" />
-            <span class="w-10">Pri</span>
+            <span class="w-4" />
+            <span class="w-9">Pri</span>
             <span class="flex-1">Feature</span>
-            <span class="w-8 text-center">Cplx</span>
-            <span class="w-8 text-center">↑</span>
-            <span class="w-8 text-center">↓</span>
-            <span class="w-16 text-right">Status</span>
+            <span class="w-6 text-center">C</span>
+            <span class="w-6 text-center">↑</span>
+            <span class="w-6 text-center">↓</span>
           </div>
 
           <For each={displayFeatures()}>
@@ -203,41 +202,36 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
                 >
                   {/* Status dot */}
                   <span
-                    class={`w-2 h-2 rounded-full flex-shrink-0 mr-2 ${STATUS_DOT[feature.status]}`}
+                    class={`w-1.5 h-1.5 rounded-full flex-shrink-0 mr-1.5 ${STATUS_DOT[feature.status]}`}
                   />
 
                   {/* Priority */}
                   <span
-                    class={`text-[7px] font-bold px-1 rounded flex-shrink-0 w-8 text-center ${pri().cls}`}
+                    class={`text-[7px] font-bold px-1 rounded flex-shrink-0 w-7 text-center ${pri().cls}`}
                   >
                     {pri().label}
                   </span>
 
                   {/* Name */}
-                  <span class="text-[10px] truncate flex-1 min-w-0 ml-1.5">{feature.name}</span>
+                  <span class="text-[10px] truncate flex-1 min-w-0 ml-1">{feature.name}</span>
 
                   {/* Complexity */}
-                  <span class={`text-[8px] font-bold w-8 text-center flex-shrink-0 ${cplx().cls}`}>
+                  <span class={`text-[8px] font-bold w-6 text-center flex-shrink-0 ${cplx().cls}`}>
                     {cplx().text}
                   </span>
 
                   {/* Dependency count (↑ = depends on) */}
                   <span
-                    class={`text-[9px] w-8 text-center flex-shrink-0 ${depCount() > 0 ? 'text-blue-400' : 'text-gray-700'}`}
+                    class={`text-[9px] w-6 text-center flex-shrink-0 ${depCount() > 0 ? 'text-blue-400' : 'text-gray-700'}`}
                   >
                     {depCount() > 0 ? depCount() : '·'}
                   </span>
 
                   {/* Reverse dep count (↓ = depended on by) */}
                   <span
-                    class={`text-[9px] w-8 text-center flex-shrink-0 ${revDepCount() > 0 ? 'text-green-400' : 'text-gray-700'}`}
+                    class={`text-[9px] w-6 text-center flex-shrink-0 ${revDepCount() > 0 ? 'text-green-400' : 'text-gray-700'}`}
                   >
                     {revDepCount() > 0 ? revDepCount() : '·'}
-                  </span>
-
-                  {/* Status text */}
-                  <span class="text-[8px] w-16 text-right flex-shrink-0 text-muted">
-                    {feature.status.replace('_', ' ')}
                   </span>
                 </button>
               );
@@ -247,7 +241,7 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
 
         {/* Detail panel */}
         <Show when={selectedFeature()}>
-          <div class="w-60 flex-shrink-0 border-l border-white/[0.06] p-3 overflow-y-auto bg-surface-overlay/20">
+          <div class="w-72 flex-shrink-0 border-l border-white/[0.06] p-3 overflow-y-auto bg-surface-overlay/20">
             {(() => {
               const f = selectedFeature()!;
               return (
