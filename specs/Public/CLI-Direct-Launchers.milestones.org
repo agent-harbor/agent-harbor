@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M3 (desktop and browser automation tests)
+  :next_steps: Begin M4 (ACP mode tests)
   :last_updated: 2026-04-24
-  :current_milestone: M3
+  :current_milestone: M4
   :status: active
   :END:
 
@@ -152,7 +152,7 @@
 
 ** M3: Desktop and browser automation tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify that ~--desktop~ and ~--browser~ convenience flags correctly set up
@@ -169,13 +169,13 @@
 *** Verification
     - test_name: launcher_desktop_session_setup
       description: --desktop creates DesktopSessionLifecycle and injects MCP config
-      status: pending
+      status: passed
     - test_name: launcher_browser_profile
       description: --browser sets browser profile in agent config
-      status: pending
+      status: passed
     - test_name: launcher_web_search
       description: --web enables web search in agent config
-      status: pending
+      status: passed
 
 ** M4: ACP mode tests
    :PROPERTIES:
