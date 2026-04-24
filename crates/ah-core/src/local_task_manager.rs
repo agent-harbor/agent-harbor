@@ -4480,9 +4480,11 @@ mod tests {
             commands.len()
         );
 
+        // Agents with direct launchers use `ah codex ...` instead of
+        // `ah agent start --agent codex ...`
         assert!(
-            commands[0].command.contains("--agent codex"),
-            "command[0] should use codex agent: {}",
+            commands[0].command.contains(" codex "),
+            "command[0] should use codex launcher: {}",
             commands[0].command
         );
         assert!(
@@ -4492,8 +4494,8 @@ mod tests {
         );
 
         assert!(
-            commands[1].command.contains("--agent claude"),
-            "command[1] should use claude agent: {}",
+            commands[1].command.contains(" claude "),
+            "command[1] should use claude launcher: {}",
             commands[1].command
         );
         assert!(

@@ -515,10 +515,10 @@ impl TaskExecutor for NativeExecutor {
         let has_launcher = config.agent.has_direct_launcher();
 
         let mut args = if has_launcher {
+            // Launcher commands take prompt as a positional argument
             vec![
                 agent_cli.to_string(),
                 "--no-sandbox".to_string(),
-                "--prompt".to_string(),
                 config.task_prompt.clone(),
                 "--cwd".to_string(),
                 config.working_dir.to_string_lossy().to_string(),

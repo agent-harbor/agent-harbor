@@ -67,12 +67,11 @@ async fn test_codex_basic_launcher() -> Result<()> {
             "codex",
             "--non-interactive",
             "--no-sandbox",
-            "--prompt",
-            "Write a greeting file",
             "--llm-api",
             &llm_api_url,
             "--cwd",
             workspace.to_str().unwrap(),
+            "Write a greeting file",
         ])
         .env("NO_COLOR", "1")
         .output()

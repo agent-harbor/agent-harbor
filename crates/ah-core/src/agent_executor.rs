@@ -340,11 +340,15 @@ impl AgentExecutor {
             }
         }
 
-        // Add either --from-snapshot or --prompt based on whether we have a cached snapshot
+        // Add either --from-snapshot or prompt based on whether we have a cached snapshot
         if let Some(snapshot_id) = &snapshot_id {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
+        } else if has_launcher {
+            // Launcher commands take prompt as a positional argument
+            agent_args.push(prompt.to_string());
         } else {
+            // ah agent start takes --prompt as a named flag
             agent_args.push("--prompt".to_string());
             agent_args.push(prompt.to_string());
         }
