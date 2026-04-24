@@ -245,6 +245,7 @@ async fn acp_full_relay_integration() -> Result<()> {
     for idx in 0..2 {
         let mut child = Command::new(&ah_bin)
             .arg("acp")
+            .arg("server")
             .arg("--endpoint")
             .arg(&uds_path)
             .arg("--uds")

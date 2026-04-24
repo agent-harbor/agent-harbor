@@ -776,6 +776,7 @@ impl TestContext {
     async fn spawn_proxy(&self, idx: usize) -> Result<Child> {
         let child = Command::new(&self.ah_bin)
             .arg("acp")
+            .arg("server")
             .arg("--endpoint")
             .arg(&self.uds_path)
             .arg("--uds")

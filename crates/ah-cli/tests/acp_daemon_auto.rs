@@ -62,6 +62,7 @@ async fn acp_daemon_auto_spawns_and_routes() -> anyhow::Result<()> {
         // Start `ah acp` with only --endpoint (defaults to daemonize=auto).
         let mut ah = Command::new("ah");
         ah.arg("acp")
+            .arg("server")
             .arg("--endpoint")
             .arg(&uds_path)
             .stdin(Stdio::piped())

@@ -97,6 +97,7 @@ timeline: []
     // Spawn ah acp connected to that socket
     let mut ah = Command::new("ah");
     ah.arg("acp")
+        .arg("server")
         .arg("--endpoint")
         .arg(&uds_path)
         .arg("--uds")
