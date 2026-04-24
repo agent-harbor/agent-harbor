@@ -48,7 +48,15 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
 
-- **Header**: Navigation controls, centered search/breadcrumbs, and account menu.
+- **Header**: Navigation controls, centered search/breadcrumbs, feedback inbox, and account menu.
+  - **Feedback Inbox** (header bar, before account menu): A bell/inbox icon with a counter badge showing the number of pending feedback requests across all tasks. Clicking opens a dropdown panel listing all pending requests. Each request shows:
+    - Task name and session context
+    - The agent's question
+    - Response form (text, options, or confirmation depending on request type)
+    - Answering dismisses the request from the inbox; the response is delivered to the agent and appears in the activity timeline
+    - Empty state: "No pending feedback" when all requests are answered
+    - Badge hidden when count is zero
+    - SSE-driven: new requests appear in real-time via `feedback_request` events
   - **Search Bar** (centered): Trigger button with search icon + "⌘K" shortcut hint.
     Opens a full-screen search overlay (GlobalSearchPanel) that searches across:
     - **Specs and milestones**: Specification documents and milestone progress
