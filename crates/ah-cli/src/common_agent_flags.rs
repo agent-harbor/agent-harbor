@@ -413,6 +413,58 @@ mod tests {
         assert!(result.is_err(), "Expected an error for Gemini ACP mode");
     }
 
+    #[test]
+    fn acp_mode_opencode_produces_acp_agent() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags
+            .into_agent_start_args(AgentSoftware::Opencode)
+            .expect("Opencode supports ACP");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
+        // Opencode ACP command is "opencode-local acp"
+        let cmd = args.acp_agent_cmd.unwrap();
+        assert!(
+            cmd.contains("opencode"),
+            "Expected opencode in ACP command, got: {cmd}"
+        );
+    }
+
+    #[test]
+    fn acp_mode_goose_produces_acp_agent() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Goose).expect("Goose supports ACP");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
+        let cmd = args.acp_agent_cmd.unwrap();
+        assert!(
+            cmd.contains("goose"),
+            "Expected goose in ACP command, got: {cmd}"
+        );
+    }
+
+    #[test]
+    fn acp_mode_amp_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        assert!(flags.into_agent_start_args(AgentSoftware::Amp).is_err());
+    }
+
+    #[test]
+    fn acp_mode_cursor_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        assert!(flags.into_agent_start_args(AgentSoftware::CursorCli).is_err());
+    }
+
+    #[test]
+    fn acp_mode_qwen_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        assert!(flags.into_agent_start_args(AgentSoftware::Qwen).is_err());
+    }
+
     // -----------------------------------------------------------------------
     // Sandbox default tests
     // -----------------------------------------------------------------------
