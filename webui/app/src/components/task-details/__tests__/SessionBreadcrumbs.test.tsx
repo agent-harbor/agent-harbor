@@ -157,16 +157,33 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
     });
   });
 
-  describe('Siblings Dropdown (legacy)', () => {
-    it('shows dropdown button when siblings exist', () => {
+  describe('SessionGraph Dropdown', () => {
+    const makeSessions = () => [
+      {
+        id: 'session-1',
+        name: 'Manager',
+        parentIds: [] as string[],
+        depth: 0,
+        role: 'manager' as const,
+        status: 'completed',
+      },
+      {
+        id: 'session-2',
+        name: 'Implementation',
+        parentIds: ['session-1'],
+        depth: 1,
+        role: 'implementation' as const,
+        status: 'running',
+      },
+    ];
+
+    it('shows dropdown button when sessions exist', () => {
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-          ]}
+          sessions={makeSessions()}
+          currentSessionId="session-2"
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -176,15 +193,13 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(dropdownButton).toBeTruthy();
     });
 
-    it('opens dropdown when button clicked', async () => {
+    it('opens SessionGraph when button clicked', async () => {
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-          ]}
+          sessions={makeSessions()}
+          currentSessionId="session-2"
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -193,20 +208,17 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       const dropdownButton = screen.getByTestId('breadcrumb-dropdown-session-1');
       await fireEvent.click(dropdownButton);
 
-      const dropdown = screen.getByTestId('siblings-dropdown');
-      expect(dropdown).toBeTruthy();
+      const graph = screen.getByTestId('session-graph');
+      expect(graph).toBeTruthy();
     });
 
-    it('shows all siblings in dropdown', async () => {
+    it('shows session nodes in graph', async () => {
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-            { id: 'session-3', name: 'Session 3' },
-          ]}
+          sessions={makeSessions()}
+          currentSessionId="session-2"
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -215,26 +227,19 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       const dropdownButton = screen.getByTestId('breadcrumb-dropdown-session-1');
       await fireEvent.click(dropdownButton);
 
-      const sibling1 = screen.getByTestId('sibling-session-1');
-      const sibling2 = screen.getByTestId('sibling-session-2');
-      const sibling3 = screen.getByTestId('sibling-session-3');
-
-      expect(sibling1).toBeTruthy();
-      expect(sibling2).toBeTruthy();
-      expect(sibling3).toBeTruthy();
+      expect(screen.getByTestId('graph-node-session-1')).toBeTruthy();
+      expect(screen.getByTestId('graph-node-session-2')).toBeTruthy();
     });
 
-    it('calls onNavigate when sibling selected', async () => {
+    it('calls onNavigate when session clicked in graph', async () => {
       const onNavigate = vi.fn();
 
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-          ]}
+          sessions={makeSessions()}
+          currentSessionId="session-2"
           onNavigate={onNavigate}
           onWorkspaceClick={() => {}}
         />
@@ -243,31 +248,10 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       const dropdownButton = screen.getByTestId('breadcrumb-dropdown-session-1');
       await fireEvent.click(dropdownButton);
 
-      const sibling2 = screen.getByTestId('sibling-session-2');
-      await fireEvent.click(sibling2);
+      const node = screen.getByTestId('graph-node-session-1');
+      await fireEvent.click(node);
 
-      expect(onNavigate).toHaveBeenCalledWith('session-2');
-    });
-
-    it('highlights current session in dropdown', async () => {
-      render(() => (
-        <SessionBreadcrumbs
-          workspaceName="My Workspace"
-          sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-          ]}
-          onNavigate={() => {}}
-          onWorkspaceClick={() => {}}
-        />
-      ));
-
-      const dropdownButton = screen.getByTestId('breadcrumb-dropdown-session-1');
-      await fireEvent.click(dropdownButton);
-
-      const sibling1 = screen.getByTestId('sibling-session-1');
-      expect(sibling1.classList.contains('text-cyan-400')).toBe(true);
+      expect(onNavigate).toHaveBeenCalledWith('session-1');
     });
 
     it('always renders dropdown trigger for the last session path item', () => {
@@ -275,13 +259,11 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[{ id: 'session-1', name: 'Session 1' }]}
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
       ));
 
-      // The last item always gets a dropdown trigger button
       const dropdownButton = screen.getByTestId('breadcrumb-dropdown-session-1');
       expect(dropdownButton).toBeTruthy();
     });
@@ -448,61 +430,26 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
     });
   });
 
-  describe('Session Navigator (DAG dropdown)', () => {
-    const makeGraphProps = () => ({
-      sessionGraph: {
-        groups: [
-          {
-            role: 'manager' as const,
-            label: 'Manager',
-            sessions: [
-              {
-                originSession: {
-                  id: 'm1',
-                  name: 'Manager',
-                  parentIds: [] as string[],
-                  depth: 0,
-                  role: 'manager' as const,
-                },
-                segmentIds: ['m1'],
-                effectiveId: 'm1',
-                name: 'Manager',
-                role: 'manager' as const,
-                isMerge: false,
-                children: [],
-              },
-            ],
-          },
-          {
-            role: 'implementation' as const,
-            label: 'Implementation',
-            sessions: [
-              {
-                originSession: {
-                  id: 'i1',
-                  name: 'Impl',
-                  parentIds: ['m1'],
-                  depth: 1,
-                  role: 'implementation' as const,
-                },
-                segmentIds: ['i1'],
-                effectiveId: 'i1',
-                name: 'Impl',
-                role: 'implementation' as const,
-                isMerge: false,
-                children: [],
-              },
-            ],
-          },
-        ],
-        totalCount: 2,
-        rootIds: ['m1'],
-      },
-      currentSessionId: 'i1',
-    });
-
-    it('opens session navigator when dropdown clicked with graph data', async () => {
-      const graphProps = makeGraphProps();
+  describe('Session Navigator with SessionGraph', () => {
+    it('opens session-navigator container when sessions provided', async () => {
+      const sessions = [
+        {
+          id: 'm1',
+          name: 'Manager',
+          parentIds: [] as string[],
+          depth: 0,
+          role: 'manager' as const,
+          status: 'completed',
+        },
+        {
+          id: 'i1',
+          name: 'Impl',
+          parentIds: ['m1'],
+          depth: 1,
+          role: 'implementation' as const,
+          status: 'running',
+        },
+      ];
 
       render(() => (
         <SessionBreadcrumbs
@@ -511,7 +458,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
             { id: 'm1', name: 'Manager', isActive: false },
             { id: 'i1', name: 'Impl', isActive: true },
           ]}
-          {...graphProps}
+          sessions={sessions}
+          currentSessionId="i1"
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -522,10 +470,28 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
 
       const navigator = screen.getByTestId('session-navigator');
       expect(navigator).toBeTruthy();
+      expect(screen.getByTestId('session-graph')).toBeTruthy();
     });
 
-    it('shows role groups in navigator', async () => {
-      const graphProps = makeGraphProps();
+    it('shows session nodes in the graph', async () => {
+      const sessions = [
+        {
+          id: 'm1',
+          name: 'Manager',
+          parentIds: [] as string[],
+          depth: 0,
+          role: 'manager' as const,
+          status: 'completed',
+        },
+        {
+          id: 'i1',
+          name: 'Impl',
+          parentIds: ['m1'],
+          depth: 1,
+          role: 'implementation' as const,
+          status: 'running',
+        },
+      ];
 
       render(() => (
         <SessionBreadcrumbs
@@ -534,7 +500,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
             { id: 'm1', name: 'Manager', isActive: false },
             { id: 'i1', name: 'Impl', isActive: true },
           ]}
-          {...graphProps}
+          sessions={sessions}
+          currentSessionId="i1"
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -543,13 +510,30 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       const dropdownButton = screen.getByTestId('breadcrumb-dropdown-i1');
       await fireEvent.click(dropdownButton);
 
-      expect(screen.getByTestId('role-group-manager')).toBeTruthy();
-      expect(screen.getByTestId('role-group-implementation')).toBeTruthy();
+      expect(screen.getByTestId('graph-node-m1')).toBeTruthy();
+      expect(screen.getByTestId('graph-node-i1')).toBeTruthy();
     });
 
-    it('navigates when session entry clicked in navigator', async () => {
+    it('navigates when session node clicked in graph', async () => {
       const onNavigate = vi.fn();
-      const graphProps = makeGraphProps();
+      const sessions = [
+        {
+          id: 'm1',
+          name: 'Manager',
+          parentIds: [] as string[],
+          depth: 0,
+          role: 'manager' as const,
+          status: 'completed',
+        },
+        {
+          id: 'i1',
+          name: 'Impl',
+          parentIds: ['m1'],
+          depth: 1,
+          role: 'implementation' as const,
+          status: 'running',
+        },
+      ];
 
       render(() => (
         <SessionBreadcrumbs
@@ -558,7 +542,8 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
             { id: 'm1', name: 'Manager', isActive: false },
             { id: 'i1', name: 'Impl', isActive: true },
           ]}
-          {...graphProps}
+          sessions={sessions}
+          currentSessionId="i1"
           onNavigate={onNavigate}
           onWorkspaceClick={() => {}}
         />
@@ -567,7 +552,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       const dropdownButton = screen.getByTestId('breadcrumb-dropdown-i1');
       await fireEvent.click(dropdownButton);
 
-      const managerEntry = screen.getByTestId('session-entry-m1');
+      const managerEntry = screen.getByTestId('graph-node-m1');
       await fireEvent.click(managerEntry);
 
       expect(onNavigate).toHaveBeenCalledWith('m1');
@@ -650,10 +635,6 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-          ]}
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -671,10 +652,6 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-          ]}
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
@@ -754,7 +731,6 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[]}
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />

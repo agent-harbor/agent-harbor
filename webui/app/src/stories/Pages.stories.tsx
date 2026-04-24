@@ -1098,10 +1098,6 @@ export const TaskDetailsPage: Story = {
           <SessionBreadcrumbs
             workspaceName="agent-harbor-webui"
             sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            siblings={[
-              { id: 'sibling-1', name: 'oauth2-auth-impl' },
-              { id: 'sibling-2', name: 'fix-token-refresh' },
-            ]}
             onNavigate={id => console.log('Navigate to session:', id)}
             onWorkspaceClick={() => console.log('Back to workspace')}
           />
@@ -1166,10 +1162,6 @@ export const TaskDetailsLeftCollapsed: Story = {
           <SessionBreadcrumbs
             workspaceName="agent-harbor-webui"
             sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            siblings={[
-              { id: 'sibling-1', name: 'oauth2-auth-impl' },
-              { id: 'sibling-2', name: 'fix-token-refresh' },
-            ]}
             onNavigate={id => console.log('Navigate to session:', id)}
             onWorkspaceClick={() => console.log('Back to workspace')}
           />
@@ -1234,10 +1226,6 @@ export const TaskDetailsRightCollapsed: Story = {
           <SessionBreadcrumbs
             workspaceName="agent-harbor-webui"
             sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            siblings={[
-              { id: 'sibling-1', name: 'oauth2-auth-impl' },
-              { id: 'sibling-2', name: 'fix-token-refresh' },
-            ]}
             onNavigate={id => console.log('Navigate to session:', id)}
             onWorkspaceClick={() => console.log('Back to workspace')}
           />
@@ -1302,10 +1290,6 @@ export const TaskDetailsCenterOnly: Story = {
           <SessionBreadcrumbs
             workspaceName="agent-harbor-webui"
             sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            siblings={[
-              { id: 'sibling-1', name: 'oauth2-auth-impl' },
-              { id: 'sibling-2', name: 'fix-token-refresh' },
-            ]}
             onNavigate={id => console.log('Navigate to session:', id)}
             onWorkspaceClick={() => console.log('Back to workspace')}
           />
@@ -1370,10 +1354,6 @@ export const TaskDetailsBranchHere: Story = {
           <SessionBreadcrumbs
             workspaceName="agent-harbor-webui"
             sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            siblings={[
-              { id: 'sibling-1', name: 'oauth2-auth-impl' },
-              { id: 'sibling-2', name: 'fix-token-refresh' },
-            ]}
             onNavigate={id => console.log('Navigate to session:', id)}
             onWorkspaceClick={() => console.log('Back to workspace')}
           />
@@ -1469,7 +1449,6 @@ export const NewTaskPage: Story = {
           <SessionBreadcrumbs
             workspaceName="agent-harbor-webui"
             sessionPath={[]}
-            siblings={[]}
             onNavigate={() => {}}
             onWorkspaceClick={() => console.log('Back to workspace')}
           />

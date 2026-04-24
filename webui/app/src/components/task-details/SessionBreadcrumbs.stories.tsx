@@ -703,6 +703,7 @@ function makeStoryProps(
   return {
     workspaceName,
     sessionPath: path,
+    sessions,
     sessionGraph: graph,
     currentSessionId: currentId,
     onNavigate: (id: string) => console.log('Navigate to:', id),
