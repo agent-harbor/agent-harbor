@@ -1028,6 +1028,27 @@ impl AcpAgentSession {
             // Receiver closed - shared process has stopped routing to this session
             info!(session_id = %session_id, "Shared process message receiver closed");
 
+            // Wait for any sandbox commands still running in the terminal executor
+            // before emitting the terminal status (same rationale as spawn_output_processor).
+            {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    let count = terminal_executor.lock().await.active_count().await;
+                    if count == 0 {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        warn!(
+                            session_id = %session_id,
+                            active_commands = count,
+                            "Timed out waiting for sandbox commands to finish before session end"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+
             // Emit a terminal Status event so the TUI transitions the card.
             Self::emit_event_static(
                 SessionEvent::Status {
@@ -1141,6 +1162,30 @@ impl AcpAgentSession {
                     None
                 }
             };
+
+            // Wait for any sandbox commands still running in the terminal executor
+            // before emitting the terminal status.  The agent may have exited while
+            // a sandbox command launched via terminal/create is still executing.
+            // The spawned monitoring task emits ToolResult events when the command
+            // finishes, so we must let it complete before signalling session end.
+            {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    let count = terminal_executor.lock().await.active_count().await;
+                    if count == 0 {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        warn!(
+                            session_id = %session_id,
+                            active_commands = count,
+                            "Timed out waiting for sandbox commands to finish before session end"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
 
             // Emit a terminal Status event so the TUI transitions the card.
             // This is a safety net for agents that don't send an explicit
