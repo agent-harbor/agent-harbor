@@ -509,16 +509,32 @@ impl TaskExecutor for NativeExecutor {
         let ah_path = crate::agent_executor::ah_full_path()
             .map_err(|e| TaskExecutorError::SpawnError(e.to_string()))?;
 
-        // Use the direct launcher command (e.g., `ah codex`) instead of
-        // `ah agent start --agent codex`.
-        let mut args = vec![
-            config.agent.cli_arg().to_string(),
-            "--no-sandbox".to_string(),
-            "--prompt".to_string(),
-            config.task_prompt.clone(),
-            "--cwd".to_string(),
-            config.working_dir.to_string_lossy().to_string(),
-        ];
+        // Use the direct launcher command (e.g., `ah codex`) for agents that have
+        // one, otherwise fall back to `ah agent start --agent <type>`.
+        let agent_cli = config.agent.cli_arg();
+        let has_launcher = config.agent.has_direct_launcher();
+
+        let mut args = if has_launcher {
+            vec![
+                agent_cli.to_string(),
+                "--no-sandbox".to_string(),
+                "--prompt".to_string(),
+                config.task_prompt.clone(),
+                "--cwd".to_string(),
+                config.working_dir.to_string_lossy().to_string(),
+            ]
+        } else {
+            vec![
+                "agent".to_string(),
+                "start".to_string(),
+                "--agent".to_string(),
+                agent_cli.to_string(),
+                "--prompt".to_string(),
+                config.task_prompt.clone(),
+                "--cwd".to_string(),
+                config.working_dir.to_string_lossy().to_string(),
+            ]
+        };
 
         // Add model if specified
         if let Some(model) = &config.model {

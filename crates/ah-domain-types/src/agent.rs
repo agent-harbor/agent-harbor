@@ -169,6 +169,26 @@ impl AgentSoftware {
         }
     }
 
+    /// Check if this agent has a direct CLI launcher command (`ah codex`, `ah claude`, etc.).
+    ///
+    /// Agents with direct launchers can be invoked as `ah <agent>` instead of
+    /// `ah agent start --agent <agent>`. Internal agent types (mock, acp, cloud-*)
+    /// do not have launchers.
+    pub fn has_direct_launcher(&self) -> bool {
+        matches!(
+            self,
+            AgentSoftware::Codex
+                | AgentSoftware::Claude
+                | AgentSoftware::Copilot
+                | AgentSoftware::Gemini
+                | AgentSoftware::Goose
+                | AgentSoftware::Amp
+                | AgentSoftware::CursorCli
+                | AgentSoftware::Opencode
+                | AgentSoftware::Qwen
+        )
+    }
+
     /// Check if this agent has native ACP (Agent Client Protocol) support.
     pub fn supports_acp(&self) -> bool {
         matches!(

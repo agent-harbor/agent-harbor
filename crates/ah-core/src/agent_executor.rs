@@ -279,13 +279,37 @@ impl AgentExecutor {
     ) -> Result<Vec<String>, String> {
         let exe_path = ah_full_path()?;
 
-        // Use the direct launcher command (e.g., `ah codex`) instead of
-        // `ah agent start --agent codex`.
-        let mut agent_args = vec![
-            exe_path.clone(),
-            agent_type.to_string(),
-            "--no-sandbox".to_string(),
-        ];
+        // Use the direct launcher command (e.g., `ah codex`) for agents that have
+        // one, otherwise fall back to `ah agent start --agent <type>` for internal
+        // agent types (mock, acp, cloud-*).
+        let has_launcher = matches!(
+            agent_type,
+            "codex"
+                | "claude"
+                | "copilot"
+                | "gemini"
+                | "goose"
+                | "amp"
+                | "cursor-cli"
+                | "opencode"
+                | "qwen"
+        );
+
+        let mut agent_args = if has_launcher {
+            vec![
+                exe_path.clone(),
+                agent_type.to_string(),
+                "--no-sandbox".to_string(),
+            ]
+        } else {
+            vec![
+                exe_path.clone(),
+                "agent".to_string(),
+                "start".to_string(),
+                "--agent".to_string(),
+                agent_type.to_string(),
+            ]
+        };
 
         // Add working copy mode
         match working_copy_mode {
