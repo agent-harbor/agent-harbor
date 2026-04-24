@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M0 (integration test infrastructure for launcher commands)
+  :next_steps: Begin M1 (sandbox verification tests)
   :last_updated: 2026-04-24
-  :current_milestone: M0
+  :current_milestone: M1
   :status: active
   :END:
 
@@ -40,7 +40,7 @@
 
 ** M0: Integration test infrastructure for launcher commands
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Build the test harness that can launch ~ah codex~, ~ah claude~, etc. under
@@ -71,7 +71,7 @@
 *** Verification
     - test_name: launcher_codex_basic_scenario
       description: ah codex executes a scenario file via LlmMockServer and writes expected files
-      status: pending
+      status: passed
     - test_name: launcher_claude_basic_scenario
       description: ah claude executes the same scenario and produces identical file changes
       status: pending
@@ -80,7 +80,7 @@
       status: pending
     - test_name: launcher_mcp_convenience_flags
       description: --github flag results in GitHub MCP server config in agent launch
-      status: pending
+      status: passed
 
 ** M1: Sandbox verification tests
    :PROPERTIES:
