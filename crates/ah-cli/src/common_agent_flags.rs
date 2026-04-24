@@ -141,6 +141,14 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
+    /// Launch the cloud-hosted variant of the agent (via browser automation).
+    ///
+    /// Supported by: Codex (cloud-codex), Copilot (cloud-copilot),
+    /// Cursor (cloud-cursor). Gemini cloud variant is available as Jules.
+    /// Errors for agents without cloud variants.
+    #[arg(long)]
+    pub cloud: bool,
+
     /// Launch the ACP (Agent Control Protocol) flavour of the agent.
     ///
     /// Only supported by agents with native ACP support: Codex, Claude,
@@ -273,16 +281,37 @@ impl CommonAgentFlags {
     ///
     /// Returns `Err` if `--acp` is requested but the agent doesn't support it.
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
+        // 1. Resolve --cloud first: map to cloud variant of the agent
+        let agent_after_cloud = if self.cloud {
+            match agent {
+                AgentSoftware::Codex => AgentSoftware::CloudCodex,
+                AgentSoftware::Copilot => AgentSoftware::CloudCopilot,
+                AgentSoftware::CursorCli => AgentSoftware::CloudCursor,
+                // Jules is the cloud variant of Gemini
+                AgentSoftware::Gemini => AgentSoftware::CloudJules,
+                other => anyhow::bail!(
+                    "--cloud is not supported for {}. Agents with cloud variants: Codex, Copilot, Cursor, Gemini (as Jules)",
+                    other.display_name()
+                ),
+            }
+        } else {
+            agent
+        };
+
+        // 2. Then resolve --acp (which wraps in ACP mode)
         let (effective_agent, acp_agent_cmd) = if self.acp {
-            if !agent.supports_acp() {
+            if !agent_after_cloud.supports_acp() {
                 anyhow::bail!(
                     "--acp is not supported for {}. Agents with ACP support: Codex, Claude, Opencode, Goose",
-                    agent.display_name()
+                    agent_after_cloud.display_name()
                 );
             }
-            (AgentSoftware::Acp, Some(agent.to_acp_command_string()))
+            (
+                AgentSoftware::Acp,
+                Some(agent_after_cloud.to_acp_command_string()),
+            )
         } else {
-            (agent, None)
+            (agent_after_cloud, None)
         };
 
         // Collect MCP servers from convenience flags
@@ -348,6 +377,7 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
+            cloud: false,
             acp: false,
             no_sandbox: false,
             sandbox_type: "local".to_string(),
@@ -529,6 +559,60 @@ mod tests {
         let mut flags = default_flags();
         flags.acp = true;
         assert!(flags.into_agent_start_args(AgentSoftware::Qwen).is_err());
+    }
+
+    // -----------------------------------------------------------------------
+    // Cloud mode tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn cloud_flag_maps_codex_to_cloud_codex() {
+        let mut flags = default_flags();
+        flags.cloud = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(args.agent, AgentSoftware::CloudCodex);
+    }
+
+    #[test]
+    fn cloud_flag_maps_copilot_to_cloud_copilot() {
+        let mut flags = default_flags();
+        flags.cloud = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Copilot).unwrap();
+        assert_eq!(args.agent, AgentSoftware::CloudCopilot);
+    }
+
+    #[test]
+    fn cloud_flag_maps_cursor_to_cloud_cursor() {
+        let mut flags = default_flags();
+        flags.cloud = true;
+        let args = flags.into_agent_start_args(AgentSoftware::CursorCli).unwrap();
+        assert_eq!(args.agent, AgentSoftware::CloudCursor);
+    }
+
+    #[test]
+    fn cloud_flag_maps_gemini_to_jules() {
+        let mut flags = default_flags();
+        flags.cloud = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Gemini).unwrap();
+        assert_eq!(args.agent, AgentSoftware::CloudJules);
+    }
+
+    #[test]
+    fn cloud_flag_errors_for_unsupported_agent() {
+        let mut flags = default_flags();
+        flags.cloud = true;
+        assert!(flags.into_agent_start_args(AgentSoftware::Goose).is_err());
+    }
+
+    #[test]
+    fn cloud_and_acp_flags_combined() {
+        let mut flags = default_flags();
+        flags.cloud = true;
+        flags.acp = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        // Cloud + ACP: agent is Acp, acp_agent_cmd is the cloud adapter's ACP command
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
     }
 
     // -----------------------------------------------------------------------
