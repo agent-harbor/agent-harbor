@@ -53,6 +53,7 @@ a simple, task-focused design with two main areas:
     - Task name and session context
     - The agent's question
     - Response form (text, options, or confirmation depending on request type)
+    - **Rich content**: When the agent provides an HTML content URL (via `contentDir`), a "View details" toggle shows the content in a sandboxed iframe inline within the request. This allows agents to present comparison screenshots, mockups, architecture diagrams, or live previews directly in the feedback inbox without opening a separate browser tab.
     - Answering dismisses the request from the inbox; the response is delivered to the agent and appears in the activity timeline
     - Empty state: "No pending feedback" when all requests are answered
     - Badge hidden when count is zero

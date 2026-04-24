@@ -77,6 +77,30 @@ export const WithRequests: Story = {
   },
 };
 
+/** Request with rich HTML content (agent-prepared comparison page). */
+export const WithRichContent: Story = {
+  args: {
+    requests: [
+      {
+        id: 'fb-rich',
+        taskId: 'task-3',
+        taskName: 'Design dashboard layout',
+        sessionName: 'Implementation (M1)',
+        type: 'options',
+        question: 'Which dashboard layout should we implement?',
+        options: [
+          { id: 'sidebar', label: 'Option A: Sidebar Navigation' },
+          { id: 'topnav', label: 'Option B: Top Navigation' },
+        ],
+        contentUrl: 'https://example.com/feedback/layout-comparison',
+        createdAt: '2026-04-24T14:00:00Z',
+      },
+    ],
+    onRespond: (id, resp) => console.log('Respond:', id, resp),
+    onDismiss: id => console.log('Dismiss:', id),
+  },
+};
+
 /** No pending requests. */
 export const Empty: Story = {
   args: {

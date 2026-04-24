@@ -30,6 +30,8 @@ export interface FeedbackRequest {
   type: FeedbackType;
   question: string;
   options?: FeedbackOption[];
+  /** URL to rich HTML content prepared by the agent (served via REST API) */
+  contentUrl?: string;
   createdAt: string;
 }
 
@@ -56,6 +58,7 @@ function FeedbackItem(props: {
 }): JSX.Element {
   const [text, setText] = createSignal('');
   const [selectedOption, setSelectedOption] = createSignal<string | null>(null);
+  const [showContent, setShowContent] = createSignal(false);
   const r = props.request;
 
   function submit() {
@@ -83,6 +86,40 @@ function FeedbackItem(props: {
 
       {/* Question */}
       <p class="text-[11px] text-primary leading-relaxed mb-2">{r.question}</p>
+
+      {/* Rich content iframe */}
+      <Show when={r.contentUrl}>
+        <div class="mb-2">
+          <button
+            onClick={() => setShowContent(v => !v)}
+            class="text-[9px] text-cyan-400 hover:text-cyan-300 cursor-pointer mb-1 flex items-center gap-1"
+          >
+            <svg
+              class={`w-3 h-3 transition-transform ${showContent() ? 'rotate-90' : ''}`}
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M9 5l7 7-7 7"
+              />
+            </svg>
+            {showContent() ? 'Hide details' : 'View details'}
+          </button>
+          <Show when={showContent()}>
+            <iframe
+              src={r.contentUrl}
+              class="w-full rounded border border-white/[0.06] bg-white"
+              style={{ height: '300px' }}
+              sandbox="allow-same-origin allow-scripts"
+              title={`Feedback content for: ${r.question.slice(0, 50)}`}
+            />
+          </Show>
+        </div>
+      </Show>
 
       {/* Response form */}
       <Show when={r.type === 'question'}>
