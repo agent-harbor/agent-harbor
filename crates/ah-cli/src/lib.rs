@@ -94,8 +94,32 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// Use a custom ah-lib directory (replaces the built-in one entirely).
+    ///
+    /// The ah-lib directory contains runtime assets: review agent prompts,
+    /// skill files, agent system prompts, and workflow commands.
+    #[arg(long = "ah-lib", global = true)]
+    pub ah_lib: Option<String>,
+
+    /// Overlay a directory on top of the built-in ah-lib.
+    ///
+    /// Files in the overlay take precedence; everything else falls back
+    /// to the built-in (or --ah-lib) copy.
+    #[arg(long = "ah-lib-overlay", global = true)]
+    pub ah_lib_overlay: Option<String>,
+
     #[command(subcommand)]
     pub command: Commands,
+}
+
+impl Cli {
+    /// Construct an [`AhLib`] loader from the CLI flags.
+    pub fn ah_lib(&self) -> ah_lib_loader::AhLib {
+        ah_lib_loader::AhLib::new(
+            self.ah_lib.as_ref().map(std::path::PathBuf::from),
+            self.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
+        )
+    }
 }
 
 #[derive(Subcommand)]

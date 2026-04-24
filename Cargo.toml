@@ -71,6 +71,7 @@ members = [
   "crates/ah-harness-vm",
   "crates/ah-identity-provider",
   "crates/ah-ipc",
+  "crates/ah-lib-loader",
   "crates/ah-local-db",
   "crates/ah-logging",
   # Agent loop detection for anti-halting system
@@ -257,6 +258,7 @@ ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }
 ah-harness-vm = { path = "./crates/ah-harness-vm" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-ipc = { path = "./crates/ah-ipc" }
+ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }

@@ -334,6 +334,7 @@ impl CommonAgentFlags {
             with_desktop: self.desktop,
             allow_desktop_sharing: self.allow_desktop_sharing,
             use_desktop_skill: self.use_desktop_skill,
+            ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
         })
     }

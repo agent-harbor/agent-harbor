@@ -147,7 +147,7 @@ async fn main() -> Result<()> {
             AgentCommands::AccessPoint(ref args) => args.clone().run().await,
             AgentCommands::Enroll(ref args) => args.clone().run().await,
             AgentCommands::Start(ref args) => {
-                let mut args = args.clone();
+                let mut args = *args.clone();
                 // Apply global --non-interactive flag
                 if cli.non_interactive {
                     args.non_interactive = true;
@@ -156,6 +156,8 @@ async fn main() -> Result<()> {
                 if cli.json {
                     args.output_format = ah_domain_types::OutputFormat::Json;
                 }
+                // Apply ah-lib loader from global flags
+                args.ah_lib = cli.ah_lib();
                 args.run().await
             }
             AgentCommands::Models(ref args) => {

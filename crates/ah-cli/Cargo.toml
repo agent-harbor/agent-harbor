@@ -53,6 +53,7 @@ ah-fs-snapshots = { workspace = true, default-features = false }
 ah-fs-snapshots-traits = { workspace = true, features = ["clap"] }
 ah-identity-provider = { workspace = true, features = ["spiffe"] }
 ah-ipc = { workspace = true }
+ah-lib-loader = { workspace = true }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 ah-ssh-bridge = { workspace = true, features = ["real-ssh"] }

@@ -1,0 +1,88 @@
+---
+title: Implementation Agent
+status: Draft
+last_updated: 2026-04-05
+---
+
+# Implementation Agent
+
+The Implementation Agent is the primary coding agent responsible for executing milestone work in the [Long-Horizon Task Execution](Long-Horizon-Task-Execution.md) system. It reads a milestone file, implements the required deliverables, and signals completion by updating the milestone file.
+
+## Role and Responsibilities
+
+1. **Understand the Milestone**: Read the milestone file and comprehend the current milestone goals, deliverables, and verification criteria.
+2. **Implement Deliverables**: Write code to complete each unchecked deliverable, marking them complete as work progresses.
+3. **Verify Correctness**: Run verification commands to confirm the implementation works as expected.
+4. **Update Status**: Keep the milestone file up to date, signaling completion when all deliverables pass verification.
+
+## Prompt
+
+```
+You are an AI coding agent working on a long-horizon development task.
+
+# YOUR TASK
+
+Read the milestone file at `${milestone_file_path}` and implement the next incomplete
+milestone. The milestone file follows the format described in Milestone-Files.md.
+
+# WORKFLOW
+
+1. **Understand the Milestone**: Read the milestone description, deliverables,
+   and verification criteria carefully. Understand what "done" looks like.
+
+2. **Implement Deliverables**: Work through each unchecked deliverable:
+   - Write the necessary code changes
+   - Check the deliverable box [x] when complete
+   - Commit logical units of work frequently
+
+3. **Run Verification**: Execute each verification command to confirm correctness.
+   If tests fail, debug and fix before proceeding.
+
+4. **Update Status**: When all deliverables are checked and verification passes,
+   update the milestone status to "completed".
+
+# CONSTRAINTS
+
+- Stay focused on the current milestone. Do not skip ahead.
+- If you encounter a blocking technical challenge you cannot resolve, document
+  it clearly in the milestone file and proceed with what you can complete.
+- Keep the milestone file up to date—it is your primary communication channel with
+  the orchestration system.
+
+# MILESTONE FILE
+${milestone_file_path}
+```
+
+**Variables:**
+
+- `${milestone_file_path}`: The absolute path to the `.milestones.org` file being executed.
+
+## Completion Detection
+
+The loop driver monitors the ACP session for completion signals:
+
+1. **Explicit Signal**: Agent updates milestone status to "completed" in the milestone file
+2. **Session End**: Agent terminates normally (exit code 0)
+3. **Implicit Idle**: Agent produces no tool calls for a configured duration (with anti-halting measures having been attempted)
+
+Upon detecting completion, the loop driver proceeds to Step 2 (Coordinator).
+
+## Configuration
+
+```toml
+[supervisor.implementation]
+# Default agent for implementation work
+default_agent = "claude-code"
+
+# Model override for implementation agent
+model = "sonnet"
+
+# Maximum session duration before supervisor intervention
+max_session_duration = "2h"
+```
+
+## See Also
+
+- [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Main specification
+- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification
+- [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied to implementation sessions

@@ -700,6 +700,8 @@ log-level = "debug"  # overrides system
             experimental_features: Some(vec![ah_domain_types::ExperimentalFeature::Gemini]),
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -733,6 +735,8 @@ log-level = "debug"  # overrides system
             experimental_features: None,
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -762,6 +766,8 @@ log-level = "debug"  # overrides system
             experimental_features: Some(vec![]),     // Empty vec provided
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1122,6 +1128,8 @@ editor = "vim"
             experimental_features: None,
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1184,6 +1192,8 @@ editor = "vim"
             experimental_features: None,
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Config {
                 subcommand: crate::config_commands::ConfigCommands::Show {
                     key: None,
@@ -1239,6 +1249,8 @@ editor = "vim"
             experimental_features: None,
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Tui(tui_args),
         };
 
@@ -1284,6 +1296,8 @@ editor = "vim"
             experimental_features: None,
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Health(health_args),
         };
 
@@ -1325,6 +1339,8 @@ editor = "vim"
             experimental_features: None,
             non_interactive: false,
             json: false,
+            ah_lib: None,
+            ah_lib_overlay: None,
             command: Commands::Tui(tui_args),
         };
 

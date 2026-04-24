@@ -1,0 +1,313 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Loader for the ah-lib standard library.
+//!
+//! The ah-lib directory contains runtime assets that Agent Harbor provides to
+//! agents: review agent prompts, skill files, agent system prompts, and
+//! workflow commands.
+//!
+//! Resolution order:
+//! 1. **Overlay directory** (`--ah-lib-overlay`): checked first; files here
+//!    take precedence over the base.
+//! 2. **Base directory** (`--ah-lib`): a full replacement of the built-in
+//!    ah-lib when specified.
+//! 3. **Embedded assets** (compiled in via `rust-embed`): the default when
+//!    no external paths are configured.
+
+use rust_embed::Embed;
+use std::path::PathBuf;
+
+/// Embedded ah-lib assets compiled into the binary.
+///
+/// The path is relative to this crate's root (`crates/ah-lib-loader/`).
+/// `allow_missing` ensures compilation succeeds when the ah-lib directory
+/// has not been populated (e.g. in a minimal dev build).
+#[derive(Embed)]
+#[folder = "../../ah-lib/"]
+#[allow_missing = true]
+struct EmbeddedAhLib;
+
+/// Errors returned by the ah-lib loader.
+#[derive(Debug, thiserror::Error)]
+pub enum AhLibError {
+    #[error("asset not found: {category}/{name}")]
+    NotFound { category: String, name: String },
+
+    #[error("failed to read asset {path}: {source}")]
+    ReadError {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+}
+
+/// The ah-lib loader.
+///
+/// Resolves assets by checking (in order): overlay directory, base directory,
+/// then embedded assets.
+#[derive(Debug, Clone)]
+pub struct AhLib {
+    /// Full replacement for the built-in ah-lib (`--ah-lib`).
+    base_path: Option<PathBuf>,
+    /// Overlay on top of the base/embedded ah-lib (`--ah-lib-overlay`).
+    overlay_path: Option<PathBuf>,
+}
+
+impl AhLib {
+    /// Create a new loader using only embedded assets.
+    pub fn embedded() -> Self {
+        Self {
+            base_path: None,
+            overlay_path: None,
+        }
+    }
+
+    /// Create a new loader with optional base and overlay paths.
+    pub fn new(base_path: Option<PathBuf>, overlay_path: Option<PathBuf>) -> Self {
+        if let Some(ref p) = base_path {
+            tracing::info!(path = %p.display(), "Using custom ah-lib base path");
+        }
+        if let Some(ref p) = overlay_path {
+            tracing::info!(path = %p.display(), "Using ah-lib overlay path");
+        }
+        Self {
+            base_path,
+            overlay_path,
+        }
+    }
+
+    /// Load a review agent prompt by name.
+    ///
+    /// The name should match the filename stem (e.g. `"Security-Reviewer"`
+    /// loads `review-agents/Security-Reviewer.md`).
+    pub fn review_agent(&self, name: &str) -> Result<String, AhLibError> {
+        self.load("review-agents", &format!("{name}.md"))
+    }
+
+    /// Load the shared review harness.
+    pub fn review_harness(&self) -> Result<String, AhLibError> {
+        self.load("review-agents", "Shared-Review-Harness.md")
+    }
+
+    /// Load the review agents overview.
+    pub fn review_agents_overview(&self) -> Result<String, AhLibError> {
+        self.load("review-agents", "Code-Review-Agents-Overview.md")
+    }
+
+    /// Load a skill file by name.
+    ///
+    /// The name should match the filename stem (e.g. `"Desktop-Automation"`
+    /// loads `skills/Desktop-Automation.md`).
+    pub fn skill(&self, name: &str) -> Result<String, AhLibError> {
+        self.load("skills", &format!("{name}.md"))
+    }
+
+    /// Load an agent system prompt by name.
+    ///
+    /// The name should match the filename stem (e.g. `"Implementation-Agent"`
+    /// loads `agents/Implementation-Agent.md`).
+    pub fn agent_prompt(&self, name: &str) -> Result<String, AhLibError> {
+        self.load("agents", &format!("{name}.md"))
+    }
+
+    /// Load a workflow command by name.
+    ///
+    /// The name should match the filename (e.g. `"front-end-task"`
+    /// loads `workflows/front-end-task`).
+    pub fn workflow(&self, name: &str) -> Result<String, AhLibError> {
+        self.load("workflows", name)
+    }
+
+    /// List all available assets in a category.
+    ///
+    /// Returns filename stems (without extensions) for categories that use
+    /// `.md` files, or full filenames for workflows.
+    pub fn list_category(&self, category: &str) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+
+        // Collect from embedded assets
+        for path in EmbeddedAhLib::iter() {
+            if let Some(rest) = path.strip_prefix(&format!("{category}/")) {
+                names.insert(rest.to_string());
+            }
+        }
+
+        // Collect from base directory (replaces embedded if set)
+        if let Some(ref base) = self.base_path {
+            // When a base path is set, it replaces embedded — clear and re-read
+            names.clear();
+            if let Ok(entries) = std::fs::read_dir(base.join(category)) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+
+        // Add from overlay (additive on top of base/embedded)
+        if let Some(ref overlay) = self.overlay_path {
+            if let Ok(entries) = std::fs::read_dir(overlay.join(category)) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        names.insert(name.to_string());
+                    }
+                }
+            }
+        }
+
+        names.into_iter().collect()
+    }
+
+    /// Load an asset from `{category}/{filename}`.
+    fn load(&self, category: &str, filename: &str) -> Result<String, AhLibError> {
+        let relative = format!("{category}/{filename}");
+
+        // 1. Check overlay first
+        if let Some(ref overlay) = self.overlay_path {
+            let path = overlay.join(&relative);
+            if path.exists() {
+                tracing::debug!(path = %path.display(), "Loading from overlay");
+                return std::fs::read_to_string(&path)
+                    .map_err(|source| AhLibError::ReadError { path, source });
+            }
+        }
+
+        // 2. Check base directory
+        if let Some(ref base) = self.base_path {
+            let path = base.join(&relative);
+            if path.exists() {
+                tracing::debug!(path = %path.display(), "Loading from base");
+                return std::fs::read_to_string(&path)
+                    .map_err(|source| AhLibError::ReadError { path, source });
+            }
+            // Base replaces embedded — don't fall through
+            return Err(AhLibError::NotFound {
+                category: category.to_string(),
+                name: filename.to_string(),
+            });
+        }
+
+        // 3. Fall back to embedded assets
+        if let Some(file) = EmbeddedAhLib::get(&relative) {
+            tracing::debug!(asset = %relative, "Loading from embedded assets");
+            return String::from_utf8(file.data.to_vec()).map_err(|_| AhLibError::NotFound {
+                category: category.to_string(),
+                name: filename.to_string(),
+            });
+        }
+
+        Err(AhLibError::NotFound {
+            category: category.to_string(),
+            name: filename.to_string(),
+        })
+    }
+}
+
+impl Default for AhLib {
+    fn default() -> Self {
+        Self::embedded()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_loads_review_agent() {
+        let ah_lib = AhLib::embedded();
+        let result = ah_lib.review_agent("Security-Reviewer");
+        assert!(result.is_ok(), "Should load embedded Security-Reviewer");
+        assert!(result.unwrap().contains("Security"));
+    }
+
+    #[test]
+    fn test_embedded_loads_skill() {
+        let ah_lib = AhLib::embedded();
+        let result = ah_lib.skill("Desktop-Automation");
+        assert!(result.is_ok(), "Should load embedded Desktop-Automation");
+    }
+
+    #[test]
+    fn test_embedded_loads_agent_prompt() {
+        let ah_lib = AhLib::embedded();
+        let result = ah_lib.agent_prompt("Implementation-Agent");
+        assert!(result.is_ok(), "Should load embedded Implementation-Agent");
+    }
+
+    #[test]
+    fn test_not_found() {
+        let ah_lib = AhLib::embedded();
+        let result = ah_lib.skill("Nonexistent-Skill");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_list_review_agents() {
+        let ah_lib = AhLib::embedded();
+        let agents = ah_lib.list_category("review-agents");
+        assert!(
+            agents.len() >= 12,
+            "Should list at least 12 review agent files"
+        );
+    }
+
+    #[test]
+    fn test_overlay_takes_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path();
+        std::fs::create_dir_all(overlay.join("skills")).unwrap();
+        std::fs::write(
+            overlay.join("skills/Desktop-Automation.md"),
+            "# Custom overlay skill",
+        )
+        .unwrap();
+
+        let ah_lib = AhLib::new(None, Some(overlay.to_path_buf()));
+        let content = ah_lib.skill("Desktop-Automation").unwrap();
+        assert_eq!(content, "# Custom overlay skill");
+    }
+
+    #[test]
+    fn test_base_replaces_embedded() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path();
+        std::fs::create_dir_all(base.join("skills")).unwrap();
+        std::fs::write(base.join("skills/Custom-Skill.md"), "# Custom skill").unwrap();
+
+        let ah_lib = AhLib::new(Some(base.to_path_buf()), None);
+
+        // Custom skill should be found
+        let content = ah_lib.skill("Custom-Skill").unwrap();
+        assert_eq!(content, "# Custom skill");
+
+        // Embedded skill should NOT be found (base replaces embedded)
+        let result = ah_lib.skill("Desktop-Automation");
+        assert!(result.is_err(), "Base should replace embedded, not augment");
+    }
+
+    #[test]
+    fn test_overlay_augments_base() {
+        let base_dir = tempfile::tempdir().unwrap();
+        let overlay_dir = tempfile::tempdir().unwrap();
+
+        std::fs::create_dir_all(base_dir.path().join("skills")).unwrap();
+        std::fs::write(base_dir.path().join("skills/Base-Skill.md"), "# Base skill").unwrap();
+
+        std::fs::create_dir_all(overlay_dir.path().join("skills")).unwrap();
+        std::fs::write(
+            overlay_dir.path().join("skills/Overlay-Skill.md"),
+            "# Overlay skill",
+        )
+        .unwrap();
+
+        let ah_lib = AhLib::new(
+            Some(base_dir.path().to_path_buf()),
+            Some(overlay_dir.path().to_path_buf()),
+        );
+
+        assert!(ah_lib.skill("Base-Skill").is_ok());
+        assert!(ah_lib.skill("Overlay-Skill").is_ok());
+    }
+}

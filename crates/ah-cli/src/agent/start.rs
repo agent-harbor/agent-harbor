@@ -373,6 +373,10 @@ pub struct AgentStartArgs {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
+    /// The ah-lib loader (set by the CLI dispatcher, not a CLI flag).
+    #[arg(skip)]
+    pub ah_lib: ah_lib_loader::AhLib,
+
     /// Extra MCP servers injected programmatically (not from CLI flags).
     ///
     /// Used by convenience commands (`ah codex --github`, etc.) to inject
@@ -759,14 +763,21 @@ impl AgentStartArgs {
             // so the agent gets best-practice usage guidelines for the tools
             if self.use_desktop_skill {
                 if agent.supports_skills() {
-                    config = config.skill(ah_agents::SkillConfig {
-                        name: "desktop-automation".to_string(),
-                        content: include_str!(
-                            "../../../../specs/Public/Computer-Use/Skills/Desktop-Automation.md"
-                        )
-                        .to_string(),
-                    });
-                    tracing::info!("Desktop skill file will be installed for this agent");
+                    match self.ah_lib.skill("Desktop-Automation") {
+                        Ok(content) => {
+                            config = config.skill(ah_agents::SkillConfig {
+                                name: "desktop-automation".to_string(),
+                                content,
+                            });
+                            tracing::info!("Desktop skill file will be installed for this agent");
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                error = %e,
+                                "Failed to load desktop automation skill from ah-lib; continuing without it"
+                            );
+                        }
+                    }
                 } else {
                     tracing::info!(
                         "Agent does not support skills; desktop automation available via MCP tools only"
@@ -3808,6 +3819,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
         };
 
@@ -3905,6 +3917,7 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
         };
 

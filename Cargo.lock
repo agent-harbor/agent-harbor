@@ -746,6 +746,7 @@ dependencies = [
  "ah-fs-snapshots-zfs",
  "ah-identity-provider",
  "ah-ipc",
+ "ah-lib-loader",
  "ah-local-db",
  "ah-logging",
  "ah-macos-launcher",
@@ -1443,6 +1444,16 @@ name = "ah-ipc"
 version = "0.2.0"
 dependencies = [
  "tokio",
+]
+
+[[package]]
+name = "ah-lib-loader"
+version = "0.2.0"
+dependencies = [
+ "rust-embed",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tracing",
 ]
 
 [[package]]
