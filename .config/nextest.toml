@@ -355,6 +355,14 @@ package(ah-tui) & test(/^fuzz_/)
 '''
 slow-timeout = { period = "60s", terminate-after = 10, grace-period = "10s" }
 
+# Override for unified-e2e test_ultimate_e2e: 8-layer integration test with
+# 5s startup wait + up to 90s SSE polling loop + multi-layer assertions.
+# The default 60s timeout is insufficient.
+# Timeout breakdown: 60s period × 4 = 240s total (4 minutes)
+[[profile.default.overrides]]
+filter = 'package(unified-e2e) & test(test_ultimate_e2e)'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
 # Serialize all Windows sandbox E2E tests so the residue scanner doesn't see
 # named pipes / AppContainer profiles from concurrently-running sandbox tests.
 [[profile.default.overrides]]
