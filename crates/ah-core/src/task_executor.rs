@@ -509,12 +509,11 @@ impl TaskExecutor for NativeExecutor {
         let ah_path = crate::agent_executor::ah_full_path()
             .map_err(|e| TaskExecutorError::SpawnError(e.to_string()))?;
 
-        // Build the command arguments
+        // Use the direct launcher command (e.g., `ah codex`) instead of
+        // `ah agent start --agent codex`.
         let mut args = vec![
-            "agent".to_string(),
-            "start".to_string(),
-            "--agent".to_string(),
             config.agent.cli_arg().to_string(),
+            "--no-sandbox".to_string(),
             "--prompt".to_string(),
             config.task_prompt.clone(),
             "--cwd".to_string(),

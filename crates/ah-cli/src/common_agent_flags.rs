@@ -236,6 +236,22 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub use_desktop_skill: bool,
 
+    /// Working copy mode for filesystem isolation
+    #[arg(long, value_enum, default_value = "auto")]
+    pub working_copy: ah_fs_snapshots::WorkingCopyMode,
+
+    /// Filesystem snapshot provider
+    #[arg(long, value_enum, default_value = "auto")]
+    pub fs_snapshots: FsSnapshotsType,
+
+    /// Restore workspace from filesystem snapshot
+    #[arg(long, conflicts_with = "starting_point")]
+    pub from_snapshot: Option<String>,
+
+    /// Starting point mode for workspace provisioning
+    #[arg(long = "starting-point", value_name = "MODE|ID")]
+    pub starting_point: Option<ah_domain_types::starting_point::StartingPointMode>,
+
     /// Task execution engine (native or agent-harbor)
     #[arg(
         long = "task-executor",
@@ -285,12 +301,12 @@ impl CommonAgentFlags {
             llm_api: self.llm_api,
             llm_api_key: self.llm_api_key,
             llm_api_proxy_url: self.llm_api_proxy_url,
-            working_copy: ah_fs_snapshots::WorkingCopyMode::Auto,
-            fs_snapshots: FsSnapshotsType::Auto,
+            working_copy: self.working_copy,
+            fs_snapshots: self.fs_snapshots,
             cwd: self.cwd,
             acp_agent_cmd,
-            from_snapshot: None,
-            starting_point: None,
+            from_snapshot: self.from_snapshot,
+            starting_point: self.starting_point,
             sandbox: sandbox_enabled,
             sandbox_type: self.sandbox_type,
             vm_orchestrator: self.vm_orchestrator,
@@ -353,6 +369,10 @@ mod tests {
             vm_name: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::Auto,
+            fs_snapshots: FsSnapshotsType::Auto,
+            from_snapshot: None,
+            starting_point: None,
             task_executor: TaskExecutorEngine::Native,
             mcp: McpConvenienceFlags::default(),
         }

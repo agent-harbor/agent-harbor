@@ -7,8 +7,8 @@ repo:
   init: true
 timeline:
   - llmResponse:
-      - think:
-          - content: I'll create a greeting file
+      - assistant:
+          - content: I'll create a greeting file for you.
             relativeTime: 200
   - agentToolUse:
       toolName: writeFile

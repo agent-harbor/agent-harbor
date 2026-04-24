@@ -279,21 +279,18 @@ impl AgentExecutor {
     ) -> Result<Vec<String>, String> {
         let exe_path = ah_full_path()?;
 
+        // Use the direct launcher command (e.g., `ah codex`) instead of
+        // `ah agent start --agent codex`.
         let mut agent_args = vec![
             exe_path.clone(),
-            "agent".to_string(),
-            "start".to_string(),
-            "--agent".to_string(),
             agent_type.to_string(),
-            // "--non-interactive".to_string(),
+            "--no-sandbox".to_string(),
         ];
 
         // Add working copy mode
         match working_copy_mode {
             WorkingCopyMode::Auto => {
                 agent_args.push("--working-copy".to_string());
-                // Use "auto" to let the agent CLI select the best available snapshot provider
-                // (AgentFS, ZFS, Btrfs, or Git worktree as fallback)
                 agent_args.push("auto".to_string());
             }
             WorkingCopyMode::CowOverlay => {
