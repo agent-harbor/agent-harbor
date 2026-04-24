@@ -3910,15 +3910,22 @@ OPTIONS
 
 ### 20) Direct Agent Launchers (`ah codex`, `ah claude`, …)
 
-Top-level commands that launch specific agents directly, avoiding the `ah agent start --agent <type>` boilerplate. Each agent gets its own subcommand.
+Top-level commands that launch specific agents directly with sandbox, recording, and agent configuration handled automatically. Each agent gets its own subcommand.
+
+These commands handle three responsibilities:
+
+1. **Agent configuration** — selecting the right agent type, model, MCP servers, and passing through extra flags to the underlying agent CLI.
+2. **Sandbox setup** — sandbox is **enabled by default** (unlike `ah agent start` where it is opt-in). Use `--no-sandbox` to disable.
+3. **Session recording** — the command wraps execution with recording and persists the recording (equivalent to `ah agent record`).
+
+These commands are **not** responsible for workspace snapshot/branch setup — that is handled by the TUI/task system that invokes them. The intent is for the existing `ah agent record "ah agent start ..."` flow to eventually invoke these commands instead, once integration tests verify behavioral parity.
 
 ```text
 ah <agent> [PROMPT] [OPTIONS] [-- AGENT_ARGS...]
 
 DESCRIPTION
-  Launch the specified agent directly. Equivalent to `ah agent start --agent <type>`
-  with a simplified flag surface. Options after `--` are passed verbatim to the
-  underlying agent CLI.
+  Launch the specified agent in a sandbox with session recording. Options
+  after `--` are passed verbatim to the underlying agent CLI.
 
 SUPPORTED AGENTS
   ah codex       OpenAI Codex
@@ -3940,13 +3947,19 @@ COMMON OPTIONS
   --acp                   Launch the ACP (Agent Control Protocol) flavour.
                            Supported by: Codex, Claude, Opencode, Goose.
                            Errors for agents without ACP support.
-  --sandbox               Enable sandbox mode
   --account <NAME>        Credential account for authentication
   --llm-api <URI>         Custom LLM API URI
   --llm-api-key <KEY>     API key for custom LLM API
   --non-interactive       Single-turn execution mode
   --cwd <PATH>            Working directory
   --mcp-config <PATH>     Path to MCP configuration file (JSON)
+
+  Sandbox (enabled by default):
+  --no-sandbox            Disable sandbox (agent runs directly on host)
+  --sandbox-type <TYPE>   Sandbox type: local, devcontainer, vm (default: local)
+  --allow-network <BOOL>  Allow network access in sandbox
+  --allow-containers <BOOL> Allow container access in sandbox
+  --allow-kvm <BOOL>      Allow KVM access in sandbox
 
   Web & Research:
   --web                   Enable web search capabilities
@@ -3966,7 +3979,7 @@ COMMON OPTIONS
   --teams                 Microsoft Teams messaging
 
 EXAMPLES
-  # Start Claude interactively
+  # Start Claude interactively (sandbox enabled by default)
   ah claude
 
   # Start Codex with a prompt in non-interactive mode
@@ -3975,8 +3988,14 @@ EXAMPLES
   # Start Claude in ACP mode with GitHub MCP server
   ah claude --acp --github
 
+  # Disable sandbox for trusted local work
+  ah codex --no-sandbox "Quick formatting fix"
+
   # Start Gemini with desktop automation and Puppeteer
   ah gemini --desktop --puppeteer "Automate the signup flow"
+
+  # Allow network access in sandbox
+  ah claude --allow-network true "Install dependencies and run tests"
 
   # Pass extra flags to the underlying Codex CLI
   ah codex "Refactor the parser" -- --full-auto

@@ -413,7 +413,7 @@ fn scrub_internal_env_vars() {
 }
 
 /// Parse boolean values from command line (true/false, yes/no, 1/0, y/n)
-fn parse_bool(s: &str) -> Result<bool, String> {
+pub fn parse_bool(s: &str) -> Result<bool, String> {
     match s.to_lowercase().as_str() {
         "true" | "yes" | "1" | "y" => Ok(true),
         "false" | "no" | "0" | "n" => Ok(false),

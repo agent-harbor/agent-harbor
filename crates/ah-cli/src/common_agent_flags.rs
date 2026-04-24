@@ -6,6 +6,24 @@
 //! These structs are reused across direct agent launcher commands (`ah codex`,
 //! `ah claude`, …), `ah code`, and `ah review` to avoid duplicating common
 //! flag definitions.
+//!
+//! ## Responsibilities of direct launcher commands
+//!
+//! Each launcher command (`ah codex`, `ah claude`, etc.) handles:
+//!
+//! 1. **Agent configuration** — selecting the right agent type, model, MCP
+//!    servers, and passing through extra flags.
+//! 2. **Sandbox setup** — sandbox is **enabled by default** (unlike `ah agent
+//!    start` where it's opt-in). Use `--no-sandbox` to disable.
+//! 3. **Session recording** — the command wraps execution with recording and
+//!    persists the recording (equivalent to `ah agent record`).
+//!
+//! Launcher commands are **not** responsible for workspace snapshot/branch
+//! setup — that is handled by the TUI/task system that invokes these commands.
+//!
+//! The ultimate goal is for the existing `ah agent record "ah agent start ..."`
+//! flow to be replaced with `ah agent record "ah codex ..."`. This refactoring
+//! will only be done after integration tests verify behavioral parity.
 
 use std::path::PathBuf;
 
@@ -114,6 +132,9 @@ fn npx_server(name: &str, package: &str) -> McpServerConfig {
 // ---------------------------------------------------------------------------
 
 /// Flags shared across all direct agent launcher commands.
+///
+/// Sandbox is **enabled by default** in these commands, unlike `ah agent start`
+/// where it is opt-in. Use `--no-sandbox` to disable.
 #[derive(Args, Clone, Debug)]
 pub struct CommonAgentFlags {
     /// Model to use for the agent
@@ -131,9 +152,28 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub acp: bool,
 
-    /// Enable sandbox mode
+    /// Disable the sandbox (sandbox is enabled by default).
+    ///
+    /// Without sandbox, the agent runs directly on the host with full access
+    /// to the filesystem and network. Use with caution.
     #[arg(long)]
-    pub sandbox: bool,
+    pub no_sandbox: bool,
+
+    /// Sandbox type when sandbox is enabled
+    #[arg(long, default_value = "local")]
+    pub sandbox_type: String,
+
+    /// Allow network access in sandbox
+    #[arg(long, value_parser = crate::agent::start::parse_bool)]
+    pub allow_network: Option<bool>,
+
+    /// Allow container access in sandbox
+    #[arg(long, value_parser = crate::agent::start::parse_bool)]
+    pub allow_containers: Option<bool>,
+
+    /// Allow KVM access in sandbox
+    #[arg(long, value_parser = crate::agent::start::parse_bool)]
+    pub allow_kvm: Option<bool>,
 
     /// Path to MCP configuration file (JSON format)
     #[arg(long = "mcp-config", value_name = "PATH")]
@@ -180,6 +220,8 @@ pub struct CommonAgentFlags {
 impl CommonAgentFlags {
     /// Convert these common flags into a full `AgentStartArgs` for the given agent type.
     ///
+    /// Sandbox is enabled by default unless `--no-sandbox` is set.
+    ///
     /// Returns `Err` if `--acp` is requested but the agent doesn't support it.
     pub fn into_agent_start_args(self, agent: AgentSoftware) -> anyhow::Result<AgentStartArgs> {
         let (effective_agent, acp_agent_cmd) = if self.acp {
@@ -197,6 +239,9 @@ impl CommonAgentFlags {
         // Collect MCP servers from convenience flags
         let mcp_servers = self.mcp.to_mcp_servers();
 
+        // Sandbox is ON by default for launcher commands
+        let sandbox_enabled = !self.no_sandbox;
+
         Ok(AgentStartArgs {
             agent: effective_agent,
             account: self.account,
@@ -213,13 +258,13 @@ impl CommonAgentFlags {
             acp_agent_cmd,
             from_snapshot: None,
             starting_point: None,
-            sandbox: self.sandbox,
-            sandbox_type: "local".to_string(),
+            sandbox: sandbox_enabled,
+            sandbox_type: self.sandbox_type,
             vm_orchestrator: "auto".to_string(),
             vm_name: None,
-            allow_network: None,
-            allow_containers: None,
-            allow_kvm: None,
+            allow_network: self.allow_network,
+            allow_containers: self.allow_containers,
+            allow_kvm: self.allow_kvm,
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: self.web,
