@@ -166,8 +166,8 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 }}
                 class={`
                   px-2.5 py-1 rounded text-[9px]
-                  bg-red-900/20 text-red-400 border border-red-900/30
-                  hover:bg-red-900/30 transition-colors
+                  bg-red-500/20 text-red-400 border border-red-500/30
+                  hover:bg-red-500/30 transition-colors
                   focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
                   cursor-pointer
                 `}

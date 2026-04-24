@@ -324,8 +324,15 @@ const AppPageLayout = (props: {
       <div class="flex h-screen flex-col bg-surface-page">
         <header class="relative border-b border-white/10 bg-surface-page/80 px-4 py-2 backdrop-blur-md z-30">
           <div class="flex items-center">
-            {/* Left: sidebar toggle */}
-            <div class="flex items-center gap-2 flex-shrink-0">{props.headerLeft}</div>
+            {/* Left: always show AH logo + optional sidebar toggle */}
+            <div class="flex items-center gap-2 flex-shrink-0">
+              {props.headerLeft}
+              <div class="flex items-center gap-1.5">
+                <div class="h-6 w-6 rounded bg-brand/20 flex items-center justify-center text-brand font-bold text-[9px]">
+                  AH
+                </div>
+              </div>
+            </div>
             {/* Center: inline search + breadcrumbs */}
             <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
               <div class="pointer-events-auto flex items-center gap-3">
@@ -1194,16 +1201,7 @@ export const DashboardPage: Story = {
     ];
 
     return (
-      <AppPageLayout
-        headerLeft={
-          <div class="flex items-center gap-2">
-            <div class="h-6 w-6 rounded bg-brand/20 flex items-center justify-center text-brand font-bold text-[9px]">
-              AH
-            </div>
-            <span class="text-xs font-semibold text-heading hidden sm:inline">Dashboard</span>
-          </div>
-        }
-      >
+      <AppPageLayout>
         <TaskFeedContent drafts={mockDrafts} sessions={mockSessions} />
       </AppPageLayout>
     );
