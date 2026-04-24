@@ -41,7 +41,7 @@ Each feature is a small Emacs Org-mode file with the following structure:
 - `#+TITLE:` -- Feature name (**max 50 characters** — must fit in a compact table row)
 - `* Feature` section with a PROPERTIES drawer containing:
   - `:status:` -- `proposed` | `approved` | `in_progress` | `completed` | `deferred`
-  - `:priority:` -- `critical` | `high` | `medium` | `low` | `deferred`
+  - `:priority:` -- `P1` through `P10` (P1 = highest, P10 = lowest/de-prioritized)
   - `:complexity:` -- `trivial` | `low` | `medium` | `high` | `very_high`
   - `:depends_on:` -- space-separated feature file basenames (without `.org`)
   - `:milestone:` -- milestone ID this feature is assigned to (optional)
@@ -74,7 +74,7 @@ Feature files are intentionally small — they are index entries, not full speci
 * Feature
   :PROPERTIES:
   :status: proposed
-  :priority: high
+  :priority: P2
   :complexity: very_high
   :depends_on: user-authentication document-editing websocket-infrastructure
   :milestone: M2
@@ -131,13 +131,38 @@ Agents and tooling should never manually edit `Feature-Index.org`; it is always 
 
 ## Priority Levels
 
-| Priority | Meaning                                 |
-| -------- | --------------------------------------- |
-| critical | Must-have for MVP, blocks everything    |
-| high     | Important for first release             |
-| medium   | Expected functionality, can be deferred |
-| low      | Nice to have, implement if time allows  |
-| deferred | Explicitly de-prioritized by user       |
+Features use a numeric priority scale from **P1** (highest) to **P10** (lowest). The user can click the priority badge directly in the feature map table to cycle through values — no need to open the detail panel.
+
+| Priority | Meaning                               |
+| -------- | ------------------------------------- |
+| P1       | Must-have for MVP, blocks everything  |
+| P2       | Critical for first release            |
+| P3       | Important for first release           |
+| P4       | Expected functionality                |
+| P5       | Standard feature, moderate importance |
+| P6       | Nice to have, can defer               |
+| P7       | Low priority                          |
+| P8       | Very low priority                     |
+| P9       | Backlog                               |
+| P10      | Explicitly de-prioritized             |
+
+### Priority Scale Precision
+
+The feature map UI supports a **configurable precision** setting that controls how many priority levels are shown:
+
+- **Coarse (default)**: Shows P1, P3, P5, P7, P10 — five levels, similar to critical/high/medium/low/deferred
+- **Fine**: Shows all P1-P10 — ten levels for precise ordering
+
+The precision setting is stored per project and can be toggled in the feature map header. Regardless of the UI precision, the underlying `:priority:` property always stores the full P1-P10 value.
+
+### Inline Priority Control
+
+In the feature map table, clicking the priority badge on any row opens a compact inline selector:
+
+- In **coarse** mode: 5 clickable options (P1, P3, P5, P7, P10)
+- In **fine** mode: 10 clickable options (P1-P10)
+
+The priority change is immediately persisted to the feature file. No confirmation dialog.
 
 ## Status Lifecycle
 

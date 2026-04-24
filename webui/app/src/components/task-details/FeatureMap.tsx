@@ -21,6 +21,8 @@ import { createSignal, For, Show, type JSX } from 'solid-js';
 import {
   buildDSM,
   computeFeatureMapStats,
+  COARSE_PRIORITIES,
+  FINE_PRIORITIES,
   type FeatureEntry,
   type FeaturePriority,
   type FeatureStatus,
@@ -50,13 +52,15 @@ const STATUS_DOT: Record<FeatureStatus, string> = {
   deferred: 'bg-gray-600 opacity-50',
 };
 
-const PRIORITY_BADGE: Record<FeaturePriority, { cls: string; label: string }> = {
-  critical: { cls: 'bg-red-500/20 text-red-400', label: 'CRIT' },
-  high: { cls: 'bg-orange-500/20 text-orange-400', label: 'HIGH' },
-  medium: { cls: 'bg-yellow-500/15 text-yellow-400', label: 'MED' },
-  low: { cls: 'bg-gray-500/15 text-gray-400', label: 'LOW' },
-  deferred: { cls: 'bg-gray-700/15 text-gray-500', label: 'DEF' },
-};
+/** Priority color gradient: P1 (red/hot) → P10 (gray/cold) */
+function priorityColor(p: FeaturePriority): string {
+  const n = parseInt(p.slice(1), 10);
+  if (n <= 2) return 'text-red-400 bg-red-500/20';
+  if (n <= 4) return 'text-orange-400 bg-orange-500/15';
+  if (n <= 6) return 'text-yellow-400 bg-yellow-500/10';
+  if (n <= 8) return 'text-gray-400 bg-gray-500/10';
+  return 'text-gray-500 bg-gray-700/10';
+}
 
 const COMPLEXITY_LABEL: Record<FeatureComplexity, { text: string; cls: string }> = {
   trivial: { text: 'T', cls: 'text-green-500' },
@@ -75,6 +79,10 @@ const ROW_HEIGHT = 26;
 export function FeatureMap(props: FeatureMapProps): JSX.Element {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [filter, setFilter] = createSignal('');
+  const [finePriority, setFinePriority] = createSignal(false);
+  const [editingPriority, setEditingPriority] = createSignal<string | null>(null);
+
+  const priorityScale = () => (finePriority() ? FINE_PRIORITIES : COARSE_PRIORITIES);
 
   const dsm = () => buildDSM(props.features);
   const stats = () => computeFeatureMapStats(props.features);
@@ -129,14 +137,28 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
           <span class="text-[10px] text-muted font-mono">
             {stats().total} features · {stats().dependencyCount} deps · {stats().completionPercent}%
           </span>
-          <Show when={stats().byPriority.critical > 0}>
+          <Show when={stats().highPriorityCount > 0}>
             <span class="text-[8px] px-1 rounded bg-red-500/20 text-red-400">
-              {stats().byPriority.critical} crit
+              {stats().highPriorityCount} high-pri
             </span>
           </Show>
         </div>
 
         <div class="flex items-center gap-2">
+          {/* Priority precision toggle */}
+          <button
+            onClick={() => setFinePriority(v => !v)}
+            class={`text-[8px] px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
+              finePriority()
+                ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
+                : 'border-white/[0.06] text-muted hover:text-primary'
+            }`}
+            title={
+              finePriority() ? 'Priority: P1-P10 (fine)' : 'Priority: P1,P3,P5,P7,P10 (coarse)'
+            }
+          >
+            {finePriority() ? 'P1-P10' : 'P1-P5'}
+          </button>
           {/* Search/filter */}
           <input
             type="text"
@@ -179,8 +201,9 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
               const isDependent = () => highlightDependents().has(feature.id);
               const depCount = () => feature.dependsOn.length;
               const revDepCount = () => (reverseDeps().get(feature.id) ?? []).length;
-              const pri = () => PRIORITY_BADGE[feature.priority];
+              const priColor = () => priorityColor(feature.priority);
               const cplx = () => COMPLEXITY_LABEL[feature.complexity];
+              const isEditingPri = () => editingPriority() === feature.id;
 
               return (
                 <button
@@ -205,12 +228,48 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
                     class={`w-1.5 h-1.5 rounded-full flex-shrink-0 mr-1.5 ${STATUS_DOT[feature.status]}`}
                   />
 
-                  {/* Priority */}
-                  <span
-                    class={`text-[7px] font-bold px-1 rounded flex-shrink-0 w-7 text-center ${pri().cls}`}
-                  >
-                    {pri().label}
-                  </span>
+                  {/* Priority — click to change */}
+                  <div class="relative flex-shrink-0">
+                    <span
+                      class={`text-[8px] font-bold px-1 rounded w-7 text-center cursor-pointer inline-block ${priColor()}`}
+                      onClick={e => {
+                        e.stopPropagation();
+                        setEditingPriority(isEditingPri() ? null : feature.id);
+                      }}
+                      title={`Priority: ${feature.priority} (click to change)`}
+                    >
+                      {feature.priority}
+                    </span>
+                    <Show when={isEditingPri()}>
+                      <div
+                        class="fixed inset-0 z-30"
+                        onClick={e => {
+                          e.stopPropagation();
+                          setEditingPriority(null);
+                        }}
+                      />
+                      <div class="absolute top-full left-0 mt-0.5 z-40 flex gap-0.5 bg-surface-page border border-default rounded shadow-lg shadow-black/50 p-0.5">
+                        <For each={priorityScale()}>
+                          {p => (
+                            <button
+                              onClick={e => {
+                                e.stopPropagation();
+                                props.onPriorityChange?.(feature.id, p);
+                                setEditingPriority(null);
+                              }}
+                              class={`text-[7px] font-bold px-1 py-0.5 rounded cursor-pointer transition-colors ${
+                                p === feature.priority
+                                  ? 'bg-cyan-500/20 text-cyan-400'
+                                  : `${priorityColor(p)} hover:brightness-125`
+                              }`}
+                            >
+                              {p}
+                            </button>
+                          )}
+                        </For>
+                      </div>
+                    </Show>
+                  </div>
 
                   {/* Name */}
                   <span class="text-[10px] truncate flex-1 min-w-0 ml-1">{feature.name}</span>
@@ -255,7 +314,7 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
 
                   <div class="grid grid-cols-2 gap-1 text-[9px]">
                     <span class="text-muted">Priority:</span>
-                    <span class={PRIORITY_BADGE[f.priority].cls.split(' ')[1]}>{f.priority}</span>
+                    <span class={priorityColor(f.priority).split(' ')[0]}>{f.priority}</span>
                     <span class="text-muted">Complexity:</span>
                     <span class={COMPLEXITY_LABEL[f.complexity].cls}>
                       {f.complexity.replace('_', ' ')}

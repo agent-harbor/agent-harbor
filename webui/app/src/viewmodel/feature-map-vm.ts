@@ -21,7 +21,24 @@
 // =============================================================================
 
 export type FeatureStatus = 'proposed' | 'approved' | 'in_progress' | 'completed' | 'deferred';
-export type FeaturePriority = 'critical' | 'high' | 'medium' | 'low' | 'deferred';
+/** P1 (highest) through P10 (lowest/de-prioritized) */
+export type FeaturePriority = 'P1' | 'P2' | 'P3' | 'P4' | 'P5' | 'P6' | 'P7' | 'P8' | 'P9' | 'P10';
+
+/** Coarse mode shows only these 5 levels */
+export const COARSE_PRIORITIES: FeaturePriority[] = ['P1', 'P3', 'P5', 'P7', 'P10'];
+/** Fine mode shows all 10 levels */
+export const FINE_PRIORITIES: FeaturePriority[] = [
+  'P1',
+  'P2',
+  'P3',
+  'P4',
+  'P5',
+  'P6',
+  'P7',
+  'P8',
+  'P9',
+  'P10',
+];
 export type FeatureComplexity = 'trivial' | 'low' | 'medium' | 'high' | 'very_high';
 
 export interface FeatureEntry {
@@ -115,17 +132,14 @@ function topologicalSort(features: FeatureEntry[]): FeatureEntry[] {
   }
 
   // Sort by priority first so higher-priority features appear earlier within same depth
-  const priorityOrder: Record<FeaturePriority, number> = {
-    critical: 0,
-    high: 1,
-    medium: 2,
-    low: 3,
-    deferred: 4,
+  const priorityOrder = (p: FeaturePriority): number => {
+    const n = parseInt(p.slice(1), 10);
+    return isNaN(n) ? 5 : n;
   };
 
   const byPriority = [...features].sort((a, b) => {
-    const pa = priorityOrder[a.priority] ?? 2;
-    const pb = priorityOrder[b.priority] ?? 2;
+    const pa = priorityOrder(a.priority);
+    const pb = priorityOrder(b.priority);
     return pa - pb;
   });
 
@@ -143,7 +157,8 @@ function topologicalSort(features: FeatureEntry[]): FeatureEntry[] {
 export interface FeatureMapStats {
   total: number;
   byStatus: Record<FeatureStatus, number>;
-  byPriority: Record<FeaturePriority, number>;
+  /** Count of features at P1-P3 (high priority) */
+  highPriorityCount: number;
   completionPercent: number;
   dependencyCount: number;
 }
@@ -156,24 +171,25 @@ export function computeFeatureMapStats(features: FeatureEntry[]): FeatureMapStat
     completed: 0,
     deferred: 0,
   };
-  const byPriority: Record<FeaturePriority, number> = {
-    critical: 0,
-    high: 0,
-    medium: 0,
-    low: 0,
-    deferred: 0,
-  };
 
   let dependencyCount = 0;
+  let highPriorityCount = 0;
   for (const f of features) {
     byStatus[f.status]++;
-    byPriority[f.priority]++;
     dependencyCount += f.dependsOn.length;
+    const pNum = parseInt(f.priority.slice(1), 10);
+    if (!isNaN(pNum) && pNum <= 3) highPriorityCount++;
   }
 
   const nonDeferred = features.filter(f => f.status !== 'deferred').length;
   const completed = byStatus.completed;
   const completionPercent = nonDeferred > 0 ? Math.round((completed / nonDeferred) * 100) : 0;
 
-  return { total: features.length, byStatus, byPriority, completionPercent, dependencyCount };
+  return {
+    total: features.length,
+    byStatus,
+    highPriorityCount,
+    completionPercent,
+    dependencyCount,
+  };
 }
