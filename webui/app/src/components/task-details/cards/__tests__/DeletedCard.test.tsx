@@ -255,7 +255,8 @@ describe('M0.6: DeletedCard Component Tests', () => {
       render(() => <DeletedCard files={['/src/test.ts']} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
+      expect(card.tagName).toBe('ARTICLE');
+      expect(card.getAttribute('data-card-type')).toBe('deleted');
     });
   });
 

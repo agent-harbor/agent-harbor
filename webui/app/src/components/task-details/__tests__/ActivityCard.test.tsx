@@ -34,12 +34,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       const card = screen.getByTestId('activity-card');
       expect(card).toBeTruthy();
 
-      // Should render title box
-      const titleBox = screen.getByTestId('card-title-box');
-      expect(titleBox).toBeTruthy();
-      expect(titleBox.textContent).toContain('thought');
-
-      // Should render control box
+      // Should render control box (visible on hover)
       const controlBox = screen.getByTestId('card-control-box');
       expect(controlBox).toBeTruthy();
 
@@ -48,7 +43,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       expect(timestamp).toBeTruthy();
       expect(timestamp.textContent).toBe('10:30:00');
 
-      // Should render title
+      // Should render title in the fallback header (no senderName provided)
       const title = screen.getByTestId('card-title');
       expect(title).toBeTruthy();
       expect(title.textContent).toBe('Test Title');
@@ -78,12 +73,13 @@ describe('M0.6: ActivityCard Component Tests', () => {
           </ActivityCard>
         ));
 
-        const titleBox = screen.getByTestId('card-title-box');
-        expect(titleBox.textContent).toContain(icon);
-        expect(titleBox.textContent).toContain(type);
+        // The header should contain the icon and type label (in fallback rendering without senderName)
+        const card = screen.getByTestId('activity-card');
+        const header = card.querySelector('header');
+        expect(header?.textContent).toContain(icon);
+        expect(header?.textContent).toContain(type);
 
         // Check data attribute
-        const card = screen.getByTestId('activity-card');
         expect(card.getAttribute('data-card-type')).toBe(type);
 
         cleanup();
@@ -175,8 +171,8 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
       const copyButton = screen.getByTestId('card-copy-button');
 
-      // Before click: should say "Copy content"
-      expect(copyButton.getAttribute('title')).toBe('Copy content');
+      // Before click: should say "Copy"
+      expect(copyButton.getAttribute('title')).toBe('Copy');
 
       await fireEvent.click(copyButton);
 
@@ -289,7 +285,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       expect(card.getAttribute('aria-label')).toContain('Accessible Card');
     });
 
-    it('copy button has proper aria-label', () => {
+    it('copy button has proper title', () => {
       render(() => (
         <ActivityCard type="thought" title="Card" timestamp="10:00:00" onCopy={() => {}}>
           <div>Content</div>
@@ -297,7 +293,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       ));
 
       const copyButton = screen.getByTestId('card-copy-button');
-      expect(copyButton.getAttribute('aria-label')).toBe('Copy content');
+      expect(copyButton.getAttribute('title')).toBe('Copy');
     });
 
     it('expand button has proper aria attributes', () => {
@@ -308,7 +304,7 @@ describe('M0.6: ActivityCard Component Tests', () => {
       ));
 
       const expandButton = screen.getByTestId('card-expand-button');
-      expect(expandButton.getAttribute('aria-label')).toBe('Expand card');
+      expect(expandButton.getAttribute('title')).toBe('Expand');
       expect(expandButton.getAttribute('aria-expanded')).toBe('false');
     });
   });
@@ -323,14 +319,13 @@ describe('M0.6: ActivityCard Component Tests', () => {
 
       const card = screen.getByTestId('activity-card');
 
-      // Should have dark theme styling
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
-      expect(card.classList.contains('border')).toBe(true);
-      expect(card.classList.contains('border-default')).toBe(true);
-      expect(card.classList.contains('rounded-lg')).toBe(true);
+      // Should be a group article with transition
+      expect(card.tagName).toBe('ARTICLE');
+      expect(card.classList.contains('group/card')).toBe(true);
+      expect(card.classList.contains('relative')).toBe(true);
     });
 
-    it('applies type-specific accent colors to title box', () => {
+    it('applies type-specific accent colors to header label', () => {
       const typeColors: Record<ActivityCardTypeLabel, string> = {
         thought: 'text-purple-400',
         ran: 'text-cyan-400',
@@ -357,8 +352,11 @@ describe('M0.6: ActivityCard Component Tests', () => {
           </ActivityCard>
         ));
 
-        const titleBox = screen.getByTestId('card-title-box');
-        expect(titleBox.classList.contains(expectedColor)).toBe(true);
+        // The accent color is applied to the type label span in the header (fallback path)
+        const card = screen.getByTestId('activity-card');
+        const header = card.querySelector('header');
+        const coloredSpan = header?.querySelector(`.${expectedColor.replace('/', '\\/')}`);
+        expect(coloredSpan).toBeTruthy();
 
         cleanup();
       });

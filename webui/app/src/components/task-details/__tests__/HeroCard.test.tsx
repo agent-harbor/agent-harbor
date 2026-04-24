@@ -71,41 +71,27 @@ describe('M0.6: HeroCard Component Tests', () => {
       expect(childContent.textContent).toBe('Test content');
     });
 
-    it('renders hero badge with elapsed time', () => {
+    it('renders elapsed time in hover controls', () => {
       render(() => (
         <HeroCard elapsedMs={83000} isRunning={true}>
           <div>Content</div>
         </HeroCard>
       ));
 
-      const badge = screen.getByTestId('hero-badge');
-      expect(badge).toBeTruthy();
-
       const elapsedTime = screen.getByTestId('elapsed-time');
       expect(elapsedTime).toBeTruthy();
       expect(elapsedTime.textContent).toBe('01:23');
     });
 
-    it('displays Active label when running', () => {
+    it('renders hero controls area', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true}>
           <div>Content</div>
         </HeroCard>
       ));
 
-      const badge = screen.getByTestId('hero-badge');
-      expect(badge.textContent).toContain('Active');
-    });
-
-    it('displays Completed label when not running', () => {
-      render(() => (
-        <HeroCard elapsedMs={5000} isRunning={false}>
-          <div>Content</div>
-        </HeroCard>
-      ));
-
-      const badge = screen.getByTestId('hero-badge');
-      expect(badge.textContent).toContain('Completed');
+      const controls = screen.getByTestId('hero-controls');
+      expect(controls).toBeTruthy();
     });
   });
 
@@ -132,16 +118,17 @@ describe('M0.6: HeroCard Component Tests', () => {
       expect(heroCard.getAttribute('data-is-running')).toBe('false');
     });
 
-    it('shows animated status indicator when running', () => {
+    it('shows elapsed time in hero controls regardless of state', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true}>
           <div>Content</div>
         </HeroCard>
       ));
 
-      const badge = screen.getByTestId('hero-badge');
-      const indicator = badge.querySelector('span.animate-pulse');
-      expect(indicator).toBeTruthy();
+      const controls = screen.getByTestId('hero-controls');
+      const elapsedTime = screen.getByTestId('elapsed-time');
+      expect(elapsedTime).toBeTruthy();
+      expect(controls.contains(elapsedTime)).toBe(true);
     });
   });
 
@@ -230,7 +217,7 @@ describe('M0.6: HeroCard Component Tests', () => {
       expect(heroCard.getAttribute('data-is-docked')).toBe('true');
     });
 
-    it('applies docked positioning classes when docked', () => {
+    it('does not apply fixed positioning (no docked positioning classes)', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true} isDocked={true}>
           <div>Content</div>
@@ -238,18 +225,8 @@ describe('M0.6: HeroCard Component Tests', () => {
       ));
 
       const heroCard = screen.getByTestId('hero-card');
-      expect(heroCard.classList.contains('fixed')).toBe(true);
-    });
-
-    it('does not apply docked positioning when not docked', () => {
-      render(() => (
-        <HeroCard elapsedMs={5000} isRunning={true} isDocked={false}>
-          <div>Content</div>
-        </HeroCard>
-      ));
-
-      const heroCard = screen.getByTestId('hero-card');
-      expect(heroCard.classList.contains('fixed')).toBe(false);
+      // The redesigned HeroCard uses group relative, no fixed positioning
+      expect(heroCard.classList.contains('group')).toBe(true);
       expect(heroCard.classList.contains('relative')).toBe(true);
     });
 
@@ -296,7 +273,7 @@ describe('M0.6: HeroCard Component Tests', () => {
   });
 
   describe('Accessibility', () => {
-    it('stop button has proper aria-label', () => {
+    it('stop button has proper title', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true} onStop={() => {}}>
           <div>Content</div>
@@ -304,10 +281,10 @@ describe('M0.6: HeroCard Component Tests', () => {
       ));
 
       const stopButton = screen.getByTestId('hero-stop-button');
-      expect(stopButton.getAttribute('aria-label')).toBe('Stop running action');
+      expect(stopButton.getAttribute('title')).toBe('Stop running action');
     });
 
-    it('undock button has proper aria-label', () => {
+    it('undock button has proper title', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true} isDocked={true} onUndock={() => {}}>
           <div>Content</div>
@@ -315,12 +292,12 @@ describe('M0.6: HeroCard Component Tests', () => {
       ));
 
       const undockButton = screen.getByTestId('hero-undock-button');
-      expect(undockButton.getAttribute('aria-label')).toBe('Return to position in timeline');
+      expect(undockButton.getAttribute('title')).toBe('Return to position in timeline');
     });
   });
 
   describe('Styling', () => {
-    it('applies cyan accent styling', () => {
+    it('applies group relative styling', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true}>
           <div>Content</div>
@@ -328,23 +305,23 @@ describe('M0.6: HeroCard Component Tests', () => {
       ));
 
       const heroCard = screen.getByTestId('hero-card');
-      const wrapper = heroCard.querySelector('div.ring-2') ?? heroCard.querySelector('div.ring-1');
-      expect(wrapper).toBeTruthy();
+      expect(heroCard.classList.contains('group')).toBe(true);
+      expect(heroCard.classList.contains('relative')).toBe(true);
     });
 
-    it('applies stronger ring styling when running', () => {
+    it('has hero controls with opacity transition for hover', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={true}>
           <div>Content</div>
         </HeroCard>
       ));
 
-      const heroCard = screen.getByTestId('hero-card');
-      const wrapper = heroCard.querySelector('div.ring-2');
-      expect(wrapper).toBeTruthy();
+      const controls = screen.getByTestId('hero-controls');
+      expect(controls.classList.contains('opacity-0')).toBe(true);
+      expect(controls.classList.contains('group-hover:opacity-100')).toBe(true);
     });
 
-    it('applies lighter ring styling when completed', () => {
+    it('renders bottom accent line', () => {
       render(() => (
         <HeroCard elapsedMs={5000} isRunning={false}>
           <div>Content</div>
@@ -352,8 +329,9 @@ describe('M0.6: HeroCard Component Tests', () => {
       ));
 
       const heroCard = screen.getByTestId('hero-card');
-      const wrapper = heroCard.querySelector('div.ring-1');
-      expect(wrapper).toBeTruthy();
+      // The bottom accent line is a div with gradient
+      const accentLine = heroCard.querySelector('[aria-hidden="true"]');
+      expect(accentLine).toBeTruthy();
     });
   });
 

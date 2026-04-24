@@ -7,7 +7,7 @@
  * Comprehensive test suite for the InstructionsCard component covering:
  * - Text input functionality
  * - Submission handling
- * - Action bar buttons (models, options, go/stop)
+ * - Action bar buttons (models dropdown, options, go/stop)
  * - Submission states
  * - Fork mode styling
  * - Context indicator
@@ -83,14 +83,6 @@ describe('M0.6: InstructionsCard Component Tests', () => {
   });
 
   describe('Action Bar', () => {
-    it('renders models button', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} />);
-
-      const modelsButton = screen.getByTestId('models-button');
-      expect(modelsButton).toBeTruthy();
-      expect(modelsButton.textContent).toContain('MODELS');
-    });
-
     it('renders options button', () => {
       render(() => <InstructionsCard onSubmit={() => {}} />);
 
@@ -118,11 +110,11 @@ describe('M0.6: InstructionsCard Component Tests', () => {
   });
 
   describe('Submit Button', () => {
-    it('shows GO label in idle state', () => {
+    it('shows Go label in idle state', () => {
       render(() => <InstructionsCard onSubmit={() => {}} initialText="Some text" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('GO');
+      expect(submitButton.textContent).toContain('Go');
     });
 
     it('shows STOP label when processing', () => {
@@ -132,18 +124,18 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(submitButton.textContent).toContain('STOP');
     });
 
-    it('shows Sending... label when submitting', () => {
+    it('shows ... label when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('Sending');
+      expect(submitButton.textContent).toContain('...');
     });
 
-    it('shows Confirming... label when unconfirmed', () => {
+    it('shows ... label when unconfirmed', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
       const submitButton = screen.getByTestId('submit-button');
-      expect(submitButton.textContent).toContain('Confirming');
+      expect(submitButton.textContent).toContain('...');
     });
 
     it('disables submit button when text is empty', () => {
@@ -224,18 +216,20 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(card.getAttribute('data-submission-state')).toBe('submitting');
     });
 
-    it('shows spinner when submitting', () => {
+    it('shows pulsing dots when submitting', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="submitting" />);
 
-      const spinner = screen.getByTestId('spinner');
-      expect(spinner).toBeTruthy();
+      const submitButton = screen.getByTestId('submit-button');
+      const pulsing = submitButton.querySelector('.animate-pulse');
+      expect(pulsing).toBeTruthy();
     });
 
-    it('shows spinner when unconfirmed', () => {
+    it('shows pulsing dots when unconfirmed', () => {
       render(() => <InstructionsCard onSubmit={() => {}} submissionState="unconfirmed" />);
 
-      const spinner = screen.getByTestId('spinner');
-      expect(spinner).toBeTruthy();
+      const submitButton = screen.getByTestId('submit-button');
+      const pulsing = submitButton.querySelector('.animate-pulse');
+      expect(pulsing).toBeTruthy();
     });
 
     it('shows unconfirmed indicator when in unconfirmed state', () => {
@@ -355,18 +349,11 @@ describe('M0.6: InstructionsCard Component Tests', () => {
       expect(input.getAttribute('aria-label')).toBe('Instructions input');
     });
 
-    it('models button has proper aria-label', () => {
-      render(() => <InstructionsCard onSubmit={() => {}} />);
-
-      const button = screen.getByTestId('models-button');
-      expect(button.getAttribute('aria-label')).toBe('Select model');
-    });
-
     it('options button has proper aria-label', () => {
       render(() => <InstructionsCard onSubmit={() => {}} />);
 
       const button = screen.getByTestId('options-button');
-      expect(button.getAttribute('aria-label')).toBe('Options');
+      expect(button.getAttribute('aria-label')).toBe('Launch options');
     });
 
     it('submit button has proper aria-label', () => {

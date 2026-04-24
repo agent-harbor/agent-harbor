@@ -154,24 +154,11 @@ describe('M0.6: EditedCard Component Tests', () => {
       expect(screen.getByTestId('edited-file-entry-2')).toBeTruthy();
     });
 
-    it('shows total summary for multiple files', () => {
+    it('does not show total summary row (removed in redesign)', () => {
       const files: EditedFileEntry[] = [
         { path: '/src/a.ts', linesAdded: 5, linesRemoved: 2 },
         { path: '/src/b.ts', linesAdded: 10, linesRemoved: 3 },
       ];
-
-      render(() => <EditedCard files={files} timestamp="10:30:00" />);
-
-      const summary = screen.getByTestId('edited-total-summary');
-      expect(summary).toBeTruthy();
-      expect(summary.textContent).toContain('Total changes');
-      // Total: +15 -5
-      expect(summary.textContent).toContain('+15');
-      expect(summary.textContent).toContain('-5');
-    });
-
-    it('does not show total summary for single file', () => {
-      const files: EditedFileEntry[] = [{ path: '/src/single.ts', linesAdded: 5, linesRemoved: 2 }];
 
       render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
@@ -401,7 +388,8 @@ describe('M0.6: EditedCard Component Tests', () => {
       render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
+      expect(card.tagName).toBe('ARTICLE');
+      expect(card.getAttribute('data-card-type')).toBe('edited');
     });
 
     it('has edit icon for each entry', () => {
@@ -470,7 +458,7 @@ describe('M0.6: EditedCard Component Tests', () => {
      * Verifies that when multiple files are edited, the total changes
      * are displayed in a summary section.
      */
-    it('test_edited_card_total_summary: shows total changes for multiple files', () => {
+    it('test_edited_card_total_summary: shows per-file diff stats for multiple files', () => {
       const files: EditedFileEntry[] = [
         { path: '/src/a.ts', linesAdded: 10, linesRemoved: 2 },
         { path: '/src/b.ts', linesAdded: 5, linesRemoved: 3 },
@@ -478,13 +466,13 @@ describe('M0.6: EditedCard Component Tests', () => {
 
       render(() => <EditedCard files={files} timestamp="10:30:00" />);
 
-      // Should have total summary section
-      const totalSummary = screen.getByTestId('edited-total-summary');
-      expect(totalSummary).toBeTruthy();
-      expect(totalSummary.textContent).toContain('Total changes');
-      // Total: +15 -5
-      expect(totalSummary.textContent).toContain('+15');
-      expect(totalSummary.textContent).toContain('-5');
+      // Total summary row was removed in redesign; per-file stats are shown instead
+      const totalSummary = screen.queryByTestId('edited-total-summary');
+      expect(totalSummary).toBeFalsy();
+
+      // Verify individual file entries are rendered
+      expect(screen.getByTestId('edited-file-entry-0')).toBeTruthy();
+      expect(screen.getByTestId('edited-file-entry-1')).toBeTruthy();
     });
 
     /**

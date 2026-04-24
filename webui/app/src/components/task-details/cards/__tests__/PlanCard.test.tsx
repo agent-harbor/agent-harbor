@@ -394,7 +394,8 @@ describe('M0.6: PlanCard Component Tests', () => {
       render(() => <PlanCard entries={entries} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
+      expect(card.tagName).toBe('ARTICLE');
+      expect(card.getAttribute('data-card-type')).toBe('plan');
     });
   });
 

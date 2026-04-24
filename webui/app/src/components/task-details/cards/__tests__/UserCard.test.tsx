@@ -5,13 +5,12 @@
  * M0.6: UserCard Component Tests
  *
  * Comprehensive test suite for the UserCard component covering:
- * - Title generation (YOU WROTE / YOU SAID)
- * - Collaborative mode with user names
- * - Input type icons (text vs audio)
+ * - Sender name display (via ActivityCard senderName)
  * - Optimistic state with spinner
  * - Confirmation state
  * - Copy functionality
  * - Dimmed styling
+ * - Edit-to-branch button
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
@@ -54,73 +53,38 @@ describe('M0.6: UserCard Component Tests', () => {
     });
   });
 
-  describe('Title Generation', () => {
-    it('shows "YOU WROTE" for text input without user name', () => {
+  describe('Sender Name Display', () => {
+    it('shows "You" as sender name when no userName provided', () => {
       render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
-      const title = screen.getByTestId('card-title');
-      expect(title.textContent).toBe('YOU WROTE');
+      // The ActivityCard renders senderName in the header
+      const card = screen.getByTestId('activity-card');
+      const header = card.querySelector('header');
+      expect(header?.textContent).toContain('You');
     });
 
-    it('shows "YOU SAID" for audio input without user name', () => {
-      render(() => <UserCard content="Test" inputType="audio" timestamp="10:30:00" />);
-
-      const title = screen.getByTestId('card-title');
-      expect(title.textContent).toBe('YOU SAID');
-    });
-
-    it('shows "JOHN WROTE" for text input with user name', () => {
+    it('shows user name as sender name when userName provided', () => {
       render(() => (
         <UserCard content="Test" inputType="text" userName="John" timestamp="10:30:00" />
       ));
 
-      const title = screen.getByTestId('card-title');
-      expect(title.textContent).toBe('JOHN WROTE');
+      const card = screen.getByTestId('activity-card');
+      const header = card.querySelector('header');
+      expect(header?.textContent).toContain('John');
     });
 
-    it('shows "ALICE SAID" for audio input with user name', () => {
+    it('shows custom user name in header', () => {
       render(() => (
-        <UserCard content="Test" inputType="audio" userName="Alice" timestamp="10:30:00" />
+        <UserCard content="Test" inputType="text" userName="Alice" timestamp="10:30:00" />
       ));
 
-      const title = screen.getByTestId('card-title');
-      expect(title.textContent).toBe('ALICE SAID');
-    });
-
-    it('uppercases user name in title', () => {
-      render(() => (
-        <UserCard content="Test" inputType="text" userName="bob" timestamp="10:30:00" />
-      ));
-
-      const title = screen.getByTestId('card-title');
-      expect(title.textContent).toBe('BOB WROTE');
+      const card = screen.getByTestId('activity-card');
+      const header = card.querySelector('header');
+      expect(header?.textContent).toContain('Alice');
     });
   });
 
-  describe('Input Type Display', () => {
-    it('shows "Text message" label for text input', () => {
-      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
-
-      const label = screen.getByTestId('input-type-label');
-      expect(label.textContent).toBe('Text message');
-    });
-
-    it('shows "Voice message" label for audio input', () => {
-      render(() => <UserCard content="Test" inputType="audio" timestamp="10:30:00" />);
-
-      const label = screen.getByTestId('input-type-label');
-      expect(label.textContent).toBe('Voice message');
-    });
-
-    it('shows input type icon', () => {
-      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
-
-      const iconContainer = screen.getByTestId('input-type-icon');
-      expect(iconContainer).toBeTruthy();
-      const icon = iconContainer.querySelector('svg');
-      expect(icon).toBeTruthy();
-    });
-
+  describe('Audio Indicator', () => {
     it('shows audio indicator for voice messages', () => {
       render(() => <UserCard content="Transcribed voice" inputType="audio" timestamp="10:30:00" />);
 
@@ -133,53 +97,6 @@ describe('M0.6: UserCard Component Tests', () => {
       render(() => <UserCard content="Text message" inputType="text" timestamp="10:30:00" />);
 
       expect(screen.queryByTestId('audio-indicator')).toBeFalsy();
-    });
-  });
-
-  describe('Collaborative Mode', () => {
-    it('shows collaborative indicator with user name', () => {
-      render(() => (
-        <UserCard content="Test" inputType="text" userName="Sarah" timestamp="10:30:00" />
-      ));
-
-      const indicator = screen.getByTestId('collaborative-indicator');
-      expect(indicator).toBeTruthy();
-      expect(indicator.textContent).toContain('from Sarah');
-    });
-
-    it('does not show collaborative indicator without user name', () => {
-      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
-
-      expect(screen.queryByTestId('collaborative-indicator')).toBeFalsy();
-    });
-  });
-
-  describe('User Avatar', () => {
-    it('shows avatar with user initial when userName provided', () => {
-      render(() => (
-        <UserCard content="Test" inputType="text" userName="Michael" timestamp="10:30:00" />
-      ));
-
-      const avatar = screen.getByTestId('user-avatar');
-      expect(avatar).toBeTruthy();
-      expect(avatar.textContent).toBe('M');
-    });
-
-    it('shows avatar with ? when no userName', () => {
-      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
-
-      const avatar = screen.getByTestId('user-avatar');
-      expect(avatar).toBeTruthy();
-      expect(avatar.textContent).toBe('?');
-    });
-
-    it('capitalizes avatar initial', () => {
-      render(() => (
-        <UserCard content="Test" inputType="text" userName="lowercase" timestamp="10:30:00" />
-      ));
-
-      const avatar = screen.getByTestId('user-avatar');
-      expect(avatar.textContent).toBe('L');
     });
   });
 
@@ -288,26 +205,19 @@ describe('M0.6: UserCard Component Tests', () => {
   });
 
   describe('Styling', () => {
-    it('applies orange color scheme for user content', () => {
+    it('renders content text with proper classes', () => {
       render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
-      const contentBox = screen.getByTestId('user-content-box');
-      expect(contentBox.classList.contains('bg-orange-950/20')).toBe(true);
+      const content = screen.getByTestId('user-content-text');
+      expect(content.classList.contains('text-sm')).toBe(true);
+      expect(content.classList.contains('text-primary')).toBe(true);
     });
 
-    it('applies Agent Harbor design system colors', () => {
+    it('applies user card type to activity card', () => {
       render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
-    });
-
-    it('avatar has orange styling', () => {
-      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
-
-      const avatar = screen.getByTestId('user-avatar');
-      expect(avatar.classList.contains('bg-orange-500/20')).toBe(true);
-      expect(avatar.classList.contains('text-orange-400')).toBe(true);
+      expect(card.getAttribute('data-card-type')).toBe('user');
     });
   });
 
@@ -317,13 +227,6 @@ describe('M0.6: UserCard Component Tests', () => {
 
       const card = screen.getByTestId('activity-card');
       expect(card.getAttribute('aria-label')).toContain('user');
-    });
-
-    it('icons are hidden from screen readers', () => {
-      render(() => <UserCard content="Test" inputType="text" timestamp="10:30:00" />);
-
-      const iconContainer = screen.getByTestId('input-type-icon');
-      expect(iconContainer.getAttribute('aria-hidden')).toBe('true');
     });
 
     it('spinner has accessible label', () => {

@@ -114,6 +114,17 @@ In long-horizon execution, **Tasks** and **Sessions** are distinct entities stor
 
 **Important**: Loop-specific state (execution strategy, iteration count, phase, custom configuration) is **not** stored in the database. This state is managed by the TypeScript loop driver in files (see [Architectural Layers](#architectural-layers)). This separation keeps the database schema general-purpose while allowing unlimited flexibility in execution strategies.
 
+### Session Graph Topology
+
+Sessions within a task form a **directed acyclic graph (DAG)**, not a simple tree:
+
+- **Branching**: When the loop driver launches reviewer sessions from an implementation session, each reviewer is a child of the implementation session. The `parent_session_ids` field on the child session references the parent(s).
+- **Merging**: When the supervisor session is launched to merge implementation + review outputs, it has multiple parent sessions. The `parent_session_ids` field (plural) captures all parents, enabling the UI to display merge relationships.
+- **Compaction continuations**: When an agent's context window fills and the session is compacted, a new session continues from where the previous one left off. This is tracked via `continues_from` (distinct from `parent_session_ids`) and `compaction_prompt` (the starting prompt injected into the continuation to reconstruct context). The UI groups compaction segments together but keeps them individually navigable so users can inspect the compaction boundary — what context was carried forward and what was dropped.
+- **Parallel roots**: When multiple agents are tasked with the same work, they branch from the beginning, creating multiple root sessions with no parents.
+
+The WebUI [Session Navigator](WebUI-PRD.md) displays this graph structure, grouped by session role, so users can navigate between all sessions in a task. See the Session Breadcrumbs section in the WebUI PRD for the full UI specification.
+
 ### Session Roles (Loop Driver Concept)
 
 The loop driver assigns roles to sessions it creates. These roles are conceptual tags managed by the TypeScript layer, not database fields:

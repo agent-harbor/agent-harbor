@@ -4,37 +4,36 @@
  *
  * M18: Session Breadcrumbs ViewModel
  *
- * Manages state for the session breadcrumbs navigation component. Provides
- * the breadcrumb path, sibling sessions, and navigation capabilities for
- * sub-session hierarchies.
+ * Manages state for the session breadcrumbs navigation component. Sessions
+ * within a task form a **directed acyclic graph (DAG)** — not a simple tree:
  *
- * **Architecture Pattern**: This is a pure ViewModel with no framework dependencies.
- * All logic is synchronous state management. The View layer handles actual
- * rendering, animations, icons, and visual effects.
+ * - **Branching**: A session spawns children (e.g., implementation → reviewers)
+ * - **Merging**: A session has multiple parents (e.g., supervisor merges impl + reviews)
+ * - **Compaction**: Context-limited sessions spawn continuations (same logical session)
+ * - **Parallel roots**: Multiple agents start independently on the same task
  *
- * **Key Features**:
- * - Breadcrumb path from root to current session
- * - Sibling session discovery for dropdown navigation
- * - Sub-session tree management
- * - Auto-generated session names from branching prompts
- * - Parent session state preservation
+ * **Architecture Pattern**: Pure ViewModel with no framework dependencies.
+ * The View layer handles rendering, animations, icons, and visual effects.
  *
  * **Usage**:
  * ```typescript
  * const vm = new SessionBreadcrumbsVM({
  *   workspaceName: 'my-project',
  *   sessions: [
- *     { id: 'session-1', name: 'Main', parentId: null, depth: 0 },
- *     { id: 'session-2', name: 'Fix auth', parentId: 'session-1', depth: 1 },
- *     { id: 'session-3', name: 'Add tests', parentId: 'session-1', depth: 1 },
+ *     { id: 's1', name: 'Manager', parentIds: [], role: 'manager', status: 'completed', depth: 0 },
+ *     { id: 's2', name: 'Implementation', parentIds: ['s1'], role: 'implementation', status: 'running', depth: 1 },
+ *     { id: 's2b', name: 'Implementation (cont)', parentIds: [], continuesFrom: 's2', role: 'implementation', status: 'running', depth: 1 },
+ *     { id: 's3', name: 'Security Review', parentIds: ['s2'], role: 'reviewer', status: 'completed', depth: 2 },
+ *     { id: 's4', name: 'Supervisor', parentIds: ['s2', 's3'], role: 'supervisor', status: 'running', depth: 2 },
  *   ],
- *   currentSessionId: 'session-2',
+ *   currentSessionId: 's2b',
  *   onNavigate: (sessionId) => router.push(`/sessions/${sessionId}`),
  *   onWorkspaceClick: () => router.push('/tasks'),
  * });
  *
- * vm.breadcrumbPath;  // [{ id: 'session-1', name: 'Main', ... }, { id: 'session-2', name: 'Fix auth', ... }]
- * vm.siblings;        // [{ id: 'session-2', name: 'Fix auth' }, { id: 'session-3', name: 'Add tests' }]
+ * vm.breadcrumbPath;   // canonical path from root to current
+ * vm.sessionGraph;     // grouped DAG for the navigator dropdown
+ * vm.isMergeNode('s4') // true — supervisor has 2 parents
  * ```
  */
 
@@ -42,17 +41,28 @@
 // Types and Interfaces
 // =============================================================================
 
+/** Session role in the orchestration loop. */
+export type SessionRole =
+  | 'manager'
+  | 'startup'
+  | 'implementation'
+  | 'coordinator'
+  | 'reviewer'
+  | 'supervisor'
+  | 'research'
+  | 'planning';
+
 /**
- * Information about a session in the hierarchy.
+ * Information about a session in the DAG.
  */
 export interface SessionInfo {
   /** Unique session identifier */
   id: string;
   /** Display name for the session */
   name: string;
-  /** Parent session ID (null for root sessions) */
-  parentId: string | null;
-  /** Depth level in the tree (0 = root) */
+  /** All parent session IDs (empty for roots, multiple for merge nodes) */
+  parentIds: string[];
+  /** Depth level in the graph (0 = root) */
   depth: number;
   /** Original branching prompt that created this session */
   branchingPrompt?: string;
@@ -60,189 +70,241 @@ export interface SessionInfo {
   createdAt?: string;
   /** Whether this session has child sessions */
   hasChildren?: boolean;
+  /** Session role in the orchestration */
+  role?: SessionRole;
+  /** Session status */
+  status?: string;
+  /**
+   * If this session is a compaction continuation, the session it continues from.
+   * Distinct from parentIds: continuations are the same logical session, not a fork.
+   */
+  continuesFrom?: string;
+  /** The starting prompt injected after compaction (for inspection) */
+  compactionPrompt?: string;
+  /** Iteration number within the task loop */
+  iteration?: number;
+
+  // Legacy compatibility
+  /** @deprecated Use parentIds instead. Kept for backward compatibility. */
+  parentId?: string | null;
 }
 
 /**
  * Session path entry for breadcrumb display.
  */
 export interface BreadcrumbEntry {
-  /** Unique session identifier */
   id: string;
-  /** Display name for the session */
   name: string;
-  /** Whether this is the currently active session */
   isActive: boolean;
-  /** Depth level in the hierarchy */
   depth: number;
+  /** Compaction segment info: "2/3" means part 2 of 3 */
+  compactionSegment?: string;
+}
+
+/**
+ * A session with compaction continuations collapsed.
+ */
+export interface CollapsedSession {
+  /** The first (origin) session in the chain */
+  originSession: SessionInfo;
+  /** IDs of all compaction continuations (including origin) */
+  segmentIds: string[];
+  /** The latest (most recent) session ID — what to navigate to by default */
+  effectiveId: string;
+  /** Display name */
+  name: string;
+  /** Role from the origin session */
+  role?: SessionRole;
+  /** Status of the latest segment */
+  status?: string;
+  /** Whether this is a merge node (any segment has multiple parents) */
+  isMerge: boolean;
+  /** Parent session names (for merge tooltip) */
+  mergeParentNames?: string[];
+  /** Child collapsed sessions */
+  children: CollapsedSession[];
+}
+
+/**
+ * A group of sessions organized by role.
+ */
+export interface SessionGraphGroup {
+  role: SessionRole | 'unknown';
+  label: string;
+  sessions: CollapsedSession[];
+}
+
+/**
+ * The full session graph for the navigator dropdown.
+ */
+export interface SessionGraphData {
+  groups: SessionGraphGroup[];
+  totalCount: number;
+  rootIds: string[];
 }
 
 /**
  * Configuration for the SessionBreadcrumbsVM.
  */
 export interface SessionBreadcrumbsVMConfig {
-  /** Name of the workspace */
   workspaceName: string;
-  /** All sessions in the task (flat list with parent references) */
   sessions: SessionInfo[];
-  /** Currently active session ID */
   currentSessionId: string;
-  /** Callback when a session is selected for navigation */
   onNavigate?: (sessionId: string) => void;
-  /** Callback when the workspace link is clicked */
   onWorkspaceClick?: () => void;
 }
+
+// =============================================================================
+// Constants
+// =============================================================================
+
+export const MAX_SESSION_NAME_LENGTH = 40;
+
+/** Display order and labels for role groups. */
+const ROLE_GROUP_ORDER: Array<{ role: SessionRole | 'unknown'; label: string }> = [
+  { role: 'manager', label: 'Manager' },
+  { role: 'startup', label: 'Startup' },
+  { role: 'implementation', label: 'Implementation' },
+  { role: 'coordinator', label: 'Coordination' },
+  { role: 'reviewer', label: 'Reviews' },
+  { role: 'supervisor', label: 'Supervision' },
+  { role: 'research', label: 'Research' },
+  { role: 'planning', label: 'Planning' },
+  { role: 'unknown', label: 'Other' },
+];
 
 // =============================================================================
 // Pure Helper Functions (exported for unit testing)
 // =============================================================================
 
-/** Maximum length for auto-generated session names */
-export const MAX_SESSION_NAME_LENGTH = 40;
+/**
+ * Normalizes a SessionInfo, filling in parentIds from legacy parentId if needed.
+ */
+export function normalizeSession(session: SessionInfo): SessionInfo {
+  if (!session.parentIds || session.parentIds.length === 0) {
+    const legacyParent = session.parentId;
+    return {
+      ...session,
+      parentIds: legacyParent ? [legacyParent] : [],
+    };
+  }
+  return session;
+}
+
+/**
+ * Gets the primary (canonical) parent ID — first element of parentIds.
+ */
+export function getPrimaryParentId(session: SessionInfo): string | null {
+  return session.parentIds[0] ?? null;
+}
 
 /**
  * Generates a session name from a branching prompt.
- *
- * Takes the first ~40 characters of the prompt, trimmed and cleaned.
- *
- * @param prompt - The original branching prompt
- * @returns A cleaned, truncated session name
  */
 export function generateSessionNameFromPrompt(prompt: string): string {
-  if (!prompt) {
-    return 'Untitled';
-  }
+  if (!prompt) return 'Untitled';
 
-  // Clean up whitespace and newlines
   const cleaned = prompt.replace(/\s+/g, ' ').trim();
+  if (cleaned.length <= MAX_SESSION_NAME_LENGTH) return cleaned;
 
-  if (cleaned.length <= MAX_SESSION_NAME_LENGTH) {
-    return cleaned;
-  }
-
-  // Truncate at word boundary if possible
   const truncated = cleaned.slice(0, MAX_SESSION_NAME_LENGTH);
   const lastSpace = truncated.lastIndexOf(' ');
-
   if (lastSpace > MAX_SESSION_NAME_LENGTH * 0.6) {
     return truncated.slice(0, lastSpace) + '...';
   }
-
   return truncated + '...';
 }
 
 /**
- * Builds the path from root to a given session.
- *
- * @param sessions - All sessions in the hierarchy
- * @param targetId - The session ID to build path to
- * @returns Array of session IDs from root to target, empty if session not found
+ * Builds the canonical path from root to a given session,
+ * following the primary parent chain.
  */
 export function buildPathToSession(sessions: SessionInfo[], targetId: string): string[] {
   const sessionMap = new Map(sessions.map(s => [s.id, s]));
   const path: string[] = [];
+  const visited = new Set<string>();
 
   let currentId: string | null = targetId;
   while (currentId !== null) {
+    if (visited.has(currentId)) break; // cycle guard
+    visited.add(currentId);
+
     const session = sessionMap.get(currentId);
     if (!session) {
-      // Session not found, return empty path if this is the target
-      // or break if we're traversing parents
-      if (currentId === targetId) {
-        return [];
-      }
+      if (currentId === targetId) return [];
       break;
     }
+
+    // For compaction continuations, follow the chain back to origin
+    if (session.continuesFrom) {
+      currentId = session.continuesFrom;
+      continue;
+    }
+
     path.unshift(currentId);
-    currentId = session.parentId ?? null;
+    currentId = getPrimaryParentId(session);
   }
 
   return path;
 }
 
 /**
- * Gets all sibling sessions (sessions with the same parent).
- *
- * @param sessions - All sessions in the hierarchy
- * @param sessionId - The session to find siblings for
- * @returns Array of sibling sessions (including the session itself)
+ * Gets all sibling sessions (sessions with the same primary parent).
  */
 export function getSiblings(sessions: SessionInfo[], sessionId: string): SessionInfo[] {
-  const sessionMap = new Map(sessions.map(s => [s.id, s]));
-  const session = sessionMap.get(sessionId);
+  const session = sessions.find(s => s.id === sessionId);
+  if (!session) return [];
 
-  if (!session) {
-    return [];
-  }
-
-  const parentId = session.parentId;
+  const parentId = getPrimaryParentId(session);
   return sessions
-    .filter(s => s.parentId === parentId)
+    .filter(s => getPrimaryParentId(s) === parentId && !s.continuesFrom)
     .sort((a, b) => {
-      // Sort by creation time if available
-      if (a.createdAt && b.createdAt) {
-        return a.createdAt.localeCompare(b.createdAt);
-      }
+      if (a.createdAt && b.createdAt) return a.createdAt.localeCompare(b.createdAt);
       return a.name.localeCompare(b.name);
     });
 }
 
 /**
- * Gets all child sessions of a given session.
- *
- * @param sessions - All sessions in the hierarchy
- * @param parentId - The parent session ID
- * @returns Array of child sessions
+ * Gets all child sessions of a given session (excluding compaction continuations).
  */
 export function getChildren(sessions: SessionInfo[], parentId: string): SessionInfo[] {
   return sessions
-    .filter(s => s.parentId === parentId)
+    .filter(s => s.parentIds.includes(parentId) && !s.continuesFrom)
     .sort((a, b) => {
-      if (a.createdAt && b.createdAt) {
-        return a.createdAt.localeCompare(b.createdAt);
-      }
+      if (a.createdAt && b.createdAt) return a.createdAt.localeCompare(b.createdAt);
       return a.name.localeCompare(b.name);
     });
 }
 
 /**
- * Finds the root session (depth 0) in the hierarchy.
- *
- * @param sessions - All sessions in the hierarchy
- * @returns The root session, or undefined if not found
+ * Finds all root sessions (no parents and not a compaction continuation).
  */
+export function findRootSessions(sessions: SessionInfo[]): SessionInfo[] {
+  return sessions.filter(s => s.parentIds.length === 0 && !s.continuesFrom);
+}
+
+/** @deprecated Use findRootSessions (plural) */
 export function findRootSession(sessions: SessionInfo[]): SessionInfo | undefined {
-  return sessions.find(s => s.parentId === null || s.depth === 0);
+  return findRootSessions(sessions)[0];
 }
 
 /**
  * Calculates the depth of a session from its ancestors.
- *
- * @param sessions - All sessions in the hierarchy
- * @param sessionId - The session to calculate depth for
- * @returns The depth level (0 for root)
  */
 export function calculateSessionDepth(sessions: SessionInfo[], sessionId: string): number {
   const path = buildPathToSession(sessions, sessionId);
-  return path.length - 1;
+  return Math.max(0, path.length - 1);
 }
 
 /**
  * Checks if a session has any children.
- *
- * @param sessions - All sessions in the hierarchy
- * @param sessionId - The session to check
- * @returns True if the session has children
  */
 export function hasChildren(sessions: SessionInfo[], sessionId: string): boolean {
-  return sessions.some(s => s.parentId === sessionId);
+  return sessions.some(s => s.parentIds.includes(sessionId));
 }
 
 /**
- * Gets all descendant sessions (children, grandchildren, etc.).
- *
- * @param sessions - All sessions in the hierarchy
- * @param sessionId - The root session ID
- * @returns Array of all descendant sessions
+ * Gets all descendant sessions.
  */
 export function getDescendants(sessions: SessionInfo[], sessionId: string): SessionInfo[] {
   const descendants: SessionInfo[] = [];
@@ -251,7 +313,6 @@ export function getDescendants(sessions: SessionInfo[], sessionId: string): Sess
   while (queue.length > 0) {
     const currentId = queue.shift()!;
     const children = getChildren(sessions, currentId);
-
     for (const child of children) {
       descendants.push(child);
       queue.push(child.id);
@@ -262,31 +323,187 @@ export function getDescendants(sessions: SessionInfo[], sessionId: string): Sess
 }
 
 /**
- * Validates the session hierarchy for consistency.
+ * Collects the compaction chain for a session.
+ * Returns all segments in order (origin first, latest last).
+ */
+export function getCompactionChain(sessions: SessionInfo[], sessionId: string): SessionInfo[] {
+  const sessionMap = new Map(sessions.map(s => [s.id, s]));
+
+  // Walk back to origin
+  let originId = sessionId;
+  const visited = new Set<string>();
+  while (true) {
+    if (visited.has(originId)) break;
+    visited.add(originId);
+    const s = sessionMap.get(originId);
+    if (!s || !s.continuesFrom) break;
+    originId = s.continuesFrom;
+  }
+
+  // Walk forward from origin collecting chain
+  const chain: SessionInfo[] = [];
+  let currentId: string | null = originId;
+  visited.clear();
+  while (currentId) {
+    if (visited.has(currentId)) break;
+    visited.add(currentId);
+    const s = sessionMap.get(currentId);
+    if (!s) break;
+    chain.push(s);
+    // Find the continuation of this session
+    const continuation = sessions.find(c => c.continuesFrom === currentId);
+    currentId = continuation?.id ?? null;
+  }
+
+  return chain;
+}
+
+/**
+ * Collapses compaction chains into single entries.
+ * Returns a list of CollapsedSession objects (non-continuation sessions with their chains).
+ */
+export function collapseCompactionChains(
+  sessions: SessionInfo[],
+  allSessions: SessionInfo[],
+): CollapsedSession[] {
+  const sessionMap = new Map(allSessions.map(s => [s.id, s]));
+  // Only process non-continuation sessions
+  const origins = sessions.filter(s => !s.continuesFrom);
+
+  return origins.map(origin => {
+    const chain = getCompactionChain(allSessions, origin.id);
+    const latest = chain.length > 0 ? chain[chain.length - 1]! : origin;
+    const isMerge = chain.some(s => s.parentIds.length > 1);
+
+    // Collect merge parent names
+    let mergeParentNames: string[] | undefined;
+    if (isMerge) {
+      const mergeSession = chain.find(s => s.parentIds.length > 1)!;
+      mergeParentNames = mergeSession.parentIds
+        .map(pid => sessionMap.get(pid)?.name ?? pid)
+        .filter(Boolean);
+    }
+
+    // Find children of any segment in the chain (excluding continuations)
+    const chainIds = new Set(chain.map(s => s.id));
+    const childSessions = allSessions.filter(
+      s => s.parentIds.some(pid => chainIds.has(pid)) && !s.continuesFrom && !chainIds.has(s.id),
+    );
+
+    return {
+      originSession: origin,
+      segmentIds: chain.map(s => s.id),
+      effectiveId: latest.id,
+      name: origin.name,
+      ...(origin.role ? { role: origin.role } : {}),
+      ...(latest.status ? { status: latest.status } : {}),
+      isMerge,
+      ...(mergeParentNames ? { mergeParentNames } : {}),
+      children: collapseCompactionChains(childSessions, allSessions),
+    };
+  });
+}
+
+/**
+ * Builds the grouped session graph for the navigator dropdown.
  *
- * @param sessions - Sessions to validate
- * @returns Array of validation error messages (empty if valid)
+ * Groups sessions by role. Each session appears exactly once.
+ * Compaction chains are collapsed into single entries.
+ * Sessions within each group are sorted by creation time.
+ */
+export function buildSessionGraph(sessions: SessionInfo[]): SessionGraphData {
+  const normalized = sessions.map(normalizeSession);
+  const roots = findRootSessions(normalized);
+  const sessionMap = new Map(normalized.map(s => [s.id, s]));
+
+  // Build collapsed entries: one per non-continuation session
+  const origins = normalized.filter(s => !s.continuesFrom);
+  const processedIds = new Set<string>();
+
+  const collapsed: CollapsedSession[] = origins.map(origin => {
+    const chain = getCompactionChain(normalized, origin.id);
+    const latest = chain.length > 0 ? chain[chain.length - 1]! : origin;
+    const isMerge = chain.some(s => s.parentIds.length > 1);
+    chain.forEach(s => processedIds.add(s.id));
+
+    let mergeParentNames: string[] | undefined;
+    if (isMerge) {
+      const mergeSession = chain.find(s => s.parentIds.length > 1)!;
+      mergeParentNames = mergeSession.parentIds.map(pid => {
+        const parent = sessionMap.get(pid);
+        if (!parent) return pid;
+        if (parent.continuesFrom) {
+          const originChain = getCompactionChain(normalized, pid);
+          return originChain[0]?.name ?? pid;
+        }
+        return parent.name;
+      });
+    }
+
+    return {
+      originSession: origin,
+      segmentIds: chain.map(s => s.id),
+      effectiveId: latest.id,
+      name: origin.name,
+      ...(origin.role ? { role: origin.role } : {}),
+      ...(latest.status ? { status: latest.status } : {}),
+      isMerge,
+      ...(mergeParentNames ? { mergeParentNames } : {}),
+      children: [] as CollapsedSession[],
+    };
+  });
+
+  // Deduplicate: if same session ID appears multiple times, keep first
+  const seen = new Set<string>();
+  const deduped = collapsed.filter(c => {
+    if (seen.has(c.originSession.id)) return false;
+    seen.add(c.originSession.id);
+    return true;
+  });
+
+  // Group by role, sorted by creation time within each group
+  const groups: SessionGraphGroup[] = [];
+
+  for (const { role, label } of ROLE_GROUP_ORDER) {
+    const matching = deduped.filter(s => (s.role ?? 'unknown') === role);
+
+    if (matching.length > 0) {
+      matching.sort((a, b) => {
+        const aTime = a.originSession.createdAt ?? '';
+        const bTime = b.originSession.createdAt ?? '';
+        return aTime.localeCompare(bTime);
+      });
+      groups.push({ role, label, sessions: matching });
+    }
+  }
+
+  return {
+    groups,
+    totalCount: normalized.length,
+    rootIds: roots.map(r => r.id),
+  };
+}
+
+/**
+ * Validates the session hierarchy for consistency.
+ * Note: Multiple roots are valid (parallel agents).
  */
 export function validateSessionHierarchy(sessions: SessionInfo[]): string[] {
   const errors: string[] = [];
   const sessionIds = new Set(sessions.map(s => s.id));
 
   for (const session of sessions) {
-    // Check for missing parent reference
-    if (session.parentId !== null && !sessionIds.has(session.parentId)) {
-      errors.push(`Session "${session.id}" references non-existent parent "${session.parentId}"`);
+    for (const parentId of session.parentIds) {
+      if (!sessionIds.has(parentId)) {
+        errors.push(`Session "${session.id}" references non-existent parent "${parentId}"`);
+      }
     }
 
-    // Check for depth consistency
-    if (session.parentId === null && session.depth !== 0) {
-      errors.push(`Root session "${session.id}" has non-zero depth ${session.depth}`);
+    if (session.continuesFrom && !sessionIds.has(session.continuesFrom)) {
+      errors.push(
+        `Session "${session.id}" continues from non-existent session "${session.continuesFrom}"`,
+      );
     }
-  }
-
-  // Check for multiple roots (optional - some hierarchies may allow this)
-  const roots = sessions.filter(s => s.parentId === null);
-  if (roots.length > 1) {
-    errors.push(`Multiple root sessions found: ${roots.map(r => r.id).join(', ')}`);
   }
 
   return errors;
@@ -296,20 +513,6 @@ export function validateSessionHierarchy(sessions: SessionInfo[]): string[] {
 // ViewModel Class
 // =============================================================================
 
-/**
- * ViewModel for the Session Breadcrumbs component.
- *
- * Manages:
- * - Workspace name
- * - Session hierarchy
- * - Current session tracking
- * - Breadcrumb path computation
- * - Sibling session discovery
- * - Navigation callbacks
- *
- * This ViewModel exposes semantic state rather than presentation values.
- * The View layer handles all visual mapping (icons, colors, styling).
- */
 export class SessionBreadcrumbsVM {
   private _workspaceName: string;
   private _sessions: SessionInfo[];
@@ -317,14 +520,9 @@ export class SessionBreadcrumbsVM {
   private _onNavigate: ((sessionId: string) => void) | undefined;
   private _onWorkspaceClick: (() => void) | undefined;
 
-  /**
-   * Creates a new SessionBreadcrumbsVM instance.
-   *
-   * @param config - Configuration for the breadcrumbs
-   */
   constructor(config: SessionBreadcrumbsVMConfig) {
     this._workspaceName = config.workspaceName;
-    this._sessions = [...config.sessions];
+    this._sessions = config.sessions.map(normalizeSession);
     this._currentSessionId = config.currentSessionId;
     this._onNavigate = config.onNavigate;
     this._onWorkspaceClick = config.onWorkspaceClick;
@@ -334,32 +532,26 @@ export class SessionBreadcrumbsVM {
   // Basic Accessors
   // ---------------------------------------------------------------------------
 
-  /** Gets the workspace name. */
   get workspaceName(): string {
     return this._workspaceName;
   }
 
-  /** Sets the workspace name. */
   setWorkspaceName(name: string): void {
     this._workspaceName = name;
   }
 
-  /** Gets all sessions in the hierarchy. */
   get sessions(): SessionInfo[] {
     return [...this._sessions];
   }
 
-  /** Gets the number of sessions. */
   get sessionCount(): number {
     return this._sessions.length;
   }
 
-  /** Gets the currently active session ID. */
   get currentSessionId(): string {
     return this._currentSessionId;
   }
 
-  /** Gets the currently active session. */
   get currentSession(): SessionInfo | undefined {
     return this._sessions.find(s => s.id === this._currentSessionId);
   }
@@ -368,142 +560,147 @@ export class SessionBreadcrumbsVM {
   // Breadcrumb Path
   // ---------------------------------------------------------------------------
 
-  /**
-   * Gets the breadcrumb path from root to current session.
-   *
-   * @returns Array of BreadcrumbEntry objects
-   */
   get breadcrumbPath(): BreadcrumbEntry[] {
     const pathIds = buildPathToSession(this._sessions, this._currentSessionId);
     const sessionMap = new Map(this._sessions.map(s => [s.id, s]));
+    const current = this.currentSession;
 
     return pathIds.map(id => {
       const session = sessionMap.get(id);
       if (!session) {
-        return {
-          id,
-          name: 'Unknown',
-          isActive: id === this._currentSessionId,
-          depth: 0,
-        };
+        return { id, name: 'Unknown', isActive: id === this._currentSessionId, depth: 0 };
       }
 
-      return {
+      const entry: BreadcrumbEntry = {
         id: session.id,
         name: session.name,
-        isActive: session.id === this._currentSessionId,
+        isActive:
+          session.id === this._currentSessionId ||
+          (current?.continuesFrom !== undefined &&
+            getCompactionChain(this._sessions, session.id).some(
+              s => s.id === this._currentSessionId,
+            )),
         depth: session.depth,
       };
+
+      // Add compaction segment info if current session is a compaction continuation
+      if (entry.isActive && current) {
+        const chain = getCompactionChain(this._sessions, current.id);
+        if (chain.length > 1) {
+          const idx = chain.findIndex(s => s.id === this._currentSessionId);
+          if (idx >= 0) {
+            entry.compactionSegment = `${idx + 1}/${chain.length}`;
+          }
+        }
+      }
+
+      return entry;
     });
   }
 
-  /**
-   * Gets the depth of the current session in the hierarchy.
-   */
   get currentDepth(): number {
     return calculateSessionDepth(this._sessions, this._currentSessionId);
   }
 
-  /**
-   * Checks if the current session is a sub-session (depth > 0).
-   */
   get isSubSession(): boolean {
     return this.currentDepth > 0;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Session Graph (for navigator dropdown)
+  // ---------------------------------------------------------------------------
+
+  get sessionGraph(): SessionGraphData {
+    return buildSessionGraph(this._sessions);
+  }
+
+  // ---------------------------------------------------------------------------
+  // DAG queries
+  // ---------------------------------------------------------------------------
+
+  /** Is this session a merge node (multiple parents)? */
+  isMergeNode(sessionId: string): boolean {
+    const session = this._sessions.find(s => s.id === sessionId);
+    return session ? session.parentIds.length > 1 : false;
+  }
+
+  /** Is this session a compaction continuation? */
+  isCompactionContinuation(sessionId: string): boolean {
+    const session = this._sessions.find(s => s.id === sessionId);
+    return session?.continuesFrom !== undefined;
+  }
+
+  /** Get the compaction chain for a session. */
+  getCompactionChain(sessionId: string): SessionInfo[] {
+    return getCompactionChain(this._sessions, sessionId);
+  }
+
+  /** Get all parent sessions of a merge node. */
+  getParentSessions(sessionId: string): SessionInfo[] {
+    const session = this._sessions.find(s => s.id === sessionId);
+    if (!session) return [];
+    return session.parentIds
+      .map(pid => this._sessions.find(s => s.id === pid))
+      .filter((s): s is SessionInfo => s !== undefined);
   }
 
   // ---------------------------------------------------------------------------
   // Sibling and Hierarchy Navigation
   // ---------------------------------------------------------------------------
 
-  /**
-   * Gets sibling sessions (same parent as current session).
-   *
-   * @returns Array of sibling SessionInfo objects
-   */
   get siblings(): SessionInfo[] {
     return getSiblings(this._sessions, this._currentSessionId);
   }
 
-  /**
-   * Gets the number of siblings (including current session).
-   */
   get siblingCount(): number {
     return this.siblings.length;
   }
 
-  /**
-   * Checks if there are multiple siblings (for showing dropdown).
-   */
   get hasMultipleSiblings(): boolean {
     return this.siblingCount > 1;
   }
 
-  /**
-   * Gets the parent session of the current session.
-   */
   get parentSession(): SessionInfo | undefined {
     const current = this.currentSession;
-    if (!current || !current.parentId) {
-      return undefined;
-    }
-    return this._sessions.find(s => s.id === current.parentId);
+    if (!current) return undefined;
+    const primaryParent = getPrimaryParentId(current);
+    if (!primaryParent) return undefined;
+    return this._sessions.find(s => s.id === primaryParent);
   }
 
-  /**
-   * Gets child sessions of the current session.
-   */
   get childSessions(): SessionInfo[] {
     return getChildren(this._sessions, this._currentSessionId);
   }
 
-  /**
-   * Checks if the current session has children.
-   */
   get hasChildSessions(): boolean {
     return this.childSessions.length > 0;
   }
 
-  /**
-   * Gets the root session of the hierarchy.
-   */
+  get rootSessions(): SessionInfo[] {
+    return findRootSessions(this._sessions);
+  }
+
+  /** @deprecated Use rootSessions */
   get rootSession(): SessionInfo | undefined {
-    return findRootSession(this._sessions);
+    return this.rootSessions[0];
   }
 
   // ---------------------------------------------------------------------------
   // Session Management
   // ---------------------------------------------------------------------------
 
-  /**
-   * Sets the current session ID.
-   *
-   * @param sessionId - The new current session ID
-   */
   setCurrentSession(sessionId: string): void {
     if (this._sessions.some(s => s.id === sessionId)) {
       this._currentSessionId = sessionId;
     }
   }
 
-  /**
-   * Adds a new session to the hierarchy.
-   *
-   * @param session - The session to add
-   */
   addSession(session: SessionInfo): void {
     if (!this._sessions.some(s => s.id === session.id)) {
-      this._sessions.push(session);
+      this._sessions.push(normalizeSession(session));
     }
   }
 
-  /**
-   * Creates and adds a sub-session from a branching prompt.
-   *
-   * @param parentId - The parent session ID
-   * @param branchingPrompt - The prompt that triggered the branch
-   * @param sessionId - The new session ID
-   * @returns The created SessionInfo
-   */
   createSubSession(parentId: string, branchingPrompt: string, sessionId: string): SessionInfo {
     const parent = this._sessions.find(s => s.id === parentId);
     const parentDepth = parent?.depth ?? 0;
@@ -511,16 +708,15 @@ export class SessionBreadcrumbsVM {
     const newSession: SessionInfo = {
       id: sessionId,
       name: generateSessionNameFromPrompt(branchingPrompt),
-      parentId: parentId,
+      parentIds: [parentId],
       depth: parentDepth + 1,
-      branchingPrompt: branchingPrompt,
+      branchingPrompt,
       createdAt: new Date().toISOString(),
       hasChildren: false,
     };
 
     this.addSession(newSession);
 
-    // Update parent's hasChildren flag
     if (parent) {
       parent.hasChildren = true;
     }
@@ -528,13 +724,6 @@ export class SessionBreadcrumbsVM {
     return newSession;
   }
 
-  /**
-   * Removes a session from the hierarchy.
-   *
-   * Note: This does NOT remove child sessions. Use with caution.
-   *
-   * @param sessionId - The session ID to remove
-   */
   removeSession(sessionId: string): void {
     const index = this._sessions.findIndex(s => s.id === sessionId);
     if (index >= 0) {
@@ -542,12 +731,6 @@ export class SessionBreadcrumbsVM {
     }
   }
 
-  /**
-   * Updates a session's information.
-   *
-   * @param sessionId - The session ID to update
-   * @param updates - Partial session info to apply
-   */
   updateSession(sessionId: string, updates: Partial<SessionInfo>): void {
     const session = this._sessions.find(s => s.id === sessionId);
     if (session) {
@@ -555,44 +738,22 @@ export class SessionBreadcrumbsVM {
     }
   }
 
-  /**
-   * Replaces all sessions with a new list.
-   *
-   * @param sessions - The new session list
-   */
   setSessions(sessions: SessionInfo[]): void {
-    this._sessions = [...sessions];
+    this._sessions = sessions.map(normalizeSession);
   }
 
   // ---------------------------------------------------------------------------
   // Navigation
   // ---------------------------------------------------------------------------
 
-  /**
-   * Navigates to a session.
-   *
-   * @param sessionId - The session ID to navigate to
-   */
   navigateToSession(sessionId: string): void {
-    if (this._onNavigate) {
-      this._onNavigate(sessionId);
-    }
+    this._onNavigate?.(sessionId);
   }
 
-  /**
-   * Navigates to the workspace (task list).
-   */
   navigateToWorkspace(): void {
-    if (this._onWorkspaceClick) {
-      this._onWorkspaceClick();
-    }
+    this._onWorkspaceClick?.();
   }
 
-  /**
-   * Navigates to the parent session.
-   *
-   * @returns True if navigation occurred
-   */
   navigateToParent(): boolean {
     const parent = this.parentSession;
     if (parent) {
@@ -602,13 +763,8 @@ export class SessionBreadcrumbsVM {
     return false;
   }
 
-  /**
-   * Navigates to the root session.
-   *
-   * @returns True if navigation occurred
-   */
   navigateToRoot(): boolean {
-    const root = this.rootSession;
+    const root = this.rootSessions[0];
     if (root) {
       this.navigateToSession(root.id);
       return true;
@@ -620,20 +776,10 @@ export class SessionBreadcrumbsVM {
   // Callback Management
   // ---------------------------------------------------------------------------
 
-  /**
-   * Sets the navigation callback.
-   *
-   * @param callback - New callback
-   */
   setOnNavigate(callback: ((sessionId: string) => void) | undefined): void {
     this._onNavigate = callback;
   }
 
-  /**
-   * Sets the workspace click callback.
-   *
-   * @param callback - New callback
-   */
   setOnWorkspaceClick(callback: (() => void) | undefined): void {
     this._onWorkspaceClick = callback;
   }
@@ -642,22 +788,10 @@ export class SessionBreadcrumbsVM {
   // Lookup Methods
   // ---------------------------------------------------------------------------
 
-  /**
-   * Gets a session by ID.
-   *
-   * @param sessionId - Session ID to find
-   * @returns The session, or undefined if not found
-   */
   getSession(sessionId: string): SessionInfo | undefined {
     return this._sessions.find(s => s.id === sessionId);
   }
 
-  /**
-   * Checks if a session exists.
-   *
-   * @param sessionId - Session ID to check
-   * @returns True if the session exists
-   */
   hasSession(sessionId: string): boolean {
     return this._sessions.some(s => s.id === sessionId);
   }
@@ -666,20 +800,10 @@ export class SessionBreadcrumbsVM {
   // Validation
   // ---------------------------------------------------------------------------
 
-  /**
-   * Validates the current session hierarchy.
-   *
-   * @returns Array of validation error messages (empty if valid)
-   */
   validate(): string[] {
     return validateSessionHierarchy(this._sessions);
   }
 
-  /**
-   * Checks if the hierarchy is valid.
-   *
-   * @returns True if no validation errors
-   */
   get isValid(): boolean {
     return this.validate().length === 0;
   }
@@ -688,9 +812,6 @@ export class SessionBreadcrumbsVM {
   // Summary
   // ---------------------------------------------------------------------------
 
-  /**
-   * Gets a summary of the current state for debugging.
-   */
   get summary(): string {
     const parts: string[] = [];
     parts.push(`Workspace: ${this._workspaceName}`);

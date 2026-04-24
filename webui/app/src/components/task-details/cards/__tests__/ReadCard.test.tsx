@@ -149,7 +149,7 @@ describe('M0.6: ReadCard Component Tests', () => {
       expect(screen.getByTestId('read-file-entry-2')).toBeTruthy();
     });
 
-    it('shows file count summary for multiple files', () => {
+    it('does not show summary section (removed in redesign)', () => {
       const files: ReadFileEntry[] = [
         { path: '/src/a.ts' },
         { path: '/src/b.ts' },
@@ -158,18 +158,14 @@ describe('M0.6: ReadCard Component Tests', () => {
 
       render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
-      const summary = screen.getByTestId('read-summary');
-      expect(summary).toBeTruthy();
-      expect(summary.textContent).toContain('3 files');
-    });
-
-    it('does not show summary for single file', () => {
-      const files: ReadFileEntry[] = [{ path: '/src/single.ts' }];
-
-      render(() => <ReadCard files={files} timestamp="10:30:00" />);
-
+      // Summary section was removed; individual file entries are shown instead
       const summary = screen.queryByTestId('read-summary');
       expect(summary).toBeFalsy();
+
+      // Verify all files are rendered
+      expect(screen.getByTestId('read-file-entry-0')).toBeTruthy();
+      expect(screen.getByTestId('read-file-entry-1')).toBeTruthy();
+      expect(screen.getByTestId('read-file-entry-2')).toBeTruthy();
     });
   });
 
@@ -297,7 +293,8 @@ describe('M0.6: ReadCard Component Tests', () => {
       render(() => <ReadCard files={files} timestamp="10:30:00" />);
 
       const card = screen.getByTestId('activity-card');
-      expect(card.classList.contains('bg-surface-overlay')).toBe(true);
+      expect(card.tagName).toBe('ARTICLE');
+      expect(card.getAttribute('data-card-type')).toBe('read');
     });
 
     it('has file icon for each entry', () => {

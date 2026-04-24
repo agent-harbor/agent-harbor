@@ -83,14 +83,14 @@ function createSessionHierarchy(): SessionInfo[] {
     {
       id: 'session-root',
       name: 'Main Session',
-      parentId: null,
+      parentIds: [],
       depth: 0,
       createdAt: '2026-01-01T10:00:00Z',
     },
     {
       id: 'session-1',
       name: 'Fix auth',
-      parentId: 'session-root',
+      parentIds: ['session-root'],
       depth: 1,
       branchingPrompt: 'Fix the authentication bug in login.ts',
       createdAt: '2026-01-01T11:00:00Z',
@@ -98,7 +98,7 @@ function createSessionHierarchy(): SessionInfo[] {
     {
       id: 'session-2',
       name: 'Add tests',
-      parentId: 'session-root',
+      parentIds: ['session-root'],
       depth: 1,
       branchingPrompt: 'Add unit tests for the auth module',
       createdAt: '2026-01-01T12:00:00Z',
@@ -106,7 +106,7 @@ function createSessionHierarchy(): SessionInfo[] {
     {
       id: 'session-3',
       name: 'Add validation',
-      parentId: 'session-1',
+      parentIds: ['session-1'],
       depth: 2,
       branchingPrompt: 'Add input validation to the login form',
       createdAt: '2026-01-01T13:00:00Z',
@@ -864,7 +864,7 @@ describe('M18-M19 Integration Tests', () => {
     const newSession = vm.createSubSession('session-1', 'Add error handling', 'session-4');
 
     // Assert: New sub-session is correctly placed in hierarchy
-    expect(newSession.parentId).toBe('session-1');
+    expect(newSession.parentIds).toContain('session-1');
     expect(newSession.depth).toBe(2);
     expect(newSession.name).toBe('Add error handling');
     expect(vm.hasSession('session-4')).toBe(true);

@@ -2,78 +2,713 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for SessionBreadcrumbs.
+ * Storybook stories for SessionBreadcrumbs — Session Graph Navigator.
  *
- * These stories render SessionBreadcrumbs directly with hardcoded props,
- * requiring NO context providers or decorators. Each story exercises
- * a specific visual state of the session breadcrumb navigation.
- *
- * States covered:
- * - Single session (root only)
- * - Two-level path (parent -> child)
- * - Deep path (3+ levels)
- * - With siblings dropdown
- * - Without siblings
- * - Long session names
+ * These stories demonstrate the DAG-based session navigation system:
+ * - Simple single-session tasks
+ * - Multi-session long-horizon execution with roles
+ * - Compaction continuations with segment pills
+ * - Merge nodes (supervisor merging implementation + reviews)
+ * - Parallel roots (multiple agents on same task)
+ * - Large-scale sessions (20+ sessions stress test)
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import {
-  SessionBreadcrumbs,
-  type SessionPathEntry,
-  type SiblingSession,
-} from './SessionBreadcrumbs';
+import { SessionBreadcrumbs, type SessionPathEntry } from './SessionBreadcrumbs';
+import { buildSessionGraph, type SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
 
 // =============================================================================
-// Test Data
+// Mock Data: Simple Task (ONE-OFF strategy)
 // =============================================================================
 
-const singleSessionPath: SessionPathEntry[] = [
-  { id: 'session-1', name: 'Main Session', isActive: true },
-];
-
-const twoLevelPath: SessionPathEntry[] = [
-  { id: 'session-1', name: 'Main Session', isActive: false },
-  { id: 'session-2', name: 'Fix Auth Bug', isActive: true },
-];
-
-const threeLevelPath: SessionPathEntry[] = [
-  { id: 'session-1', name: 'Main Session', isActive: false },
-  { id: 'session-2', name: 'Fix Auth Bug', isActive: false },
-  { id: 'session-3', name: 'Add Validation', isActive: true },
-];
-
-const deepPath: SessionPathEntry[] = [
-  { id: 'session-1', name: 'Main', isActive: false },
-  { id: 'session-2', name: 'Auth Module', isActive: false },
-  { id: 'session-3', name: 'Login Flow', isActive: false },
-  { id: 'session-4', name: 'Error Handling', isActive: true },
-];
-
-const siblingSessions: SiblingSession[] = [
-  { id: 'session-2', name: 'Fix Auth Bug' },
-  { id: 'session-5', name: 'Add Unit Tests' },
-  { id: 'session-6', name: 'Refactor Login' },
-];
-
-const manySiblings: SiblingSession[] = [
-  { id: 'session-2', name: 'Branch 1: Auth' },
-  { id: 'session-3', name: 'Branch 2: Tests' },
-  { id: 'session-4', name: 'Branch 3: Refactor' },
-  { id: 'session-5', name: 'Branch 4: Docs' },
-  { id: 'session-6', name: 'Branch 5: CI/CD' },
-  { id: 'session-7', name: 'Branch 6: Deploy' },
-];
-
-const longNamePath: SessionPathEntry[] = [
-  { id: 'session-1', name: 'Main Session', isActive: false },
+const simpleTask: SessionInfo[] = [
   {
-    id: 'session-2',
-    name: 'Implement comprehensive input validation for all form fields',
-    isActive: true,
+    id: 'mgr-1',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T10:00:00Z',
+  },
+  {
+    id: 'impl-1',
+    name: 'Fix login button alignment',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T10:01:00Z',
   },
 ];
+
+// =============================================================================
+// Mock Data: Standard Long-Horizon (PLANNING strategy, 1 iteration)
+// =============================================================================
+
+const standardLongHorizon: SessionInfo[] = [
+  {
+    id: 'mgr-1',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T09:00:00Z',
+  },
+  {
+    id: 'impl-1',
+    name: 'Implement OAuth2 with refresh tokens',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T09:05:00Z',
+  },
+  {
+    id: 'coord-1',
+    name: 'Coordinator Review',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T10:30:00Z',
+  },
+  {
+    id: 'rev-sec',
+    name: 'Security Review',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T10:32:00Z',
+  },
+  {
+    id: 'rev-test',
+    name: 'Test Integrity Review',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T10:32:00Z',
+  },
+  {
+    id: 'rev-goal',
+    name: 'Goal Adherence Review',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T10:33:00Z',
+  },
+  {
+    id: 'sup-1',
+    name: 'Supervisor — Merge & Verify',
+    parentIds: ['impl-1', 'rev-sec', 'rev-test', 'rev-goal'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'running',
+    createdAt: '2026-04-24T11:00:00Z',
+  },
+];
+
+// =============================================================================
+// Mock Data: With Compaction (implementation agent hit context limit)
+// =============================================================================
+
+const withCompaction: SessionInfo[] = [
+  {
+    id: 'mgr-1',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T09:00:00Z',
+  },
+  {
+    id: 'impl-1',
+    name: 'Refactor database layer',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T09:05:00Z',
+  },
+  {
+    id: 'impl-1b',
+    name: 'Refactor database layer',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    continuesFrom: 'impl-1',
+    compactionPrompt:
+      'Continuing refactoring of database layer. Completed: migration framework, connection pooling. Remaining: query builder, transaction management.',
+    createdAt: '2026-04-24T10:45:00Z',
+  },
+  {
+    id: 'impl-1c',
+    name: 'Refactor database layer',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'running',
+    continuesFrom: 'impl-1b',
+    compactionPrompt:
+      'Continuing database refactor. Completed: migration framework, connection pooling, query builder. Remaining: transaction management, integration tests.',
+    createdAt: '2026-04-24T12:30:00Z',
+  },
+  {
+    id: 'coord-1',
+    name: 'Coordinator',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T13:00:00Z',
+  },
+  {
+    id: 'rev-arch',
+    name: 'Architecture Review',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T13:05:00Z',
+  },
+  {
+    id: 'rev-perf',
+    name: 'Performance Review',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'running',
+    createdAt: '2026-04-24T13:05:00Z',
+  },
+];
+
+// =============================================================================
+// Mock Data: With Research (implementation got stuck)
+// =============================================================================
+
+const withResearch: SessionInfo[] = [
+  {
+    id: 'mgr-1',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T08:00:00Z',
+  },
+  {
+    id: 'impl-1',
+    name: 'Add WebAuthn support',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T08:05:00Z',
+  },
+  {
+    id: 'coord-1',
+    name: 'Coordinator — detected abandonment',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T09:30:00Z',
+  },
+  {
+    id: 'research-1',
+    name: 'WebAuthn FIDO2 research',
+    parentIds: ['impl-1'],
+    depth: 2,
+    role: 'research',
+    status: 'completed',
+    createdAt: '2026-04-24T09:35:00Z',
+  },
+  {
+    id: 'impl-2',
+    name: 'Add WebAuthn (with research)',
+    parentIds: ['impl-1', 'research-1'],
+    depth: 2,
+    role: 'implementation',
+    status: 'running',
+    createdAt: '2026-04-24T10:00:00Z',
+  },
+];
+
+// =============================================================================
+// Mock Data: Parallel Roots (arena mode — 3 agents compete)
+// =============================================================================
+
+const parallelRoots: SessionInfo[] = [
+  {
+    id: 'mgr-1',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T10:00:00Z',
+  },
+  {
+    id: 'impl-a',
+    name: 'Agent A — Claude Opus',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'running',
+    createdAt: '2026-04-24T10:02:00Z',
+  },
+  {
+    id: 'impl-b',
+    name: 'Agent B — Claude Sonnet',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'running',
+    createdAt: '2026-04-24T10:02:00Z',
+  },
+  {
+    id: 'impl-c',
+    name: 'Agent C — Gemini Pro',
+    parentIds: ['mgr-1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'failed',
+    createdAt: '2026-04-24T10:02:00Z',
+  },
+];
+
+// =============================================================================
+// Mock Data: Multi-Iteration (2 full loops)
+// =============================================================================
+
+const multiIteration: SessionInfo[] = [
+  // Manager
+  {
+    id: 'mgr',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T08:00:00Z',
+    iteration: 0,
+  },
+  // Iteration 1
+  {
+    id: 'impl-i1',
+    name: 'Implement auth middleware',
+    parentIds: ['mgr'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T08:05:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'coord-i1',
+    name: 'Coordinator (iter 1)',
+    parentIds: ['impl-i1'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T09:00:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'rev-sec-i1',
+    name: 'Security Review (iter 1)',
+    parentIds: ['impl-i1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T09:02:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'rev-test-i1',
+    name: 'Test Integrity (iter 1)',
+    parentIds: ['impl-i1'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T09:02:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'sup-i1',
+    name: 'Supervisor (iter 1)',
+    parentIds: ['impl-i1', 'rev-sec-i1', 'rev-test-i1'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'completed',
+    createdAt: '2026-04-24T09:30:00Z',
+    iteration: 1,
+  },
+  // Iteration 2
+  {
+    id: 'impl-i2',
+    name: 'Add rate limiting & logging',
+    parentIds: ['sup-i1'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T09:35:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'impl-i2b',
+    name: 'Add rate limiting & logging',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    continuesFrom: 'impl-i2',
+    compactionPrompt:
+      'Continuing rate limiting implementation. Completed: token bucket algorithm, Redis storage. Remaining: per-endpoint config, logging integration.',
+    createdAt: '2026-04-24T10:45:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'coord-i2',
+    name: 'Coordinator (iter 2)',
+    parentIds: ['impl-i2'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T11:00:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'rev-sec-i2',
+    name: 'Security Review (iter 2)',
+    parentIds: ['impl-i2'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T11:02:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'rev-perf-i2',
+    name: 'Performance Review (iter 2)',
+    parentIds: ['impl-i2'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T11:02:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'sup-i2',
+    name: 'Supervisor (iter 2)',
+    parentIds: ['impl-i2', 'rev-sec-i2', 'rev-perf-i2'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'running',
+    createdAt: '2026-04-24T11:30:00Z',
+    iteration: 2,
+  },
+];
+
+// =============================================================================
+// Mock Data: Large Scale (stress test — 25+ sessions)
+// =============================================================================
+
+const largeScale: SessionInfo[] = [
+  {
+    id: 'mgr',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T06:00:00Z',
+  },
+  {
+    id: 'plan',
+    name: 'Planning session',
+    parentIds: ['mgr'],
+    depth: 1,
+    role: 'planning',
+    status: 'completed',
+    createdAt: '2026-04-24T06:05:00Z',
+  },
+  // Iteration 1
+  {
+    id: 'i1-impl',
+    name: 'M1: User registration',
+    parentIds: ['plan'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T06:30:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'i1-impl-b',
+    name: 'M1: User registration',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    continuesFrom: 'i1-impl',
+    createdAt: '2026-04-24T07:45:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'i1-coord',
+    name: 'Coordinator (M1)',
+    parentIds: ['i1-impl'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T08:00:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'i1-rev-sec',
+    name: 'Security (M1)',
+    parentIds: ['i1-impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T08:02:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'i1-rev-test',
+    name: 'Test Integrity (M1)',
+    parentIds: ['i1-impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T08:02:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'i1-rev-goal',
+    name: 'Goal Adherence (M1)',
+    parentIds: ['i1-impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T08:03:00Z',
+    iteration: 1,
+  },
+  {
+    id: 'i1-sup',
+    name: 'Supervisor (M1)',
+    parentIds: ['i1-impl', 'i1-rev-sec', 'i1-rev-test', 'i1-rev-goal'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'completed',
+    createdAt: '2026-04-24T08:30:00Z',
+    iteration: 1,
+  },
+  // Iteration 2
+  {
+    id: 'i2-impl',
+    name: 'M2: Login & session mgmt',
+    parentIds: ['i1-sup'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T08:35:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-impl-b',
+    name: 'M2: Login & session mgmt',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    continuesFrom: 'i2-impl',
+    createdAt: '2026-04-24T09:50:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-impl-c',
+    name: 'M2: Login & session mgmt',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    continuesFrom: 'i2-impl-b',
+    createdAt: '2026-04-24T11:00:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-coord',
+    name: 'Coordinator (M2)',
+    parentIds: ['i2-impl'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T11:30:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-research',
+    name: 'JWT refresh token research',
+    parentIds: ['i2-impl'],
+    depth: 2,
+    role: 'research',
+    status: 'completed',
+    createdAt: '2026-04-24T11:35:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-rev-sec',
+    name: 'Security (M2)',
+    parentIds: ['i2-impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T11:40:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-rev-test',
+    name: 'Test Integrity (M2)',
+    parentIds: ['i2-impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T11:40:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-rev-deps',
+    name: 'Dependency Hygiene (M2)',
+    parentIds: ['i2-impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T11:41:00Z',
+    iteration: 2,
+  },
+  {
+    id: 'i2-sup',
+    name: 'Supervisor (M2)',
+    parentIds: ['i2-impl', 'i2-rev-sec', 'i2-rev-test', 'i2-rev-deps'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'completed',
+    createdAt: '2026-04-24T12:00:00Z',
+    iteration: 2,
+  },
+  // Iteration 3 (in progress)
+  {
+    id: 'i3-impl',
+    name: 'M3: Password reset flow',
+    parentIds: ['i2-sup'],
+    depth: 1,
+    role: 'implementation',
+    status: 'running',
+    createdAt: '2026-04-24T12:05:00Z',
+    iteration: 3,
+  },
+  {
+    id: 'i3-impl-b',
+    name: 'M3: Password reset flow',
+    parentIds: [],
+    depth: 1,
+    role: 'implementation',
+    status: 'running',
+    continuesFrom: 'i3-impl',
+    createdAt: '2026-04-24T13:20:00Z',
+    iteration: 3,
+  },
+];
+
+// =============================================================================
+// Helper: build graph + path for a given session set
+// =============================================================================
+
+function makeStoryProps(
+  sessions: SessionInfo[],
+  currentId: string,
+  workspaceName = 'agent-harbor',
+) {
+  const graph = buildSessionGraph(sessions);
+  const sessionMap = new Map(sessions.map(s => [s.id, s]));
+
+  // Build canonical path
+  const path: SessionPathEntry[] = [];
+  const visited = new Set<string>();
+  let cur: string | null = currentId;
+
+  // For compaction sessions, resolve to origin first
+  const currentSession = sessionMap.get(currentId);
+  if (currentSession?.continuesFrom) {
+    let origin = currentId;
+    while (true) {
+      const s = sessionMap.get(origin);
+      if (!s?.continuesFrom || visited.has(origin)) break;
+      visited.add(origin);
+      origin = s.continuesFrom;
+    }
+    cur = origin;
+  }
+
+  // Walk up from origin via primary parent
+  visited.clear();
+  const ids: string[] = [];
+  let walkId: string | null = cur;
+  while (walkId) {
+    if (visited.has(walkId)) break;
+    visited.add(walkId);
+    ids.unshift(walkId);
+    const s = sessionMap.get(walkId);
+    walkId = s && s.parentIds.length > 0 ? (s.parentIds[0] ?? null) : null;
+  }
+
+  for (const id of ids) {
+    const s = sessionMap.get(id)!;
+    // Check if this is the origin of current's compaction chain
+    const chain = sessions.filter(c => c.continuesFrom === id || c.id === id);
+    const isCurrentChain = chain.some(c => c.id === currentId) || id === currentId;
+
+    const entry: SessionPathEntry = {
+      id,
+      name: s.name,
+      isActive: isCurrentChain,
+    };
+
+    // Add compaction segment if applicable
+    if (isCurrentChain && currentSession?.continuesFrom) {
+      const allChain: string[] = [id];
+      let next = sessions.find(c => c.continuesFrom === id);
+      while (next) {
+        allChain.push(next.id);
+        next = sessions.find(c => c.continuesFrom === next!.id);
+      }
+      if (allChain.length > 1) {
+        const idx = allChain.indexOf(currentId);
+        entry.compactionSegment = `${idx + 1}/${allChain.length}`;
+      }
+    }
+
+    path.push(entry);
+  }
+
+  return {
+    workspaceName,
+    sessionPath: path,
+    sessionGraph: graph,
+    currentSessionId: currentId,
+    onNavigate: (id: string) => console.log('Navigate to:', id),
+    onWorkspaceClick: () => console.log('Navigate to workspace'),
+  };
+}
 
 // =============================================================================
 // Meta
@@ -85,7 +720,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="w-[800px] p-4 bg-surface-page">
+      <div class="w-[900px] p-4 bg-surface-page">
         <Story />
       </div>
     ),
@@ -114,159 +749,99 @@ type Story = StoryObj<typeof SessionBreadcrumbs>;
 // =============================================================================
 
 /**
- * Single session at root level.
- * Shows workspace link and one session.
+ * Simple one-off task: manager → implementation.
+ * Minimal sessions, clean breadcrumb.
  */
-export const SingleSession: Story = {
-  args: {
-    workspaceName: 'my-project',
-    sessionPath: singleSessionPath,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const SimpleTask: Story = {
+  args: makeStoryProps(simpleTask, 'impl-1'),
 };
 
 /**
- * Two-level path.
- * Shows workspace -> parent -> current (active).
+ * Standard long-horizon execution: manager → implementation → reviews → supervisor.
+ * Currently viewing the running supervisor (merge node with 4 parents).
  */
-export const TwoLevelPath: Story = {
-  args: {
-    workspaceName: 'agent-harbor',
-    sessionPath: twoLevelPath,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const StandardLongHorizon: Story = {
+  args: makeStoryProps(standardLongHorizon, 'sup-1'),
 };
 
 /**
- * Three-level path.
- * Shows workspace -> grandparent -> parent -> current.
+ * Same long-horizon task but viewing a reviewer session.
  */
-export const ThreeLevelPath: Story = {
-  args: {
-    workspaceName: 'my-app',
-    sessionPath: threeLevelPath,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const ViewingReviewer: Story = {
+  args: makeStoryProps(standardLongHorizon, 'rev-sec'),
 };
 
 /**
- * Deep path with 4 levels.
- * Shows depth indicator badge.
+ * Implementation with compaction: 3-part compaction chain.
+ * Shows segment pills and compaction indicator in breadcrumb.
  */
-export const DeepPath: Story = {
-  args: {
-    workspaceName: 'enterprise-app',
-    sessionPath: deepPath,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const WithCompaction: Story = {
+  args: makeStoryProps(withCompaction, 'impl-1c'),
 };
 
 /**
- * With sibling sessions dropdown.
- * Shows dropdown button and fork count indicator.
+ * Viewing the first compaction segment (origin).
  */
-export const WithSiblings: Story = {
-  args: {
-    workspaceName: 'my-project',
-    sessionPath: twoLevelPath,
-    siblings: siblingSessions,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const CompactionOrigin: Story = {
+  args: makeStoryProps(withCompaction, 'impl-1'),
 };
 
 /**
- * With many sibling sessions.
- * Tests scrollable dropdown.
+ * Research recovery: coordinator detected abandonment, launched research,
+ * then new implementation session with merged research findings.
  */
-export const ManySiblings: Story = {
-  args: {
-    workspaceName: 'my-project',
-    sessionPath: [
-      { id: 'session-1', name: 'Main', isActive: false },
-      { id: 'session-2', name: 'Branch 1: Auth', isActive: true },
-    ],
-    siblings: manySiblings,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const WithResearch: Story = {
+  args: makeStoryProps(withResearch, 'impl-2'),
 };
 
 /**
- * Long session names.
- * Names should truncate with ellipsis.
+ * Parallel roots: 3 agents competing on the same task (arena mode).
+ * Agent C has failed.
  */
-export const LongNames: Story = {
-  args: {
-    workspaceName: 'my-very-long-workspace-name-project',
-    sessionPath: longNamePath,
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const ParallelAgents: Story = {
+  args: makeStoryProps(parallelRoots, 'impl-a'),
 };
 
 /**
- * Without siblings (no dropdown).
- * Just shows breadcrumb path without dropdown button.
+ * Multi-iteration: 2 full loop iterations with compaction in iteration 2.
+ * Currently viewing the running supervisor of iteration 2.
  */
-export const WithoutSiblings: Story = {
-  args: {
-    workspaceName: 'solo-project',
-    sessionPath: threeLevelPath,
-    siblings: [{ id: 'session-3', name: 'Add Validation' }], // Only self, no dropdown
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const MultiIteration: Story = {
+  args: makeStoryProps(multiIteration, 'sup-i2'),
 };
 
 /**
- * Empty session path.
- * Shows only workspace link.
+ * Large-scale task: 3 milestones, 20+ sessions, research, compaction chains.
+ * Stress test for the dropdown navigator.
  */
-export const EmptyPath: Story = {
-  args: {
-    workspaceName: 'empty-workspace',
-    sessionPath: [],
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
-  },
+export const LargeScale: Story = {
+  args: makeStoryProps(largeScale, 'i3-impl-b', 'enterprise-auth'),
 };
 
 /**
- * Interactive story with state.
- * Allows clicking to navigate.
+ * Dropdown open by default (for visual review).
+ * Uses the standard long-horizon data.
  */
-export const Interactive: Story = {
+export const DropdownOpen: Story = {
   render: () => {
-    const [currentPath, setCurrentPath] = createSignal<SessionPathEntry[]>(twoLevelPath);
+    const props = makeStoryProps(standardLongHorizon, 'rev-sec');
     const [lastAction, setLastAction] = createSignal('');
 
     return (
       <div>
+        <div class="mb-2 text-[10px] text-muted font-mono">
+          Click the session name dropdown to open the Session Navigator
+        </div>
         <SessionBreadcrumbs
-          workspaceName="interactive-project"
-          sessionPath={currentPath()}
-          siblings={siblingSessions}
+          {...props}
           onNavigate={id => {
-            setLastAction(`Navigated to session: ${id}`);
-            // Simulate navigation by updating the active session
-            setCurrentPath(
-              currentPath().map(s => ({
-                ...s,
-                isActive: s.id === id,
-              })),
-            );
+            setLastAction(`Navigate → ${id}`);
+            console.log('Navigate to:', id);
           }}
-          onWorkspaceClick={() => {
-            setLastAction('Navigated to workspace');
-          }}
+          onWorkspaceClick={() => setLastAction('→ workspace')}
         />
-        <div class="mt-4 p-2 bg-surface-overlay rounded text-sm text-primary">
-          Last action: <span class="text-cyan-400">{lastAction() || 'None'}</span>
+        <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
+          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
         </div>
       </div>
     );
@@ -274,38 +849,84 @@ export const Interactive: Story = {
 };
 
 /**
- * Deep path with many siblings.
- * Combines depth indicator and fork count.
+ * Multi-iteration dropdown open — shows the full complexity.
  */
-export const DeepWithSiblings: Story = {
-  args: {
-    workspaceName: 'complex-project',
-    sessionPath: deepPath,
-    siblings: [
-      { id: 'session-4', name: 'Error Handling' },
-      { id: 'session-8', name: 'Logging' },
-      { id: 'session-9', name: 'Retry Logic' },
-      { id: 'session-10', name: 'Timeout Handling' },
-    ],
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
+export const MultiIterationDropdown: Story = {
+  render: () => {
+    const props = makeStoryProps(multiIteration, 'sup-i2');
+    const [lastAction, setLastAction] = createSignal('');
+
+    return (
+      <div>
+        <div class="mb-2 text-[10px] text-muted font-mono">
+          2-iteration execution: implementation → coord → reviews → supervisor × 2
+        </div>
+        <SessionBreadcrumbs
+          {...props}
+          onNavigate={id => {
+            setLastAction(`Navigate → ${id}`);
+          }}
+          onWorkspaceClick={() => setLastAction('→ workspace')}
+        />
+        <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
+          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+        </div>
+      </div>
+    );
   },
 };
 
 /**
- * All parent sessions inactive.
- * Shows parent sessions in gray, current in cyan.
+ * Large scale dropdown — 20+ sessions stress test.
  */
-export const ParentsInactive: Story = {
-  args: {
-    workspaceName: 'my-project',
-    sessionPath: [
-      { id: 'session-1', name: 'Planning', isActive: false },
-      { id: 'session-2', name: 'Implementation', isActive: false },
-      { id: 'session-3', name: 'Testing', isActive: false },
-      { id: 'session-4', name: 'Current Task', isActive: true },
-    ],
-    onNavigate: id => console.log('Navigate to:', id),
-    onWorkspaceClick: () => console.log('Navigate to workspace'),
+export const LargeScaleDropdown: Story = {
+  render: () => {
+    const props = makeStoryProps(largeScale, 'i3-impl-b', 'enterprise-auth');
+    const [lastAction, setLastAction] = createSignal('');
+
+    return (
+      <div>
+        <div class="mb-2 text-[10px] text-muted font-mono">
+          3-milestone execution: {largeScale.length} sessions total
+        </div>
+        <SessionBreadcrumbs
+          {...props}
+          onNavigate={id => {
+            setLastAction(`Navigate → ${id}`);
+          }}
+          onWorkspaceClick={() => setLastAction('→ workspace')}
+        />
+        <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
+          Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+        </div>
+      </div>
+    );
+  },
+};
+
+/**
+ * Interactive: clicking sessions updates the active session.
+ */
+export const Interactive: Story = {
+  render: () => {
+    const [currentId, setCurrentId] = createSignal('sup-1');
+
+    const props = () => makeStoryProps(standardLongHorizon, currentId());
+
+    return (
+      <div>
+        <div class="mb-2 text-[10px] text-muted font-mono">
+          Click sessions in the dropdown to navigate
+        </div>
+        <SessionBreadcrumbs
+          {...props()}
+          onNavigate={id => setCurrentId(id)}
+          onWorkspaceClick={() => console.log('workspace')}
+        />
+        <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
+          Current: <span class="text-cyan-400">{currentId()}</span>
+        </div>
+      </div>
+    );
   },
 };

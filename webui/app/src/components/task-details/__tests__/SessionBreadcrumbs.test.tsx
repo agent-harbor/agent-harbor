@@ -7,9 +7,10 @@
  * Comprehensive test suite for the SessionBreadcrumbs component covering:
  * - Workspace link rendering
  * - Session path breadcrumbs
- * - Sibling session dropdown
+ * - Legacy sibling session dropdown
+ * - Session navigator (DAG graph dropdown)
  * - Navigation callbacks
- * - Visual indicators (depth, fork count)
+ * - Visual indicators (depth, session count badge)
  * - Accessibility attributes
  */
 
@@ -66,8 +67,9 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
+      // Non-last items get breadcrumb-{id}, last item gets breadcrumb-dropdown-{id}
       const session1 = screen.getByTestId('breadcrumb-session-1');
-      const session2 = screen.getByTestId('breadcrumb-session-2');
+      const session2 = screen.getByTestId('breadcrumb-dropdown-session-2');
 
       expect(session1).toBeTruthy();
       expect(session1.textContent).toContain('Planning');
@@ -132,8 +134,9 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
-      const session2 = screen.getByTestId('breadcrumb-session-2');
-      expect(session2.classList.contains('text-brand-primary')).toBe(true);
+      // Last (active) item uses breadcrumb-dropdown test ID
+      const session2 = screen.getByTestId('breadcrumb-dropdown-session-2');
+      expect(session2.className).toContain('text-cyan-300');
     });
 
     it('does not apply active styling to inactive sessions', () => {
@@ -154,7 +157,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
     });
   });
 
-  describe('Siblings Dropdown', () => {
+  describe('Siblings Dropdown (legacy)', () => {
     it('shows dropdown button when siblings exist', () => {
       render(() => (
         <SessionBreadcrumbs
@@ -267,7 +270,7 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(sibling1.classList.contains('text-cyan-400')).toBe(true);
     });
 
-    it('does not show dropdown button when only one sibling', () => {
+    it('always renders dropdown trigger for the last session path item', () => {
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
@@ -278,8 +281,9 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
-      const dropdownButton = screen.queryByTestId('breadcrumb-dropdown-session-1');
-      expect(dropdownButton).toBeFalsy();
+      // The last item always gets a dropdown trigger button
+      const dropdownButton = screen.getByTestId('breadcrumb-dropdown-session-1');
+      expect(dropdownButton).toBeTruthy();
     });
   });
 
@@ -316,27 +320,120 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(depthIndicator).toBeFalsy();
     });
 
-    it('shows fork count indicator when multiple siblings', () => {
+    it('shows session count badge when sessionGraph has multiple sessions', () => {
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
           sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
-          siblings={[
-            { id: 'session-1', name: 'Session 1' },
-            { id: 'session-2', name: 'Session 2' },
-            { id: 'session-3', name: 'Session 3' },
-          ]}
+          sessionGraph={{
+            groups: [
+              {
+                role: 'implementation',
+                label: 'Implementation',
+                sessions: [
+                  {
+                    originSession: {
+                      id: 'session-1',
+                      name: 'Session 1',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-1'],
+                    effectiveId: 'session-1',
+                    name: 'Session 1',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                  {
+                    originSession: {
+                      id: 'session-2',
+                      name: 'Session 2',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-2'],
+                    effectiveId: 'session-2',
+                    name: 'Session 2',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                  {
+                    originSession: {
+                      id: 'session-3',
+                      name: 'Session 3',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-3'],
+                    effectiveId: 'session-3',
+                    name: 'Session 3',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                ],
+              },
+            ],
+            totalCount: 3,
+            rootIds: ['session-1', 'session-2', 'session-3'],
+          }}
           onNavigate={() => {}}
           onWorkspaceClick={() => {}}
         />
       ));
 
-      const forkIndicator = screen.getByTestId('fork-count-indicator');
-      expect(forkIndicator).toBeTruthy();
-      expect(forkIndicator.textContent).toContain('3');
+      const badge = screen.getByTestId('session-count-badge');
+      expect(badge).toBeTruthy();
+      expect(badge.textContent).toContain('3');
     });
 
-    it('does not show fork count indicator when no siblings', () => {
+    it('does not show session count badge when only one session', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[{ id: 'session-1', name: 'Session 1', isActive: true }]}
+          sessionGraph={{
+            groups: [
+              {
+                role: 'implementation',
+                label: 'Implementation',
+                sessions: [
+                  {
+                    originSession: {
+                      id: 'session-1',
+                      name: 'Session 1',
+                      parentIds: [],
+                      depth: 0,
+                      role: 'implementation',
+                    },
+                    segmentIds: ['session-1'],
+                    effectiveId: 'session-1',
+                    name: 'Session 1',
+                    role: 'implementation',
+                    isMerge: false,
+                    children: [],
+                  },
+                ],
+              },
+            ],
+            totalCount: 1,
+            rootIds: ['session-1'],
+          }}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const badge = screen.queryByTestId('session-count-badge');
+      expect(badge).toBeFalsy();
+    });
+
+    it('does not show session count badge when no sessionGraph', () => {
       render(() => (
         <SessionBreadcrumbs
           workspaceName="My Workspace"
@@ -346,8 +443,134 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
-      const forkIndicator = screen.queryByTestId('fork-count-indicator');
-      expect(forkIndicator).toBeFalsy();
+      const badge = screen.queryByTestId('session-count-badge');
+      expect(badge).toBeFalsy();
+    });
+  });
+
+  describe('Session Navigator (DAG dropdown)', () => {
+    const makeGraphProps = () => ({
+      sessionGraph: {
+        groups: [
+          {
+            role: 'manager' as const,
+            label: 'Manager',
+            sessions: [
+              {
+                originSession: {
+                  id: 'm1',
+                  name: 'Manager',
+                  parentIds: [] as string[],
+                  depth: 0,
+                  role: 'manager' as const,
+                },
+                segmentIds: ['m1'],
+                effectiveId: 'm1',
+                name: 'Manager',
+                role: 'manager' as const,
+                isMerge: false,
+                children: [],
+              },
+            ],
+          },
+          {
+            role: 'implementation' as const,
+            label: 'Implementation',
+            sessions: [
+              {
+                originSession: {
+                  id: 'i1',
+                  name: 'Impl',
+                  parentIds: ['m1'],
+                  depth: 1,
+                  role: 'implementation' as const,
+                },
+                segmentIds: ['i1'],
+                effectiveId: 'i1',
+                name: 'Impl',
+                role: 'implementation' as const,
+                isMerge: false,
+                children: [],
+              },
+            ],
+          },
+        ],
+        totalCount: 2,
+        rootIds: ['m1'],
+      },
+      currentSessionId: 'i1',
+    });
+
+    it('opens session navigator when dropdown clicked with graph data', async () => {
+      const graphProps = makeGraphProps();
+
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[
+            { id: 'm1', name: 'Manager', isActive: false },
+            { id: 'i1', name: 'Impl', isActive: true },
+          ]}
+          {...graphProps}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const dropdownButton = screen.getByTestId('breadcrumb-dropdown-i1');
+      await fireEvent.click(dropdownButton);
+
+      const navigator = screen.getByTestId('session-navigator');
+      expect(navigator).toBeTruthy();
+    });
+
+    it('shows role groups in navigator', async () => {
+      const graphProps = makeGraphProps();
+
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[
+            { id: 'm1', name: 'Manager', isActive: false },
+            { id: 'i1', name: 'Impl', isActive: true },
+          ]}
+          {...graphProps}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const dropdownButton = screen.getByTestId('breadcrumb-dropdown-i1');
+      await fireEvent.click(dropdownButton);
+
+      expect(screen.getByTestId('role-group-manager')).toBeTruthy();
+      expect(screen.getByTestId('role-group-implementation')).toBeTruthy();
+    });
+
+    it('navigates when session entry clicked in navigator', async () => {
+      const onNavigate = vi.fn();
+      const graphProps = makeGraphProps();
+
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="My Workspace"
+          sessionPath={[
+            { id: 'm1', name: 'Manager', isActive: false },
+            { id: 'i1', name: 'Impl', isActive: true },
+          ]}
+          {...graphProps}
+          onNavigate={onNavigate}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+
+      const dropdownButton = screen.getByTestId('breadcrumb-dropdown-i1');
+      await fireEvent.click(dropdownButton);
+
+      const managerEntry = screen.getByTestId('session-entry-m1');
+      await fireEvent.click(managerEntry);
+
+      expect(onNavigate).toHaveBeenCalledWith('m1');
     });
   });
 
@@ -366,9 +589,10 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
         />
       ));
 
+      // Non-last items get breadcrumb-{id}, last gets breadcrumb-dropdown-{id}
       expect(screen.getByTestId('breadcrumb-session-1')).toBeTruthy();
       expect(screen.getByTestId('breadcrumb-session-2')).toBeTruthy();
-      expect(screen.getByTestId('breadcrumb-session-3')).toBeTruthy();
+      expect(screen.getByTestId('breadcrumb-dropdown-session-3')).toBeTruthy();
     });
 
     it('shows correct depth for deep paths', () => {

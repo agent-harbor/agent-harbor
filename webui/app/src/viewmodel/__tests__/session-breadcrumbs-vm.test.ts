@@ -11,6 +11,7 @@
  * - Navigation callbacks
  * - Session hierarchy validation
  * - Auto-generated session names
+ * - DAG features: compaction chains, merge nodes, multiple roots
  *
  * Pure unit tests -- no browser, DOM, or SolidJS needed.
  */
@@ -26,10 +27,16 @@ import {
   getSiblings,
   getChildren,
   findRootSession,
+  findRootSessions,
   calculateSessionDepth,
   hasChildren,
   getDescendants,
   validateSessionHierarchy,
+  normalizeSession,
+  getPrimaryParentId,
+  getCompactionChain,
+  collapseCompactionChains,
+  buildSessionGraph,
   MAX_SESSION_NAME_LENGTH,
 } from '../session-breadcrumbs-vm';
 
@@ -48,25 +55,25 @@ import {
  */
 function createSessionHierarchy(): SessionInfo[] {
   return [
-    { id: 'session-1', name: 'Main', parentId: null, depth: 0, createdAt: '2026-01-01T10:00:00Z' },
+    { id: 'session-1', name: 'Main', parentIds: [], depth: 0, createdAt: '2026-01-01T10:00:00Z' },
     {
       id: 'session-2',
       name: 'Fix auth',
-      parentId: 'session-1',
+      parentIds: ['session-1'],
       depth: 1,
       createdAt: '2026-01-01T11:00:00Z',
     },
     {
       id: 'session-3',
       name: 'Add tests',
-      parentId: 'session-1',
+      parentIds: ['session-1'],
       depth: 1,
       createdAt: '2026-01-01T12:00:00Z',
     },
     {
       id: 'session-4',
       name: 'Add validation',
-      parentId: 'session-2',
+      parentIds: ['session-2'],
       depth: 2,
       createdAt: '2026-01-01T13:00:00Z',
     },
@@ -118,6 +125,55 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
       const result = generateSessionNameFromPrompt(longWord);
       expect(result.length).toBe(MAX_SESSION_NAME_LENGTH + 3);
       expect(result.endsWith('...')).toBe(true);
+    });
+  });
+
+  describe('normalizeSession', () => {
+    it('fills parentIds from legacy parentId', () => {
+      const session: SessionInfo = {
+        id: 's1',
+        name: 'Test',
+        parentIds: [],
+        parentId: 'p1',
+        depth: 1,
+      };
+      const normalized = normalizeSession(session);
+      expect(normalized.parentIds).toEqual(['p1']);
+    });
+
+    it('keeps empty parentIds when parentId is null', () => {
+      const session: SessionInfo = {
+        id: 's1',
+        name: 'Test',
+        parentIds: [],
+        parentId: null,
+        depth: 0,
+      };
+      const normalized = normalizeSession(session);
+      expect(normalized.parentIds).toEqual([]);
+    });
+
+    it('preserves existing parentIds when non-empty', () => {
+      const session: SessionInfo = {
+        id: 's1',
+        name: 'Test',
+        parentIds: ['p1', 'p2'],
+        depth: 1,
+      };
+      const normalized = normalizeSession(session);
+      expect(normalized.parentIds).toEqual(['p1', 'p2']);
+    });
+  });
+
+  describe('getPrimaryParentId', () => {
+    it('returns first parent ID', () => {
+      const session: SessionInfo = { id: 's1', name: 'Test', parentIds: ['p1', 'p2'], depth: 1 };
+      expect(getPrimaryParentId(session)).toBe('p1');
+    });
+
+    it('returns null for root session', () => {
+      const session: SessionInfo = { id: 's1', name: 'Test', parentIds: [], depth: 0 };
+      expect(getPrimaryParentId(session)).toBeNull();
     });
   });
 
@@ -198,7 +254,7 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
   });
 
   describe('findRootSession', () => {
-    it('finds root session with null parentId', () => {
+    it('finds root session with empty parentIds', () => {
       const sessions = createSessionHierarchy();
       const root = findRootSession(sessions);
       expect(root?.id).toBe('session-1');
@@ -207,6 +263,36 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
     it('returns undefined for empty array', () => {
       const root = findRootSession([]);
       expect(root).toBeUndefined();
+    });
+  });
+
+  describe('findRootSessions', () => {
+    it('finds single root', () => {
+      const sessions = createSessionHierarchy();
+      const roots = findRootSessions(sessions);
+      expect(roots.length).toBe(1);
+      expect(roots[0]!.id).toBe('session-1');
+    });
+
+    it('finds multiple roots (parallel agents)', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'r1', name: 'Agent A', parentIds: [], depth: 0 },
+        { id: 'r2', name: 'Agent B', parentIds: [], depth: 0 },
+        { id: 'c1', name: 'Child of A', parentIds: ['r1'], depth: 1 },
+      ];
+      const roots = findRootSessions(sessions);
+      expect(roots.length).toBe(2);
+      expect(roots.map(r => r.id).sort()).toEqual(['r1', 'r2']);
+    });
+
+    it('excludes compaction continuations from roots', () => {
+      const sessions: SessionInfo[] = [
+        { id: 's1', name: 'Origin', parentIds: [], depth: 0 },
+        { id: 's1b', name: 'Continuation', parentIds: [], continuesFrom: 's1', depth: 0 },
+      ];
+      const roots = findRootSessions(sessions);
+      expect(roots.length).toBe(1);
+      expect(roots[0]!.id).toBe('s1');
     });
   });
 
@@ -226,9 +312,9 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
       expect(calculateSessionDepth(sessions, 'session-4')).toBe(2);
     });
 
-    it('returns -1 for non-existent session', () => {
+    it('returns 0 for non-existent session', () => {
       const sessions = createSessionHierarchy();
-      expect(calculateSessionDepth(sessions, 'non-existent')).toBe(-1);
+      expect(calculateSessionDepth(sessions, 'non-existent')).toBe(0);
     });
   });
 
@@ -268,6 +354,112 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
     });
   });
 
+  describe('getCompactionChain', () => {
+    it('returns single-element chain for non-compacted session', () => {
+      const sessions = createSessionHierarchy();
+      const chain = getCompactionChain(sessions, 'session-1');
+      expect(chain.length).toBe(1);
+      expect(chain[0]!.id).toBe('session-1');
+    });
+
+    it('returns full chain for compacted session', () => {
+      const sessions: SessionInfo[] = [
+        { id: 's1', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 's1b', name: 'Impl (cont)', parentIds: [], continuesFrom: 's1', depth: 0 },
+        { id: 's1c', name: 'Impl (cont 2)', parentIds: [], continuesFrom: 's1b', depth: 0 },
+      ];
+      const chain = getCompactionChain(sessions, 's1c');
+      expect(chain.map(s => s.id)).toEqual(['s1', 's1b', 's1c']);
+    });
+
+    it('returns full chain when starting from origin', () => {
+      const sessions: SessionInfo[] = [
+        { id: 's1', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 's1b', name: 'Impl (cont)', parentIds: [], continuesFrom: 's1', depth: 0 },
+      ];
+      const chain = getCompactionChain(sessions, 's1');
+      expect(chain.map(s => s.id)).toEqual(['s1', 's1b']);
+    });
+
+    it('returns full chain when starting from middle', () => {
+      const sessions: SessionInfo[] = [
+        { id: 's1', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 's1b', name: 'Impl (cont)', parentIds: [], continuesFrom: 's1', depth: 0 },
+        { id: 's1c', name: 'Impl (cont 2)', parentIds: [], continuesFrom: 's1b', depth: 0 },
+      ];
+      const chain = getCompactionChain(sessions, 's1b');
+      expect(chain.map(s => s.id)).toEqual(['s1', 's1b', 's1c']);
+    });
+  });
+
+  describe('collapseCompactionChains', () => {
+    it('collapses a compaction chain into one entry', () => {
+      const sessions: SessionInfo[] = [
+        {
+          id: 's1',
+          name: 'Impl',
+          parentIds: [],
+          depth: 0,
+          role: 'implementation',
+          status: 'completed',
+        },
+        {
+          id: 's1b',
+          name: 'Impl (cont)',
+          parentIds: [],
+          continuesFrom: 's1',
+          depth: 0,
+          role: 'implementation',
+          status: 'running',
+        },
+      ];
+      const collapsed = collapseCompactionChains(sessions, sessions);
+      expect(collapsed.length).toBe(1);
+      expect(collapsed[0]!.originSession.id).toBe('s1');
+      expect(collapsed[0]!.segmentIds).toEqual(['s1', 's1b']);
+      expect(collapsed[0]!.effectiveId).toBe('s1b');
+      expect(collapsed[0]!.status).toBe('running');
+    });
+
+    it('marks merge nodes correctly', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'a', name: 'Impl', parentIds: [], depth: 0, role: 'implementation' },
+        { id: 'b', name: 'Review', parentIds: [], depth: 0, role: 'reviewer' },
+        { id: 'c', name: 'Supervisor', parentIds: ['a', 'b'], depth: 1, role: 'supervisor' },
+      ];
+      const collapsed = collapseCompactionChains([sessions[2]!], sessions);
+      expect(collapsed.length).toBe(1);
+      expect(collapsed[0]!.isMerge).toBe(true);
+      expect(collapsed[0]!.mergeParentNames).toEqual(['Impl', 'Review']);
+    });
+  });
+
+  describe('buildSessionGraph', () => {
+    it('groups sessions by role', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'm1', name: 'Manager', parentIds: [], depth: 0, role: 'manager' },
+        { id: 'i1', name: 'Impl 1', parentIds: ['m1'], depth: 1, role: 'implementation' },
+        { id: 'i2', name: 'Impl 2', parentIds: ['m1'], depth: 1, role: 'implementation' },
+        { id: 'r1', name: 'Review', parentIds: ['i1'], depth: 2, role: 'reviewer' },
+      ];
+      const graph = buildSessionGraph(sessions);
+      expect(graph.totalCount).toBe(4);
+      expect(graph.rootIds).toEqual(['m1']);
+      expect(graph.groups.length).toBe(3); // manager, implementation, reviewer
+      expect(graph.groups.find(g => g.role === 'implementation')!.sessions.length).toBe(2);
+    });
+
+    it('handles multiple roots', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'r1', name: 'Agent A', parentIds: [], depth: 0, role: 'implementation' },
+        { id: 'r2', name: 'Agent B', parentIds: [], depth: 0, role: 'implementation' },
+      ];
+      const graph = buildSessionGraph(sessions);
+      expect(graph.rootIds.sort()).toEqual(['r1', 'r2']);
+      expect(graph.totalCount).toBe(2);
+    });
+  });
+
   describe('validateSessionHierarchy', () => {
     it('returns no errors for valid hierarchy', () => {
       const sessions = createSessionHierarchy();
@@ -277,19 +469,31 @@ describe('SessionBreadcrumbsVM Helper Functions', () => {
 
     it('detects missing parent reference', () => {
       const sessions: SessionInfo[] = [
-        { id: 'session-1', name: 'Main', parentId: null, depth: 0 },
-        { id: 'session-2', name: 'Orphan', parentId: 'non-existent', depth: 1 },
+        { id: 'session-1', name: 'Main', parentIds: [], depth: 0 },
+        { id: 'session-2', name: 'Orphan', parentIds: ['non-existent'], depth: 1 },
       ];
       const errors = validateSessionHierarchy(sessions);
       expect(errors.length).toBe(1);
       expect(errors[0]).toContain('non-existent parent');
     });
 
-    it('detects root session with non-zero depth', () => {
-      const sessions: SessionInfo[] = [{ id: 'session-1', name: 'Main', parentId: null, depth: 1 }];
+    it('does not flag multiple roots as an error', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'r1', name: 'Root A', parentIds: [], depth: 0 },
+        { id: 'r2', name: 'Root B', parentIds: [], depth: 0 },
+      ];
+      const errors = validateSessionHierarchy(sessions);
+      expect(errors).toEqual([]);
+    });
+
+    it('detects missing continuesFrom reference', () => {
+      const sessions: SessionInfo[] = [
+        { id: 's1', name: 'Origin', parentIds: [], depth: 0 },
+        { id: 's1b', name: 'Cont', parentIds: [], continuesFrom: 'missing', depth: 0 },
+      ];
       const errors = validateSessionHierarchy(sessions);
       expect(errors.length).toBe(1);
-      expect(errors[0]).toContain('non-zero depth');
+      expect(errors[0]).toContain('continues from non-existent');
     });
   });
 });
@@ -449,7 +653,7 @@ describe('SessionBreadcrumbsVM', () => {
       vm.addSession({
         id: 'session-5',
         name: 'New session',
-        parentId: 'session-1',
+        parentIds: ['session-1'],
         depth: 1,
       });
 
@@ -464,7 +668,7 @@ describe('SessionBreadcrumbsVM', () => {
       vm.addSession({
         id: 'session-1',
         name: 'Duplicate',
-        parentId: null,
+        parentIds: [],
         depth: 0,
       });
 
@@ -481,7 +685,7 @@ describe('SessionBreadcrumbsVM', () => {
 
       expect(subSession).toBeDefined();
       expect(subSession!.id).toBe('session-5');
-      expect(subSession!.parentId).toBe('session-1');
+      expect(subSession!.parentIds).toEqual(['session-1']);
       expect(subSession!.depth).toBe(1);
       expect(subSession!.name).toBe('Fix the authentication bug');
     });
@@ -572,7 +776,8 @@ describe('SessionBreadcrumbsVM', () => {
 
     it('validate detects errors', () => {
       const sessions: SessionInfo[] = [
-        { id: 'session-1', name: 'Main', parentId: null, depth: 1 }, // Wrong depth
+        { id: 'session-1', name: 'Main', parentIds: [], depth: 0 },
+        { id: 'session-2', name: 'Orphan', parentIds: ['non-existent'], depth: 1 },
       ];
       const vm = new SessionBreadcrumbsVM({
         workspaceName: 'test',
@@ -601,6 +806,103 @@ describe('SessionBreadcrumbsVM', () => {
     it('rootSession returns the root session', () => {
       const vm = new SessionBreadcrumbsVM(createConfig());
       expect(vm.rootSession?.id).toBe('session-1');
+    });
+
+    it('rootSessions returns all root sessions', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'r1', name: 'Root A', parentIds: [], depth: 0 },
+        { id: 'r2', name: 'Root B', parentIds: [], depth: 0 },
+      ];
+      const vm = new SessionBreadcrumbsVM({
+        workspaceName: 'test',
+        sessions,
+        currentSessionId: 'r1',
+      });
+      expect(vm.rootSessions.length).toBe(2);
+    });
+  });
+
+  describe('DAG Queries', () => {
+    it('isMergeNode detects merge nodes', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'a', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 'b', name: 'Review', parentIds: [], depth: 0 },
+        { id: 'c', name: 'Supervisor', parentIds: ['a', 'b'], depth: 1 },
+      ];
+      const vm = new SessionBreadcrumbsVM({
+        workspaceName: 'test',
+        sessions,
+        currentSessionId: 'c',
+      });
+
+      expect(vm.isMergeNode('c')).toBe(true);
+      expect(vm.isMergeNode('a')).toBe(false);
+    });
+
+    it('isCompactionContinuation detects continuations', () => {
+      const sessions: SessionInfo[] = [
+        { id: 's1', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 's1b', name: 'Impl (cont)', parentIds: [], continuesFrom: 's1', depth: 0 },
+      ];
+      const vm = new SessionBreadcrumbsVM({
+        workspaceName: 'test',
+        sessions,
+        currentSessionId: 's1b',
+      });
+
+      expect(vm.isCompactionContinuation('s1b')).toBe(true);
+      expect(vm.isCompactionContinuation('s1')).toBe(false);
+    });
+
+    it('getParentSessions returns all parents of a merge node', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'a', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 'b', name: 'Review', parentIds: [], depth: 0 },
+        { id: 'c', name: 'Supervisor', parentIds: ['a', 'b'], depth: 1 },
+      ];
+      const vm = new SessionBreadcrumbsVM({
+        workspaceName: 'test',
+        sessions,
+        currentSessionId: 'c',
+      });
+
+      const parents = vm.getParentSessions('c');
+      expect(parents.length).toBe(2);
+      expect(parents.map(p => p.id).sort()).toEqual(['a', 'b']);
+    });
+
+    it('breadcrumbPath follows primary parent for merge nodes', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'a', name: 'Impl', parentIds: [], depth: 0 },
+        { id: 'b', name: 'Review', parentIds: [], depth: 0 },
+        { id: 'c', name: 'Supervisor', parentIds: ['a', 'b'], depth: 1 },
+      ];
+      const vm = new SessionBreadcrumbsVM({
+        workspaceName: 'test',
+        sessions,
+        currentSessionId: 'c',
+      });
+
+      const path = vm.breadcrumbPath;
+      // Should follow primary parent 'a', not 'b'
+      expect(path.map(p => p.id)).toEqual(['a', 'c']);
+    });
+
+    it('sessionGraph groups by role', () => {
+      const sessions: SessionInfo[] = [
+        { id: 'm1', name: 'Manager', parentIds: [], depth: 0, role: 'manager' },
+        { id: 'i1', name: 'Impl', parentIds: ['m1'], depth: 1, role: 'implementation' },
+        { id: 'r1', name: 'Review', parentIds: ['i1'], depth: 2, role: 'reviewer' },
+      ];
+      const vm = new SessionBreadcrumbsVM({
+        workspaceName: 'test',
+        sessions,
+        currentSessionId: 'i1',
+      });
+
+      const graph = vm.sessionGraph;
+      expect(graph.totalCount).toBe(3);
+      expect(graph.groups.length).toBe(3);
     });
   });
 });

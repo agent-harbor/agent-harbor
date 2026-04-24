@@ -47,6 +47,8 @@ import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { AccountMenu } from '../components/layout/AccountMenu';
+import { DashboardContent } from '../components/layout/DashboardContent';
+import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -497,254 +499,73 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
  * context interactions (keyboard navigation, draft submission). The view
  * components render identically to what users see.
  */
+/** Mock filter options for the dashboard. */
+const mockRepoFilters: FilterOption[] = [
+  { value: 'all', label: 'All repos', icon: '✱' },
+  { value: 'agent-harbor', label: 'agent-harbor', icon: 'A' },
+  { value: 'platform', label: 'platform', icon: 'P' },
+  { value: 'agent-harbor.com', label: 'agent-harbor.com', icon: 'A' },
+];
+
+const mockStatusFilters: FilterOption[] = [
+  { value: 'all', label: 'All status', color: 'bg-gray-400' },
+  { value: 'running', label: 'running', color: 'bg-orange-400' },
+  { value: 'completed', label: 'completed', color: 'bg-green-400' },
+  { value: 'failed', label: 'failed', color: 'bg-red-400' },
+  { value: 'paused', label: 'paused', color: 'bg-yellow-400' },
+];
+
+/**
+ * Story wrapper for DashboardContent.
+ * Maps DraftCardViewProps to InstructionsCardProps and provides mock filters.
+ */
 const TaskFeedContent = (props: {
   drafts: DraftCardViewProps[];
   sessions: SessionCardViewProps[];
 }) => {
   const [repoFilter, setRepoFilter] = createSignal('all');
   const [statusFilter, setStatusFilter] = createSignal('all');
-  const [repoDropdownOpen, setRepoDropdownOpen] = createSignal(false);
-  const [statusDropdownOpen, setStatusDropdownOpen] = createSignal(false);
-  const [_selectedCardIndex, setSelectedCardIndex] = createSignal(-1);
 
-  const repos = ['all', 'agent-harbor', 'platform', 'agent-harbor.com'];
-  const statuses = ['all', 'running', 'completed', 'failed', 'paused'];
-
-  const totalCards = () => props.drafts.length + props.sessions.length;
-
-  // Keyboard navigation handler
-  const handleKeyDown = (e: KeyboardEvent) => {
-    // Ctrl+N — create new draft (log for now)
-    if ((e.ctrlKey || e.metaKey) && e.key === 'n') {
-      e.preventDefault();
-      console.log('Ctrl+N: Create new draft task');
-      return;
-    }
-    // Escape — close any open dropdowns
-    if (e.key === 'Escape') {
-      setRepoDropdownOpen(false);
-      setStatusDropdownOpen(false);
-      return;
-    }
-    // ↑↓ — navigate cards
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      setSelectedCardIndex(i => Math.min(i + 1, totalCards() - 1));
-    }
-    if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      setSelectedCardIndex(i => Math.max(i - 1, -1));
-    }
-  };
+  // Map draft VM props to InstructionsCard props
+  const draftCards = () =>
+    props.drafts.map(draft => ({
+      onSubmit: (text: string) => {
+        draft.onSubmit();
+        console.log('Submit:', text);
+      },
+      onRemove: draft.onRemove,
+      showModelSelector: true as const,
+      availableModels: mockAvailableModels,
+      selectedModels: draft.agentSelections.map(a => ({
+        model: a.model,
+        count: a.instances,
+      })),
+      onModelsChange: (m: Array<{ model: string; count: number }>) => console.log('Models:', m),
+      initialText: draft.prompt,
+      saveStatus: draft.saveStatus,
+      placeholder: draft.promptPlaceholder,
+      ...(draft.validationErrors.length > 0 ? { validationErrors: draft.validationErrors } : {}),
+    }));
 
   return (
-    <section
-      data-testid="task-feed"
-      class="flex h-full flex-col"
-      role="region"
-      aria-label="Dashboard"
-      tabindex="0"
-      onKeyDown={handleKeyDown}
-    >
-      <section class="flex-1 overflow-y-auto" role="region" tabindex="0" aria-label="Dashboard">
-        <div class="p-4">
-          {/* InstructionsCard (drafts) */}
-          <Show when={props.drafts.length > 0}>
-            <div class="mb-2">
-              <div class="space-y-3">
-                <For each={props.drafts}>
-                  {draft => (
-                    <InstructionsCard
-                      onSubmit={text => {
-                        draft.onSubmit();
-                        console.log('Submit draft:', text);
-                      }}
-                      {...(props.drafts.length > 1 ? { onRemove: draft.onRemove } : {})}
-                      showModelSelector={true}
-                      availableModels={mockAvailableModels}
-                      selectedModels={draft.agentSelections.map(a => ({
-                        model: a.model,
-                        count: a.instances,
-                      }))}
-                      onModelsChange={m => console.log('Models:', m)}
-                      initialText={draft.prompt}
-                      saveStatus={draft.saveStatus}
-                      placeholder={draft.promptPlaceholder}
-                      {...(draft.validationErrors.length > 0
-                        ? { validationErrors: draft.validationErrors }
-                        : {})}
-                    />
-                  )}
-                </For>
-              </div>
-            </div>
-          </Show>
-
-          {/* Filters — between InstructionsCard and session grid */}
-          <Show when={props.sessions.length > 0}>
-            <div class="flex items-center gap-2 mb-2 mt-1 text-[10px]">
-              {/* Repo filter dropdown */}
-              <div class="relative">
-                <button
-                  class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer border border-transparent hover:border-default"
-                  onClick={() => {
-                    setRepoDropdownOpen(v => !v);
-                    setStatusDropdownOpen(false);
-                  }}
-                >
-                  <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
-                    {repoFilter() === 'all' ? '✱' : repoFilter()[0]!.toUpperCase()}
-                  </span>
-                  <span>{repoFilter() === 'all' ? 'All repos' : repoFilter()}</span>
-                  <svg
-                    class={`w-2.5 h-2.5 text-muted transition-transform ${repoDropdownOpen() ? 'rotate-180' : ''}`}
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M19 9l-7 7-7-7"
-                    />
-                  </svg>
-                </button>
-                <Show when={repoDropdownOpen()}>
-                  <div class="fixed inset-0 z-40" onClick={() => setRepoDropdownOpen(false)} />
-                  <div class="absolute top-full left-0 mt-1 z-50 w-48 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1">
-                    <For each={repos}>
-                      {repo => (
-                        <button
-                          class={`w-full text-left px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer ${repoFilter() === repo ? 'text-brand bg-brand/5' : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'}`}
-                          onClick={() => {
-                            setRepoFilter(repo);
-                            setRepoDropdownOpen(false);
-                          }}
-                        >
-                          <span class="flex items-center gap-2">
-                            <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
-                              {repo === 'all' ? '✱' : repo[0]!.toUpperCase()}
-                            </span>
-                            {repo === 'all' ? 'All repos' : repo}
-                            <Show when={repoFilter() === repo}>
-                              <span class="ml-auto text-brand">✓</span>
-                            </Show>
-                          </span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-
-              {/* Status filter dropdown */}
-              <div class="relative">
-                <button
-                  class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-mono text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer border border-transparent hover:border-default"
-                  onClick={() => {
-                    setStatusDropdownOpen(v => !v);
-                    setRepoDropdownOpen(false);
-                  }}
-                >
-                  <span
-                    class={`w-1.5 h-1.5 rounded-full ${
-                      statusFilter() === 'running'
-                        ? 'bg-orange-400'
-                        : statusFilter() === 'completed'
-                          ? 'bg-green-400'
-                          : statusFilter() === 'failed'
-                            ? 'bg-red-400'
-                            : 'bg-gray-400'
-                    }`}
-                  />
-                  <span>{statusFilter() === 'all' ? 'All status' : statusFilter()}</span>
-                  <svg
-                    class={`w-2.5 h-2.5 text-muted transition-transform ${statusDropdownOpen() ? 'rotate-180' : ''}`}
-                    fill="none"
-                    stroke="currentColor"
-                    viewBox="0 0 24 24"
-                  >
-                    <path
-                      stroke-linecap="round"
-                      stroke-linejoin="round"
-                      stroke-width="2"
-                      d="M19 9l-7 7-7-7"
-                    />
-                  </svg>
-                </button>
-                <Show when={statusDropdownOpen()}>
-                  <div class="fixed inset-0 z-40" onClick={() => setStatusDropdownOpen(false)} />
-                  <div class="absolute top-full left-0 mt-1 z-50 w-40 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1">
-                    <For each={statuses}>
-                      {status => (
-                        <button
-                          class={`w-full text-left px-3 py-1.5 text-xs font-mono transition-colors cursor-pointer ${statusFilter() === status ? 'text-brand bg-brand/5' : 'text-secondary hover:bg-surface-hover/50 hover:text-heading'}`}
-                          onClick={() => {
-                            setStatusFilter(status);
-                            setStatusDropdownOpen(false);
-                          }}
-                        >
-                          <span class="flex items-center gap-2">
-                            <span
-                              class={`w-1.5 h-1.5 rounded-full ${
-                                status === 'running'
-                                  ? 'bg-orange-400'
-                                  : status === 'completed'
-                                    ? 'bg-green-400'
-                                    : status === 'failed'
-                                      ? 'bg-red-400'
-                                      : status === 'paused'
-                                        ? 'bg-yellow-400'
-                                        : 'bg-gray-400'
-                              }`}
-                            />
-                            {status === 'all' ? 'All status' : status}
-                            <Show when={statusFilter() === status}>
-                              <span class="ml-auto text-brand">✓</span>
-                            </Show>
-                          </span>
-                        </button>
-                      )}
-                    </For>
-                  </div>
-                </Show>
-              </div>
-            </div>
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
-              <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
-            </div>
-          </Show>
-          <Show when={props.drafts.length === 0 && props.sessions.length === 0}>
-            <div class="flex flex-col items-center justify-center py-24 text-center">
-              <div class="mb-6 h-16 w-16 rounded-2xl bg-brand/10 border border-brand/20 flex items-center justify-center">
-                <svg
-                  class="h-8 w-8 text-brand"
-                  fill="none"
-                  stroke="currentColor"
-                  viewBox="0 0 24 24"
-                >
-                  <path
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="1.5"
-                    d="M12 4v16m8-8H4"
-                  />
-                </svg>
-              </div>
-              <h3 class="mb-2 text-xl font-bold text-heading">No tasks yet</h3>
-              <p class="text-sm text-secondary max-w-md">
-                Press{' '}
-                <span class="font-mono text-primary bg-gray-800 px-1.5 py-0.5 rounded text-xs">
-                  Ctrl+N
-                </span>{' '}
-                to create your first draft task and start an agent session.
-              </p>
-            </div>
-          </Show>
+    <DashboardContent
+      drafts={draftCards()}
+      hasSession={props.sessions.length > 0}
+      renderSessions={() => (
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
+          <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
         </div>
-      </section>
-    </section>
+      )}
+      filters={{
+        repos: mockRepoFilters,
+        selectedRepo: repoFilter(),
+        onRepoChange: setRepoFilter,
+        statuses: mockStatusFilters,
+        selectedStatus: statusFilter(),
+        onStatusChange: setStatusFilter,
+      }}
+      onNewDraft={() => console.log('New draft')}
+    />
   );
 };
 
