@@ -140,7 +140,7 @@ describe('M0.6: UserCard Component Tests', () => {
   });
 
   describe('Confirmed State', () => {
-    it('shows confirmed indicator when isConfirmed is true', () => {
+    it('does not show sent indicator when isConfirmed is true', () => {
       render(() => (
         <UserCard
           content="Confirmed message"
@@ -150,16 +150,16 @@ describe('M0.6: UserCard Component Tests', () => {
         />
       ));
 
-      const confirmed = screen.getByTestId('user-input-confirmed');
-      expect(confirmed).toBeTruthy();
-      expect(confirmed.textContent).toContain('Sent');
+      // Sent indicator removed — confirmed messages show no status
+      const confirmed = screen.queryByTestId('user-input-confirmed');
+      expect(confirmed).toBeFalsy();
     });
 
-    it('shows confirmed indicator when isConfirmed is undefined', () => {
+    it('does not show sent indicator when isConfirmed is undefined', () => {
       render(() => <UserCard content="Default state" inputType="text" timestamp="10:30:00" />);
 
-      const confirmed = screen.getByTestId('user-input-confirmed');
-      expect(confirmed).toBeTruthy();
+      const confirmed = screen.queryByTestId('user-input-confirmed');
+      expect(confirmed).toBeFalsy();
     });
 
     it('does not show spinner when confirmed', () => {

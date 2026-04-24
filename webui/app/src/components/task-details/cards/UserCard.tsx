@@ -95,26 +95,6 @@ function Spinner(): JSX.Element {
 }
 
 /**
- * Confirmed checkmark indicator.
- */
-function ConfirmedIndicator(): JSX.Element {
-  return (
-    <div
-      class={`
-        flex items-center gap-1
-        text-xs text-green-400
-      `}
-      data-testid="user-input-confirmed"
-    >
-      <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 13l4 4L19 7" />
-      </svg>
-      <span>Sent</span>
-    </div>
-  );
-}
-
-/**
  * Edit-to-branch button component (M14).
  * Allows users to edit a previous prompt and create a new branch.
  */
@@ -236,8 +216,8 @@ export function UserCard(props: UserCardProps): JSX.Element {
           {/* Status + edit controls — inline below content */}
           <div class="flex items-center justify-between px-3 pt-1">
             <div class="flex-shrink-0" data-testid="status-indicator">
-              <Show when={props.isConfirmed !== false} fallback={<Spinner />}>
-                <ConfirmedIndicator />
+              <Show when={props.isConfirmed === false}>
+                <Spinner />
               </Show>
             </div>
 

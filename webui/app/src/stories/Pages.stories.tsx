@@ -51,7 +51,9 @@ import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { InputRequiredIndicator } from '../components/common/InputRequiredIndicator';
+import { TaskProgressViewer } from '../components/task-details/TaskProgressViewer';
 import type { FeedbackRequest } from '../components/common/FeedbackInbox';
+import type { Milestone } from '../viewmodel/milestone-vm';
 import type { SessionInfo } from '../viewmodel/session-breadcrumbs-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -630,6 +632,7 @@ const TaskFeedContent = (props: {
 }) => {
   const [repoFilter, setRepoFilter] = createSignal('all');
   const [statusFilter, setStatusFilter] = createSignal('all');
+  const [watching, setWatching] = createSignal(false);
 
   // Map draft VM props to InstructionsCard props
   const draftCards = () =>
@@ -657,8 +660,40 @@ const TaskFeedContent = (props: {
       drafts={draftCards()}
       hasSession={props.sessions.length > 0}
       renderSessions={() => (
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
-          <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
+        <div>
+          {/* Watching mode toggle — next to filters */}
+          <div class="flex items-center justify-end mb-2">
+            <button
+              onClick={() => setWatching(v => !v)}
+              class={`flex items-center gap-1.5 text-[10px] px-2 py-1 rounded border cursor-pointer transition-colors ${
+                watching()
+                  ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
+                  : 'border-white/[0.06] text-muted hover:text-primary'
+              }`}
+              title={
+                watching() ? 'Watching: auto-open inbox for new input' : 'Enable watching mode'
+              }
+            >
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                />
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
+                />
+              </svg>
+              {watching() ? 'Watching' : 'Watch'}
+            </button>
+          </div>
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
+            <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
+          </div>
         </div>
       )}
       filters={{
@@ -1164,7 +1199,7 @@ export const DashboardPage: Story = {
 };
 
 /** Shared breadcrumb bar for task details pages */
-const TaskDetailsBreadcrumbs = () => (
+const TaskDetailsBreadcrumbs = (props: { onProgressClick?: () => void }) => (
   <div class="flex items-center gap-1.5">
     {/* Workspace */}
     <button
@@ -1220,7 +1255,7 @@ const TaskDetailsBreadcrumbs = () => (
     <span class="text-xs text-cyan-300 font-medium truncate max-w-[120px]">Claude Opus 4.6</span>
     {/* Clickable progress bar — opens TaskProgressViewer */}
     <button
-      onClick={() => console.log('Open progress viewer')}
+      onClick={() => props.onProgressClick?.()}
       class="flex items-center gap-1 cursor-pointer group ml-1"
       title="Click to view milestones & sessions"
     >
@@ -1232,11 +1267,63 @@ const TaskDetailsBreadcrumbs = () => (
   </div>
 );
 
+const mockMilestones: Milestone[] = [
+  {
+    id: 'M0',
+    title: 'Environment Setup',
+    status: 'completed',
+    completedAt: '2026-04-24',
+    deliverables: [
+      { text: 'Project scaffolding', done: true },
+      { text: 'CI pipeline', done: true },
+    ],
+  },
+  {
+    id: 'M1',
+    title: 'User Authentication',
+    status: 'completed',
+    completedAt: '2026-04-24',
+    deliverables: [
+      { text: 'OAuth2 login', done: true },
+      { text: 'Session management', done: true },
+    ],
+  },
+  {
+    id: 'M2',
+    title: 'Rate Limiting',
+    status: 'in_progress',
+    dependsOn: ['M1'],
+    deliverables: [
+      { text: 'Token bucket', done: true },
+      { text: 'Redis backend', done: false },
+      { text: 'Per-endpoint config', done: false },
+    ],
+  },
+  {
+    id: 'M3',
+    title: 'API Documentation',
+    status: 'planned',
+    dependsOn: ['M2'],
+    deliverables: [{ text: 'OpenAPI spec', done: false }],
+  },
+  {
+    id: 'M4',
+    title: 'Deployment',
+    status: 'planned',
+    dependsOn: ['M3'],
+    deliverables: [
+      { text: 'Docker setup', done: false },
+      { text: 'CI/CD pipeline', done: false },
+    ],
+  },
+];
+
 /** Task details view with agent activity and diff viewer (3-column layout). */
 export const TaskDetailsPage: Story = {
   render: () => {
     const [isTaskListVisible, setTaskListVisible] = createSignal(true);
     const [isFilesVisible, setFilesVisible] = createSignal(true);
+    const [showProgress, setShowProgress] = createSignal(false);
     const [branchPos, setBranchPos] = createSignal<number | null>(null);
 
     const session = createSessionViewProps({
@@ -1268,7 +1355,7 @@ export const TaskDetailsPage: Story = {
             </svg>
           </button>
         }
-        headerCenter={<TaskDetailsBreadcrumbs />}
+        headerCenter={<TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} />}
         headerRight={
           <button
             onClick={() => setFilesVisible(v => !v)}
@@ -1282,6 +1369,16 @@ export const TaskDetailsPage: Story = {
           </button>
         }
       >
+        <TaskProgressViewer
+          isOpen={showProgress()}
+          onClose={() => setShowProgress(false)}
+          taskName="Implement OAuth2 authentication"
+          milestones={mockMilestones}
+          currentMilestone="M2"
+          sessions={_mockTaskSessions}
+          currentSessionId="sup"
+          onNavigate={id => console.log('Navigate:', id)}
+        />
         <TaskDetailsContent
           session={session}
           isTaskListVisible={isTaskListVisible()}
