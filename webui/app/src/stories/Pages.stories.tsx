@@ -324,12 +324,13 @@ const AppPageLayout = (props: {
       <div class="flex h-screen flex-col bg-surface-page">
         <header class="relative border-b border-white/10 bg-surface-page/80 px-4 py-2 backdrop-blur-md z-30">
           <div class="flex items-center gap-3">
-            {/* Left: sidebar toggle + logo + breadcrumbs */}
+            {/* Left: hamburger/account menu + sidebar toggle + breadcrumbs */}
             <div class="flex items-center gap-2 flex-shrink-0">
+              <AccountMenu data={mockAccountData} />
               {props.headerLeft}
               {props.headerCenter}
             </div>
-            {/* Right: search + account menu + sidebar toggle */}
+            {/* Right: search + right sidebar toggle */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
               {/* Inline search box */}
               <div class="relative">
@@ -366,7 +367,6 @@ const AppPageLayout = (props: {
                   </div>
                 </Show>
               </div>
-              <AccountMenu data={mockAccountData} />
               {props.headerRight}
             </div>
           </div>
