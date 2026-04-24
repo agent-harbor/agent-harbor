@@ -50,6 +50,9 @@ import { AccountMenu } from '../components/layout/AccountMenu';
 import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
+import { FeedbackInbox, type FeedbackRequest } from '../components/common/FeedbackInbox';
+import { TaskPhaseIndicator } from '../components/common/TaskPhaseIndicator';
+import type { SessionInfo } from '../viewmodel/session-breadcrumbs-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
 import { UserCard } from '../components/task-details/cards/UserCard';
@@ -313,6 +316,90 @@ const mockAccountData: AccountMenuData = {
   ],
 };
 
+// Mock sessions for the SessionGraph in breadcrumbs
+const mockTaskSessions: SessionInfo[] = [
+  {
+    id: 'mgr',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T09:00:00Z',
+  },
+  {
+    id: 'impl',
+    name: 'Implement OAuth2 authentication',
+    parentIds: ['mgr'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T09:05:00Z',
+  },
+  {
+    id: 'coord',
+    name: 'Coordinator',
+    parentIds: ['impl'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T10:30:00Z',
+  },
+  {
+    id: 'rev-sec',
+    name: 'Security Review',
+    parentIds: ['impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T10:32:00Z',
+  },
+  {
+    id: 'rev-test',
+    name: 'Test Integrity',
+    parentIds: ['impl'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T10:33:00Z',
+  },
+  {
+    id: 'sup',
+    name: 'Supervisor',
+    parentIds: ['impl', 'rev-sec', 'rev-test'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'running',
+    createdAt: '2026-04-24T11:00:00Z',
+  },
+];
+
+// Mock feedback requests
+const mockFeedbackRequests: FeedbackRequest[] = [
+  {
+    id: 'fb-1',
+    taskId: 'task-1',
+    taskName: 'OAuth2 Authentication',
+    sessionName: 'Implementation',
+    type: 'options',
+    question: 'Which token storage strategy should we use?',
+    options: [
+      { id: 'httponly', label: 'HttpOnly cookies (recommended)' },
+      { id: 'localstorage', label: 'LocalStorage with encryption' },
+    ],
+    createdAt: '2026-04-24T10:30:00Z',
+  },
+  {
+    id: 'fb-2',
+    taskId: 'task-1',
+    taskName: 'OAuth2 Authentication',
+    sessionName: 'Supervisor',
+    type: 'confirmation',
+    question: 'Security review passed. Deploy to staging?',
+    createdAt: '2026-04-24T11:15:00Z',
+  },
+];
+
 const AppPageLayout = (props: {
   children: any;
   headerLeft?: any;
@@ -369,6 +456,12 @@ const AppPageLayout = (props: {
                   </div>
                 </Show>
               </div>
+              {/* Feedback inbox */}
+              <FeedbackInbox
+                requests={mockFeedbackRequests}
+                onRespond={(id, resp) => console.log('Feedback respond:', id, resp)}
+                onDismiss={id => console.log('Feedback dismiss:', id)}
+              />
               {props.headerRight}
             </div>
           </div>
@@ -553,7 +646,19 @@ const TaskFeedContent = (props: {
       hasSession={props.sessions.length > 0}
       renderSessions={() => (
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
-          <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
+          <For each={props.sessions}>
+            {session => (
+              <div class="relative">
+                <SessionCardView {...session} />
+                {/* Phase indicator overlay on running sessions */}
+                <Show when={session.sessionStatus === 'running'}>
+                  <div class="absolute top-2 right-2">
+                    <TaskPhaseIndicator currentPhase="implementation" />
+                  </div>
+                </Show>
+              </div>
+            )}
+          </For>
         </div>
       )}
       filters={{
@@ -1095,12 +1200,17 @@ export const TaskDetailsPage: Story = {
           </button>
         }
         headerCenter={
-          <SessionBreadcrumbs
-            workspaceName="agent-harbor-webui"
-            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            onNavigate={id => console.log('Navigate to session:', id)}
-            onWorkspaceClick={() => console.log('Back to workspace')}
-          />
+          <div class="flex items-center gap-2">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessions={mockTaskSessions}
+              currentSessionId="sup"
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <TaskPhaseIndicator currentPhase="implementation" />
+          </div>
         }
         headerRight={
           <button
@@ -1159,12 +1269,17 @@ export const TaskDetailsLeftCollapsed: Story = {
           </button>
         }
         headerCenter={
-          <SessionBreadcrumbs
-            workspaceName="agent-harbor-webui"
-            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            onNavigate={id => console.log('Navigate to session:', id)}
-            onWorkspaceClick={() => console.log('Back to workspace')}
-          />
+          <div class="flex items-center gap-2">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessions={mockTaskSessions}
+              currentSessionId="sup"
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <TaskPhaseIndicator currentPhase="implementation" />
+          </div>
         }
         headerRight={
           <button
@@ -1223,12 +1338,17 @@ export const TaskDetailsRightCollapsed: Story = {
           </button>
         }
         headerCenter={
-          <SessionBreadcrumbs
-            workspaceName="agent-harbor-webui"
-            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            onNavigate={id => console.log('Navigate to session:', id)}
-            onWorkspaceClick={() => console.log('Back to workspace')}
-          />
+          <div class="flex items-center gap-2">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessions={mockTaskSessions}
+              currentSessionId="sup"
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <TaskPhaseIndicator currentPhase="implementation" />
+          </div>
         }
         headerRight={
           <button
@@ -1287,12 +1407,17 @@ export const TaskDetailsCenterOnly: Story = {
           </button>
         }
         headerCenter={
-          <SessionBreadcrumbs
-            workspaceName="agent-harbor-webui"
-            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            onNavigate={id => console.log('Navigate to session:', id)}
-            onWorkspaceClick={() => console.log('Back to workspace')}
-          />
+          <div class="flex items-center gap-2">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessions={mockTaskSessions}
+              currentSessionId="sup"
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <TaskPhaseIndicator currentPhase="implementation" />
+          </div>
         }
         headerRight={
           <button
@@ -1351,12 +1476,17 @@ export const TaskDetailsBranchHere: Story = {
           </button>
         }
         headerCenter={
-          <SessionBreadcrumbs
-            workspaceName="agent-harbor-webui"
-            sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
-            onNavigate={id => console.log('Navigate to session:', id)}
-            onWorkspaceClick={() => console.log('Back to workspace')}
-          />
+          <div class="flex items-center gap-2">
+            <SessionBreadcrumbs
+              workspaceName="agent-harbor-webui"
+              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessions={mockTaskSessions}
+              currentSessionId="sup"
+              onNavigate={id => console.log('Navigate to session:', id)}
+              onWorkspaceClick={() => console.log('Back to workspace')}
+            />
+            <TaskPhaseIndicator currentPhase="implementation" />
+          </div>
         }
         headerRight={
           <button
