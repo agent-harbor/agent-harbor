@@ -1,0 +1,91 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Sync ah-lib to Public Repository
+#
+# Pushes ah-lib/ changes to the public agent-harbor/agent-harbor repository
+# when they are merged to main. Only triggers when files under ah-lib/ change.
+#
+# Prerequisites (GitHub Secrets):
+#   CROSS_REPO_TOKEN  - PAT with contents:write scope on agent-harbor/agent-harbor
+#
+# Repository Variables:
+#   ENABLE_PUBLIC_RELEASE  - Set to 'true' to enable sync (guards against missing repo)
+#   PUBLIC_RELEASE_REPO    - Public repo (default: agent-harbor/agent-harbor)
+
+name: Sync ah-lib to public repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'ah-lib/**'
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (show what would be synced without pushing)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-ahlib
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Sync ah-lib
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v5
+        with:
+          path: private
+
+      - name: Checkout public repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+          path: public
+
+      - name: Sync ah-lib directory
+        run: |
+          rsync -av --delete \
+            --exclude='.git' \
+            private/ah-lib/ public/ah-lib/
+
+          cd public
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "No changes to sync"
+            echo "CHANGES=false" >> "$GITHUB_ENV"
+          else
+            echo "Changes detected:"
+            git diff --stat
+            echo "CHANGES=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Commit and push
+        if: ${{ env.CHANGES == 'true' && !inputs.dry_run }}
+        run: |
+          cd public
+          git config user.name "agent-harbor-bot"
+          git config user.email "bot@agent-harbor.com"
+          git add ah-lib/
+          git commit -m "sync: update ah-lib from private repo
+
+          Source commit: ${{ github.sha }}
+          Triggered by: ${{ github.event.head_commit.message || 'manual dispatch' }}"
+          git push
+
+      - name: Dry run summary
+        if: ${{ env.CHANGES == 'true' && inputs.dry_run }}
+        run: |
+          echo "## Dry Run — ah-lib sync" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Would push the following changes:" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cd public && git diff --stat >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

@@ -52,6 +52,59 @@ The TypeScript REST client in `packages/rest-client/` provides typed access to t
 5. Run tests: `npm test`.
 6. Open a pull request.
 
+## Content sync process
+
+This public repository receives automated updates from the private development repository. Understanding this process helps contributors work effectively.
+
+### What gets synced
+
+| Content                 | Private repo path              | Public repo path        | Trigger                         |
+| ----------------------- | ------------------------------ | ----------------------- | ------------------------------- |
+| ah-lib standard library | `ah-lib/`                      | `ah-lib/`               | Changes to `ah-lib/` on main    |
+| Docs site content       | `apps/docs.agent-harbor.com/`  | `docs/`                 | Changes to docs on main         |
+| OpenAPI spec            | `crates/ah-rest-api-contract/` | `api/openapi.json`      | Changes to API contract on main |
+| TypeScript REST client  | `js-libs/rest-client/`         | `packages/rest-client/` | Changes to REST client on main  |
+| Release artifacts       | CI build output                | GitHub Releases         | Version tags (v\*)              |
+
+### How sync works
+
+1. **Private to public**: When changes are merged to `main` in the private repo, GitHub Actions workflows detect which paths changed and push the relevant content to this repository. Each sync creates a commit attributed to `agent-harbor-bot`.
+
+2. **Public to private**: A daily scheduled workflow in the private repo checks for new commits in this public repo (e.g., community PRs) and creates a PR to update the submodule pointer.
+
+3. **npm publishing**: When a release tag (`v*`) is pushed to this repo, the `publish-rest-client` workflow publishes `@agent-harbor/rest-client` to npm.
+
+### For contributors
+
+- **ah-lib and REST client changes**: Submit PRs directly to this repo. They will be reviewed and, once merged, pulled into the private repo via the submodule update workflow.
+- **Bug reports and feature requests**: Use GitHub Issues. The development team triages from the private repo.
+- **OpenAPI spec and docs**: These are generated/synced from the private repo. If you find issues, file a bug report rather than submitting a fix to the generated files.
+
+### For maintainers
+
+The sync workflows in the private repo are:
+
+- `sync-ahlib.yml` -- pushes `ah-lib/` changes
+- `sync-docs.yml` -- pushes docs site content
+- `sync-openapi.yml` -- rebuilds and pushes `api/openapi.json`
+- `sync-rest-client.yml` -- pushes `packages/rest-client/`
+- `update-public-submodule.yml` -- pulls public repo changes into private repo
+
+All sync workflows are guarded by the `ENABLE_PUBLIC_RELEASE` repository variable and use the `CROSS_REPO_TOKEN` secret for authentication.
+
+## Branch protection
+
+The `main` branch has the following protection rules:
+
+- Require pull request reviews before merging (1 approval required)
+- Require status checks to pass before merging:
+  - `Validate OpenAPI spec` (for changes to `api/openapi.json`)
+  - `Publish @agent-harbor/rest-client` (for release tags)
+- Require linear history (no merge commits)
+- Do not allow force pushes
+- Do not allow deletions
+- Allow the `agent-harbor-bot` user to bypass PR requirements for automated sync commits
+
 ## Feedback channels
 
 - **GitHub Issues**: For bugs and feature requests.

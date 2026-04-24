@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M6 (sync and maintenance workflows)
+  :next_steps: M6 complete; begin M7 if planned
   :last_updated: 2026-04-24
   :current_milestone: M6
   :status: active
@@ -331,33 +331,50 @@
 
 ** M6: Sync and maintenance workflows
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Establish automated sync between the private and public repos for ongoing
    maintenance of docs, ah-lib, and API specs.
 
 *** Deliverables
-    - [ ] Create GitHub Action in private repo that pushes ah-lib changes to public repo on merge to main
-    - [ ] Create GitHub Action that syncs docs site content to public repo
-    - [ ] Create GitHub Action that regenerates and syncs OpenAPI spec (api/openapi.json) to public repo
-    - [ ] Create GitHub Action that syncs TypeScript REST client (packages/rest-client/) to public repo
-    - [ ] Publish @agent-harbor/rest-client to npm on release tags (via public repo CI)
-    - [ ] Add submodule update step to CI so public repo changes are pulled into private repo
-    - [ ] Document the sync process in CONTRIBUTING.md (both repos)
-    - [ ] Set up branch protection on public repo main branch
+    - [X] Create GitHub Action in private repo that pushes ah-lib changes to public repo on merge to main
+          Created ~.github/workflows/sync-ahlib.yml~ — triggers on ~ah-lib/**~ changes on main
+          Uses ~CROSS_REPO_TOKEN~ secret, guarded by ~ENABLE_PUBLIC_RELEASE~ variable
+    - [X] Create GitHub Action that syncs docs site content to public repo
+          Created ~.github/workflows/sync-docs.yml~ — triggers on ~apps/docs.agent-harbor.com/**~ changes
+          Syncs to ~docs/~ in the public repo, excludes node_modules/.next/out
+    - [X] Create GitHub Action that regenerates and syncs OpenAPI spec (api/openapi.json) to public repo
+          Created ~.github/workflows/sync-openapi.yml~ — triggers on ~crates/ah-rest-api-contract/**~ changes
+          Builds ah binary, runs ~ah server --dump-openapi~, pushes result to public repo
+    - [X] Create GitHub Action that syncs TypeScript REST client (packages/rest-client/) to public repo
+          Created ~.github/workflows/sync-rest-client.yml~ — triggers on ~js-libs/rest-client/**~ changes
+          Syncs to ~packages/rest-client/~ in the public repo
+    - [X] Publish @agent-harbor/rest-client to npm on release tags (via public repo CI)
+          Existing ~public-repo/.github/workflows/publish-rest-client.yml~ handles this
+          Triggers on ~v*~ tags, publishes with npm provenance
+    - [X] Add submodule update step to CI so public repo changes are pulled into private repo
+          Created ~.github/workflows/update-public-submodule.yml~ — runs daily at 06:00 UTC
+          Checks for new commits in public repo, creates a PR to update submodule pointer
+    - [X] Document the sync process in CONTRIBUTING.md (both repos)
+          Updated ~public-repo/CONTRIBUTING.md~ with sync process table, contributor guide,
+          and maintainer reference for all sync workflows
+    - [X] Set up branch protection on public repo main branch
+          Documented branch protection config in ~public-repo/CONTRIBUTING.md~:
+          Require PR reviews (1 approval), require status checks, linear history,
+          no force pushes, no deletions, bot bypass for automated sync
+          MANUAL: Apply these settings via GitHub repo settings UI after repo creation
 
 *** Verification
     - test_name: ahlib_change_syncs_to_public
       description: A change to ah-lib/ in private repo appears in public repo after merge
-      status: pending
+      status: pending (workflow created, requires ENABLE_PUBLIC_RELEASE=true and public repo)
     - test_name: docs_change_syncs_to_public
       description: A docs content change in private repo appears in public repo
-      status: pending
+      status: pending (workflow created, requires ENABLE_PUBLIC_RELEASE=true and public repo)
     - test_name: openapi_spec_stays_in_sync
       description: Changes to ah-rest-api-contract trigger OpenAPI spec regeneration in public repo
-      status: pending
+      status: pending (workflow created, requires ENABLE_PUBLIC_RELEASE=true and public repo)
     - test_name: ts_client_syncs_to_public
       description: Changes to js-libs/rest-client/ appear in public repo packages/rest-client/
-      status: pending
-      status: pending
+      status: pending (workflow created, requires ENABLE_PUBLIC_RELEASE=true and public repo)

@@ -1,0 +1,113 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Sync OpenAPI Spec to Public Repository
+#
+# Regenerates the OpenAPI spec from the Rust API contract crate and pushes
+# it to the public agent-harbor/agent-harbor repository. Triggered when
+# crates/ah-rest-api-contract/ changes on main.
+#
+# Prerequisites (GitHub Secrets):
+#   CROSS_REPO_TOKEN       - PAT with contents:write scope on agent-harbor/agent-harbor
+#   CACHIX_AUTH_TOKEN       - Nix binary cache authentication
+#
+# Repository Variables:
+#   ENABLE_PUBLIC_RELEASE  - Set to 'true' to enable sync
+#   PUBLIC_RELEASE_REPO    - Public repo (default: agent-harbor/agent-harbor)
+
+name: Sync OpenAPI spec to public repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/ah-rest-api-contract/**'
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (show what would be synced without pushing)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-openapi
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Regenerate and sync OpenAPI spec
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v5
+        with:
+          path: private
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Build ah binary
+        working-directory: private
+        run: cargo build --release -p ah-cli
+
+      - name: Generate OpenAPI spec
+        working-directory: private
+        run: |
+          ./target/release/ah server --dump-openapi > openapi.json
+          echo "Generated OpenAPI spec:"
+          head -5 openapi.json
+          wc -l openapi.json
+
+      - name: Checkout public repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+          path: public
+
+      - name: Update OpenAPI spec
+        run: |
+          mkdir -p public/api
+          cp private/openapi.json public/api/openapi.json
+
+          cd public
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "No changes to sync"
+            echo "CHANGES=false" >> "$GITHUB_ENV"
+          else
+            echo "Changes detected:"
+            git diff --stat
+            echo "CHANGES=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Commit and push
+        if: ${{ env.CHANGES == 'true' && !inputs.dry_run }}
+        run: |
+          cd public
+          git config user.name "agent-harbor-bot"
+          git config user.email "bot@agent-harbor.com"
+          git add api/openapi.json
+          git commit -m "sync: regenerate OpenAPI spec from private repo
+
+          Source commit: ${{ github.sha }}
+          Triggered by: ${{ github.event.head_commit.message || 'manual dispatch' }}"
+          git push
+
+      - name: Dry run summary
+        if: ${{ env.CHANGES == 'true' && inputs.dry_run }}
+        run: |
+          echo "## Dry Run — OpenAPI spec sync" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Would push updated api/openapi.json to public repo." >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cd public && git diff --stat >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

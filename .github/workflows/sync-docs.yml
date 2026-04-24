@@ -1,0 +1,98 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Sync Docs Site Content to Public Repository
+#
+# Pushes docs site content to the public agent-harbor/agent-harbor repository
+# when changes under apps/docs.agent-harbor.com/ are merged to main.
+#
+# Prerequisites (GitHub Secrets):
+#   CROSS_REPO_TOKEN  - PAT with contents:write scope on agent-harbor/agent-harbor
+#
+# Repository Variables:
+#   ENABLE_PUBLIC_RELEASE  - Set to 'true' to enable sync
+#   PUBLIC_RELEASE_REPO    - Public repo (default: agent-harbor/agent-harbor)
+
+name: Sync docs to public repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'apps/docs.agent-harbor.com/**'
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (show what would be synced without pushing)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-docs
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Sync docs site content
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v5
+        with:
+          path: private
+
+      - name: Checkout public repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+          path: public
+
+      - name: Sync docs site content
+        run: |
+          # Sync Nextra site content (pages, components, config) to docs/ in public repo.
+          # Exclude build artifacts and dependencies.
+          mkdir -p public/docs
+          rsync -av --delete \
+            --exclude='.git' \
+            --exclude='node_modules' \
+            --exclude='.next' \
+            --exclude='out' \
+            --exclude='.turbo' \
+            private/apps/docs.agent-harbor.com/ public/docs/
+
+          cd public
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "No changes to sync"
+            echo "CHANGES=false" >> "$GITHUB_ENV"
+          else
+            echo "Changes detected:"
+            git diff --stat
+            echo "CHANGES=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Commit and push
+        if: ${{ env.CHANGES == 'true' && !inputs.dry_run }}
+        run: |
+          cd public
+          git config user.name "agent-harbor-bot"
+          git config user.email "bot@agent-harbor.com"
+          git add docs/
+          git commit -m "sync: update docs site content from private repo
+
+          Source commit: ${{ github.sha }}
+          Triggered by: ${{ github.event.head_commit.message || 'manual dispatch' }}"
+          git push
+
+      - name: Dry run summary
+        if: ${{ env.CHANGES == 'true' && inputs.dry_run }}
+        run: |
+          echo "## Dry Run — docs sync" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Would push the following changes:" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cd public && git diff --stat >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

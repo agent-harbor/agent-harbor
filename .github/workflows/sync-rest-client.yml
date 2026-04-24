@@ -1,0 +1,95 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Sync TypeScript REST Client to Public Repository
+#
+# Pushes the TypeScript REST client from js-libs/rest-client/ to the
+# public agent-harbor/agent-harbor repository's packages/rest-client/
+# when changes are merged to main.
+#
+# Prerequisites (GitHub Secrets):
+#   CROSS_REPO_TOKEN  - PAT with contents:write scope on agent-harbor/agent-harbor
+#
+# Repository Variables:
+#   ENABLE_PUBLIC_RELEASE  - Set to 'true' to enable sync
+#   PUBLIC_RELEASE_REPO    - Public repo (default: agent-harbor/agent-harbor)
+
+name: Sync REST client to public repo
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'js-libs/rest-client/**'
+
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (show what would be synced without pushing)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: sync-rest-client
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    name: Sync TypeScript REST client
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+
+    steps:
+      - name: Checkout private repo
+        uses: actions/checkout@v5
+        with:
+          path: private
+
+      - name: Checkout public repo
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          token: ${{ secrets.CROSS_REPO_TOKEN }}
+          path: public
+
+      - name: Sync REST client
+        run: |
+          mkdir -p public/packages/rest-client
+          rsync -av --delete \
+            --exclude='node_modules' \
+            --exclude='dist' \
+            --exclude='.yarn' \
+            private/js-libs/rest-client/ public/packages/rest-client/
+
+          cd public
+          if git diff --quiet && git diff --cached --quiet; then
+            echo "No changes to sync"
+            echo "CHANGES=false" >> "$GITHUB_ENV"
+          else
+            echo "Changes detected:"
+            git diff --stat
+            echo "CHANGES=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Commit and push
+        if: ${{ env.CHANGES == 'true' && !inputs.dry_run }}
+        run: |
+          cd public
+          git config user.name "agent-harbor-bot"
+          git config user.email "bot@agent-harbor.com"
+          git add packages/rest-client/
+          git commit -m "sync: update TypeScript REST client from private repo
+
+          Source commit: ${{ github.sha }}
+          Triggered by: ${{ github.event.head_commit.message || 'manual dispatch' }}"
+          git push
+
+      - name: Dry run summary
+        if: ${{ env.CHANGES == 'true' && inputs.dry_run }}
+        run: |
+          echo "## Dry Run — REST client sync" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Would push the following changes:" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cd public && git diff --stat >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
