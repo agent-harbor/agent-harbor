@@ -78,6 +78,33 @@ pub struct Config {
     /// See `ah starting-points --help` for usage details.
     #[serde(rename = "starting-point")]
     pub starting_point: Option<StartingPointConfig>,
+
+    /// AH-Lib standard library configuration.
+    ///
+    /// Controls paths for the ah-lib runtime asset directory containing review
+    /// agent prompts, skill files, agent system prompts, and workflow commands.
+    #[serde(rename = "ah-lib")]
+    pub ah_lib_config: Option<AhLibConfig>,
+}
+
+/// Configuration for the ah-lib standard library paths.
+///
+/// These paths can also be set via the `--ah-lib` and `--ah-lib-overlay` CLI flags.
+/// CLI flags take precedence over config file values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AhLibConfig {
+    /// Full replacement path for the built-in ah-lib directory.
+    ///
+    /// When set, this directory completely replaces the embedded ah-lib.
+    /// Equivalent to the `--ah-lib` CLI flag.
+    pub path: Option<String>,
+
+    /// Overlay path on top of the built-in (or replaced) ah-lib.
+    ///
+    /// Files found in this directory take precedence over the base ah-lib.
+    /// Other files fall back to the base. Equivalent to `--ah-lib-overlay`.
+    #[serde(rename = "overlay-path")]
+    pub overlay_path: Option<String>,
 }
 
 /// Startup configuration - decisions made before UI initialization
@@ -378,6 +405,7 @@ mod tests {
             }),
             ask: None,
             starting_point: None,
+            ah_lib_config: None,
         };
 
         // Test subsystem access methods
