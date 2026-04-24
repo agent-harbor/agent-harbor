@@ -1663,15 +1663,30 @@ export const NewTaskPage: Story = {
                 <h2 class="text-sm font-semibold text-heading">New Task</h2>
               </div>
               {/* Taller textarea wrapper for new task context */}
-              <style>{`.new-task-textarea textarea { min-height: 120px !important; }`}</style>
+              <style>{`.new-task-textarea textarea { min-height: 140px !important; }`}</style>
               <div class="new-task-textarea">
                 <InstructionsCard
                   onSubmit={text => console.log('Submit new task:', text)}
                   availableModels={mockAvailableModels}
                   selectedModels={[]}
                   onModelsChange={s => console.log('Models:', s)}
-                  placeholder="Describe your task..."
+                  placeholder="Describe your task in detail. The manager agent will select the appropriate repositories and branches..."
                 />
+              </div>
+              {/* Contextual tips */}
+              <div class="mt-4 space-y-2 text-[10px] text-muted font-mono">
+                <p>
+                  💡 The manager agent will automatically select repositories and branches based on
+                  your description.
+                </p>
+                <p>
+                  ⚙ Use the <span class="text-secondary">≡</span> button for advanced options
+                  (sandbox, delivery, execution settings).
+                </p>
+                <p>
+                  ⚔ Select an <span class="text-yellow-400">Arena</span> mode from the agent picker
+                  to compare models head-to-head.
+                </p>
               </div>
             </div>
           </div>
