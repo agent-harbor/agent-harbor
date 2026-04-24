@@ -280,6 +280,78 @@ const oneOff: SessionInfo[] = [
 ];
 
 // =============================================================================
+// Parallel implementations (arena mode — branch at start, never merge)
+// =============================================================================
+
+const parallelImpls: SessionInfo[] = [
+  {
+    id: 'mgr',
+    name: 'Manager',
+    parentIds: [],
+    depth: 0,
+    role: 'manager',
+    status: 'completed',
+    createdAt: '2026-04-24T08:00:00Z',
+  },
+  // Agent A — full iteration
+  {
+    id: 'impl-a',
+    name: 'Agent A — Claude Opus',
+    parentIds: ['mgr'],
+    depth: 1,
+    role: 'implementation',
+    status: 'completed',
+    createdAt: '2026-04-24T08:05:00Z',
+  },
+  {
+    id: 'a-coord',
+    name: 'Coordinator',
+    parentIds: ['impl-a'],
+    depth: 2,
+    role: 'coordinator',
+    status: 'completed',
+    createdAt: '2026-04-24T09:00:00Z',
+  },
+  {
+    id: 'a-rev-sec',
+    name: 'Security Review',
+    parentIds: ['impl-a'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T09:02:00Z',
+  },
+  {
+    id: 'a-rev-test',
+    name: 'Test Integrity',
+    parentIds: ['impl-a'],
+    depth: 2,
+    role: 'reviewer',
+    status: 'completed',
+    createdAt: '2026-04-24T09:03:00Z',
+  },
+  {
+    id: 'a-sup',
+    name: 'Supervisor',
+    parentIds: ['impl-a', 'a-rev-sec', 'a-rev-test'],
+    depth: 3,
+    role: 'supervisor',
+    status: 'completed',
+    createdAt: '2026-04-24T09:30:00Z',
+  },
+  // Agent B — still running
+  {
+    id: 'impl-b',
+    name: 'Agent B — Gemini Pro',
+    parentIds: ['mgr'],
+    depth: 1,
+    role: 'implementation',
+    status: 'running',
+    createdAt: '2026-04-24T08:05:00Z',
+  },
+];
+
+// =============================================================================
 // Meta
 // =============================================================================
 
@@ -341,6 +413,15 @@ export const ResearchRecovery: Story = {
   args: {
     sessions: withResearch,
     currentSessionId: 'impl-2',
+    onNavigate: id => console.log('Navigate:', id),
+  },
+};
+
+/** Two parallel implementations — branch from manager, never merge. Agent A completed a full iteration, Agent B still running. */
+export const ParallelImplementations: Story = {
+  args: {
+    sessions: parallelImpls,
+    currentSessionId: 'impl-b',
     onNavigate: id => console.log('Navigate:', id),
   },
 };
