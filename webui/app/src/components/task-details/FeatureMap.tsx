@@ -88,7 +88,7 @@ function usePriorityScrub(
     e.preventDefault();
     e.stopPropagation();
     const startP = parseInt(currentPriority.slice(1), 10);
-    setScrubbing({ featureId, startX: e.clientX, startPriority: startP });
+    setScrubbing({ featureId, startX: e.clientY, startPriority: startP });
     setScrubPreview(null);
     (e.target as HTMLElement).setPointerCapture(e.pointerId);
   }
@@ -96,11 +96,11 @@ function usePriorityScrub(
   function onPointerMove(e: PointerEvent) {
     const s = scrubbing();
     if (!s) return;
-    const dx = e.clientX - s.startX;
-    const steps = Math.round(dx / 15); // 15px per step
+    const dy = e.clientY - s.startX; // startX stores startY
+    const steps = Math.round(dy / 12); // 12px per step
     const sc = scale();
     const currentIdx = sc.findIndex(p => parseInt(p.slice(1), 10) === s.startPriority);
-    const newIdx = Math.max(0, Math.min(sc.length - 1, currentIdx - steps)); // left = higher priority
+    const newIdx = Math.max(0, Math.min(sc.length - 1, currentIdx + steps)); // down = lower priority
     setScrubPreview(sc[newIdx]!);
   }
 
@@ -343,11 +343,11 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
                     class={`text-[8px] font-bold px-1 rounded w-7 text-center inline-block select-none ${priorityColor(displayPriority())} ${
                       scrubPreview() ? 'ring-1 ring-cyan-400/50' : ''
                     }`}
-                    style={{ cursor: 'ew-resize' }}
+                    style={{ cursor: 'grab' }}
                     onPointerDown={e =>
                       priorityScrub.onPointerDown(feature.id, feature.priority, e)
                     }
-                    title={`Priority: ${displayPriority()} (drag left/right to change)`}
+                    title={`Priority: ${displayPriority()} (drag up/down to change)`}
                   >
                     {displayPriority()}
                   </span>

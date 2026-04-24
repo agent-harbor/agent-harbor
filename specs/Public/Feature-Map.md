@@ -157,7 +157,7 @@ The precision setting is stored per project and can be toggled in the feature ma
 
 ### Inline Priority Control
 
-Priorities are adjusted by **click-and-drag** on the priority badge: click and drag left/right to decrease/increase the priority number (like numeric value scrubbing in Figma). A small tooltip shows the current value during drag. The change is persisted immediately with no confirmation dialog.
+Priorities are adjusted by **click-and-drag** on the priority badge: click and drag up to increase priority (lower number), drag down to decrease priority (higher number), like numeric value scrubbing in Figma. The cursor changes to a grab hand. A highlight ring shows the preview value during drag. The change is persisted immediately with no confirmation dialog.
 
 Alternatively, clicking the badge without dragging opens a compact inline selector:
 

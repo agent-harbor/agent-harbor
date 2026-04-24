@@ -4,12 +4,9 @@
  *
  * SessionGraph — Flat iteration-aware session listing.
  *
- * Renders the execution loop as a flat vertical list with fork/merge
- * markers. The spine (Manager → Impl → Supervisor → next Impl) is
- * left-aligned. Fork children (reviewers, coordinator) are indented
- * one level between fork-start and fork-end markers.
- *
- * No deep nesting — matches the actual execution loop structure.
+ * Spine (Manager → Impl → Supervisor) is left-aligned.
+ * Fork children (reviewers) between ┬/┴ markers with a continuous
+ * vertical rail on the left connecting them.
  */
 
 import { For, Show, type JSX } from 'solid-js';
@@ -60,14 +57,16 @@ const ROLE_ABBR: Record<string, string> = {
   unknown: '',
 };
 
-const STATUS_DOT: Record<string, string> = {
-  running: 'bg-cyan-400 animate-pulse',
-  completed: 'bg-green-400',
-  failed: 'bg-red-400',
-  cancelled: 'bg-gray-500',
-  queued: 'bg-gray-400',
-  paused: 'bg-yellow-400',
+const STATUS_COLORS: Record<string, string> = {
+  running: '#22d3ee',
+  completed: '#4ade80',
+  failed: '#f87171',
+  cancelled: '#6b7280',
+  queued: '#9ca3af',
+  paused: '#facc15',
 };
+
+const RAIL_X = GRAPH_PADDING + 7;
 
 // =============================================================================
 // Sub-components
@@ -77,37 +76,42 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
   const r = props.row;
   const roleColor = () => ROLE_COLORS[r.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
   const roleAbbr = () => ROLE_ABBR[r.role ?? 'unknown'] ?? '';
-  const statusDot = () => STATUS_DOT[r.status ?? ''] ?? 'bg-gray-500';
-  const indent = () => (r.isForked ? 24 : 0);
+  const statusColor = () => STATUS_COLORS[r.status ?? ''] ?? '#6b7280';
+  const isRunning = () => r.status === 'running';
 
   return (
     <button
       onClick={() => props.onNavigate(r.segmentIds?.[r.segmentIds.length - 1] ?? r.sessionId ?? '')}
       class={`
-        flex items-center w-full text-left font-mono cursor-pointer
+        relative flex items-center w-full text-left font-mono cursor-pointer
         transition-colors hover:bg-surface-hover/30
         ${r.isCurrent ? 'bg-cyan-500/8 text-cyan-300' : 'text-secondary'}
       `}
       style={{
         height: `${ROW_HEIGHT}px`,
-        'padding-left': `${GRAPH_PADDING + indent()}px`,
+        'padding-left': `${r.isForked ? 28 : GRAPH_PADDING}px`,
         'padding-right': `${GRAPH_PADDING}px`,
       }}
       title={`${r.name} (${r.status ?? 'unknown'})${r.isMerge ? ` — merges: ${r.mergeParentNames?.join(', ')}` : ''}`}
       data-testid={`graph-node-${r.sessionId}`}
     >
-      {/* Rail: continuous vertical line for fork items, dot for spine */}
-      <span class="flex-shrink-0 flex items-center justify-center" style={{ width: '14px' }}>
-        {r.isForked ? (
-          <span class="w-px h-full bg-gray-600 absolute left-[15px] top-0 bottom-0" />
-        ) : null}
+      {/* Spine rail: vertical line connecting spine nodes */}
+      {!r.isForked && (
+        <span class="absolute top-0 bottom-0 w-px bg-gray-800" style={{ left: `${RAIL_X}px` }} />
+      )}
+      {/* Fork rail: continuous vertical line for fork children */}
+      {r.isForked && (
         <span
-          class={`relative z-10 ${r.isForked ? 'w-1 h-1 rounded-full bg-gray-500' : 'w-1.5 h-1.5 rounded-full bg-gray-400'}`}
+          class="absolute top-0 bottom-0 w-px bg-gray-600"
+          style={{ left: `${RAIL_X + 14}px` }}
         />
-      </span>
+      )}
 
       {/* Status dot */}
-      <span class={`w-2 h-2 rounded-full flex-shrink-0 ml-1.5 mr-1.5 ${statusDot()}`} />
+      <span
+        class={`w-2 h-2 rounded-full flex-shrink-0 mr-2 ${isRunning() ? 'animate-pulse' : ''}`}
+        style={{ background: statusColor() }}
+      />
 
       {/* Role abbreviation */}
       <Show when={roleAbbr()}>
@@ -142,18 +146,32 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
 }
 
 function ForkMarker(props: { kind: 'start' | 'end'; count?: number }): JSX.Element {
+  const h = Math.round(ROW_HEIGHT * 0.4);
+  const isStart = () => props.kind === 'start';
+
   return (
-    <div
-      class="flex items-center text-gray-600 select-none"
-      style={{
-        height: `${Math.round(ROW_HEIGHT * 0.6)}px`,
-        'padding-left': `${GRAPH_PADDING}px`,
-      }}
-    >
-      <span class="text-[9px] mr-1.5">{props.kind === 'start' ? '┬' : '┴'}</span>
-      <div class="flex-1 h-px bg-gray-700/50" />
-      <Show when={props.kind === 'start' && props.count}>
-        <span class="text-[8px] text-muted ml-1.5 mr-2">{props.count} parallel</span>
+    <div class="relative" style={{ height: `${h}px` }}>
+      {/* Spine rail continues through */}
+      <span class="absolute top-0 bottom-0 w-px bg-gray-800" style={{ left: `${RAIL_X}px` }} />
+      {/* Fork rail continues through */}
+      <span class="absolute top-0 bottom-0 w-px bg-gray-600" style={{ left: `${RAIL_X + 14}px` }} />
+      {/* Horizontal stub connecting spine to fork rail */}
+      <span
+        class="absolute h-px bg-gray-600"
+        style={{
+          left: `${RAIL_X}px`,
+          width: '14px',
+          top: isStart() ? `${h - 1}px` : '0px',
+        }}
+      />
+      {/* Label */}
+      <Show when={isStart() && props.count}>
+        <span
+          class="absolute text-[8px] text-muted font-mono"
+          style={{ left: `${RAIL_X + 20}px`, top: '0px' }}
+        >
+          {props.count} parallel
+        </span>
       </Show>
     </div>
   );
@@ -190,23 +208,26 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
         </Show>
       </div>
 
-      {/* Rows */}
-      <div class="py-0.5">
-        <For each={layout().rows}>
-          {row => (
-            <Show
-              when={row.kind === 'node'}
-              fallback={
-                <ForkMarker
-                  kind={row.kind === 'fork-start' ? 'start' : 'end'}
-                  {...(row.forkCount ? { count: row.forkCount } : {})}
-                />
-              }
-            >
-              <SessionRow row={row} onNavigate={props.onNavigate} />
-            </Show>
-          )}
-        </For>
+      {/* Graph area */}
+      <div class="relative">
+        {/* Rows — each row draws its own rail segment via CSS */}
+        <div class="relative py-1">
+          <For each={layout().rows}>
+            {row => (
+              <Show
+                when={row.kind === 'node'}
+                fallback={
+                  <ForkMarker
+                    kind={row.kind === 'fork-start' ? 'start' : 'end'}
+                    {...(row.forkCount ? { count: row.forkCount } : {})}
+                  />
+                }
+              >
+                <SessionRow row={row} onNavigate={props.onNavigate} />
+              </Show>
+            )}
+          </For>
+        </div>
       </div>
 
       <Show when={props.sessions.length === 0}>
