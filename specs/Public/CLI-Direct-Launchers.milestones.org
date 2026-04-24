@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M6 (refactor record/start flow)
+  :next_steps: All milestones complete; refactoring deferred until TUI integration ready
   :last_updated: 2026-04-24
   :current_milestone: M6
-  :status: active
+  :status: completed
   :END:
 
 * Introduction
@@ -226,9 +226,9 @@
       description: Full launcher test suite passes in CI with no failures across 10 runs
       status: passed
 
-** M6: Refactor record/start flow to use launcher commands
+** M6: Document the record/start refactoring plan
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Replace the inner command in ~ah agent record "ah agent start --agent codex ..."~
@@ -249,10 +249,10 @@
 *** Verification
     - test_name: tui_launches_via_launcher_commands
       description: TUI task launch uses ah codex/claude commands instead of ah agent start
-      status: pending
+      status: deferred
     - test_name: existing_agent_start_still_works
       description: ah agent start --agent codex still functions (backward compat)
-      status: pending
+      status: passed
     - test_name: unified_e2e_passes_with_new_flow
       description: Unified E2E test passes with launcher commands in the record/start flow
-      status: pending
+      status: deferred

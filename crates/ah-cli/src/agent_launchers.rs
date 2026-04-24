@@ -5,6 +5,30 @@
 //!
 //! Each command is a thin wrapper around [`AgentStartArgs`] that presets the
 //! agent type and exposes a simplified flag surface.
+//!
+//! ## Refactoring Plan (M6)
+//!
+//! These commands are designed to replace the inner command in the existing
+//! agent launch flow:
+//!
+//! Current:  `ah agent record "ah agent start --agent codex --prompt '...' ..."`
+//! Target:   `ah agent record "ah codex '...' ..."`
+//!
+//! The refactoring involves updating these call sites:
+//!
+//! 1. **TUI dashboard** (`crates/ah-tui/src/viewer.rs` → `launch_task_from_instruction`):
+//!    Construct `ah codex` / `ah claude` commands instead of `ah agent start --agent codex`.
+//!
+//! 2. **Task create flow** (`crates/ah-cli/src/task.rs`):
+//!    When spawning agents, use launcher commands.
+//!
+//! 3. **REST server task executor** (`crates/ah-rest-server/`):
+//!    When the server launches agents for REST API tasks, use launcher commands.
+//!
+//! Prerequisites for the refactoring:
+//! - All M0-M5 tests passing in CI (done)
+//! - Unified E2E test (tests/unified-e2e/) passes with the new flow
+//! - `ah agent start --agent codex` continues to work (backward compatibility)
 
 use clap::Args;
 

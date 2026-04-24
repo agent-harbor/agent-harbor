@@ -248,6 +248,9 @@ pub(crate) fn handle_mouse_click_for_view(
     }
 }
 
+// TODO(M6): Replace `ah agent start --agent <type>` with the direct launcher
+// command `ah <type>` once the unified E2E test passes with the new flow.
+// See: specs/Public/CLI-Direct-Launchers.milestones.org M6
 pub(crate) async fn launch_task_from_instruction(
     recording_terminal_state: Rc<RefCell<TerminalState>>,
     task_manager: Arc<dyn TaskManager>,
