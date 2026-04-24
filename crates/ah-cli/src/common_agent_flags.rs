@@ -289,3 +289,167 @@ impl CommonAgentFlags {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Helper: create default `CommonAgentFlags` for testing.
+    fn default_flags() -> CommonAgentFlags {
+        CommonAgentFlags {
+            model: None,
+            prompt: None,
+            acp: false,
+            no_sandbox: false,
+            sandbox_type: "local".to_string(),
+            allow_network: None,
+            allow_containers: None,
+            allow_kvm: None,
+            mcp_config: None,
+            account: None,
+            llm_api: None,
+            llm_api_key: None,
+            non_interactive: false,
+            cwd: None,
+            web: false,
+            desktop: None,
+            browser: None,
+            mcp: McpConvenienceFlags::default(),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // MCP convenience flag tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mcp_flags_default_produces_no_servers() {
+        let flags = McpConvenienceFlags::default();
+        assert!(flags.to_mcp_servers().is_empty());
+    }
+
+    #[test]
+    fn mcp_flags_github_produces_github_server() {
+        let flags = McpConvenienceFlags {
+            github: true,
+            ..Default::default()
+        };
+        let servers = flags.to_mcp_servers();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].name, "github");
+        assert_eq!(servers[0].command.as_deref(), Some("npx"));
+        assert_eq!(servers[0].transport_type, McpTransportType::Stdio);
+        assert_eq!(
+            servers[0].args.as_deref(),
+            Some(
+                &[
+                    "-y".to_string(),
+                    "@modelcontextprotocol/server-github".to_string()
+                ][..]
+            )
+        );
+    }
+
+    #[test]
+    fn mcp_flags_multiple_produces_multiple_servers() {
+        let flags = McpConvenienceFlags {
+            github: true,
+            context7: true,
+            slack: true,
+            ..Default::default()
+        };
+        let servers = flags.to_mcp_servers();
+        assert_eq!(servers.len(), 3);
+        let names: Vec<&str> = servers.iter().map(|s| s.name.as_str()).collect();
+        assert!(names.contains(&"github"));
+        assert!(names.contains(&"context7"));
+        assert!(names.contains(&"slack"));
+    }
+
+    // -----------------------------------------------------------------------
+    // ACP mode tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn acp_mode_claude_produces_acp_agent() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags
+            .into_agent_start_args(AgentSoftware::Claude)
+            .expect("Claude should support ACP");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
+        assert_eq!(args.acp_agent_cmd.as_deref(), Some("claude-code-acp"));
+    }
+
+    #[test]
+    fn acp_mode_codex_produces_acp_agent() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let args = flags
+            .into_agent_start_args(AgentSoftware::Codex)
+            .expect("Codex should support ACP");
+        assert_eq!(args.agent, AgentSoftware::Acp);
+        assert!(args.acp_agent_cmd.is_some());
+        assert_eq!(args.acp_agent_cmd.as_deref(), Some("codex-acp"));
+    }
+
+    #[test]
+    fn acp_mode_copilot_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        match flags.into_agent_start_args(AgentSoftware::Copilot) {
+            Ok(_) => panic!("Expected an error for Copilot ACP mode"),
+            Err(e) => {
+                let err_msg = e.to_string();
+                assert!(
+                    err_msg.contains("--acp is not supported"),
+                    "Expected ACP error message, got: {err_msg}",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn acp_mode_gemini_returns_error() {
+        let mut flags = default_flags();
+        flags.acp = true;
+        let result = flags.into_agent_start_args(AgentSoftware::Gemini);
+        assert!(result.is_err(), "Expected an error for Gemini ACP mode");
+    }
+
+    // -----------------------------------------------------------------------
+    // Sandbox default tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sandbox_enabled_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(args.sandbox, "Sandbox should be enabled by default");
+    }
+
+    #[test]
+    fn sandbox_disabled_with_no_sandbox_flag() {
+        let mut flags = default_flags();
+        flags.no_sandbox = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            !args.sandbox,
+            "Sandbox should be disabled when --no-sandbox is set"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Flag passthrough tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn mcp_servers_passed_through_to_agent_start_args() {
+        let mut flags = default_flags();
+        flags.mcp.github = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert_eq!(args.extra_mcp_servers.len(), 1);
+        assert_eq!(args.extra_mcp_servers[0].name, "github");
+    }
+}

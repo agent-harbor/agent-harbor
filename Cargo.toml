@@ -167,6 +167,7 @@ members = [
   "tests/e2e-tests/agent-activity-integration",
   "tests/e2e-tests/ask-expert-integration",
   "tests/e2e-tests/claude-code-fork",
+  "tests/e2e-tests/launcher-commands",
   "tests/e2e-tests/native-tui-mode",
   "tests/e2e-tests/task-executor-integration",
   "tests/fleet-connectivity-harness-local",

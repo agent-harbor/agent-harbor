@@ -1,0 +1,28 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: basic_launcher
+initialPrompt: Write a greeting file
+repo:
+  init: true
+timeline:
+  - llmResponse:
+      - think:
+          - content: I'll create a greeting file
+            relativeTime: 200
+  - agentToolUse:
+      toolName: writeFile
+      args:
+        path: greeting.txt
+        text: Hello from launcher test
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created greeting.txt successfully
+            relativeTime: 200
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: greeting.txt
