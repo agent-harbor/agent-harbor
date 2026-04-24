@@ -3259,6 +3259,31 @@ pub fn handle_client_connection(mut stream: ConnectionStream, daemon: Arc<Mutex<
                     }
                     Request::Truncate((_version, truncate_req)) => {
                         let path = String::from_utf8_lossy(&truncate_req.path).to_string();
+
+                        // Early PATH_MAX / NAME_MAX validation before calling
+                        // handle_fd_open.  Other path-based operations (chmod, chown,
+                        // lchown) go through VFS methods that perform this check
+                        // internally.  truncate goes through handle_fd_open which can
+                        // time out for extremely long paths, so validate up front.
+                        #[cfg(target_os = "macos")]
+                        const PATH_MAX: usize = 1024;
+                        #[cfg(not(target_os = "macos"))]
+                        const PATH_MAX: usize = 4096;
+
+                        let p = std::path::Path::new(&path);
+                        let name_too_long = p.as_os_str().len() > PATH_MAX
+                            || p.components().any(
+                                |c| matches!(c, std::path::Component::Normal(s) if s.len() > 255),
+                            );
+                        if name_too_long {
+                            let response = Response::error(
+                                "truncate failed: name too long".to_string(),
+                                Some(libc::ENAMETOOLONG as u32),
+                            );
+                            send_response(&mut stream, &response);
+                            continue;
+                        }
+
                         // Open via fd_open to resolve path to the backstore file,
                         // then truncate the real fd and close it.
                         let result: Result<(), String> = {
