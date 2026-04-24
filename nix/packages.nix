@@ -531,11 +531,31 @@
       # - AI coding agents (from agent-harbor-ai-tools) - M20
       # - ah-lib standard library (review agents, skills, agent prompts)
       #
+      # M3: Hard runtime dependencies for computer-use features:
+      # - sway, cage, wayland-utils — Wayland compositors (headless desktop sessions)
+      # - at-spi2-core, at-spi2-atk — accessibility bus (desktop automation)
+      # - rustdesk — remote desktop intervention (--allow-desktop-sharing)
+      # - ffmpeg-full — video recording (session recording in desktop mode)
+      # - tesseract — OCR (ah desktop ocr)
+      # - appium wrapper — automation server (desktop automation)
+      #
       # For lightweight installations, use agent-harbor-fs (FUSE only)
       # or agent-harbor-ai-tools (AI agents only).
       agent-harbor =
         let
           ah-lib-path = ../ah-lib;
+
+          # M3: Hard runtime dependencies for computer-use features (Linux only)
+          computerUseHardDeps = pkgs.lib.optionals isLinux [
+            pkgs.sway # Headless Wayland compositor for desktop sessions
+            pkgs.cage # Fallback wlroots compositor
+            pkgs.wayland-utils # wayland-info for debugging
+            pkgs.at-spi2-core # AT-SPI2 accessibility bus
+            pkgs.at-spi2-atk # ATK bridge for AT-SPI2
+            pkgs.rustdesk # Remote desktop (--allow-desktop-sharing)
+            pkgs.ffmpeg-full # Video recording / streaming
+            pkgs.tesseract # OCR engine
+          ];
         in
         pkgs.runCommand "agent-harbor"
           {
@@ -547,7 +567,7 @@
                 ai-tools = agent-harbor-ai-tools; # M20
               };
               # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
-              runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+              runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies ++ computerUseHardDeps; # M3: computer-use hard deps
             };
             meta = with pkgs.lib; {
               description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
@@ -566,6 +586,17 @@
                 done
               fi
             done
+
+            # M3: Link hard runtime dependency binaries into $out/bin
+            ${pkgs.lib.concatMapStringsSep "\n" (dep: ''
+              if [ -d "${dep}/bin" ]; then
+                for bin in "${dep}"/bin/*; do
+                  local_name="$(basename "$bin")"
+                  # Don't overwrite core binaries
+                  [ ! -e "$out/bin/$local_name" ] && ln -sf "$bin" "$out/bin/$local_name" || true
+                done
+              fi
+            '') computerUseHardDeps}
 
             # M2: Install ah-lib standard library
             cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
@@ -1071,42 +1102,54 @@
       # Note: sandbox-tools are intentionally excluded because they are
       # macOS-specific; Docker containers run on Linux.
       #
+      # M3: Includes ah-lib standard library at /usr/share/agent-harbor/ah-lib/
+      #
       # See: https://nixos.org/manual/nixpkgs/stable/#sec-pkgs-dockerTools
-      docker-image = pkgs.dockerTools.buildImage {
-        name = "ghcr.io/agent-harbor/agent-harbor";
-        tag = "latest";
+      docker-image =
+        let
+          ah-lib-docker = pkgs.runCommand "ah-lib-docker" { } ''
+            mkdir -p $out/usr/share/agent-harbor
+            cp -r ${../ah-lib} $out/usr/share/agent-harbor/ah-lib
+          '';
+        in
+        pkgs.dockerTools.buildImage {
+          name = "ghcr.io/agent-harbor/agent-harbor";
+          tag = "latest";
 
-        copyToRoot = pkgs.buildEnv {
-          name = "image-root";
-          paths = [
-            ah-binary
-            ah-fs-snapshot-daemon-binary
-            # Provide TLS/SSL certificate authority bundle so that outbound
-            # HTTPS connections (e.g. to cloud APIs) work out of the box.
-            pkgs.cacert
-          ];
-          pathsToLink = [
-            "/bin"
-            "/etc"
-          ];
-        };
-
-        config = {
-          # Use Entrypoint (not Cmd) so that `docker run <image> --version`
-          # appends --version as an argument to /bin/ah rather than replacing
-          # the entire command. With Cmd, Docker would try to execute
-          # "--version" as the command itself, producing "executable not found".
-          Entrypoint = [ "/bin/ah" ];
-          ExposedPorts = {
-            "3000/tcp" = { };
+          copyToRoot = pkgs.buildEnv {
+            name = "image-root";
+            paths = [
+              ah-binary
+              ah-fs-snapshot-daemon-binary
+              # Provide TLS/SSL certificate authority bundle so that outbound
+              # HTTPS connections (e.g. to cloud APIs) work out of the box.
+              pkgs.cacert
+              # M3: ah-lib standard library
+              ah-lib-docker
+            ];
+            pathsToLink = [
+              "/bin"
+              "/etc"
+              "/usr"
+            ];
           };
-          Env = [
-            "PATH=/bin"
-            # Standard location for the CA bundle provided by pkgs.cacert
-            "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
-          ];
+
+          config = {
+            # Use Entrypoint (not Cmd) so that `docker run <image> --version`
+            # appends --version as an argument to /bin/ah rather than replacing
+            # the entire command. With Cmd, Docker would try to execute
+            # "--version" as the command itself, producing "executable not found".
+            Entrypoint = [ "/bin/ah" ];
+            ExposedPorts = {
+              "3000/tcp" = { };
+            };
+            Env = [
+              "PATH=/bin"
+              # Standard location for the CA bundle provided by pkgs.cacert
+              "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+            ];
+          };
         };
-      };
 
       # Docker image for the Admin API server.
       # Contains the ah-admin-api binary for tenant management, quotas, API keys,

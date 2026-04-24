@@ -231,6 +231,7 @@ jobs:
       #     bin/ah
       #     bin/agentfs-fuse
       #     bin/ah-fs-snapshots-daemon
+      #     share/ah-lib/  (M3: standard library)
       # Run tarball creation inside nix develop to ensure tools like `file`
       # are available on NixOS runners.
       - name: Create portable binaries tarball
@@ -245,6 +246,9 @@ jobs:
             cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
             cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
             cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
+
+            # M3: Include ah-lib standard library in portable tarball
+            cp -r ah-lib "${TARBALL_DIR}/share/ah-lib"
 
             echo "Binary types:"
             file "${TARBALL_DIR}/bin/"*
@@ -475,6 +479,9 @@ jobs:
             cp -L result-agentfs-fuse-portable/bin/agentfs-fuse "${TARBALL_DIR}/bin/"
             cp -L result-ah-portable/bin/ah "${TARBALL_DIR}/bin/"
             cp -L result-ah-fs-snapshots-daemon-portable/bin/ah-fs-snapshots-daemon "${TARBALL_DIR}/bin/"
+
+            # M3: Include ah-lib standard library in portable tarball
+            cp -r ah-lib "${TARBALL_DIR}/share/ah-lib"
 
             echo "Binary types:"
             file "${TARBALL_DIR}/bin/"*

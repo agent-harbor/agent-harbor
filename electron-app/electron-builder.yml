@@ -66,6 +66,11 @@ mac:
   # whose source file doesn't exist, so both arch entries can coexist.
   # Built by: just build-cli-darwin-arm64 (or build-cli-darwin-x64)
   extraResources:
+    # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
+    - from: ../ah-lib
+      to: ah-lib
+      filter:
+        - '**/*'
     - from: ../target/aarch64-apple-darwin/release/ah
       to: cli/ah
       filter:
@@ -187,6 +192,11 @@ win:
   # Bundle CLI binaries for ah webui subprocess and AgentFS WinFSP host
   # Built by: cargo build --release --target x86_64-pc-windows-msvc -p ah-cli -p agentfs-winfsp-host
   extraResources:
+    # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
+    - from: ../ah-lib
+      to: ah-lib
+      filter:
+        - '**/*'
     - from: ../target/x86_64-pc-windows-msvc/release/ah.exe
       to: cli/ah.exe
       filter:
@@ -236,6 +246,11 @@ linux:
   # Bundle CLI binaries for ah webui subprocess
   # Built by: cargo build --release -p ah-cli
   extraResources:
+    # M3: ah-lib standard library (review agents, skills, agent prompts, workflows)
+    - from: ../ah-lib
+      to: ah-lib
+      filter:
+        - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah
       to: cli/ah
       filter:

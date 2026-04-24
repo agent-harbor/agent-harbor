@@ -211,6 +211,11 @@ build_package() {
   local LIBDIR="${staging_dir}/lib"
   local SCRIPTS_DIR="${PROJECT_ROOT}/packaging/nfpm/scripts"
   local SYSTEMD_DIR="${PROJECT_ROOT}/packaging/systemd"
+  # M3: ah-lib standard library directory
+  local AHLIB_DIR="${PROJECT_ROOT}/ah-lib"
+  # M2: Electron app and desktop entry directories
+  local ELECTRON_DIR="${PROJECT_ROOT}/electron-app/release"
+  local DESKTOP_DIR="${PROJECT_ROOT}/packaging/nfpm/desktop"
 
   # nfpm only expands env vars at top level, not in contents[].src paths.
   # Use sed to expand the specific variables we use in the config.
@@ -222,6 +227,9 @@ build_package() {
     -e "s|\${LIBDIR}|${LIBDIR}|g" \
     -e "s|\${SCRIPTS_DIR}|${SCRIPTS_DIR}|g" \
     -e "s|\${SYSTEMD_DIR}|${SYSTEMD_DIR}|g" \
+    -e "s|\${AHLIB_DIR}|${AHLIB_DIR}|g" \
+    -e "s|\${ELECTRON_DIR}|${ELECTRON_DIR}|g" \
+    -e "s|\${DESKTOP_DIR}|${DESKTOP_DIR}|g" \
     "${config_file}" >"${expanded_config}"
 
   # Build the package

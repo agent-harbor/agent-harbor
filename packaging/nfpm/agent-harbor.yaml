@@ -57,6 +57,7 @@ priority: 'optional'
 
 # Runtime dependencies
 # M2: Electron is now a hard dependency (browser-use and computer-use require it)
+# M3: Computer-use hard dependencies added (sway, at-spi2, ffmpeg, tesseract, nodejs)
 # M20: agent-harbor-ai-tools provides AI coding assistants
 # M21: tmux is required for session management
 depends:
@@ -64,12 +65,20 @@ depends:
   - agent-harbor-ai-tools
   - tmux
   - nodejs
+  # M3: Computer-use hard dependencies
+  - sway
+  - at-spi2-core
+  - ffmpeg
+  - tesseract-ocr
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
+# M3: GUI testing tools (xvfb, wf-recorder) and alternative tools are soft deps
 # zellij is an alternative terminal multiplexer to tmux
 # Electron GUI-related deps from the former agent-harbor-gui package
 recommends:
   - zellij
+  - xvfb
+  - wf-recorder
   - libgtk-3-0
   - libnotify4
   - libnss3

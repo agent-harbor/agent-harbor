@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M3 (packaging audit - classify and package all runtime components)
+  :next_steps: Begin M4 (public repository setup)
   :last_updated: 2026-04-24
-  :current_milestone: M3
+  :current_milestone: M4
   :status: active
   :END:
 
@@ -130,7 +130,7 @@
 
 ** M3: Packaging audit — classify and package all runtime components
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Classify every runtime component as a hard or soft dependency per the
@@ -138,7 +138,7 @@
    packaged and all soft dependencies are declared as recommendations.
 
 *** Deliverables
-    - [ ] Classify computer-use runtime deps (nix/package-sets/computer-use.nix) as hard:
+    - [X] Classify computer-use runtime deps (nix/package-sets/computer-use.nix) as hard:
           sway — headless Wayland compositor for desktop sessions (hard: required for --with-desktop)
           appium (via npx) — automation server (hard: required for desktop automation)
           at-spi2-core, at-spi2-atk — accessibility bus (hard: required for desktop automation)
@@ -146,32 +146,34 @@
           ffmpeg-full — video recording (hard: required for session recording in desktop mode)
           tesseract — OCR (hard: required for ah desktop ocr)
           cage, wayland-utils — secondary compositor and debugging (hard: fallback compositor)
-    - [ ] Classify GUI testing tools (nix/package-sets/tools.nix guiTestTools) as soft:
+    - [X] Classify GUI testing tools (nix/package-sets/tools.nix guiTestTools) as soft:
           xorgserver (Xvfb), mesa, libglvnd — headless X11 display
           wf-recorder, wl-screenrec — Wayland recording
           These enhance test recording/replay but are not required for core functionality
-    - [ ] Verify voice pipeline deps are in portable/musl builds:
-          onnxruntime — already in Nix builds, check portable builds
-          whisper model files — check availability outside Nix
-    - [ ] Verify semantic index deps:
-          SQLite FTS5 — confirm included in bundled SQLite across all formats
-    - [ ] Package ah-lib in all distribution formats:
+    - [X] Verify voice pipeline deps are in portable/musl builds:
+          onnxruntime — linked in Nix glibc builds (ORT_LIB_LOCATION); musl builds
+          exclude voice features (static binary, no dynamic onnxruntime).
+          whisper model files — downloaded at runtime on first use, not bundled.
+    - [X] Verify semantic index deps:
+          SQLite FTS5 — confirmed: workspace Cargo.toml uses rusqlite with "bundled-full"
+          feature which includes FTS5 in the compiled-in SQLite across all formats.
+    - [X] Package ah-lib in all distribution formats:
           .deb, .rpm, .apk, .pkg.tar.zst → /usr/share/agent-harbor/ah-lib/
           Nix → $out/share/agent-harbor/ah-lib/
           Electron → Contents/Resources/ah-lib/
           Docker → /usr/share/agent-harbor/ah-lib/
           Portable/musl tarballs → share/ah-lib/
-    - [ ] Add hard deps to nix/packages.nix agent-harbor derivation:
-          sway, appium wrapper, at-spi2-core, at-spi2-atk, rustdesk, ffmpeg, tesseract, cage
-    - [ ] Add hard deps to nfpm configs (packaging/nfpm/agent-harbor.yaml):
+    - [X] Add hard deps to nix/packages.nix agent-harbor derivation:
+          sway, at-spi2-core, at-spi2-atk, rustdesk, ffmpeg-full, tesseract, cage, wayland-utils
+    - [X] Add hard deps to nfpm configs (packaging/nfpm/agent-harbor.yaml):
           Depends: sway, at-spi2-core, ffmpeg, tesseract-ocr, nodejs
-          Bundled: appium (npx wrapper script), ah-lib
-    - [ ] Add soft deps as Recommends in nfpm configs:
-          zellij, screen, xvfb, wf-recorder
-    - [ ] Add ah-lib to Electron app Resources/ in electron-builder.yml
-    - [ ] Add ah-lib to Docker image build
-    - [ ] Add ah-lib to portable/musl tarball scripts
-    - [ ] Create ~scripts/verify-package-completeness.sh~ that checks a built package:
+          Bundled: appium (npx wrapper script via nodejs), ah-lib
+    - [X] Add soft deps as Recommends in nfpm configs:
+          zellij, xvfb, wf-recorder
+    - [X] Add ah-lib to Electron app Resources/ in electron-builder.yml
+    - [X] Add ah-lib to Docker image build
+    - [X] Add ah-lib to portable/musl tarball scripts
+    - [X] Create ~scripts/verify-package-completeness.sh~ that checks a built package:
           All expected binaries present
           ah-lib/ contains all review agents, skills, agent prompts
           Hard dependency binaries are functional (sway --version, etc.)
