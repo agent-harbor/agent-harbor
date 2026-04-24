@@ -1,0 +1,285 @@
+#+TITLE: AH-Lib Standard Library, Packaging Consolidation, and Public Release Infrastructure
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0 (ah-lib directory structure and loader)
+  :last_updated: 2026-04-24
+  :current_milestone: M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Introduce the ah-lib standard library concept, consolidate CLI+GUI packaging, audit and fix missing package components, and set up public release infrastructure on agent-harbor/agent-harbor
+  :related_specs: Packaging.md, CLI.md, Long-Horizon-Task-Execution.md, Code-Review-Agents/Code-Review-Agents-Overview.md, Computer-Use/Computer-Use.md, Workflows.md
+  :END:
+
+  Agent Harbor ships a growing set of assets that agents consume at runtime:
+  review agent prompts, skill files, workflow commands, and system prompts for
+  the long-horizon orchestration agents. These are currently scattered across
+  ~specs/Public/~ and baked into the binary via ~include_str!~. This initiative
+  introduces *ah-lib*, a single directory of runtime assets that is:
+
+  - Packaged as part of every distribution artifact
+  - Overridable via ~--ah-lib~ (full replacement) and ~--ah-lib-overlay~ (selective patching)
+  - Published to the ~agent-harbor/agent-harbor~ public repository
+
+  In parallel, we retire the CLI/GUI package split (browser-use and computer-use
+  depend on Electron/Playwright), audit for unpackaged components, and redirect
+  release artifacts to the public repository.
+
+* Milestones
+
+** M0: ah-lib directory structure and loader
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Define the canonical ah-lib directory layout and implement the Rust loader
+   that discovers and reads it at runtime.
+
+*** Deliverables
+    - [ ] Create ~ah-lib/~ directory at repository root with the following structure:
+          ~review-agents/~ — shared harness + 12 reviewer prompts
+          ~skills/~ — skill files (Desktop-Automation.md, etc.)
+          ~agents/~ — system prompts (Implementation-Agent.md, Manager-Agent.md)
+          ~workflows/~ — standard workflow commands
+          ~README.md~ — index and usage guide
+    - [ ] Populate ah-lib from existing spec files (copy, not move — specs remain authoritative):
+          review-agents/ from specs/Public/Code-Review-Agents/
+          skills/ from specs/Public/Computer-Use/Skills/
+          agents/ from specs/Public/Implementation-Agent.md, Manager-Agent.md
+    - [ ] Create ~ah-lib-types~ crate (or module in ah-core) with:
+          ~AhLib~ struct that resolves and caches the ah-lib directory
+          ~AhLibLoader::new(base_path, overlay_path)~ constructor
+          Methods: ~review_agent(name)~, ~skill(name)~, ~agent_prompt(name)~, ~workflow(name)~
+          Overlay logic: check overlay first, fall back to base
+    - [ ] Add ~--ah-lib <PATH>~ and ~--ah-lib-overlay <PATH>~ global CLI flags to ~Cli~ struct in lib.rs
+    - [ ] Thread AhLib through to existing consumers:
+          review.rs (review agent prompts)
+          agent/start.rs (desktop skill file currently loaded via include_str!)
+          Long-horizon loop driver (coordinator, supervisor, implementation prompts)
+    - [ ] Embed ah-lib in the ah binary via rust-embed as fallback when no external path is configured
+
+*** Verification
+    - test_name: ah_lib_loader_resolves_review_agents
+      description: AhLib loads all 12 review agent prompts from the standard directory
+      status: pending
+    - test_name: ah_lib_overlay_replaces_single_file
+      description: With --ah-lib-overlay pointing to a dir with one file, that file is used while others fall back to base
+      status: pending
+    - test_name: ah_lib_full_replace
+      description: With --ah-lib pointing to a custom dir, only files from that dir are available
+      status: pending
+
+** M1: Wire ah-lib into existing code paths
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Replace all include_str! and hardcoded spec paths with AhLib lookups.
+
+*** Deliverables
+    - [ ] Replace ~include_str!("../../../../specs/Public/Computer-Use/Skills/Desktop-Automation.md")~ in agent/start.rs with ~ah_lib.skill("desktop-automation")~
+    - [ ] Update ~ah review~ command to load reviewer prompts from ~ah_lib.review_agent(name)~ instead of hardcoded paths
+    - [ ] Update coordinator prompt in Long-Horizon spec references to use ah-lib paths
+    - [ ] Update supervisor prompt to load from ah-lib
+    - [ ] Update implementation agent prompt to load from ah-lib
+    - [ ] Add ah-lib path to configuration schema (config key: ~ah-lib.path~, ~ah-lib.overlay-path~)
+
+*** Verification
+    - test_name: ah_review_uses_ahlib_prompts
+      description: ah review loads reviewer prompts from ah-lib, not hardcoded paths
+      status: pending
+    - test_name: desktop_skill_from_ahlib
+      description: Desktop automation skill file is loaded from ah-lib
+      status: pending
+
+** M2: Package consolidation — retire CLI/GUI split
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Merge agent-harbor-cli and agent-harbor-gui into a single ~agent-harbor~
+   package. Browser-use and computer-use now depend on Electron and Playwright,
+   making the CLI-only package insufficient for full functionality.
+
+*** Deliverables
+    - [ ] Update ~packaging/nfpm/agent-harbor.yaml~ to include Electron app assets (or depend on Electron)
+    - [ ] Remove separate ~agent-harbor-gui~ electron-builder Linux outputs, merge into main package
+    - [ ] Update ~nix/packages.nix~:
+          Merge agent-harbor-cli-internal + agent-harbor-gui into single agent-harbor derivation
+          Keep agent-harbor-fs as a lightweight subset for users who only need FUSE
+          Keep agent-harbor-ai-tools as a separate package (external binaries)
+    - [ ] Update ~flake.nix~ package outputs to reflect merged structure
+    - [ ] Update ~electron-app/electron-builder.yml~ Linux section to build as part of agent-harbor (not agent-harbor-gui)
+    - [ ] Update install script (~install/install.sh~) to install single unified package
+    - [ ] Update Homebrew formula (~packaging/homebrew/agent-harbor.rb~) to include Electron
+    - [ ] Update Packaging.md spec to document new unified structure:
+          agent-harbor (everything: CLI + Electron + FUSE + daemon)
+          agent-harbor-fs (FUSE only, lightweight)
+          agent-harbor-ai-tools (third-party agent binaries)
+
+*** Verification
+    - test_name: unified_package_includes_electron
+      description: The agent-harbor .deb contains Electron and ah CLI binaries
+      status: pending
+    - test_name: ah_desktop_works_from_unified_package
+      description: ah agent start --with-desktop works from the unified package
+      status: pending
+
+** M3: Packaging audit — identify and fix unpackaged components
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Audit all runtime components against what's actually packaged. Fix gaps.
+
+*** Deliverables
+    - [ ] Audit: Computer-use runtime dependencies (from nix/package-sets/computer-use.nix):
+          sway, cage, wayland-utils — headless Wayland compositors for desktop sessions
+          appium (via npx) — automation server
+          at-spi2-core, at-spi2-atk — accessibility bus
+          rustdesk — remote desktop intervention
+          ffmpeg-full — video recording
+          tesseract — OCR
+          Determine which are dev-only vs production runtime, package accordingly
+    - [ ] Audit: GUI testing tools (from nix/package-sets/tools.nix guiTestTools):
+          xorgserver (Xvfb), mesa, libglvnd — needed for headless display
+          wf-recorder, wl-screenrec — Wayland recording
+          Determine which are needed in production desktop sessions
+    - [ ] Audit: Voice pipeline dependencies:
+          onnxruntime — already in Nix builds, verify it's in portable/musl builds
+          whisper model files — verify availability in packaged deployments
+    - [ ] Audit: Semantic index dependencies:
+          SQLite FTS5 — verify included in packaged SQLite
+    - [ ] Audit: ah-lib directory itself — ensure it's included in all package formats:
+          .deb, .rpm, .apk, .pkg.tar.zst (nfpm)
+          Nix bundler packages
+          Electron app bundle (Resources/)
+          Docker image
+          Portable/musl tarballs
+    - [ ] Fix: Add missing components to nix/packages.nix and nfpm configs
+    - [ ] Fix: Add ah-lib to Electron app Resources/ in electron-builder.yml
+    - [ ] Fix: Add ah-lib to Docker image
+    - [ ] Fix: Add ah-lib to portable/musl tarballs
+    - [ ] Create ~scripts/verify-package-completeness.sh~ that checks a built package contains all required files
+
+*** Verification
+    - test_name: deb_contains_ahlib
+      description: Built .deb package contains ah-lib/ directory with all expected files
+      status: pending
+    - test_name: docker_image_contains_ahlib
+      description: Docker image includes ah-lib/ at expected path
+      status: pending
+    - test_name: portable_tarball_contains_ahlib
+      description: Portable tarball includes ah-lib/ directory
+      status: pending
+    - test_name: electron_bundle_contains_ahlib
+      description: Electron app Resources/ contains ah-lib/
+      status: pending
+    - test_name: desktop_session_deps_packaged
+      description: sway, appium, at-spi2 are available in unified package on Linux
+      status: pending
+
+** M4: Public repository setup (agent-harbor/agent-harbor)
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Set up the public agent-harbor/agent-harbor repository with the right content
+   and structure. The repo serves as: issue tracker, docs site source, machine-
+   readable API spec, ah-lib distribution, and release artifact host.
+
+*** Deliverables
+    - [ ] Populate agent-harbor/agent-harbor with initial content:
+          README.md — adapted from main repo README (proprietary license, not AGPL)
+          LICENSE — proprietary license text
+          AGENTS.md — instructions for agents working with AH
+    - [ ] Migrate docs site sources:
+          Move apps/docs.agent-harbor.com/ content to public repo (docs/ or apps/docs/)
+          Keep the Nextra site generator config, components, and MDX content
+          Update docs site CI/CD to build from public repo
+    - [ ] Publish machine-readable REST API spec:
+          Copy specs/Public/REST-Service/API.md as api/REST-API.md
+          Consider generating OpenAPI spec from the Rust types in ah-rest-api-contract
+    - [ ] Publish ah-lib as a directory in the public repo:
+          ah-lib/ — verbatim copy of the standard library
+          Users can fork and customize, then point --ah-lib at their fork
+    - [ ] Add the public repo as a Git submodule in the main repo:
+          .gitmodules: [submodule "agent-harbor"] path = agent-harbor url = ...
+          Similar to existing platform submodule
+    - [ ] Update existing docs workflows to work via submodule path
+    - [ ] Create CONTRIBUTING.md for the public repo (issue templates, feedback channels)
+
+*** Verification
+    - test_name: public_repo_has_readme
+      description: agent-harbor/agent-harbor contains README.md with proprietary license
+      status: pending
+    - test_name: public_repo_has_ahlib
+      description: agent-harbor/agent-harbor contains ah-lib/ with review agents and skills
+      status: pending
+    - test_name: docs_site_builds_from_public_repo
+      description: Nextra docs site builds successfully from public repo sources
+      status: pending
+
+** M5: Release artifacts to public repository
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Redirect release artifact uploads from the private blocksense-network/agent-harbor
+   to the public agent-harbor/agent-harbor repository.
+
+*** Deliverables
+    - [ ] Update ~.github/workflows/release.yml~:
+          Change ~softprops/action-gh-release~ target to ~agent-harbor/agent-harbor~
+          Use a cross-repo PAT or deploy key for authentication
+          Ensure release notes are generated correctly for the public repo
+    - [ ] Update Homebrew tap staging (~stage-homebrew-tap-release-assets~):
+          Verify homebrew-tap already points to public org (agent-harbor/homebrew-tap)
+          Ensure DMG, CLI tarballs, and cask are staged correctly
+    - [ ] Update install script endpoints:
+          Verify install.agent-harbor.com still works with new release location
+          Update any hardcoded GitHub API URLs to point to public repo
+    - [ ] Update Docker image publishing:
+          Push to ghcr.io/agent-harbor/agent-harbor (public) in addition to or instead of blocksense-network
+    - [ ] Update package repository metadata:
+          APT/YUM/Alpine/Arch repos download URLs should reference public releases
+    - [ ] Add release workflow to public repo that mirrors or triggers from private repo tags
+    - [ ] Test full release pipeline with a dry-run tag
+
+*** Verification
+    - test_name: dry_run_release_uploads_to_public
+      description: A dry-run release creates artifacts and verifies they would upload to agent-harbor/agent-harbor
+      status: pending
+    - test_name: install_script_downloads_from_public
+      description: install.sh fetches binaries from public repo releases
+      status: pending
+    - test_name: homebrew_installs_from_public
+      description: brew install agent-harbor/tap/agent-harbor fetches from public releases
+      status: pending
+
+** M6: Sync and maintenance workflows
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Establish automated sync between the private and public repos for ongoing
+   maintenance of docs, ah-lib, and API specs.
+
+*** Deliverables
+    - [ ] Create GitHub Action in private repo that pushes ah-lib changes to public repo on merge to main
+    - [ ] Create GitHub Action that syncs docs site content to public repo
+    - [ ] Create GitHub Action that syncs REST API spec to public repo
+    - [ ] Add submodule update step to CI so public repo changes are pulled into private repo
+    - [ ] Document the sync process in CONTRIBUTING.md (both repos)
+    - [ ] Set up branch protection on public repo main branch
+
+*** Verification
+    - test_name: ahlib_change_syncs_to_public
+      description: A change to ah-lib/ in private repo appears in public repo after merge
+      status: pending
+    - test_name: docs_change_syncs_to_public
+      description: A docs content change in private repo appears in public repo
+      status: pending
