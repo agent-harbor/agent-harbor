@@ -295,10 +295,20 @@ impl AgentExecutor {
                 | "qwen"
         );
 
+        let is_acp_type = agent_type.eq_ignore_ascii_case("acp");
+
         let mut agent_args = if has_launcher {
             vec![
                 exe_path.clone(),
                 agent_type.to_string(),
+                "--no-sandbox".to_string(),
+            ]
+        } else if is_acp_type {
+            // ACP agents use `ah acp client` instead of `ah agent start --agent acp`
+            vec![
+                exe_path.clone(),
+                "acp".to_string(),
+                "client".to_string(),
                 "--no-sandbox".to_string(),
             ]
         } else {
@@ -344,8 +354,8 @@ impl AgentExecutor {
         if let Some(snapshot_id) = &snapshot_id {
             agent_args.push("--from-snapshot".to_string());
             agent_args.push(snapshot_id.clone());
-        } else if has_launcher {
-            // Launcher commands take prompt as a positional argument
+        } else if has_launcher || is_acp_type {
+            // Launcher and acp client commands take prompt as a positional argument
             agent_args.push(prompt.to_string());
         } else {
             // ah agent start takes --prompt as a named flag

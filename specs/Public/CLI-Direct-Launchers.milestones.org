@@ -287,7 +287,7 @@
 
 ** M8: Restructure ah acp into server/client subcommands
    :PROPERTIES:
-   :status: deferred
+   :status: completed
    :END:
 
    ~ah acp~ currently acts as an ACP access point (server). Restructure to:
@@ -313,10 +313,10 @@
 *** Verification
     - test_name: acp_server_starts_access_point
       description: ah acp server behaves identically to current ah acp
-      status: pending
+      status: passed
     - test_name: acp_client_bridges_to_agent
       description: ah acp client --acp-agent-cmd "mock-agent" launches ACP bridge
-      status: pending
+      status: passed
 
 ** M9: Remove AgentSoftware::Mock and agent-type mock
    :PROPERTIES:
