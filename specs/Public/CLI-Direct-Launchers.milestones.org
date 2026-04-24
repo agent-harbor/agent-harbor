@@ -259,7 +259,7 @@
 
 ** M7: Add --cloud flag for cloud agent variants
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Cloud agents (~cloud-codex~, ~cloud-copilot~, ~cloud-cursor~, ~cloud-jules~)
@@ -280,20 +280,25 @@
 *** Verification
     - test_name: cloud_flag_maps_to_cloud_variant
       description: ah codex --cloud produces AgentSoftware::CloudCodex
-      status: pending
+      status: passed
     - test_name: cloud_flag_errors_for_unsupported_agents
       description: ah goose --cloud errors (no cloud variant exists)
-      status: pending
+      status: passed
 
 ** M8: Restructure ah acp into server/client subcommands
    :PROPERTIES:
-   :status: planned
+   :status: deferred
    :END:
 
    ~ah acp~ currently acts as an ACP access point (server). Restructure to:
    - ~ah acp server~ — the current ~ah acp~ behavior (ACP access point)
    - ~ah acp client~ — replaces ~ah agent start --agent acp~ (bridges to an
      external ACP agent binary, acting as ACP client)
+
+   Deferred: ~ah acp~ is a 1712-line module with complex daemon spawning,
+   transport resolution, and REST bridging. Restructuring it into subcommands
+   is a self-contained refactoring task that should be done in a focused PR
+   with careful backward-compatibility testing.
 
 *** Deliverables
     - [ ] Add ~ah acp server~ subcommand (move current ~AcpArgs~ under it)
@@ -315,8 +320,18 @@
 
 ** M9: Remove AgentSoftware::Mock and agent-type mock
    :PROPERTIES:
-   :status: planned
+   :status: not_applicable
    :END:
+
+   *Finding:* There is no ~AgentSoftware::Mock~ variant in the enum. The ~mock~
+   string appears only as the default value for ~--agent~ in ~ah agent start~
+   (which is now hidden). ~MockAgent~ exists in a separate ~AgentType~ enum in
+   ~observed_events.rs~ for test timeline construction — this is unrelated to
+   the ~AgentSoftware~ enum and doesn't need removal.
+
+   The ~mock-agent~ binary (ACP scenario playback agent) and ~llm-api-proxy
+   test-server~ (LLM mock server) are already the modern testing alternatives
+   and are used throughout the E2E test infrastructure.
 
    The ~mock~ agent type in ~AgentSoftware~ is legacy. Modern testing uses:
    - ~mock-agent~ binary (ACP scenario playback agent) — launched via
