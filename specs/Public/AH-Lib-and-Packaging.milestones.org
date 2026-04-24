@@ -128,42 +128,53 @@
       description: ah agent start --with-desktop works from the unified package
       status: pending
 
-** M3: Packaging audit — identify and fix unpackaged components
+** M3: Packaging audit — classify and package all runtime components
    :PROPERTIES:
    :status: planned
    :END:
 
-   Audit all runtime components against what's actually packaged. Fix gaps.
+   Classify every runtime component as a hard or soft dependency per the
+   dependency model in Packaging.md, then ensure all hard dependencies are
+   packaged and all soft dependencies are declared as recommendations.
 
 *** Deliverables
-    - [ ] Audit: Computer-use runtime dependencies (from nix/package-sets/computer-use.nix):
-          sway, cage, wayland-utils — headless Wayland compositors for desktop sessions
-          appium (via npx) — automation server
-          at-spi2-core, at-spi2-atk — accessibility bus
-          rustdesk — remote desktop intervention
-          ffmpeg-full — video recording
-          tesseract — OCR
-          Determine which are dev-only vs production runtime, package accordingly
-    - [ ] Audit: GUI testing tools (from nix/package-sets/tools.nix guiTestTools):
-          xorgserver (Xvfb), mesa, libglvnd — needed for headless display
+    - [ ] Classify computer-use runtime deps (nix/package-sets/computer-use.nix) as hard:
+          sway — headless Wayland compositor for desktop sessions (hard: required for --with-desktop)
+          appium (via npx) — automation server (hard: required for desktop automation)
+          at-spi2-core, at-spi2-atk — accessibility bus (hard: required for desktop automation)
+          rustdesk — remote desktop intervention (hard: required for --allow-desktop-sharing)
+          ffmpeg-full — video recording (hard: required for session recording in desktop mode)
+          tesseract — OCR (hard: required for ah desktop ocr)
+          cage, wayland-utils — secondary compositor and debugging (hard: fallback compositor)
+    - [ ] Classify GUI testing tools (nix/package-sets/tools.nix guiTestTools) as soft:
+          xorgserver (Xvfb), mesa, libglvnd — headless X11 display
           wf-recorder, wl-screenrec — Wayland recording
-          Determine which are needed in production desktop sessions
-    - [ ] Audit: Voice pipeline dependencies:
-          onnxruntime — already in Nix builds, verify it's in portable/musl builds
-          whisper model files — verify availability in packaged deployments
-    - [ ] Audit: Semantic index dependencies:
-          SQLite FTS5 — verify included in packaged SQLite
-    - [ ] Audit: ah-lib directory itself — ensure it's included in all package formats:
-          .deb, .rpm, .apk, .pkg.tar.zst (nfpm)
-          Nix bundler packages
-          Electron app bundle (Resources/)
-          Docker image
-          Portable/musl tarballs
-    - [ ] Fix: Add missing components to nix/packages.nix and nfpm configs
-    - [ ] Fix: Add ah-lib to Electron app Resources/ in electron-builder.yml
-    - [ ] Fix: Add ah-lib to Docker image
-    - [ ] Fix: Add ah-lib to portable/musl tarballs
-    - [ ] Create ~scripts/verify-package-completeness.sh~ that checks a built package contains all required files
+          These enhance test recording/replay but are not required for core functionality
+    - [ ] Verify voice pipeline deps are in portable/musl builds:
+          onnxruntime — already in Nix builds, check portable builds
+          whisper model files — check availability outside Nix
+    - [ ] Verify semantic index deps:
+          SQLite FTS5 — confirm included in bundled SQLite across all formats
+    - [ ] Package ah-lib in all distribution formats:
+          .deb, .rpm, .apk, .pkg.tar.zst → /usr/share/agent-harbor/ah-lib/
+          Nix → $out/share/agent-harbor/ah-lib/
+          Electron → Contents/Resources/ah-lib/
+          Docker → /usr/share/agent-harbor/ah-lib/
+          Portable/musl tarballs → share/ah-lib/
+    - [ ] Add hard deps to nix/packages.nix agent-harbor derivation:
+          sway, appium wrapper, at-spi2-core, at-spi2-atk, rustdesk, ffmpeg, tesseract, cage
+    - [ ] Add hard deps to nfpm configs (packaging/nfpm/agent-harbor.yaml):
+          Depends: sway, at-spi2-core, ffmpeg, tesseract-ocr, nodejs
+          Bundled: appium (npx wrapper script), ah-lib
+    - [ ] Add soft deps as Recommends in nfpm configs:
+          zellij, screen, xvfb, wf-recorder
+    - [ ] Add ah-lib to Electron app Resources/ in electron-builder.yml
+    - [ ] Add ah-lib to Docker image build
+    - [ ] Add ah-lib to portable/musl tarball scripts
+    - [ ] Create ~scripts/verify-package-completeness.sh~ that checks a built package:
+          All expected binaries present
+          ah-lib/ contains all review agents, skills, agent prompts
+          Hard dependency binaries are functional (sway --version, etc.)
 
 *** Verification
     - test_name: deb_contains_ahlib
@@ -178,8 +189,14 @@
     - test_name: electron_bundle_contains_ahlib
       description: Electron app Resources/ contains ah-lib/
       status: pending
-    - test_name: desktop_session_deps_packaged
-      description: sway, appium, at-spi2 are available in unified package on Linux
+    - test_name: hard_deps_in_deb
+      description: agent-harbor .deb Depends field lists sway, at-spi2-core, ffmpeg, nodejs
+      status: pending
+    - test_name: soft_deps_in_deb
+      description: agent-harbor .deb Recommends field lists zellij
+      status: pending
+    - test_name: nix_package_includes_all_deps
+      description: Nix agent-harbor closure includes sway, appium, at-spi2, ffmpeg, tesseract
       status: pending
 
 ** M4: Public repository setup (agent-harbor/agent-harbor)
@@ -200,9 +217,16 @@
           Move apps/docs.agent-harbor.com/ content to public repo (docs/ or apps/docs/)
           Keep the Nextra site generator config, components, and MDX content
           Update docs site CI/CD to build from public repo
-    - [ ] Publish machine-readable REST API spec:
-          Copy specs/Public/REST-Service/API.md as api/REST-API.md
-          Consider generating OpenAPI spec from the Rust types in ah-rest-api-contract
+    - [ ] Extract and publish machine-readable OpenAPI spec:
+          Add a build step or CLI command (~ah server --dump-openapi~) that calls
+          ~ah_rest_api_contract::openapi_schema()~ (already exists behind utoipa feature)
+          and writes the OpenAPI 3.x JSON to a file
+          Publish as api/openapi.json in the public repo
+          Add CI step to regenerate on changes to ah-rest-api-contract
+    - [ ] Publish the TypeScript REST API client (~@agent-harbor/rest-client~):
+          Copy js-libs/rest-client/ to the public repo as packages/rest-client/
+          Publish to npm as @agent-harbor/rest-client (public package)
+          Add CI step to publish new versions on release tags
     - [ ] Publish ah-lib as a directory in the public repo:
           ah-lib/ — verbatim copy of the standard library
           Users can fork and customize, then point --ah-lib at their fork
@@ -218,6 +242,12 @@
       status: pending
     - test_name: public_repo_has_ahlib
       description: agent-harbor/agent-harbor contains ah-lib/ with review agents and skills
+      status: pending
+    - test_name: openapi_spec_generated
+      description: api/openapi.json is valid OpenAPI 3.x and matches current Rust types
+      status: pending
+    - test_name: ts_rest_client_published
+      description: @agent-harbor/rest-client is published to npm and installable
       status: pending
     - test_name: docs_site_builds_from_public_repo
       description: Nextra docs site builds successfully from public repo sources
@@ -271,7 +301,9 @@
 *** Deliverables
     - [ ] Create GitHub Action in private repo that pushes ah-lib changes to public repo on merge to main
     - [ ] Create GitHub Action that syncs docs site content to public repo
-    - [ ] Create GitHub Action that syncs REST API spec to public repo
+    - [ ] Create GitHub Action that regenerates and syncs OpenAPI spec (api/openapi.json) to public repo
+    - [ ] Create GitHub Action that syncs TypeScript REST client (packages/rest-client/) to public repo
+    - [ ] Publish @agent-harbor/rest-client to npm on release tags (via public repo CI)
     - [ ] Add submodule update step to CI so public repo changes are pulled into private repo
     - [ ] Document the sync process in CONTRIBUTING.md (both repos)
     - [ ] Set up branch protection on public repo main branch
@@ -282,4 +314,11 @@
       status: pending
     - test_name: docs_change_syncs_to_public
       description: A docs content change in private repo appears in public repo
+      status: pending
+    - test_name: openapi_spec_stays_in_sync
+      description: Changes to ah-rest-api-contract trigger OpenAPI spec regeneration in public repo
+      status: pending
+    - test_name: ts_client_syncs_to_public
+      description: Changes to js-libs/rest-client/ appear in public repo packages/rest-client/
+      status: pending
       status: pending

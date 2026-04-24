@@ -30,44 +30,59 @@ Every distributable artifact is composed from these components:
 | `AgentFSKitExtension.appex` | FSKit filesystem extension                | macOS            | Requires macOS 15.4+; bundled in `Contents/Extensions/` of Electron app   |
 | SwiftUI AgentHarbor.app     | Native SwiftUI application                | macOS (dev only) | Development playground; **not** shipped to end users                      |
 | AI coding agents            | Bundled codex, codex-acp, claude-code-acp | Linux, macOS     | Linux: separate package; macOS: in app bundle Resources                   |
+| ah-lib                      | Standard library of prompts and skills    | All              | Review agents, skills, workflow commands, agent system prompts            |
 | Shell completions           | bash/zsh/fish completions                 | All              | Generated via `clap_complete` at build time                               |
 
 ---
 
-## Linux Packaging
+## Dependency Model
 
-### Package Hierarchy
+Agent Harbor distinguishes between **hard dependencies** and **soft dependencies**. This
+model governs what gets bundled, what gets declared as a package dependency, and what
+features degrade gracefully when absent.
 
-Linux packages are split into modular components so users install only what they need:
+### Hard Dependencies
 
-```
-agent-harbor              (combined — fs + cli + ai-coding-agents)
-├── agent-harbor-cli      (ah, ah-fs-snapshots-daemon)
-│   └── agent-harbor-fs   (agentfs-fuse)
-│       └── fuse3 (runtime dependency)
-├── agent-harbor-ai-tools (codex, codex-acp, claude-code-acp)
-└── agent-harbor-gui      (Electron desktop app, separate build)
-```
+A component is a **hard dependency** when Agent Harbor cannot start or cannot provide its
+core value proposition without it. Hard dependencies are resolved in one of two ways:
 
-| Package                 | Contents                                  | Use Case                              |
-| ----------------------- | ----------------------------------------- | ------------------------------------- |
-| `agent-harbor-fs`       | `agentfs-fuse`                            | Users who only need filesystem mounts |
-| `agent-harbor-cli`      | `ah`, `ah-fs-snapshots-daemon`            | CLI users, developers                 |
-| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`   | AI coding agent integrations          |
-| `agent-harbor`          | Everything from `fs` + `cli` + `ai-tools` | Full installation                     |
-| `agent-harbor-gui`      | Electron app (.deb/.rpm/AppImage)         | Desktop users on Linux                |
+1. **Bundled directly**: When no upstream package exists for the targeted distribution
+   (e.g., `agentfs-fuse`, `ah-fs-snapshots-daemon`, `llm-api-proxy`), the component is
+   compiled and included in the Agent Harbor package itself.
 
-### System Dependencies
+2. **Declared as a package dependency**: When the component is available from the
+   distribution's package manager (e.g., `fuse3`, `tmux`), it is listed as a hard
+   dependency in the package metadata (`Depends:` in deb, `Requires:` in rpm).
 
-The `agent-harbor-cli` package declares both hard and soft dependencies on system packages:
+Hard dependencies include all components listed in the [Package Components](#package-components)
+table above, plus runtime libraries and system services needed for core features
+(sandboxing, filesystem snapshots, desktop automation, browser automation).
 
-| Dependency | Type                         | Purpose                                                     |
-| ---------- | ---------------------------- | ----------------------------------------------------------- |
-| `fuse3`    | Hard (via `agent-harbor-fs`) | FUSE filesystem support                                     |
-| `tmux`     | Hard                         | Terminal multiplexer — required for `ah` session management |
-| `zellij`   | Soft (Recommends)            | Alternative multiplexer — used when available               |
+### Soft Dependencies
 
-**Soft dependency support across package formats:**
+A component is a **soft dependency** when its absence disables a specific feature but does
+not prevent Agent Harbor from functioning. Soft dependencies are:
+
+- Listed as `Recommends:` (deb/rpm) or `optdepends:` (Arch) in package metadata
+- Installed automatically in Nix (where all dependencies are managed declaratively)
+- Detected at runtime; missing components trigger a clear warning with install instructions
+
+**Current soft dependencies:**
+
+| Component      | Feature Enabled                       | Detection Method                  |
+| -------------- | ------------------------------------- | --------------------------------- |
+| `zellij`       | Alternative terminal multiplexer      | `which zellij`                    |
+| `screen`       | Alternative terminal multiplexer      | `which screen`                    |
+| GUI test tools | Xvfb, mesa, wf-recorder, wl-screenrec | `which Xvfb`, `which wf-recorder` |
+
+### Nix Exception
+
+In the Nix package (`agent-harbor` flake output), **all dependencies—hard and soft—are
+automatically installed** as part of the Nix closure. There is no distinction at install
+time; the Nix derivation pulls in everything. This is by design: Nix users expect
+reproducible, complete environments.
+
+### Soft Dependency Support Across Package Formats
 
 | Format                  | Mechanism         | Behavior                                                       |
 | ----------------------- | ----------------- | -------------------------------------------------------------- |
@@ -75,15 +90,123 @@ The `agent-harbor-cli` package declares both hard and soft dependencies on syste
 | `.rpm` (DNF)            | `Recommends`      | Installed by default (since RPM 4.12 / Fedora 24+)             |
 | `.pkg.tar.zst` (pacman) | `optdepends`      | Shown to user during install; **not** auto-installed           |
 | `.apk` (Alpine)         | _(not supported)_ | No recommends concept — only hard `depends`                    |
+| Nix flake               | Nix closure       | All dependencies installed automatically                       |
 
-For nfpm configs, this maps to `recommends:` (deb/rpm) and `suggests:` or manual
-`optdepends` entries (Arch). Alpine users must install `zellij` manually.
+---
+
+## ah-lib Standard Library
+
+Agent Harbor ships a **standard library** (`ah-lib`) of runtime assets consumed by agents
+and the orchestration system. These include review agent prompts, skill definitions,
+workflow commands, and agent system prompts.
+
+### Directory Structure
+
+```
+ah-lib/
+├── review-agents/
+│   ├── Shared-Review-Harness.md           # Template for all reviewers
+│   ├── Security-Reviewer.md
+│   ├── Test-Integrity-Reviewer.md
+│   ├── Goal-Adherence-Reviewer.md
+│   ├── ... (12 reviewer prompts total)
+│   └── Accessibility-Reviewer.md
+├── skills/
+│   └── Desktop-Automation.md              # Agent capability guidelines
+├── agents/
+│   ├── Implementation-Agent.md            # Coding agent system prompt
+│   └── Manager-Agent.md                   # Orchestration agent system prompt
+├── workflows/
+│   └── (standard workflow commands)
+└── README.md
+```
+
+### Distribution
+
+ah-lib is included in **every** distribution format:
+
+| Format                 | Location                                  |
+| ---------------------- | ----------------------------------------- |
+| Nix package            | `$out/share/agent-harbor/ah-lib/`         |
+| .deb / .rpm / .apk     | `/usr/share/agent-harbor/ah-lib/`         |
+| Portable tarball       | `agent-harbor-portable-*/share/ah-lib/`   |
+| macOS app bundle       | `Contents/Resources/ah-lib/`              |
+| Docker image           | `/usr/share/agent-harbor/ah-lib/`         |
+| Rust binary (fallback) | Embedded via `rust-embed` at compile time |
+
+### Customization
+
+Users can override the standard library for project-specific needs:
+
+- `--ah-lib <PATH>`: **Fully replace** the standard library with a custom directory.
+  Only files in `<PATH>` are available; the built-in library is ignored entirely.
+
+- `--ah-lib-overlay <PATH>`: **Selectively patch** specific files. When a file is
+  requested, the loader checks `<PATH>` first; if absent, it falls back to the built-in
+  library. This allows overriding e.g. a single reviewer prompt without replacing
+  everything.
+
+Both flags are also available as configuration keys (`ah-lib.path`, `ah-lib.overlay-path`).
+
+### Public Distribution
+
+The ah-lib directory is published to the `agent-harbor/agent-harbor` public repository,
+enabling users to fork and customize it. A forked ah-lib can be pointed to via `--ah-lib`
+for full customization of review agents, skills, and agent prompts.
+
+---
+
+## Linux Packaging
+
+### Package Hierarchy
+
+Linux packages are organized into a unified package with optional sub-packages:
+
+```
+agent-harbor              (unified — CLI + Electron + fs + daemon + ah-lib)
+├── agent-harbor-fs       (agentfs-fuse only, lightweight)
+│   └── fuse3 (runtime dependency)
+└── agent-harbor-ai-tools (codex, codex-acp, claude-code-acp)
+```
+
+The CLI and GUI are no longer separate packages. Features like browser automation
+(`ah ask`, `ah research`, `ah chat`) and desktop automation (`ah agent start --with-desktop`)
+depend on Electron and Playwright, which were previously only in the GUI package.
+Maintaining two packages created a confusing situation where the "CLI" package could not
+perform core workflows.
+
+| Package                 | Contents                                                                                                    | Use Case                              |
+| ----------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------- |
+| `agent-harbor-fs`       | `agentfs-fuse`                                                                                              | Users who only need filesystem mounts |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                     | AI coding agent integrations          |
+| `agent-harbor`          | `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                     |
+
+### System Dependencies
+
+The `agent-harbor` package declares both hard and soft dependencies on system packages:
+
+| Dependency     | Type | Purpose                                                             |
+| -------------- | ---- | ------------------------------------------------------------------- |
+| `fuse3`        | Hard | FUSE filesystem support                                             |
+| `tmux`         | Hard | Terminal multiplexer — required for `ah` session management         |
+| `sway`         | Hard | Headless Wayland compositor for desktop automation sessions (Linux) |
+| `appium`       | Hard | Desktop/mobile automation server for computer-use (bundled via npx) |
+| `at-spi2-core` | Hard | Accessibility bus for desktop automation (Linux)                    |
+| `ffmpeg`       | Hard | Video recording for desktop sessions                                |
+| `nodejs`       | Hard | Runtime for Electron, claude-code-acp, and MCP servers              |
+| `electron`     | Hard | Browser automation host and desktop GUI                             |
+| `zellij`       | Soft | Alternative multiplexer — used when available                       |
+| `screen`       | Soft | Alternative multiplexer — used when available                       |
+| GUI test tools | Soft | Xvfb, mesa, wf-recorder, wl-screenrec — for test recording          |
+
+See the [Dependency Model](#dependency-model) section above for how hard and soft
+dependencies map to package metadata across formats.
 
 **`ah-fs-snapshots-daemon`:** This daemon is **required on all platforms** for sandbox
 functionality. It runs as a privileged service (root) and handles chroot-based isolation,
 privilege dropping, Seatbelt policy application (macOS), and PTY forwarding.
 
-- **Linux**: Part of `agent-harbor-cli` package; installed as systemd unit; also handles
+- **Linux**: Part of `agent-harbor` package; installed as systemd unit; also handles
   ZFS/Btrfs snapshot management for filesystem-based isolation.
 - **macOS**: Bundled in app Resources; installed as LaunchDaemon; essential for chroot
   operations which require root privileges. See Local-Sandboxing-on-macOS.md §10.0.
