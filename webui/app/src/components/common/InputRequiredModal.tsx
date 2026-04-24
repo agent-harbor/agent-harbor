@@ -106,34 +106,41 @@ export function InputRequiredModal(props: InputRequiredModalProps): JSX.Element 
   return (
     <Show when={current()}>
       <div
-        class="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm"
+        class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         data-testid="input-required-modal"
       >
-        <div class="w-full max-w-2xl max-h-[85vh] bg-surface-page border border-default rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden">
-          {/* Header */}
-          <div class="flex items-center justify-between px-5 py-3 border-b border-default">
-            <div class="flex items-center gap-3">
-              {/* Urgency indicator */}
-              <span
-                class={`w-2.5 h-2.5 rounded-full flex-shrink-0 ${
-                  current()!.urgency === 'blocked' ? 'bg-amber-400 animate-pulse' : 'bg-cyan-400'
-                }`}
-              />
-              <div>
-                <span class="text-sm font-medium text-primary">{current()!.request.taskName}</span>
-                <span class="text-xs text-muted ml-2">{current()!.request.sessionName}</span>
+        <div class="w-full max-w-2xl max-h-[90vh] sm:max-h-[85vh] bg-surface-page border border-default rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden">
+          {/* Header — two rows on mobile, one on desktop */}
+          <div class="px-4 sm:px-5 py-2.5 border-b border-default">
+            <div class="flex items-center justify-between">
+              <div class="flex items-center gap-2 min-w-0">
+                <span
+                  class={`w-2 h-2 rounded-full flex-shrink-0 ${
+                    current()!.urgency === 'blocked' ? 'bg-amber-400 animate-pulse' : 'bg-cyan-400'
+                  }`}
+                />
+                <span class="text-sm font-medium text-primary truncate">
+                  {current()!.request.taskName}
+                </span>
+                <span class="text-[10px] text-muted hidden sm:inline">
+                  {current()!.request.sessionName}
+                </span>
               </div>
+              <button
+                onClick={props.onClose}
+                class="text-muted hover:text-primary cursor-pointer ml-2 flex-shrink-0 p-1"
+              >
+                ✕
+              </button>
             </div>
-            <div class="flex items-center gap-3">
-              {/* Voice indicator */}
+            <div class="flex items-center gap-2 mt-1">
               <Show when={props.isListening}>
                 <span class="flex items-center gap-1 text-[9px] text-cyan-400">
                   <span class="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />
                   Listening
                 </span>
               </Show>
-              {/* Navigation */}
-              <span class="text-xs text-muted">
+              <span class="text-[10px] text-muted">
                 {currentIdx() + 1} of {total()}
               </span>
               <button
@@ -143,7 +150,7 @@ export function InputRequiredModal(props: InputRequiredModalProps): JSX.Element 
                   setSelectedOption(null);
                 }}
                 disabled={!hasPrev()}
-                class="text-xs text-muted hover:text-primary disabled:opacity-30 cursor-pointer px-1"
+                class="text-[10px] text-muted hover:text-primary disabled:opacity-30 cursor-pointer"
               >
                 ← Prev
               </button>
@@ -154,15 +161,9 @@ export function InputRequiredModal(props: InputRequiredModalProps): JSX.Element 
                   setSelectedOption(null);
                 }}
                 disabled={!hasNext()}
-                class="text-xs text-muted hover:text-primary disabled:opacity-30 cursor-pointer px-1"
+                class="text-[10px] text-muted hover:text-primary disabled:opacity-30 cursor-pointer"
               >
                 Next →
-              </button>
-              <button
-                onClick={props.onClose}
-                class="text-muted hover:text-primary cursor-pointer ml-2"
-              >
-                ✕
               </button>
             </div>
           </div>
