@@ -47,6 +47,7 @@ import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { AccountMenu } from '../components/layout/AccountMenu';
+import agentHarborLogo from '../assets/agent-harbor-logo.svg';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -327,21 +328,8 @@ const AppPageLayout = (props: {
             {/* Left: sidebar toggle + logo + breadcrumbs */}
             <div class="flex items-center gap-2 flex-shrink-0">
               {props.headerLeft}
-              {/* Diamond logo (brand icon) */}
-              <svg class="w-5 h-5 flex-shrink-0" viewBox="0 0 20 20" fill="none">
-                <circle cx="10" cy="3" r="1.5" fill="#00e5ff" />
-                <circle cx="6" cy="7" r="1.5" fill="#00d4f7" />
-                <circle cx="10" cy="7" r="1.5" fill="#00c4ef" />
-                <circle cx="14" cy="7" r="1.5" fill="#00b4e7" />
-                <circle cx="4" cy="11" r="1.5" fill="#00a4df" />
-                <circle cx="8" cy="11" r="1.5" fill="#0094d7" />
-                <circle cx="12" cy="11" r="1.5" fill="#0084cf" />
-                <circle cx="16" cy="11" r="1.5" fill="#0074c7" />
-                <circle cx="6" cy="15" r="1.5" fill="#0064bf" />
-                <circle cx="10" cy="15" r="1.5" fill="#0054b7" />
-                <circle cx="14" cy="15" r="1.5" fill="#0044af" />
-                <circle cx="10" cy="19" r="1.5" fill="#0034a7" />
-              </svg>
+              {/* Agent Harbor logo */}
+              <img src={agentHarborLogo} alt="Agent Harbor" class="h-5 flex-shrink-0" />
               {props.headerCenter}
             </div>
             {/* Right: search + account menu + sidebar toggle */}
