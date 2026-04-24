@@ -217,6 +217,8 @@ pub enum AgentCommands {
     /// (Hidden) Use `ah executor enroll` instead.
     #[command(hide = true)]
     Enroll(agent::enroll::EnrollArgs),
+    /// (Hidden) Use `ah codex`, `ah claude`, etc. instead.
+    #[command(hide = true)]
     Start(Box<agent::start::AgentStartArgs>),
     /// List available models for an agent
     Models(agent::models::AgentModelsArgs),

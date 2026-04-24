@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use clap::Args;
 
 use ah_domain_types::mcp::{McpServerConfig, McpTransportType};
-use ah_domain_types::{AgentSoftware, OutputFormat};
+use ah_domain_types::{AgentSoftware, AgentUiStyle, OutputFormat, TaskExecutorEngine};
 
 use crate::agent::start::AgentStartArgs;
 use crate::tui::FsSnapshotsType;
@@ -208,6 +208,43 @@ pub struct CommonAgentFlags {
     #[arg(long, value_name = "PROFILE", num_args = 0..=1, default_missing_value = "default")]
     pub browser: Option<String>,
 
+    /// Output format: text (default), basic-text, json, or stream-json
+    #[arg(long, default_value = "text")]
+    pub output_format: OutputFormat,
+
+    /// Agent UI style: native (default) or ah
+    #[arg(long, value_name = "native|ah", default_value = "native")]
+    pub agent_ui_style: AgentUiStyle,
+
+    /// LLM API proxy URL to use for routing requests
+    #[arg(long, value_name = "URL")]
+    pub llm_api_proxy_url: Option<String>,
+
+    /// VM orchestrator backend (auto, lima, qemu, hyperv, virtualbox)
+    #[arg(long, default_value = "auto")]
+    pub vm_orchestrator: String,
+
+    /// Name of an existing VM to use for VM-based sandboxing
+    #[arg(long)]
+    pub vm_name: Option<String>,
+
+    /// Allow sharing the desktop session with another agent
+    #[arg(long)]
+    pub allow_desktop_sharing: bool,
+
+    /// Install desktop automation skill file (for agents that support skills)
+    #[arg(long)]
+    pub use_desktop_skill: bool,
+
+    /// Task execution engine (native or agent-harbor)
+    #[arg(
+        long = "task-executor",
+        value_enum,
+        default_value = "native",
+        value_name = "ENGINE"
+    )]
+    pub task_executor: TaskExecutorEngine,
+
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
@@ -241,13 +278,13 @@ impl CommonAgentFlags {
         Ok(AgentStartArgs {
             agent: effective_agent,
             account: self.account,
-            output_format: OutputFormat::Text,
+            output_format: self.output_format,
             non_interactive: self.non_interactive,
-            agent_ui_style: ah_domain_types::AgentUiStyle::Native,
+            agent_ui_style: self.agent_ui_style,
             strict_output_spec: false,
             llm_api: self.llm_api,
             llm_api_key: self.llm_api_key,
-            llm_api_proxy_url: None,
+            llm_api_proxy_url: self.llm_api_proxy_url,
             working_copy: ah_fs_snapshots::WorkingCopyMode::Auto,
             fs_snapshots: FsSnapshotsType::Auto,
             cwd: self.cwd,
@@ -256,8 +293,8 @@ impl CommonAgentFlags {
             starting_point: None,
             sandbox: sandbox_enabled,
             sandbox_type: self.sandbox_type,
-            vm_orchestrator: "auto".to_string(),
-            vm_name: None,
+            vm_orchestrator: self.vm_orchestrator,
+            vm_name: self.vm_name,
             allow_network: self.allow_network,
             allow_containers: self.allow_containers,
             allow_kvm: self.allow_kvm,
@@ -276,11 +313,11 @@ impl CommonAgentFlags {
             mcp_config: self.mcp_config,
             task_manager_socket: None,
             session_id: None,
-            task_executor: ah_domain_types::TaskExecutorEngine::Native,
+            task_executor: self.task_executor,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
-            allow_desktop_sharing: false,
-            use_desktop_skill: false,
+            allow_desktop_sharing: self.allow_desktop_sharing,
+            use_desktop_skill: self.use_desktop_skill,
             extra_mcp_servers: mcp_servers,
         })
     }
@@ -309,6 +346,14 @@ mod tests {
             web: false,
             desktop: None,
             browser: None,
+            output_format: OutputFormat::Text,
+            agent_ui_style: AgentUiStyle::Native,
+            llm_api_proxy_url: None,
+            vm_orchestrator: "auto".to_string(),
+            vm_name: None,
+            allow_desktop_sharing: false,
+            use_desktop_skill: false,
+            task_executor: TaskExecutorEngine::Native,
             mcp: McpConvenienceFlags::default(),
         }
     }
