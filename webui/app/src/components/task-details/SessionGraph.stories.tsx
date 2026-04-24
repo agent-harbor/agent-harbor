@@ -345,23 +345,18 @@ export const ResearchRecovery: Story = {
   },
 };
 
-/** Interactive navigation. */
+/** Interactive navigation — click sessions to navigate. */
 export const Interactive: Story = {
   render: () => {
     const [currentId, setCurrentId] = createSignal('sup');
 
     return (
-      <div>
-        <SessionGraph
-          sessions={singleIteration}
-          currentSessionId={currentId()}
-          onNavigate={id => setCurrentId(id)}
-          onClose={() => console.log('Close')}
-        />
-        <div class="mt-2 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
-          Current: <span class="text-cyan-400">{currentId()}</span>
-        </div>
-      </div>
+      <SessionGraph
+        sessions={singleIteration}
+        currentSessionId={currentId()}
+        onNavigate={id => setCurrentId(id)}
+        onClose={() => console.log('Close')}
+      />
     );
   },
 };
