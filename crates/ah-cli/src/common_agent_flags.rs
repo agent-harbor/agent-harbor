@@ -452,4 +452,66 @@ mod tests {
         assert_eq!(args.extra_mcp_servers.len(), 1);
         assert_eq!(args.extra_mcp_servers[0].name, "github");
     }
+
+    // -----------------------------------------------------------------------
+    // Sandbox control flag propagation tests (M1)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn allow_network_flag_propagated() {
+        let mut flags = default_flags();
+        flags.allow_network = Some(true);
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.allow_network,
+            Some(true),
+            "allow_network should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn allow_containers_flag_propagated() {
+        let mut flags = default_flags();
+        flags.allow_containers = Some(true);
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.allow_containers,
+            Some(true),
+            "allow_containers should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn allow_kvm_flag_propagated() {
+        let mut flags = default_flags();
+        flags.allow_kvm = Some(true);
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.allow_kvm,
+            Some(true),
+            "allow_kvm should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn sandbox_type_propagated() {
+        let mut flags = default_flags();
+        flags.sandbox_type = "vm".to_string();
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.sandbox_type, "vm",
+            "sandbox_type should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn web_flag_sets_allow_web_search() {
+        let mut flags = default_flags();
+        flags.web = true;
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            args.allow_web_search,
+            "web flag should set allow_web_search to true in AgentStartArgs"
+        );
+    }
 }
