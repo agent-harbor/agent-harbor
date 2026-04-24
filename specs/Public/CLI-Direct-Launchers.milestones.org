@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M1 (sandbox verification tests)
+  :next_steps: Begin M2 (session recording verification tests)
   :last_updated: 2026-04-24
-  :current_milestone: M1
+  :current_milestone: M2
   :status: active
   :END:
 
@@ -84,7 +84,7 @@
 
 ** M1: Sandbox verification tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify that the sandbox is correctly enabled by default in launcher commands
@@ -104,13 +104,13 @@
 *** Verification
     - test_name: launcher_sandbox_on_by_default
       description: ah codex runs in sandbox by default (network blocked)
-      status: pending
+      status: passed
     - test_name: launcher_no_sandbox_flag
       description: ah codex --no-sandbox runs without sandbox (network accessible)
-      status: pending
+      status: passed
     - test_name: launcher_allow_network
       description: ah codex --allow-network true permits network in sandbox
-      status: pending
+      status: passed
 
 ** M2: Session recording verification tests
    :PROPERTIES:
