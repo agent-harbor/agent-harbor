@@ -570,6 +570,52 @@ mod tests {
         );
     }
 
+    // -----------------------------------------------------------------------
+    // Desktop and browser automation tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn desktop_flag_propagated() {
+        let mut flags = default_flags();
+        flags.desktop = Some("test-session".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.with_desktop.as_deref(),
+            Some("test-session"),
+            "desktop session name should propagate to with_desktop"
+        );
+    }
+
+    #[test]
+    fn desktop_flag_auto_default() {
+        let mut flags = default_flags();
+        flags.desktop = Some("auto".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(args.with_desktop.as_deref(), Some("auto"));
+    }
+
+    #[test]
+    fn desktop_flag_none_when_not_set() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            args.with_desktop.is_none(),
+            "desktop should be None when not set"
+        );
+    }
+
+    #[test]
+    fn browser_flag_stored_on_common_flags() {
+        // --browser is stored on CommonAgentFlags but doesn't map to
+        // AgentStartArgs yet (placeholder for future browser profile support).
+        // This test verifies the field exists and accepts values.
+        let mut flags = default_flags();
+        flags.browser = Some("work".to_string());
+        // The browser field is on CommonAgentFlags, not AgentStartArgs.
+        // Verify it doesn't cause into_agent_start_args to fail.
+        let _args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+    }
+
     #[test]
     fn prompt_not_set_by_common_flags() {
         // Prompt is set by the caller (launcher macro), not by CommonAgentFlags

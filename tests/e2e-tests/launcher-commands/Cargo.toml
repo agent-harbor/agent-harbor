@@ -30,6 +30,11 @@ name = "launcher_recording"
 path = "tests/launcher_recording.rs"
 harness = true
 
+[[test]]
+name = "launcher_desktop_browser"
+path = "tests/launcher_desktop_browser.rs"
+harness = true
+
 [dependencies]
 anyhow = { workspace = true }
 nix = { version = "0.29", features = ["signal"] }
