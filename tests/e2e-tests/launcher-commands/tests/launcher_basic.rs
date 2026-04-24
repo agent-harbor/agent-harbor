@@ -5,9 +5,12 @@
 //!
 //! Verifies that `ah codex --non-interactive --no-sandbox --prompt "..."` with
 //! `--llm-api` pointing to the LlmMockServer produces the expected file output.
+//!
+//! Requires `llm-api-proxy` and `ah` binaries to be built and available.
 
 use std::process::Command;
 
+use anyhow::Result;
 use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
 
 /// Test that `ah codex` with the basic_launcher scenario creates `greeting.txt`.
@@ -19,16 +22,18 @@ use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
 /// 4. Runs `ah codex --non-interactive --no-sandbox --prompt "..." --llm-api <url>`
 /// 5. Verifies greeting.txt exists in the temp directory
 #[tokio::test]
-async fn test_codex_basic_launcher() {
-    let tmp = tempfile::tempdir().expect("Failed to create temp dir");
+async fn test_codex_basic_launcher() -> Result<()> {
+    // Skip if required binaries are not available
+    ci_skip_tracker::skip_if_binary_unavailable!(
+        "llm-api-proxy",
+        "Launcher E2E tests require llm-api-proxy"
+    );
+
+    let tmp = tempfile::tempdir()?;
     let workspace = tmp.path();
 
     // Initialize a git repo in the workspace (scenario requires repo.init: true)
-    let git_init = Command::new("git")
-        .args(["init"])
-        .current_dir(workspace)
-        .output()
-        .expect("Failed to run git init");
+    let git_init = Command::new("git").args(["init"]).current_dir(workspace).output()?;
     assert!(git_init.status.success(), "git init failed");
 
     // Configure git user for the test repo (needed for commits)
@@ -49,9 +54,7 @@ async fn test_codex_basic_launcher() {
         scenario_file.display()
     );
 
-    let mut proxy = ProxyHandle::spawn(&scenario_file, "codex", workspace)
-        .await
-        .expect("Failed to spawn LLM API Proxy");
+    let mut proxy = ProxyHandle::spawn(&scenario_file, "codex", workspace).await?;
 
     let llm_api_url = proxy.base_url();
 
@@ -96,4 +99,6 @@ async fn test_codex_basic_launcher() {
         stdout,
         stderr
     );
+
+    Ok(())
 }
