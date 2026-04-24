@@ -2,26 +2,21 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * SessionGraph — git-log style visual DAG of agent sessions.
+ * SessionGraph — directory-tree style session listing.
  *
- * Layout: narrow rail area (left) with dots + connection lines,
- * session labels (right) — edges never overlap text.
- * Each row is a single compact line (~28px).
+ * Renders sessions as a tree (like `tree` command) with ├──, └──, │
+ * connectors. Siblings listed vertically under their parent.
+ * No cascading horizontal lanes — just clean indentation.
  */
 
 import { For, Show, type JSX } from 'solid-js';
 import type { SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
 import {
-  layoutSessionGraph,
-  edgePath,
-  graphDimensions,
-  laneX,
-  rowY,
-  labelX,
-  GRAPH_PADDING,
+  layoutSessionTree,
+  INDENT_WIDTH,
   ROW_HEIGHT,
-  DOT_RADIUS,
-  type SessionGraphLayout,
+  TREE_PADDING,
+  type TreeNode,
 } from '~/viewmodel/session-graph-vm';
 
 // =============================================================================
@@ -63,32 +58,134 @@ const ROLE_ABBR: Record<string, string> = {
   unknown: '',
 };
 
-const STATUS_FILL: Record<string, string> = {
-  running: '#22d3ee',
-  completed: '#4ade80',
-  failed: '#f87171',
-  cancelled: '#6b7280',
-  queued: '#9ca3af',
-  paused: '#facc15',
+const STATUS_DOT: Record<string, string> = {
+  running: 'bg-cyan-400 animate-pulse',
+  completed: 'bg-green-400',
+  failed: 'bg-red-400',
+  cancelled: 'bg-gray-500',
+  queued: 'bg-gray-400',
+  paused: 'bg-yellow-400',
 };
 
-const LABEL_WIDTH = 500;
+// =============================================================================
+// Sub-components
+// =============================================================================
+
+/** Tree connector characters rendered with CSS */
+function TreeConnectors(props: { node: TreeNode }): JSX.Element {
+  const depth = () => props.node.depth;
+
+  return (
+    <span
+      class="inline-flex items-center flex-shrink-0 text-gray-600 select-none"
+      style={{ width: `${depth() * INDENT_WIDTH}px` }}
+    >
+      {/* Ancestor vertical lines */}
+      <For each={props.node.ancestorHasMore}>
+        {hasMore => (
+          <span class="inline-block text-center" style={{ width: `${INDENT_WIDTH}px` }}>
+            {hasMore ? '│' : ' '}
+          </span>
+        )}
+      </For>
+    </span>
+  );
+}
+
+/** Branch connector (├── or └──) */
+function BranchConnector(props: { connector: TreeNode['connector'] }): JSX.Element {
+  return (
+    <Show when={props.connector !== 'root'}>
+      <span
+        class="inline-flex items-center text-gray-600 select-none flex-shrink-0"
+        style={{ width: `${INDENT_WIDTH}px` }}
+      >
+        {props.connector === 'last-child' ? '└─' : '├─'}
+      </span>
+    </Show>
+  );
+}
+
+/** A single tree row */
+function TreeRow(props: { node: TreeNode; onNavigate: (id: string) => void }): JSX.Element {
+  const roleColor = () => ROLE_COLORS[props.node.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
+  const roleAbbr = () => ROLE_ABBR[props.node.role ?? 'unknown'] ?? '';
+  const statusDot = () => STATUS_DOT[props.node.status ?? ''] ?? 'bg-gray-500';
+
+  return (
+    <button
+      onClick={() =>
+        props.onNavigate(
+          props.node.segmentIds[props.node.segmentIds.length - 1] ?? props.node.sessionId,
+        )
+      }
+      class={`
+        flex items-center w-full text-left font-mono cursor-pointer
+        transition-colors hover:bg-surface-hover/30
+        ${props.node.isCurrent ? 'bg-cyan-500/8 text-cyan-300' : 'text-secondary'}
+      `}
+      style={{
+        height: `${ROW_HEIGHT}px`,
+        'padding-left': `${TREE_PADDING}px`,
+        'padding-right': `${TREE_PADDING}px`,
+      }}
+      title={`${props.node.name} (${props.node.status ?? 'unknown'})${
+        props.node.isMerge ? ` — merges: ${props.node.mergeParentNames.join(', ')}` : ''
+      }`}
+      data-testid={`graph-node-${props.node.sessionId}`}
+    >
+      {/* Tree structure lines */}
+      <TreeConnectors node={props.node} />
+      <BranchConnector connector={props.node.connector} />
+
+      {/* Status dot */}
+      <span class={`w-2 h-2 rounded-full flex-shrink-0 mx-1 ${statusDot()}`} />
+
+      {/* Role abbreviation */}
+      <Show when={roleAbbr()}>
+        <span class="text-[8px] font-bold w-8 flex-shrink-0" style={{ color: roleColor() }}>
+          {roleAbbr()}
+        </span>
+      </Show>
+
+      {/* Session name */}
+      <span class={`text-[11px] truncate ${props.node.isCurrent ? 'font-medium' : ''}`}>
+        {props.node.name}
+      </span>
+
+      {/* Compaction count */}
+      <Show when={props.node.segmentCount > 1}>
+        <span class="text-[8px] px-1 rounded bg-gray-700 text-gray-400 flex-shrink-0 ml-1">
+          ×{props.node.segmentCount}
+        </span>
+      </Show>
+
+      {/* Merge indicator */}
+      <Show when={props.node.isMerge}>
+        <span class="text-[8px] text-yellow-400/70 flex-shrink-0 ml-1">
+          ⟨{props.node.mergeParentNames.length}⟩
+        </span>
+      </Show>
+
+      {/* Current indicator */}
+      <Show when={props.node.isCurrent}>
+        <span class="text-cyan-400 text-[8px] flex-shrink-0 ml-1">◄</span>
+      </Show>
+    </button>
+  );
+}
 
 // =============================================================================
 // Component
 // =============================================================================
 
 export function SessionGraph(props: SessionGraphProps): JSX.Element {
-  const layout = (): SessionGraphLayout =>
-    layoutSessionGraph(props.sessions, props.currentSessionId);
-
-  const dims = () => graphDimensions(layout(), LABEL_WIDTH);
-  const labX = () => labelX(layout().laneCount);
+  const tree = () => layoutSessionTree(props.sessions, props.currentSessionId);
 
   return (
     <div
       class="relative bg-surface-page border border-default rounded-lg overflow-auto"
-      style={{ 'max-height': '80vh', 'min-height': '200px' }}
+      style={{ 'max-height': '80vh', 'min-height': '100px' }}
       data-testid="session-graph"
     >
       {/* Header */}
@@ -109,134 +206,10 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
         </Show>
       </div>
 
-      {/* Graph */}
-      <div
-        class="relative"
-        style={{
-          width: `${Math.max(dims().width, 300)}px`,
-          height: `${Math.max(dims().height, 100)}px`,
-        }}
-      >
-        <svg
-          class="absolute inset-0"
-          width={Math.max(dims().width, 300)}
-          height={Math.max(dims().height, 100)}
-        >
-          {/* Edge lines — drawn in the rail area, never crossing labels */}
-          <For each={layout().edges}>
-            {edge => (
-              <path
-                d={edgePath(edge)}
-                fill="none"
-                stroke={edge.type === 'merge' ? '#facc1560' : '#374151'}
-                stroke-width={edge.type === 'merge' ? 1 : 1.5}
-                stroke-dasharray={edge.type === 'merge' ? '3 2' : 'none'}
-              />
-            )}
-          </For>
-
-          {/* Node dots in the rail */}
-          <For each={layout().nodes}>
-            {node => {
-              const cx = laneX(node.lane);
-              const cy = rowY(node.row);
-              const color = ROLE_COLORS[node.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
-              const isRunning = node.status === 'running';
-
-              return (
-                <>
-                  {/* Outer ring for current session */}
-                  <Show when={node.isCurrent}>
-                    <circle
-                      cx={cx}
-                      cy={cy}
-                      r={DOT_RADIUS + 2}
-                      fill="none"
-                      stroke="#22d3ee"
-                      stroke-width="1"
-                      opacity="0.5"
-                    />
-                  </Show>
-                  {/* Main dot */}
-                  <circle
-                    cx={cx}
-                    cy={cy}
-                    r={DOT_RADIUS}
-                    fill={STATUS_FILL[node.status ?? ''] ?? color}
-                    class={isRunning ? 'animate-pulse' : ''}
-                  />
-                  {/* Merge diamond overlay */}
-                  <Show when={node.isMerge}>
-                    <rect
-                      x={cx - 2}
-                      y={cy - 2}
-                      width={4}
-                      height={4}
-                      fill="#facc15"
-                      transform={`rotate(45 ${cx} ${cy})`}
-                    />
-                  </Show>
-                </>
-              );
-            }}
-          </For>
-        </svg>
-
-        {/* Labels — positioned after the rail, clickable */}
-        <For each={layout().nodes}>
-          {node => {
-            const roleColor = ROLE_COLORS[node.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
-            const roleAbbr = ROLE_ABBR[node.role ?? 'unknown'] ?? '';
-
-            return (
-              <button
-                onClick={() =>
-                  props.onNavigate(node.segmentIds[node.segmentIds.length - 1] ?? node.sessionId)
-                }
-                class={`
-                  absolute flex items-center gap-1.5 h-[${ROW_HEIGHT}px]
-                  text-[11px] font-mono cursor-pointer
-                  hover:text-heading transition-colors
-                  ${node.isCurrent ? 'text-cyan-300 font-medium' : 'text-secondary'}
-                `}
-                style={{
-                  left: `${labX()}px`,
-                  top: `${GRAPH_PADDING + node.row * ROW_HEIGHT}px`,
-                  height: `${ROW_HEIGHT}px`,
-                  'line-height': `${ROW_HEIGHT}px`,
-                }}
-                title={`${node.name} (${node.status ?? 'unknown'})${node.isMerge ? ` — merges: ${node.mergeParentNames.join(', ')}` : ''}`}
-                data-testid={`graph-node-${node.sessionId}`}
-              >
-                {/* Role abbreviation */}
-                <Show when={roleAbbr}>
-                  <span
-                    class="text-[8px] font-bold w-8 text-right flex-shrink-0"
-                    style={{ color: roleColor }}
-                  >
-                    {roleAbbr}
-                  </span>
-                </Show>
-
-                {/* Session name */}
-                <span class="truncate">{node.name}</span>
-
-                {/* Compaction count */}
-                <Show when={node.segmentCount > 1}>
-                  <span class="text-[8px] px-1 rounded bg-gray-700 text-gray-400 flex-shrink-0">
-                    ×{node.segmentCount}
-                  </span>
-                </Show>
-
-                {/* Merge indicator */}
-                <Show when={node.isMerge}>
-                  <span class="text-[8px] text-yellow-400/70 flex-shrink-0">
-                    ⟨{node.mergeParentNames.length}⟩
-                  </span>
-                </Show>
-              </button>
-            );
-          }}
+      {/* Tree listing */}
+      <div class="py-1">
+        <For each={tree().nodes}>
+          {node => <TreeRow node={node} onNavigate={props.onNavigate} />}
         </For>
       </div>
 
