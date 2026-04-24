@@ -47,7 +47,7 @@ import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { AccountMenu } from '../components/layout/AccountMenu';
-import agentHarborLogo from '../assets/agent-harbor-logo.svg';
+import agentHarborIcon from '../assets/agent-harbor-icon.png';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -329,7 +329,7 @@ const AppPageLayout = (props: {
             <div class="flex items-center gap-2 flex-shrink-0">
               {props.headerLeft}
               {/* Agent Harbor logo */}
-              <img src={agentHarborLogo} alt="Agent Harbor" class="h-5 flex-shrink-0" />
+              <img src={agentHarborIcon} alt="Agent Harbor" class="h-6 w-6 flex-shrink-0" />
               {props.headerCenter}
             </div>
             {/* Right: search + account menu + sidebar toggle */}
@@ -352,8 +352,8 @@ const AppPageLayout = (props: {
                   </svg>
                   <input
                     type="text"
-                    placeholder="Search..."
-                    class="w-32 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono focus:w-48 transition-all"
+                    placeholder="Search specs, tasks, sessions..."
+                    class="w-48 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono focus:w-64 transition-all"
                     value={searchQuery()}
                     onInput={e => setSearchQuery(e.currentTarget.value)}
                   />
