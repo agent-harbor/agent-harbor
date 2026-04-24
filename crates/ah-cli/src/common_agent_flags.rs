@@ -141,10 +141,6 @@ pub struct CommonAgentFlags {
     #[arg(long)]
     pub model: Option<String>,
 
-    /// Custom prompt text
-    #[arg(long, value_name = "TEXT")]
-    pub prompt: Option<String>,
-
     /// Launch the ACP (Agent Control Protocol) flavour of the agent.
     ///
     /// Only supported by agents with native ACP support: Codex, Claude,
@@ -275,7 +271,7 @@ impl CommonAgentFlags {
             gemini_model: None,
             mount_rw: Vec::new(),
             overlay: Vec::new(),
-            prompt: self.prompt,
+            prompt: None, // Set by the caller (launcher macro or code.rs)
             agent_flags: None,
             mcp_config: self.mcp_config,
             task_manager_socket: None,
@@ -298,7 +294,6 @@ mod tests {
     fn default_flags() -> CommonAgentFlags {
         CommonAgentFlags {
             model: None,
-            prompt: None,
             acp: false,
             no_sandbox: false,
             sandbox_type: "local".to_string(),
@@ -512,6 +507,77 @@ mod tests {
         assert!(
             args.allow_web_search,
             "web flag should set allow_web_search to true in AgentStartArgs"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Session recording verification tests (M2)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn session_id_not_set_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            args.session_id.is_none(),
+            "session_id should be None by default (set externally by recording infra)"
+        );
+    }
+
+    #[test]
+    fn task_manager_socket_not_set_by_default() {
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            args.task_manager_socket.is_none(),
+            "task_manager_socket should be None by default (set externally by recording infra)"
+        );
+    }
+
+    #[test]
+    fn cwd_flag_propagated() {
+        let mut flags = default_flags();
+        flags.cwd = Some(PathBuf::from("/tmp/test"));
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.cwd,
+            Some(PathBuf::from("/tmp/test")),
+            "cwd should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn model_flag_propagated() {
+        let mut flags = default_flags();
+        flags.model = Some("gpt-4o".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.model.as_deref(),
+            Some("gpt-4o"),
+            "model should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn llm_api_flag_propagated() {
+        let mut flags = default_flags();
+        flags.llm_api = Some("http://localhost:8080".to_string());
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert_eq!(
+            args.llm_api.as_deref(),
+            Some("http://localhost:8080"),
+            "llm_api should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn prompt_not_set_by_common_flags() {
+        // Prompt is set by the caller (launcher macro), not by CommonAgentFlags
+        let flags = default_flags();
+        let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
+        assert!(
+            args.prompt.is_none(),
+            "CommonAgentFlags should not set prompt — callers set it after"
         );
     }
 }
