@@ -111,7 +111,7 @@ html_footer() {
   cat <<'HTMLFOOTER'
   <div class="footer">
     <p><a href="https://agent-harbor.com">Agent Harbor</a> &mdash; AI Agent Workspace Manager</p>
-    <p><a href="https://github.com/blocksense-network/agent-harbor">GitHub</a> &middot; <a href="https://docs.agent-harbor.com">Documentation</a></p>
+    <p><a href="https://github.com/agent-harbor/agent-harbor">GitHub</a> &middot; <a href="https://docs.agent-harbor.com">Documentation</a></p>
   </div>
 </body>
 </html>

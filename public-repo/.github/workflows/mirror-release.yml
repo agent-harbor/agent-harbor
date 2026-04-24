@@ -1,0 +1,137 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Mirror Release from Private Repository
+#
+# This workflow is triggered by the private blocksense-network/agent-harbor
+# repository's release pipeline. It can also be manually dispatched to
+# re-mirror a specific release.
+#
+# The private repo uses a CROSS_REPO_TOKEN to create releases directly
+# in this public repo. This workflow provides an alternative trigger
+# mechanism via repository_dispatch, and also handles post-release
+# tasks like updating download URLs in documentation.
+#
+# Prerequisites (GitHub Secrets):
+#   PRIVATE_REPO_TOKEN  - PAT with contents:read on blocksense-network/agent-harbor
+#                         Only needed if using repository_dispatch to pull artifacts
+
+name: Mirror Release
+
+on:
+  # Triggered by the private repo via repository_dispatch
+  repository_dispatch:
+    types: [mirror-release]
+
+  # Manual trigger for re-mirroring a specific release
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to mirror (e.g., v1.2.3)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry run (validate without publishing)'
+        type: boolean
+        default: false
+
+jobs:
+  mirror:
+    name: Mirror release artifacts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "repository_dispatch" ]]; then
+            TAG="${{ github.event.client_payload.tag }}"
+          else
+            TAG="${{ inputs.tag }}"
+          fi
+
+          if [[ -z "$TAG" ]]; then
+            echo "::error::No release tag specified"
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          echo "Release tag: ${TAG}"
+
+      - name: Check if release already exists
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          if gh release view "$TAG" &>/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} already exists"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "Release ${TAG} does not exist yet"
+          fi
+
+      - name: Download artifacts from private repo
+        if: steps.check.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          PRIVATE_REPO="blocksense-network/agent-harbor"
+
+          echo "Downloading release artifacts from ${PRIVATE_REPO}..."
+          mkdir -p dist
+
+          gh release download "${TAG}" \
+            --repo "${PRIVATE_REPO}" \
+            --dir dist \
+          || {
+            echo "::error::Failed to download artifacts from ${PRIVATE_REPO} for tag ${TAG}"
+            echo "Ensure PRIVATE_REPO_TOKEN has contents:read access."
+            exit 1
+          }
+
+          echo "Downloaded artifacts:"
+          ls -la dist/
+
+      - name: Create public release
+        if: steps.check.outputs.exists != 'true' && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          VERSION="${{ steps.tag.outputs.version }}"
+          IS_PRERELEASE=""
+          case "$TAG" in
+            *-rc*|*-beta*|*-alpha*) IS_PRERELEASE="--prerelease" ;;
+          esac
+
+          gh release create "${TAG}" \
+            --title "Agent Harbor ${VERSION}" \
+            --generate-notes \
+            ${IS_PRERELEASE} \
+            dist/*
+
+          echo "Published release ${TAG}"
+
+      - name: Dry run summary
+        if: inputs.dry_run
+        run: |
+          TAG="${{ steps.tag.outputs.tag }}"
+          echo "## Dry Run Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Would create release **${TAG}** with the following artifacts:" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [[ -d dist ]]; then
+            ls -1 dist/ | while read -r f; do
+              echo "- \`${f}\`" >> "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "- *(no artifacts downloaded - release may already exist)*" >> "$GITHUB_STEP_SUMMARY"
+          fi

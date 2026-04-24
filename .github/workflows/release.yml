@@ -52,7 +52,14 @@
 #   R2_ACCESS_KEY_ID       - R2 API access key ID
 #   R2_SECRET_ACCESS_KEY       - R2 API secret access key
 #
+# Public Release Repository (M5):
+#   CROSS_REPO_TOKEN              - PAT with contents:write scope on agent-harbor/agent-harbor
+#                                   Required for uploading release artifacts to the public repo
+#
 # Optional Repository Variables:
+#   ENABLE_PUBLIC_RELEASE         - Set to 'true' to enable uploading artifacts to the public
+#                                   agent-harbor/agent-harbor repository (M5)
+#   PUBLIC_RELEASE_REPO           - Public repo for release artifacts (default: agent-harbor/agent-harbor)
 #   CLOUDFLARE_ZONE_ID            - Zone ID for agent-harbor.com (for deterministic purge)
 #   CLOUDFLARE_ZONE_NAME          - Zone name override (default: agent-harbor.com)
 #
@@ -736,6 +743,26 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
           VERSION="${GITHUB_REF_NAME#v}"
           docker push "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64"
+
+      # M5: Push to public repository GHCR (agent-harbor/agent-harbor)
+      # This is guarded by the ENABLE_PUBLIC_RELEASE variable and requires
+      # a CROSS_REPO_TOKEN with packages:write scope on the public org.
+      - name: Push to public GHCR
+        if: ${{ !inputs.dry_run && vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        env:
+          CROSS_REPO_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+        run: |
+          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}"
+          PUBLIC_ORG="${PUBLIC_REPO%%/*}"
+          echo "$CROSS_REPO_TOKEN" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          VERSION="${GITHUB_REF_NAME#v}"
+          docker tag "ghcr.io/${{ github.repository_owner }}/agent-harbor:${VERSION}-amd64" \
+                     "ghcr.io/${PUBLIC_ORG}/agent-harbor:${VERSION}-amd64"
+          docker push "ghcr.io/${PUBLIC_ORG}/agent-harbor:${VERSION}-amd64"
+          # Also tag and push :latest for single-arch (until multi-arch is enabled)
+          docker tag "ghcr.io/${PUBLIC_ORG}/agent-harbor:${VERSION}-amd64" \
+                     "ghcr.io/${PUBLIC_ORG}/agent-harbor:latest"
+          docker push "ghcr.io/${PUBLIC_ORG}/agent-harbor:latest"
 
       - name: Verify Docker image
         run: |
@@ -1771,6 +1798,42 @@ jobs:
           draft: false
           prerelease: ${{ contains(github.ref_name, '-rc') || contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') }}
 
+      # M5: Upload release artifacts to the public repository.
+      # This creates a matching release in agent-harbor/agent-harbor with
+      # the same tag and artifacts. Guarded by ENABLE_PUBLIC_RELEASE variable.
+      - name: Upload release to public repository
+        if: ${{ vars.ENABLE_PUBLIC_RELEASE == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.CROSS_REPO_TOKEN }}
+        run: |
+          PUBLIC_REPO="${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}"
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          IS_PRERELEASE=""
+          case "$TAG" in
+            *-rc*|*-beta*|*-alpha*) IS_PRERELEASE="--prerelease" ;;
+          esac
+
+          echo "Creating release ${TAG} in ${PUBLIC_REPO}..."
+
+          # Create the release in the public repo (or update if it exists)
+          gh release create "${TAG}" \
+            --repo "${PUBLIC_REPO}" \
+            --title "Agent Harbor ${VERSION}" \
+            --generate-notes \
+            ${IS_PRERELEASE} \
+            dist/* \
+          || {
+            # If release already exists, upload assets to it
+            echo "Release may already exist, uploading assets..."
+            gh release upload "${TAG}" \
+              --repo "${PUBLIC_REPO}" \
+              --clobber \
+              dist/*
+          }
+
+          echo "Release artifacts uploaded to ${PUBLIC_REPO}"
+
       - name: Upload Linux portable tarballs to Cloudflare R2
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
@@ -1780,3 +1843,87 @@ jobs:
           ./scripts/upload-linux-portable-cloudflare.sh \
             --version "${GITHUB_REF_NAME#v}" \
             --artifact-dir dist
+
+  # --------------------------------------------------------------------------
+  # Dry-Run Summary (M5)
+  #
+  # When the workflow is triggered via workflow_dispatch with dry_run=true,
+  # this job collects all built artifacts and prints a summary of what
+  # would be published, without actually creating releases or pushing images.
+  # --------------------------------------------------------------------------
+  dry-run-summary:
+    name: Dry-run release summary
+    needs:
+      [
+        build-linux,
+        build-electron-linux-x64,
+        build-docker-amd64,
+        build-macos,
+        generate-install-script,
+      ]
+    if: >-
+      always()
+      && inputs.dry_run
+      && needs.build-linux.result == 'success'
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-artifacts/
+
+      - name: Generate dry-run summary
+        env:
+          PUBLIC_REPO: ${{ vars.PUBLIC_RELEASE_REPO || 'agent-harbor/agent-harbor' }}
+          ENABLE_PUBLIC: ${{ vars.ENABLE_PUBLIC_RELEASE }}
+        run: |
+          echo "## Dry-Run Release Summary" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Tag:** \`${GITHUB_REF_NAME}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Public release enabled:** ${ENABLE_PUBLIC:-false}" >> "$GITHUB_STEP_SUMMARY"
+          echo "**Public repo:** \`${PUBLIC_REPO}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "### Artifacts that would be published" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          TOTAL_SIZE=0
+          ARTIFACT_COUNT=0
+
+          for dir in all-artifacts/*/; do
+            if [[ -d "$dir" ]]; then
+              CATEGORY="$(basename "$dir")"
+              echo "#### ${CATEGORY}" >> "$GITHUB_STEP_SUMMARY"
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              for f in "$dir"*; do
+                if [[ -f "$f" ]]; then
+                  SIZE=$(stat --printf='%s' "$f" 2>/dev/null || stat -f%z "$f" 2>/dev/null || echo 0)
+                  SIZE_MB=$((SIZE / 1024 / 1024))
+                  echo "  $(basename "$f") (${SIZE_MB} MB)" >> "$GITHUB_STEP_SUMMARY"
+                  TOTAL_SIZE=$((TOTAL_SIZE + SIZE))
+                  ARTIFACT_COUNT=$((ARTIFACT_COUNT + 1))
+                fi
+              done
+              echo '```' >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+
+          TOTAL_MB=$((TOTAL_SIZE / 1024 / 1024))
+          echo "**Total:** ${ARTIFACT_COUNT} artifacts, ${TOTAL_MB} MB" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+
+          echo "### Release targets" >> "$GITHUB_STEP_SUMMARY"
+          echo "- [x] GitHub Release on \`${{ github.repository }}\` (private)" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${ENABLE_PUBLIC}" == "true" ]]; then
+            echo "- [x] GitHub Release on \`${PUBLIC_REPO}\` (public)" >> "$GITHUB_STEP_SUMMARY"
+            echo "- [x] Docker push to \`ghcr.io/${PUBLIC_REPO%%/*}/agent-harbor\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- [ ] GitHub Release on \`${PUBLIC_REPO}\` (public) -- DISABLED" >> "$GITHUB_STEP_SUMMARY"
+            echo "- [ ] Docker push to \`ghcr.io/${PUBLIC_REPO%%/*}/agent-harbor\` -- DISABLED" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "- [x] APT/YUM/Alpine/Arch repos on Cloudflare R2" >> "$GITHUB_STEP_SUMMARY"
+          echo "- [x] Homebrew tap staging" >> "$GITHUB_STEP_SUMMARY"
+          echo "- [x] Linux portable tarballs on Cloudflare R2" >> "$GITHUB_STEP_SUMMARY"

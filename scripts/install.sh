@@ -71,6 +71,9 @@ ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
 HOMEBREW_TAP="agent-harbor/tap/agent-harbor"
 
+# GitHub repository for release downloads (M5: defaults to public repo)
+GITHUB_RELEASE_REPO="${GITHUB_RELEASE_REPO:-agent-harbor/agent-harbor}"
+
 # Testing options (for CI verification with unsigned test repositories)
 # When SKIP_GPG_CHECK=true, the script will skip GPG verification steps.
 # This is useful for testing with unsigned local repositories.
@@ -1055,7 +1058,7 @@ print_success() {
   printf "  https://agent-harbor.com/docs\n"
   printf "\n"
   printf "Support:\n"
-  printf "  https://github.com/blocksense-network/agent-harbor/issues\n"
+  printf "  https://github.com/%s/issues\n" "${GITHUB_RELEASE_REPO}"
   printf "\n"
 }
 
@@ -1067,20 +1070,20 @@ print_manual_instructions() {
   printf "%b==============================================================================%b\n" "${YELLOW}" "${NC}"
   printf "\n"
   printf "1. Docker:\n"
-  printf "   docker pull ghcr.io/blocksense-network/agent-harbor:latest\n"
-  printf "   docker run --rm ghcr.io/blocksense-network/agent-harbor:latest ah --version\n"
+  printf "   docker pull ghcr.io/agent-harbor/agent-harbor:latest\n"
+  printf "   docker run --rm ghcr.io/agent-harbor/agent-harbor:latest ah --version\n"
   printf "\n"
   printf "2. AppImage (Linux):\n"
-  printf "   Download from: https://github.com/blocksense-network/agent-harbor/releases\n"
+  printf "   Download from: https://github.com/%s/releases\n" "${GITHUB_RELEASE_REPO}"
   printf "   chmod +x agent-harbor-*.AppImage\n"
   printf "   ./agent-harbor-*.AppImage --version\n"
   printf "\n"
   printf "3. Direct package download:\n"
-  printf "   .deb: https://github.com/blocksense-network/agent-harbor/releases\n"
-  printf "   .rpm: https://github.com/blocksense-network/agent-harbor/releases\n"
+  printf "   .deb: https://github.com/%s/releases\n" "${GITHUB_RELEASE_REPO}"
+  printf "   .rpm: https://github.com/%s/releases\n" "${GITHUB_RELEASE_REPO}"
   printf "\n"
   printf "4. Nix:\n"
-  printf "   nix run github:blocksense-network/agent-harbor -- --version\n"
+  printf "   nix run github:%s -- --version\n" "${GITHUB_RELEASE_REPO}"
   printf "\n"
   printf "Documentation: https://agent-harbor.com/docs/install\n"
   printf "\n"

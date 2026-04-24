@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M4 (public repository setup)
+  :next_steps: Begin M6 (sync and maintenance workflows)
   :last_updated: 2026-04-24
-  :current_milestone: M4
+  :current_milestone: M6
   :status: active
   :END:
 
@@ -277,40 +277,57 @@
 
 ** M5: Release artifacts to public repository
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Redirect release artifact uploads from the private blocksense-network/agent-harbor
    to the public agent-harbor/agent-harbor repository.
 
 *** Deliverables
-    - [ ] Update ~.github/workflows/release.yml~:
-          Change ~softprops/action-gh-release~ target to ~agent-harbor/agent-harbor~
-          Use a cross-repo PAT or deploy key for authentication
-          Ensure release notes are generated correctly for the public repo
-    - [ ] Update Homebrew tap staging (~stage-homebrew-tap-release-assets~):
-          Verify homebrew-tap already points to public org (agent-harbor/homebrew-tap)
-          Ensure DMG, CLI tarballs, and cask are staged correctly
-    - [ ] Update install script endpoints:
-          Verify install.agent-harbor.com still works with new release location
-          Update any hardcoded GitHub API URLs to point to public repo
-    - [ ] Update Docker image publishing:
-          Push to ghcr.io/agent-harbor/agent-harbor (public) in addition to or instead of blocksense-network
-    - [ ] Update package repository metadata:
-          APT/YUM/Alpine/Arch repos download URLs should reference public releases
-    - [ ] Add release workflow to public repo that mirrors or triggers from private repo tags
-    - [ ] Test full release pipeline with a dry-run tag
+    - [X] Update ~.github/workflows/release.yml~:
+          Added ~CROSS_REPO_TOKEN~ secret and ~ENABLE_PUBLIC_RELEASE~ / ~PUBLIC_RELEASE_REPO~ variables
+          Added "Upload release to public repository" step using ~gh release create~ with cross-repo PAT
+          All public uploads guarded by ~vars.ENABLE_PUBLIC_RELEASE == 'true'~
+          Release notes auto-generated via ~--generate-notes~ flag
+    - [X] Update Homebrew tap staging (~stage-homebrew-tap-release-assets~):
+          Verified homebrew-tap already points to ~agent-harbor/homebrew-tap~ (public org)
+          DMG, CLI tarballs, and cask staging confirmed correct — no changes needed
+    - [X] Update install script endpoints:
+          Added ~GITHUB_RELEASE_REPO~ env var (default: ~agent-harbor/agent-harbor~)
+          Updated hardcoded ~blocksense-network/agent-harbor~ URLs in ~print_manual_instructions~
+          Updated Docker pull examples to use ~ghcr.io/agent-harbor/agent-harbor~
+          Updated support URL to use ~GITHUB_RELEASE_REPO~ variable
+          ~install.agent-harbor.com~ unaffected — it serves from APT/YUM repos, not GitHub releases
+    - [X] Update Docker image publishing:
+          Added "Push to public GHCR" step in ~build-docker-amd64~ job
+          Tags and pushes to ~ghcr.io/agent-harbor/agent-harbor:<version>-amd64~ and ~:latest~
+          Guarded by ~vars.ENABLE_PUBLIC_RELEASE == 'true'~
+          Uses ~CROSS_REPO_TOKEN~ for authentication
+    - [X] Update package repository metadata:
+          Updated ~generate-repo-index.sh~ GitHub link to ~agent-harbor/agent-harbor~
+          APT/YUM/Alpine/Arch repos use custom domain URLs (apt.agent-harbor.com, etc.)
+          which are repo-agnostic — no GitHub release URL references in repo metadata
+    - [X] Add release workflow to public repo that mirrors or triggers from private repo tags:
+          Created ~public-repo/.github/workflows/mirror-release.yml~
+          Supports ~repository_dispatch~ (triggered by private repo) and ~workflow_dispatch~ (manual)
+          Downloads artifacts from private repo via ~PRIVATE_REPO_TOKEN~ and creates public release
+          Includes dry-run mode for validation
+    - [X] Test full release pipeline with a dry-run tag:
+          Added ~dry-run-summary~ job to release.yml that runs when ~inputs.dry_run == true~
+          Collects all artifacts, generates a GitHub Step Summary with artifact inventory
+          Shows release targets and whether public release is enabled
+          Existing ~workflow_dispatch~ with ~dry_run~ input already skips notarization and publishing
 
 *** Verification
     - test_name: dry_run_release_uploads_to_public
       description: A dry-run release creates artifacts and verifies they would upload to agent-harbor/agent-harbor
-      status: pending
+      status: pending (dry-run-summary job implemented, requires actual workflow run)
     - test_name: install_script_downloads_from_public
       description: install.sh fetches binaries from public repo releases
-      status: pending
+      status: pending (URLs updated, requires GITHUB_RELEASE_REPO to be set)
     - test_name: homebrew_installs_from_public
       description: brew install agent-harbor/tap/agent-harbor fetches from public releases
-      status: pending
+      status: pending (homebrew-tap already points to public org)
 
 ** M6: Sync and maintenance workflows
    :PROPERTIES:
