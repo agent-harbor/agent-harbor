@@ -25,6 +25,11 @@ name = "launcher_sandbox"
 path = "tests/launcher_sandbox.rs"
 harness = true
 
+[[test]]
+name = "launcher_recording"
+path = "tests/launcher_recording.rs"
+harness = true
+
 [dependencies]
 anyhow = { workspace = true }
 nix = { version = "0.29", features = ["signal"] }
