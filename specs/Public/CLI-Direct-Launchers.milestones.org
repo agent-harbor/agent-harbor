@@ -256,3 +256,86 @@
     - test_name: unified_e2e_passes_with_new_flow
       description: Unified E2E test passes with launcher commands in the record/start flow
       status: deferred
+
+** M7: Add --cloud flag for cloud agent variants
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   Cloud agents (~cloud-codex~, ~cloud-copilot~, ~cloud-cursor~, ~cloud-jules~)
+   should become a ~--cloud~ flag on the respective launcher command rather than
+   separate ~AgentSoftware~ variants. For example: ~ah codex --cloud~ launches
+   the cloud-based Codex, ~ah copilot --cloud~ launches cloud Copilot.
+
+*** Deliverables
+    - [ ] Add ~--cloud~ flag to ~CommonAgentFlags~
+    - [ ] In ~into_agent_start_args~, map ~--cloud~ to the cloud variant of the
+          agent (e.g., ~AgentSoftware::Codex~ + ~--cloud~ → ~AgentSoftware::CloudCodex~)
+    - [ ] Remove top-level ~cloud-codex~, ~cloud-copilot~, ~cloud-cursor~,
+          ~cloud-jules~ from ~AgentSoftware~ (or deprecate them)
+    - [ ] Update ~has_direct_launcher()~ to exclude cloud variants
+    - [ ] Update CLI.md spec to document ~--cloud~ flag
+    - [ ] Update all code that references ~CloudCodex~ etc. to use the flag path
+
+*** Verification
+    - test_name: cloud_flag_maps_to_cloud_variant
+      description: ah codex --cloud produces AgentSoftware::CloudCodex
+      status: pending
+    - test_name: cloud_flag_errors_for_unsupported_agents
+      description: ah goose --cloud errors (no cloud variant exists)
+      status: pending
+
+** M8: Restructure ah acp into server/client subcommands
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   ~ah acp~ currently acts as an ACP access point (server). Restructure to:
+   - ~ah acp server~ — the current ~ah acp~ behavior (ACP access point)
+   - ~ah acp client~ — replaces ~ah agent start --agent acp~ (bridges to an
+     external ACP agent binary, acting as ACP client)
+
+*** Deliverables
+    - [ ] Add ~ah acp server~ subcommand (move current ~AcpArgs~ under it)
+    - [ ] Add ~ah acp client~ subcommand (move ACP client logic from
+          ~AgentStartArgs::run()~ when ~agent == Acp~)
+    - [ ] Keep bare ~ah acp~ as hidden alias for ~ah acp server~ (backward compat)
+    - [ ] Remove ~AgentSoftware::Acp~ from ~has_direct_launcher()~
+    - [ ] Update executor fallback path to use ~ah acp client~ instead of
+          ~ah agent start --agent acp~
+    - [ ] Update CLI.md spec
+
+*** Verification
+    - test_name: acp_server_starts_access_point
+      description: ah acp server behaves identically to current ah acp
+      status: pending
+    - test_name: acp_client_bridges_to_agent
+      description: ah acp client --acp-agent-cmd "mock-agent" launches ACP bridge
+      status: pending
+
+** M9: Remove AgentSoftware::Mock and agent-type mock
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+   The ~mock~ agent type in ~AgentSoftware~ is legacy. Modern testing uses:
+   - ~mock-agent~ binary (ACP scenario playback agent) — launched via
+     ~ah acp client --acp-agent-cmd "mock-agent --scenario ..."~
+   - ~llm-api-proxy test-server~ (LLM mock server) — serves scripted responses
+
+   The ~--agent mock~ flag and ~AgentSoftware::Mock~ variant should be removed.
+
+*** Deliverables
+    - [ ] Audit all uses of ~AgentSoftware::Mock~ or ~--agent mock~ in tests
+    - [ ] Migrate each test to use ~mock-agent~ via ACP client or ~llm-api-proxy~
+    - [ ] Remove ~AgentSoftware::Mock~ variant from the enum
+    - [ ] Remove ~Mock~ match arms from ~AgentStartArgs::run()~ and executors
+    - [ ] Update ~has_direct_launcher()~ (Mock was already excluded)
+
+*** Verification
+    - test_name: no_mock_agent_type_references
+      description: No code references AgentSoftware::Mock or --agent mock
+      status: pending
+    - test_name: existing_mock_tests_use_modern_alternatives
+      description: All tests that used --agent mock now use mock-agent or llm-api-proxy
+      status: pending

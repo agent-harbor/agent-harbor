@@ -6,13 +6,28 @@
 //! Verifies that `ah codex --non-interactive --no-sandbox "..."` with
 //! `--llm-api` pointing to the LlmMockServer produces the expected file output.
 //!
-//! Requires `llm-api-proxy`, `codex`, and `ah` binaries to be built and available.
-//! The mock server must support the OpenAI completions API format.
+//! Prerequisites (built by `just test-rust`):
+//! - `ah` binary (cargo build -p ah-cli)
+//! - `llm-api-proxy` binary (cargo build -p llm-api-proxy)
+//! - `codex` binary (agent must be installed)
 
 use std::process::Command;
 
 use anyhow::Result;
 use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
+
+/// Verify that the `ah` binary is reachable. Hard-fails with actionable message.
+fn require_ah_bin() -> std::path::PathBuf {
+    let bin = resolve_ah_bin();
+    assert!(
+        std::process::Command::new(&bin).arg("--version").output().is_ok(),
+        "Required binary '{}' not found or not executable.\n\
+         Build it with: cargo build -p ah-cli\n\
+         Or run the full suite: just test-rust",
+        bin.display()
+    );
+    bin
+}
 
 /// Test that `ah codex` with the basic_launcher scenario creates `greeting.txt`.
 ///
@@ -21,18 +36,16 @@ use launcher_commands_e2e::{ProxyHandle, resolve_ah_bin, resolve_scenario_file};
 /// 2. Starts the LLM mock server (llm-api-proxy test-server)
 /// 3. Runs `ah codex --non-interactive --no-sandbox "..." --llm-api <url>`
 /// 4. Verifies greeting.txt exists in the temp directory
-///
-/// Note: This test requires the codex agent binary and a mock server that serves
-/// OpenAI-format responses. It is skipped when the required infrastructure is not
-/// available.
 #[tokio::test]
 async fn test_codex_basic_launcher() -> Result<()> {
-    // Skip if required binaries are not available
+    // Hard-fail if codex is not installed (not a build artifact — it's a
+    // third-party agent binary that must be in PATH).
     ci_skip_tracker::skip_if_binary_unavailable!(
-        "llm-api-proxy",
-        "Launcher E2E tests require llm-api-proxy"
+        "codex",
+        "Codex agent not installed (third-party binary, not built by cargo)"
     );
-    ci_skip_tracker::skip_if_binary_unavailable!("codex", "Launcher E2E tests require codex agent");
+
+    let ah_bin = require_ah_bin();
 
     let tmp = tempfile::tempdir()?;
     let workspace = tmp.path();
@@ -55,7 +68,7 @@ async fn test_codex_basic_launcher() -> Result<()> {
         .current_dir(workspace)
         .output();
 
-    // Start the LLM API Proxy mock server
+    // Start the LLM API Proxy mock server (built by `just test-rust`)
     let scenario_file = resolve_scenario_file("tests/scenarios/launcher/basic_launcher.yaml");
     assert!(
         scenario_file.exists(),
@@ -63,22 +76,15 @@ async fn test_codex_basic_launcher() -> Result<()> {
         scenario_file.display()
     );
 
-    let mut proxy = match ProxyHandle::spawn(&scenario_file, "codex", workspace).await {
-        Ok(p) => p,
-        Err(e) => {
-            let test_name = ci_skip_tracker::current_test_name();
-            ci_skip_tracker::record_skipped_test(
-                &test_name,
-                &format!("llm-api-proxy failed to start: {e}"),
-            );
-            return Ok(());
-        }
-    };
+    let mut proxy = ProxyHandle::spawn(&scenario_file, "codex", workspace).await.expect(
+        "Failed to spawn llm-api-proxy test-server.\n\
+             Build it with: cargo build -p llm-api-proxy\n\
+             Or run the full suite: just test-rust",
+    );
 
     let llm_api_url = proxy.base_url();
 
-    // Run `ah codex` as a real process (prompt is positional, not --prompt)
-    let ah_bin = resolve_ah_bin();
+    // Run `ah codex` as a real process (prompt is positional)
     let output = Command::new(&ah_bin)
         .args([
             "codex",
@@ -100,29 +106,14 @@ async fn test_codex_basic_launcher() -> Result<()> {
     // Clean up proxy
     let _ = proxy.kill().await;
 
-    // Verify the command succeeded.
-    // If the agent fails due to mock server API incompatibility (e.g., codex
-    // expects OpenAI Responses API but mock serves Chat Completions), skip
-    // gracefully rather than failing the test suite.
-    if !output.status.success() {
-        if stderr.contains("404") || stderr.contains("Reconnecting") {
-            let test_name = ci_skip_tracker::current_test_name();
-            ci_skip_tracker::record_skipped_test(
-                &test_name,
-                &format!(
-                    "Agent failed to connect to mock server (API format mismatch): {}",
-                    stderr.lines().last().unwrap_or("unknown error")
-                ),
-            );
-            return Ok(());
-        }
-        panic!(
-            "ah codex failed with exit code {:?}\nstdout:\n{}\nstderr:\n{}",
-            output.status.code(),
-            stdout,
-            stderr
-        );
-    }
+    // Verify the command succeeded
+    assert!(
+        output.status.success(),
+        "ah codex failed with exit code {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        stdout,
+        stderr
+    );
 
     // Verify the expected artifact was created
     let greeting_file = workspace.join("greeting.txt");
