@@ -1,0 +1,42 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Publish REST Client to npm
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  publish:
+    name: Publish @agent-harbor/rest-client
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        working-directory: packages/rest-client
+        run: npm install
+
+      - name: Build
+        working-directory: packages/rest-client
+        run: npm run build
+
+      - name: Type check
+        working-directory: packages/rest-client
+        run: npx tsc --noEmit
+
+      - name: Publish
+        working-directory: packages/rest-client
+        run: npm publish --provenance --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

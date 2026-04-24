@@ -30,6 +30,19 @@
   ],
   "author": "Schelling Point Labs Inc",
   "license": "AGPL-3.0-only",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/agent-harbor/agent-harbor.git",
+    "directory": "packages/rest-client"
+  },
+  "homepage": "https://docs.agent-harbor.com",
+  "bugs": {
+    "url": "https://github.com/agent-harbor/agent-harbor/issues"
+  },
   "devDependencies": {
     "@types/node": "^24.10.1",
     "typescript": "5.9.3",

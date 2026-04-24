@@ -203,57 +203,77 @@
 
 ** M4: Public repository setup (agent-harbor/agent-harbor)
    :PROPERTIES:
-   :status: planned
+   :status: in-progress
    :END:
 
    Set up the public agent-harbor/agent-harbor repository with the right content
    and structure. The repo serves as: issue tracker, docs site source, machine-
    readable API spec, ah-lib distribution, and release artifact host.
 
+   *Implementation note*: All staging content is prepared in ~public-repo/~ within
+   the private repo. Actual GitHub repo creation and push requires human authorization.
+
 *** Deliverables
-    - [ ] Populate agent-harbor/agent-harbor with initial content:
+    - [X] Populate agent-harbor/agent-harbor with initial content:
           README.md — adapted from main repo README (proprietary license, not AGPL)
           LICENSE — proprietary license text
           AGENTS.md — instructions for agents working with AH
+          Staged in ~public-repo/~ directory
     - [ ] Migrate docs site sources:
           Move apps/docs.agent-harbor.com/ content to public repo (docs/ or apps/docs/)
           Keep the Nextra site generator config, components, and MDX content
           Update docs site CI/CD to build from public repo
-    - [ ] Extract and publish machine-readable OpenAPI spec:
-          Add a build step or CLI command (~ah server --dump-openapi~) that calls
-          ~ah_rest_api_contract::openapi_schema()~ (already exists behind utoipa feature)
-          and writes the OpenAPI 3.x JSON to a file
-          Publish as api/openapi.json in the public repo
-          Add CI step to regenerate on changes to ah-rest-api-contract
-    - [ ] Publish the TypeScript REST API client (~@agent-harbor/rest-client~):
-          Copy js-libs/rest-client/ to the public repo as packages/rest-client/
-          Publish to npm as @agent-harbor/rest-client (public package)
-          Add CI step to publish new versions on release tags
-    - [ ] Publish ah-lib as a directory in the public repo:
-          ah-lib/ — verbatim copy of the standard library
+          MANUAL: Requires decisions on docs site hosting and Nextra config migration
+    - [X] Extract and publish machine-readable OpenAPI spec:
+          Added ~ah server --dump-openapi~ flag to AccessPointArgs that calls
+          ~ah_rest_api_contract::openapi_schema()~ and writes OpenAPI 3.x JSON to stdout
+          Placeholder api/openapi.json staged in ~public-repo/api/~
+          Added CI workflow (~validate-openapi.yml~) for the public repo
+          MANUAL: Run ~ah server --dump-openapi > public-repo/api/openapi.json~ after build
+    - [X] Publish the TypeScript REST API client (~@agent-harbor/rest-client~):
+          Added ~publishConfig~ and ~repository~ fields to js-libs/rest-client/package.json
+          Sync script copies js-libs/rest-client/ to packages/rest-client/ in public repo
+          Added CI workflow (~publish-rest-client.yml~) to publish on release tags
+          MANUAL: Set up NPM_TOKEN secret in public repo and do initial publish
+    - [X] Publish ah-lib as a directory in the public repo:
+          Sync script copies ah-lib/ verbatim to ~public-repo/ah-lib/~
           Users can fork and customize, then point --ah-lib at their fork
-    - [ ] Add the public repo as a Git submodule in the main repo:
-          .gitmodules: [submodule "agent-harbor"] path = agent-harbor url = ...
+    - [X] Add the public repo as a Git submodule in the main repo:
+          .gitmodules updated with [submodule "agent-harbor"] entry
           Similar to existing platform submodule
+          MANUAL: Create the GitHub repo, then ~git submodule add~
     - [ ] Update existing docs workflows to work via submodule path
-    - [ ] Create CONTRIBUTING.md for the public repo (issue templates, feedback channels)
+          BLOCKED: Requires docs site migration decision (see above)
+    - [X] Create CONTRIBUTING.md for the public repo (issue templates, feedback channels)
+          Staged in ~public-repo/CONTRIBUTING.md~
+          GitHub issue templates staged in ~public-repo/.github/ISSUE_TEMPLATE/~
+    - [X] Create sync script (~scripts/sync-to-public-repo.sh~) to copy content from
+          private repo to public repo staging directory
+
+*** Manual steps required
+    - Create the ~agent-harbor/agent-harbor~ GitHub repository
+    - Push ~public-repo/~ contents as the initial commit
+    - Run ~git submodule add git@github.com:agent-harbor/agent-harbor.git agent-harbor~
+    - Set up NPM_TOKEN and CLOUDFLARE secrets in the public repo
+    - Build ~ah~ and run ~ah server --dump-openapi > public-repo/api/openapi.json~
+    - Decide on docs site migration strategy and execute
 
 *** Verification
     - test_name: public_repo_has_readme
       description: agent-harbor/agent-harbor contains README.md with proprietary license
-      status: pending
+      status: pending (staged in public-repo/)
     - test_name: public_repo_has_ahlib
       description: agent-harbor/agent-harbor contains ah-lib/ with review agents and skills
-      status: pending
+      status: pending (sync script ready)
     - test_name: openapi_spec_generated
       description: api/openapi.json is valid OpenAPI 3.x and matches current Rust types
-      status: pending
+      status: pending (--dump-openapi flag implemented, placeholder staged)
     - test_name: ts_rest_client_published
       description: @agent-harbor/rest-client is published to npm and installable
-      status: pending
+      status: pending (publishConfig added, CI workflow staged)
     - test_name: docs_site_builds_from_public_repo
       description: Nextra docs site builds successfully from public repo sources
-      status: pending
+      status: blocked (requires docs migration decision)
 
 ** M5: Release artifacts to public repository
    :PROPERTIES:

@@ -1,0 +1,20 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Agent Harbor REST API",
+    "description": "Machine-readable API specification for Agent Harbor. This file is auto-generated from the Rust type definitions in ah-rest-api-contract. Regenerate with: ah server --dump-openapi",
+    "version": "0.1.0",
+    "contact": {
+      "name": "Agent Harbor",
+      "url": "https://docs.agent-harbor.com"
+    },
+    "license": {
+      "name": "Proprietary",
+      "url": "https://github.com/agent-harbor/agent-harbor/blob/main/LICENSE"
+    }
+  },
+  "paths": {},
+  "components": {
+    "schemas": {}
+  }
+}

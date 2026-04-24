@@ -1,0 +1,31 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Validate OpenAPI Spec
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'api/openapi.json'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'api/openapi.json'
+
+jobs:
+  validate:
+    name: Validate OpenAPI spec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install OpenAPI validator
+        run: npm install -g @redocly/cli
+
+      - name: Validate OpenAPI spec
+        run: redocly lint api/openapi.json

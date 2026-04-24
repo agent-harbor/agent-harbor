@@ -1273,6 +1273,14 @@ pub struct AccessPointArgs {
     /// Used in E2E tests to route all agents through the LlmMockServer.
     #[arg(long = "default-llm-provider-url")]
     pub default_llm_provider_url: Option<String>,
+
+    /// Dump the OpenAPI specification to stdout and exit.
+    ///
+    /// Generates the OpenAPI 3.x JSON from the ah-rest-api-contract types
+    /// and prints it to stdout. Useful for publishing the API spec to the
+    /// public repository or for client code generation.
+    #[arg(long = "dump-openapi")]
+    pub dump_openapi: bool,
 }
 
 impl AccessPointArgs {
@@ -1282,6 +1290,18 @@ impl AccessPointArgs {
     }
 
     pub async fn run(self) -> Result<()> {
+        // Handle --dump-openapi: print OpenAPI spec and exit immediately
+        if self.dump_openapi {
+            let schema = ah_rest_api_contract::openapi_schema();
+            let json = serde_json::to_string_pretty(&schema)
+                .context("failed to serialize OpenAPI schema")?;
+            #[allow(clippy::disallowed_methods)] // CLI flag intentionally prints to stdout
+            {
+                println!("{json}");
+            }
+            return Ok(());
+        }
+
         let uds = self.acp_uds.clone().unwrap_or_else(default_uds_path);
         ensure_uds_parent(&uds)?;
         #[cfg(unix)]
@@ -3316,6 +3336,7 @@ mod tests {
             executor_policy: ExecutorPolicyArgs::default(),
             fs_snapshots: FsSnapshotsType::Auto,
             default_llm_provider_url: None,
+            dump_openapi: false,
         };
 
         let result = args.load_fleet_config();
@@ -3345,6 +3366,7 @@ mod tests {
             executor_policy: ExecutorPolicyArgs::default(),
             fs_snapshots: FsSnapshotsType::Auto,
             default_llm_provider_url: None,
+            dump_openapi: false,
         };
 
         let result = args.load_fleet_config();
