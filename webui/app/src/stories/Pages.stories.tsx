@@ -422,7 +422,7 @@ const AppPageLayout = (props: {
             </div>
             {/* Right: inbox indicator + search + sidebar toggle */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
-              {/* Inbox indicator (left of search) */}
+              {/* Inbox indicator (left of search, no watching toggle) */}
               <InputRequiredIndicator
                 blockedCount={1}
                 feedbackCount={1}
@@ -1199,22 +1199,40 @@ export const TaskDetailsPage: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessionPath={[
+                { id: 'task', name: 'Implement OAuth2 authentication' },
+                { id: 'root', name: 'oauth2-auth-impl', isActive: true },
+              ]}
               sessions={mockTaskSessions}
               currentSessionId="sup"
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            {/* Clickable milestone progress bar */}
+            {/* Copy branch name button */}
             <button
-              onClick={() => console.log('Open milestones viewer')}
-              class="flex items-center gap-1.5 cursor-pointer group"
-              title="Click to view milestones"
+              onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
+              class="text-[9px] text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors"
+              title="Copy branch: feature/oauth2-auth"
             >
-              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                />
+              </svg>
+            </button>
+            {/* Clickable progress bar — opens unified TaskProgressViewer */}
+            <button
+              onClick={() => console.log('Open progress viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones & sessions"
+            >
+              <div class="w-16 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
                 <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
               </div>
               <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
@@ -1280,22 +1298,40 @@ export const TaskDetailsLeftCollapsed: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessionPath={[
+                { id: 'task', name: 'Implement OAuth2 authentication' },
+                { id: 'root', name: 'oauth2-auth-impl', isActive: true },
+              ]}
               sessions={mockTaskSessions}
               currentSessionId="sup"
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            {/* Clickable milestone progress bar */}
+            {/* Copy branch name button */}
             <button
-              onClick={() => console.log('Open milestones viewer')}
-              class="flex items-center gap-1.5 cursor-pointer group"
-              title="Click to view milestones"
+              onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
+              class="text-[9px] text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors"
+              title="Copy branch: feature/oauth2-auth"
             >
-              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                />
+              </svg>
+            </button>
+            {/* Clickable progress bar — opens unified TaskProgressViewer */}
+            <button
+              onClick={() => console.log('Open progress viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones & sessions"
+            >
+              <div class="w-16 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
                 <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
               </div>
               <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
@@ -1361,22 +1397,40 @@ export const TaskDetailsRightCollapsed: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessionPath={[
+                { id: 'task', name: 'Implement OAuth2 authentication' },
+                { id: 'root', name: 'oauth2-auth-impl', isActive: true },
+              ]}
               sessions={mockTaskSessions}
               currentSessionId="sup"
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            {/* Clickable milestone progress bar */}
+            {/* Copy branch name button */}
             <button
-              onClick={() => console.log('Open milestones viewer')}
-              class="flex items-center gap-1.5 cursor-pointer group"
-              title="Click to view milestones"
+              onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
+              class="text-[9px] text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors"
+              title="Copy branch: feature/oauth2-auth"
             >
-              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                />
+              </svg>
+            </button>
+            {/* Clickable progress bar — opens unified TaskProgressViewer */}
+            <button
+              onClick={() => console.log('Open progress viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones & sessions"
+            >
+              <div class="w-16 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
                 <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
               </div>
               <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
@@ -1442,22 +1496,40 @@ export const TaskDetailsCenterOnly: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessionPath={[
+                { id: 'task', name: 'Implement OAuth2 authentication' },
+                { id: 'root', name: 'oauth2-auth-impl', isActive: true },
+              ]}
               sessions={mockTaskSessions}
               currentSessionId="sup"
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            {/* Clickable milestone progress bar */}
+            {/* Copy branch name button */}
             <button
-              onClick={() => console.log('Open milestones viewer')}
-              class="flex items-center gap-1.5 cursor-pointer group"
-              title="Click to view milestones"
+              onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
+              class="text-[9px] text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors"
+              title="Copy branch: feature/oauth2-auth"
             >
-              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                />
+              </svg>
+            </button>
+            {/* Clickable progress bar — opens unified TaskProgressViewer */}
+            <button
+              onClick={() => console.log('Open progress viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones & sessions"
+            >
+              <div class="w-16 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
                 <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
               </div>
               <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
@@ -1523,22 +1595,40 @@ export const TaskDetailsBranchHere: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-3">
+          <div class="flex items-center gap-2">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
-              sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
+              sessionPath={[
+                { id: 'task', name: 'Implement OAuth2 authentication' },
+                { id: 'root', name: 'oauth2-auth-impl', isActive: true },
+              ]}
               sessions={mockTaskSessions}
               currentSessionId="sup"
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            {/* Clickable milestone progress bar */}
+            {/* Copy branch name button */}
             <button
-              onClick={() => console.log('Open milestones viewer')}
-              class="flex items-center gap-1.5 cursor-pointer group"
-              title="Click to view milestones"
+              onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
+              class="text-[9px] text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors"
+              title="Copy branch: feature/oauth2-auth"
             >
-              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  stroke-width="2"
+                  d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+                />
+              </svg>
+            </button>
+            {/* Clickable progress bar — opens unified TaskProgressViewer */}
+            <button
+              onClick={() => console.log('Open progress viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones & sessions"
+            >
+              <div class="w-16 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
                 <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
               </div>
               <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
