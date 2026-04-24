@@ -50,9 +50,7 @@ import { AccountMenu } from '../components/layout/AccountMenu';
 import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
-import { TaskPhaseIndicator } from '../components/common/TaskPhaseIndicator';
 import { InputRequiredIndicator } from '../components/common/InputRequiredIndicator';
-import type { InputRequiredItem } from '../components/common/InputRequiredModal';
 import type { FeedbackRequest } from '../components/common/FeedbackInbox';
 import type { SessionInfo } from '../viewmodel/session-breadcrumbs-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
@@ -377,7 +375,8 @@ const mockTaskSessions: SessionInfo[] = [
 ];
 
 // Mock feedback requests
-const mockFeedbackRequests: FeedbackRequest[] = [
+// Used by InputRequiredModal stories (not directly in page layout)
+const _mockFeedbackRequests: FeedbackRequest[] = [
   {
     id: 'fb-1',
     taskId: 'task-1',
@@ -402,17 +401,6 @@ const mockFeedbackRequests: FeedbackRequest[] = [
   },
 ];
 
-// InputRequiredItem type is used by the modal (shown via indicator click)
-const _mockInputItems: InputRequiredItem[] = mockFeedbackRequests.map((req, i) => ({
-  request: req,
-  urgency: i === 0 ? ('feedback' as const) : ('blocked' as const),
-  recentActivity: [
-    { type: 'thinking', summary: 'Analyzing security implications...', timestamp: '10:25' },
-    { type: 'tool', summary: 'Reviewed OWASP guidelines', timestamp: '10:28' },
-    { type: 'file_edit', summary: 'Updated src/auth/config.ts', timestamp: '10:30' },
-  ],
-}));
-
 const AppPageLayout = (props: {
   children: any;
   headerLeft?: any;
@@ -432,9 +420,17 @@ const AppPageLayout = (props: {
               {props.headerLeft}
               {props.headerCenter}
             </div>
-            {/* Right: search + right sidebar toggle */}
+            {/* Right: inbox indicator + search + sidebar toggle */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
-              {/* Inline search box */}
+              {/* Inbox indicator (left of search) */}
+              <InputRequiredIndicator
+                blockedCount={1}
+                feedbackCount={1}
+                isWatching={false}
+                onToggleWatching={() => {}}
+                onOpenModal={() => console.log('Open inbox')}
+              />
+              {/* Search box (right-aligned) */}
               <div class="relative">
                 <div class="flex items-center gap-1.5 rounded-lg border border-default bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
                   <svg
@@ -469,14 +465,6 @@ const AppPageLayout = (props: {
                   </div>
                 </Show>
               </div>
-              {/* Input required indicator + watching toggle */}
-              <InputRequiredIndicator
-                blockedCount={1}
-                feedbackCount={1}
-                isWatching={false}
-                onToggleWatching={() => console.log('Toggle watching')}
-                onOpenModal={() => console.log('Open input modal')}
-              />
               {props.headerRight}
             </div>
           </div>
@@ -497,6 +485,14 @@ const AppPageLayout = (props: {
             <span>
               <span class="text-secondary font-bold">↑↓</span> Navigate
             </span>
+            <span class="mx-1">·</span>
+            <button
+              class="hover:text-brand transition-colors cursor-pointer"
+              onClick={() => console.log('Open inbox')}
+              title="Open inbox (tasks requiring input)"
+            >
+              <span class="text-secondary font-bold">Ctrl+I</span> Open Inbox
+            </button>
           </span>
           <span class="text-muted">Agent Harbor v0.7.0</span>
         </footer>
@@ -661,19 +657,7 @@ const TaskFeedContent = (props: {
       hasSession={props.sessions.length > 0}
       renderSessions={() => (
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
-          <For each={props.sessions}>
-            {session => (
-              <div class="relative">
-                <SessionCardView {...session} />
-                {/* Phase indicator overlay on running sessions */}
-                <Show when={session.sessionStatus === 'running'}>
-                  <div class="absolute top-2 right-2">
-                    <TaskPhaseIndicator currentPhase="implementation" />
-                  </div>
-                </Show>
-              </div>
-            )}
-          </For>
+          <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
         </div>
       )}
       filters={{
@@ -1215,7 +1199,7 @@ export const TaskDetailsPage: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-3">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1224,7 +1208,19 @@ export const TaskDetailsPage: Story = {
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            <TaskPhaseIndicator currentPhase="implementation" />
+            {/* Clickable milestone progress bar */}
+            <button
+              onClick={() => console.log('Open milestones viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones"
+            >
+              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+                <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
+              </div>
+              <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
+                2/5
+              </span>
+            </button>
           </div>
         }
         headerRight={
@@ -1284,7 +1280,7 @@ export const TaskDetailsLeftCollapsed: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-3">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1293,7 +1289,19 @@ export const TaskDetailsLeftCollapsed: Story = {
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            <TaskPhaseIndicator currentPhase="implementation" />
+            {/* Clickable milestone progress bar */}
+            <button
+              onClick={() => console.log('Open milestones viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones"
+            >
+              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+                <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
+              </div>
+              <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
+                2/5
+              </span>
+            </button>
           </div>
         }
         headerRight={
@@ -1353,7 +1361,7 @@ export const TaskDetailsRightCollapsed: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-3">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1362,7 +1370,19 @@ export const TaskDetailsRightCollapsed: Story = {
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            <TaskPhaseIndicator currentPhase="implementation" />
+            {/* Clickable milestone progress bar */}
+            <button
+              onClick={() => console.log('Open milestones viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones"
+            >
+              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+                <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
+              </div>
+              <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
+                2/5
+              </span>
+            </button>
           </div>
         }
         headerRight={
@@ -1422,7 +1442,7 @@ export const TaskDetailsCenterOnly: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-3">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1431,7 +1451,19 @@ export const TaskDetailsCenterOnly: Story = {
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            <TaskPhaseIndicator currentPhase="implementation" />
+            {/* Clickable milestone progress bar */}
+            <button
+              onClick={() => console.log('Open milestones viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones"
+            >
+              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+                <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
+              </div>
+              <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
+                2/5
+              </span>
+            </button>
           </div>
         }
         headerRight={
@@ -1491,7 +1523,7 @@ export const TaskDetailsBranchHere: Story = {
           </button>
         }
         headerCenter={
-          <div class="flex items-center gap-2">
+          <div class="flex items-center gap-3">
             <SessionBreadcrumbs
               workspaceName="agent-harbor-webui"
               sessionPath={[{ id: 'root', name: 'oauth2-auth-impl', isActive: true }]}
@@ -1500,7 +1532,19 @@ export const TaskDetailsBranchHere: Story = {
               onNavigate={id => console.log('Navigate to session:', id)}
               onWorkspaceClick={() => console.log('Back to workspace')}
             />
-            <TaskPhaseIndicator currentPhase="implementation" />
+            {/* Clickable milestone progress bar */}
+            <button
+              onClick={() => console.log('Open milestones viewer')}
+              class="flex items-center gap-1.5 cursor-pointer group"
+              title="Click to view milestones"
+            >
+              <div class="w-20 h-1.5 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
+                <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
+              </div>
+              <span class="text-[9px] text-muted group-hover:text-primary transition-colors">
+                2/5
+              </span>
+            </button>
           </div>
         }
         headerRight={
