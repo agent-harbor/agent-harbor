@@ -49,6 +49,15 @@ async fn main() -> Result<()> {
                 | AgentCommands::Workspace(_)
                 | AgentCommands::AskExpert(_)
         ),
+        // ACP client (bridges to external agent) logs to file
+        Commands::Acp(ref args)
+            if matches!(
+                args.subcommand,
+                Some(ah_cli::acp::AcpSubcommands::Client(_))
+            ) =>
+        {
+            true
+        }
         // Direct agent launchers log to file (same as Agent Start)
         Commands::Claude(_)
         | Commands::Codex(_)
@@ -67,8 +76,9 @@ async fn main() -> Result<()> {
     let mut is_access_point = matches!(
         cli.command,
         Commands::Acp(ref args)
-            if args.daemon_child
-                || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never)
+            if args.subcommand.is_none()
+                && (args.daemon_child
+                    || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
     );
     is_access_point = is_access_point
         || matches!(cli.command, Commands::Server(_))

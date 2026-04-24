@@ -14,7 +14,7 @@ use ah_acp_bridge::{
     default_uds_path, notification_envelope, session_event_to_notification,
     session_snapshot_to_notification,
 };
-use ah_domain_types::AgentChoice;
+use ah_domain_types::{AgentChoice, AgentSoftware};
 #[cfg(unix)]
 use ah_logging::get_standard_log_path_for_component;
 use ah_rest_api_contract::{
@@ -33,7 +33,7 @@ use ah_rest_server::{
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use clap::ValueEnum;
+use clap::{Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
 use std::io::ErrorKind;
@@ -55,6 +55,8 @@ use tokio::time::{Duration, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::warn;
 use url::Url;
+
+use crate::common_agent_flags::CommonAgentFlags;
 
 #[derive(Debug, Clone, Copy, ValueEnum, Eq, PartialEq, Default)]
 pub enum DaemonizeMode {
@@ -96,8 +98,58 @@ impl AcpConfigDefaults {
     }
 }
 
+#[derive(Subcommand, Clone, Debug)]
+pub enum AcpSubcommands {
+    /// Bridge to an external ACP-compliant agent binary
+    ///
+    /// Launches an external ACP agent and bridges its protocol to Agent Harbor.
+    /// This replaces `ah agent start --agent acp --acp-agent-cmd "..."`.
+    Client(AcpClientArgs),
+}
+
+/// Arguments for `ah acp client` — bridge to an external ACP agent.
+#[derive(Debug, clap::Args, Clone)]
+pub struct AcpClientArgs {
+    /// Command to launch the external ACP agent.
+    ///
+    /// Examples: `mock-agent --scenario path.yaml`, `opencode-local acp`
+    #[arg(long = "acp-agent-cmd", value_name = "CMD", required = true)]
+    pub acp_agent_cmd: String,
+
+    /// Task prompt (optional in interactive mode, required with --non-interactive)
+    pub prompt: Option<String>,
+
+    #[command(flatten)]
+    pub common: CommonAgentFlags,
+
+    /// Additional arguments passed directly to the agent CLI (after --)
+    #[arg(last = true)]
+    pub extra_args: Vec<String>,
+}
+
+impl AcpClientArgs {
+    pub async fn run(self) -> Result<()> {
+        let mut args = self.common.into_agent_start_args(AgentSoftware::Acp)?;
+        args.acp_agent_cmd = Some(self.acp_agent_cmd);
+        if let Some(p) = self.prompt {
+            args.prompt = Some(p);
+        }
+        if !self.extra_args.is_empty() {
+            let extra = self.extra_args.join(" ");
+            args.agent_flags = Some(match args.agent_flags {
+                Some(existing) => format!("{existing} {extra}"),
+                None => extra,
+            });
+        }
+        args.run().await
+    }
+}
+
 #[derive(Debug, clap::Args, Clone)]
 pub struct AcpArgs {
+    #[command(subcommand)]
+    pub subcommand: Option<AcpSubcommands>,
+
     /// Access point WS URL or UDS path (defaults to platform ACP socket path)
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -164,6 +216,12 @@ impl AcpArgs {
     }
 
     pub async fn run(self) -> Result<()> {
+        // If a subcommand was specified, dispatch to it
+        if let Some(AcpSubcommands::Client(client_args)) = self.subcommand {
+            return client_args.run().await;
+        }
+
+        // Otherwise, run as ACP server (existing behavior)
         #[cfg(unix)]
         if self.daemon_child {
             let uds = self
@@ -260,6 +318,7 @@ mod tests {
     #[test]
     fn default_autodiscovers_uds() {
         let args = AcpArgs {
+            subcommand: None,
             endpoint: None,
             ws: false,
             uds: false,
@@ -280,6 +339,7 @@ mod tests {
     #[test]
     fn ws_flag_wins() {
         let args = AcpArgs {
+            subcommand: None,
             endpoint: Some("wss://example.test/acp".into()),
             ws: true,
             uds: false,
@@ -300,6 +360,7 @@ mod tests {
     #[test]
     fn uds_path_for_absolute_endpoint() {
         let args = AcpArgs {
+            subcommand: None,
             endpoint: Some("/tmp/custom-acp.sock".into()),
             ws: false,
             uds: true,
@@ -321,6 +382,7 @@ mod tests {
     #[test]
     fn http_endpoint_routes_to_rest_bridge() {
         let args = AcpArgs {
+            subcommand: None,
             endpoint: Some("https://harbor.example".into()),
             ws: false,
             uds: false,
@@ -339,6 +401,7 @@ mod tests {
 
     fn sample_args() -> AcpArgs {
         AcpArgs {
+            subcommand: None,
             endpoint: None,
             ws: false,
             uds: false,
@@ -371,6 +434,7 @@ mod tests {
         };
 
         let args = AcpArgs {
+            subcommand: None,
             remote_server: Some("https://cli.example".into()),
             ..sample_args()
         }
