@@ -323,60 +323,64 @@ const AppPageLayout = (props: {
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
         <header class="relative border-b border-white/10 bg-surface-page/80 px-4 py-2 backdrop-blur-md z-30">
-          <div class="flex items-center">
-            {/* Left: always show AH logo + optional sidebar toggle */}
+          <div class="flex items-center gap-3">
+            {/* Left: sidebar toggle + logo + breadcrumbs */}
             <div class="flex items-center gap-2 flex-shrink-0">
               {props.headerLeft}
-              <div class="flex items-center gap-1.5">
-                <div class="h-6 w-6 rounded bg-brand/20 flex items-center justify-center text-brand font-bold text-[9px]">
-                  AH
-                </div>
-              </div>
+              {/* Diamond logo (brand icon) */}
+              <svg class="w-5 h-5 flex-shrink-0" viewBox="0 0 20 20" fill="none">
+                <circle cx="10" cy="3" r="1.5" fill="#00e5ff" />
+                <circle cx="6" cy="7" r="1.5" fill="#00d4f7" />
+                <circle cx="10" cy="7" r="1.5" fill="#00c4ef" />
+                <circle cx="14" cy="7" r="1.5" fill="#00b4e7" />
+                <circle cx="4" cy="11" r="1.5" fill="#00a4df" />
+                <circle cx="8" cy="11" r="1.5" fill="#0094d7" />
+                <circle cx="12" cy="11" r="1.5" fill="#0084cf" />
+                <circle cx="16" cy="11" r="1.5" fill="#0074c7" />
+                <circle cx="6" cy="15" r="1.5" fill="#0064bf" />
+                <circle cx="10" cy="15" r="1.5" fill="#0054b7" />
+                <circle cx="14" cy="15" r="1.5" fill="#0044af" />
+                <circle cx="10" cy="19" r="1.5" fill="#0034a7" />
+              </svg>
+              {props.headerCenter}
             </div>
-            {/* Center: inline search + breadcrumbs */}
-            <div class="absolute inset-0 flex items-center justify-center pointer-events-none">
-              <div class="pointer-events-auto flex items-center gap-3">
-                {/* Inline search box */}
-                <div class="relative">
-                  <div class="flex items-center gap-1.5 rounded-lg border border-default bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
-                    <svg
-                      class="w-3.5 h-3.5 text-muted flex-shrink-0"
-                      fill="none"
-                      stroke="currentColor"
-                      viewBox="0 0 24 24"
-                    >
-                      <path
-                        stroke-linecap="round"
-                        stroke-linejoin="round"
-                        stroke-width="2"
-                        d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
-                      />
-                    </svg>
-                    <input
-                      type="text"
-                      placeholder="Search specs, tasks, sessions..."
-                      class="w-48 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono focus:w-64 transition-all"
-                      value={searchQuery()}
-                      onInput={e => setSearchQuery(e.currentTarget.value)}
-                    />
-                    <kbd class="hidden sm:inline rounded border border-default bg-surface-hover px-1 py-0.5 text-[8px] text-muted font-mono flex-shrink-0">
-                      ⌘K
-                    </kbd>
-                  </div>
-                  {/* Live results dropdown */}
-                  <Show when={searchQuery().length > 0}>
-                    <div class="absolute top-full left-0 right-0 mt-1 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 z-50 max-h-64 overflow-y-auto">
-                      <div class="p-3 text-xs text-muted text-center">
-                        Type to search across specs, tasks, and sessions...
-                      </div>
-                    </div>
-                  </Show>
-                </div>
-                {props.headerCenter}
-              </div>
-            </div>
-            {/* Right: account menu, then rightmost sidebar toggle */}
+            {/* Right: search + account menu + sidebar toggle */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
+              {/* Inline search box */}
+              <div class="relative">
+                <div class="flex items-center gap-1.5 rounded-lg border border-default bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
+                  <svg
+                    class="w-3.5 h-3.5 text-muted flex-shrink-0"
+                    fill="none"
+                    stroke="currentColor"
+                    viewBox="0 0 24 24"
+                  >
+                    <path
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      stroke-width="2"
+                      d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"
+                    />
+                  </svg>
+                  <input
+                    type="text"
+                    placeholder="Search..."
+                    class="w-32 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono focus:w-48 transition-all"
+                    value={searchQuery()}
+                    onInput={e => setSearchQuery(e.currentTarget.value)}
+                  />
+                  <kbd class="hidden sm:inline rounded border border-default bg-surface-hover px-1 py-0.5 text-[8px] text-muted font-mono flex-shrink-0">
+                    ⌘K
+                  </kbd>
+                </div>
+                <Show when={searchQuery().length > 0}>
+                  <div class="absolute top-full right-0 mt-1 w-80 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 z-50 max-h-64 overflow-y-auto">
+                    <div class="p-3 text-xs text-muted text-center">
+                      Type to search across specs, tasks, and sessions...
+                    </div>
+                  </div>
+                </Show>
+              </div>
               <AccountMenu data={mockAccountData} />
               {props.headerRight}
             </div>
