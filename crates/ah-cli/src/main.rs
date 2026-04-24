@@ -51,10 +51,7 @@ async fn main() -> Result<()> {
         ),
         // ACP client (bridges to external agent) logs to file
         Commands::Acp(ref args)
-            if matches!(
-                args.subcommand,
-                Some(ah_cli::acp::AcpSubcommands::Client(_))
-            ) =>
+            if matches!(args.command, ah_cli::acp::AcpSubcommands::Client(_)) =>
         {
             true
         }
@@ -76,9 +73,9 @@ async fn main() -> Result<()> {
     let mut is_access_point = matches!(
         cli.command,
         Commands::Acp(ref args)
-            if args.subcommand.is_none()
-                && (args.daemon_child
-                    || matches!(args.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
+            if matches!(&args.command, ah_cli::acp::AcpSubcommands::Server(ref s)
+                if s.daemon_child
+                    || matches!(s.daemonize, ah_cli::acp::DaemonizeMode::Auto | ah_cli::acp::DaemonizeMode::Never))
     );
     is_access_point = is_access_point
         || matches!(cli.command, Commands::Server(_))
@@ -135,11 +132,16 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
-        Commands::Acp(args) => {
-            let defaults =
-                AcpConfigDefaults::from_config(&config_result.config, &config_result.resolved_json);
-            args.apply_config_defaults(defaults).run().await
-        }
+        Commands::Acp(args) => match args.command {
+            ah_cli::acp::AcpSubcommands::Server(server_args) => {
+                let defaults = AcpConfigDefaults::from_config(
+                    &config_result.config,
+                    &config_result.resolved_json,
+                );
+                server_args.apply_config_defaults(defaults).run().await
+            }
+            ah_cli::acp::AcpSubcommands::Client(client_args) => client_args.run().await,
+        },
         Commands::Config { subcommand } => subcommand.run(cli.config.as_deref()).await,
         Commands::Task { subcommand } => {
             let fs_snapshots = cli.fs_snapshots.unwrap_or_default();

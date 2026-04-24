@@ -100,11 +100,13 @@ impl AcpConfigDefaults {
 
 #[derive(Subcommand, Clone, Debug)]
 pub enum AcpSubcommands {
+    /// Run the ACP access point server
+    Server(AcpServerArgs),
     /// Bridge to an external ACP-compliant agent binary
     ///
     /// Launches an external ACP agent and bridges its protocol to Agent Harbor.
     /// This replaces `ah agent start --agent acp --acp-agent-cmd "..."`.
-    Client(AcpClientArgs),
+    Client(Box<AcpClientArgs>),
 }
 
 /// Arguments for `ah acp client` — bridge to an external ACP agent.
@@ -148,8 +150,11 @@ impl AcpClientArgs {
 #[derive(Debug, clap::Args, Clone)]
 pub struct AcpArgs {
     #[command(subcommand)]
-    pub subcommand: Option<AcpSubcommands>,
+    pub command: AcpSubcommands,
+}
 
+#[derive(Debug, clap::Args, Clone)]
+pub struct AcpServerArgs {
     /// Access point WS URL or UDS path (defaults to platform ACP socket path)
     #[arg(long)]
     pub endpoint: Option<String>,
@@ -197,6 +202,15 @@ enum DaemonUpstream {
 }
 
 impl AcpArgs {
+    pub async fn run(self) -> Result<()> {
+        match self.command {
+            AcpSubcommands::Server(args) => args.run().await,
+            AcpSubcommands::Client(args) => args.run().await,
+        }
+    }
+}
+
+impl AcpServerArgs {
     pub fn apply_config_defaults(mut self, defaults: AcpConfigDefaults) -> Self {
         if self.remote_server.is_none() {
             self.remote_server = defaults.remote_server;
@@ -216,12 +230,6 @@ impl AcpArgs {
     }
 
     pub async fn run(self) -> Result<()> {
-        // If a subcommand was specified, dispatch to it
-        if let Some(AcpSubcommands::Client(client_args)) = self.subcommand {
-            return client_args.run().await;
-        }
-
-        // Otherwise, run as ACP server (existing behavior)
         #[cfg(unix)]
         if self.daemon_child {
             let uds = self
@@ -317,8 +325,7 @@ mod tests {
     /// Verifies default ACP transport auto-discovers Unix domain socket.
     #[test]
     fn default_autodiscovers_uds() {
-        let args = AcpArgs {
-            subcommand: None,
+        let args = AcpServerArgs {
             endpoint: None,
             ws: false,
             uds: false,
@@ -338,8 +345,7 @@ mod tests {
     /// Verifies --ws flag takes precedence over other transport options.
     #[test]
     fn ws_flag_wins() {
-        let args = AcpArgs {
-            subcommand: None,
+        let args = AcpServerArgs {
             endpoint: Some("wss://example.test/acp".into()),
             ws: true,
             uds: false,
@@ -359,8 +365,7 @@ mod tests {
     /// Verifies absolute path endpoint resolves to Unix domain socket.
     #[test]
     fn uds_path_for_absolute_endpoint() {
-        let args = AcpArgs {
-            subcommand: None,
+        let args = AcpServerArgs {
             endpoint: Some("/tmp/custom-acp.sock".into()),
             ws: false,
             uds: true,
@@ -381,8 +386,7 @@ mod tests {
     /// Verifies HTTP/HTTPS endpoints route to REST bridge transport.
     #[test]
     fn http_endpoint_routes_to_rest_bridge() {
-        let args = AcpArgs {
-            subcommand: None,
+        let args = AcpServerArgs {
             endpoint: Some("https://harbor.example".into()),
             ws: false,
             uds: false,
@@ -399,9 +403,8 @@ mod tests {
         );
     }
 
-    fn sample_args() -> AcpArgs {
-        AcpArgs {
-            subcommand: None,
+    fn sample_args() -> AcpServerArgs {
+        AcpServerArgs {
             endpoint: None,
             ws: false,
             uds: false,
@@ -433,8 +436,7 @@ mod tests {
             ..Default::default()
         };
 
-        let args = AcpArgs {
-            subcommand: None,
+        let args = AcpServerArgs {
             remote_server: Some("https://cli.example".into()),
             ..sample_args()
         }
@@ -1210,6 +1212,7 @@ async fn spawn_access_point_daemon(
     cmd.arg("--log-file")
         .arg(&log_file)
         .arg("acp")
+        .arg("server")
         .arg("--daemon-child")
         .arg("--uds")
         .arg(path.to_string_lossy().to_string())
