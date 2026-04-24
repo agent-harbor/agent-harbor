@@ -46,7 +46,7 @@ let
         fs_snapshots_enabled = cfg.settings.execution.fsSnapshotsEnabled;
       }
       // lib.optionalAttrs (cfg.settings.execution.allowedWorkspacePrefixes != [ ]) {
-        allowed_workspace_prefixes = cfg.settings.execution.allowedWorkspacePrefixes;
+        allowed_workspace_prefixes = lib.concatStringsSep "," cfg.settings.execution.allowedWorkspacePrefixes;
       }
       // lib.optionalAttrs (cfg.settings.execution.defaultAgent != null) {
         default_agent = cfg.settings.execution.defaultAgent;

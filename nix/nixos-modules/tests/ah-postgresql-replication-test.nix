@@ -71,7 +71,6 @@ makeTest {
   name = "agent-harbor-postgresql-replication";
 
   meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor PostgreSQL Replication (M13)";
     maintainers = with maintainers; [ ];
   };
 
@@ -90,7 +89,7 @@ makeTest {
 
           database = {
             name = "agent_harbor";
-            user = "agent-harbor";
+            user = "agent_harbor";
             port = 5432;
             maxConnections = 100;
             enableSSL = false; # Disabled for test simplicity

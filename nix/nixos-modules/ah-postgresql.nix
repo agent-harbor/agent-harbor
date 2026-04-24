@@ -158,26 +158,26 @@ let
     -- Create role if it doesn't exist
     DO $$
     BEGIN
-      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'agent-harbor') THEN
-        CREATE ROLE "agent-harbor" WITH LOGIN;
+      IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'agent_harbor') THEN
+        CREATE ROLE "agent_harbor" WITH LOGIN;
       END IF;
     END
     $$;
 
     -- Grant privileges
-    GRANT ALL PRIVILEGES ON DATABASE agent_harbor TO "agent-harbor";
+    GRANT ALL PRIVILEGES ON DATABASE agent_harbor TO "agent_harbor";
 
     -- Connect to agent_harbor database for further setup
     \c agent_harbor
 
     -- Grant schema privileges
-    GRANT ALL ON SCHEMA public TO "agent-harbor";
-    GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "agent-harbor";
-    GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "agent-harbor";
+    GRANT ALL ON SCHEMA public TO "agent_harbor";
+    GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "agent_harbor";
+    GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "agent_harbor";
 
     -- Set default privileges for future tables
-    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "agent-harbor";
-    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "agent-harbor";
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON TABLES TO "agent_harbor";
+    ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT ALL ON SEQUENCES TO "agent_harbor";
 
     -- Enable required extensions
     CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -237,7 +237,7 @@ in
 
       user = lib.mkOption {
         type = lib.types.str;
-        default = "agent-harbor";
+        default = "agent_harbor";
         description = ''
           PostgreSQL user for Agent Harbor.
 
@@ -864,8 +864,8 @@ in
       };
 
       # PostgreSQL authentication configuration
-      authentication =
-        lib.mkOverride 10 ''
+      authentication = lib.mkOverride 10 (
+        ''
           # TYPE  DATABASE        USER            ADDRESS                 METHOD
 
           # Local connections via Unix socket
@@ -893,7 +893,8 @@ in
             replica:
             "host    replication     ${cfg.replication.replicationUser}             ${replica.host}/32            scram-sha-256"
           ) cfg.replication.replicas}
-        '';
+        ''
+      );
 
       # Initial database setup
       initialScript = initScript;

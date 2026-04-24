@@ -38,7 +38,6 @@ makeTest {
   name = "agent-harbor-admin-api";
 
   meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor Admin API NixOS module";
     maintainers = with maintainers; [ ];
   };
 
@@ -52,10 +51,13 @@ makeTest {
         # Enable PostgreSQL
         services.postgresql = {
           enable = true;
-          ensureDatabases = [ "agent_harbor" ];
+          ensureDatabases = [
+            "agent_harbor"
+            "agent_harbor_admin"
+          ];
           ensureUsers = [
             {
-              name = "agent-harbor-admin";
+              name = "agent_harbor_admin";
               ensureDBOwnership = true;
             }
           ];
@@ -103,14 +105,17 @@ makeTest {
         # Enable PostgreSQL
         services.postgresql = {
           enable = true;
-          ensureDatabases = [ "agent_harbor" ];
+          ensureDatabases = [
+            "agent_harbor"
+            "agent_harbor_admin"
+          ];
           ensureUsers = [
             {
-              name = "agent-harbor";
+              name = "agent_harbor";
               ensureDBOwnership = true;
             }
             {
-              name = "agent-harbor-admin";
+              name = "agent_harbor_admin";
               ensureDBOwnership = true;
             }
           ];

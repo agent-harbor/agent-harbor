@@ -802,13 +802,11 @@ in
         enableACME = cfg.tls.enable;
         forceSSL = cfg.tls.enable;
 
-        # SSL configuration
-        sslProtocols = lib.mkIf cfg.tls.enable "${cfg.tls.minVersion} TLSv1.3";
-        sslCiphers = lib.mkIf cfg.tls.enable cfg.tls.ciphers;
-
-        # Additional SSL settings
+        # Additional SSL and general settings
         extraConfig =
-          lib.mkIf cfg.tls.enable ''
+          lib.optionalString cfg.tls.enable ''
+            ssl_protocols ${cfg.tls.minVersion} TLSv1.3;
+            ssl_ciphers ${cfg.tls.ciphers};
             ssl_prefer_server_ciphers on;
             ssl_session_cache shared:SSL:10m;
             ssl_session_timeout 10m;

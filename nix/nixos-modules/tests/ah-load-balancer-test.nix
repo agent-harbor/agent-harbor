@@ -109,7 +109,6 @@ makeTest {
   name = "agent-harbor-load-balancer";
 
   meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor Load Balancer NixOS module";
     maintainers = with maintainers; [ ];
   };
 
@@ -163,7 +162,6 @@ makeTest {
 
         # Start mock backend servers
         systemd.services.mock-backend-8080 = {
-          description = "Mock backend server on port 8080";
           after = [ "network.target" ];
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
@@ -174,7 +172,6 @@ makeTest {
         };
 
         systemd.services.mock-backend-8081 = {
-          description = "Mock backend server on port 8081";
           after = [ "network.target" ];
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
@@ -220,7 +217,6 @@ makeTest {
 
         # Healthy backend
         systemd.services.mock-backend-8080 = {
-          description = "Healthy backend server";
           after = [ "network.target" ];
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
@@ -232,7 +228,6 @@ makeTest {
 
         # Unhealthy backend (always returns 500)
         systemd.services.unhealthy-backend-8082 = {
-          description = "Unhealthy backend server";
           after = [ "network.target" ];
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {
@@ -251,7 +246,6 @@ makeTest {
 
         # Generate self-signed certificate for testing
         systemd.services.generate-test-cert = {
-          description = "Generate self-signed certificate for testing";
           before = [ "nginx.service" ];
           wantedBy = [ "nginx.service" ];
           serviceConfig = {
@@ -307,7 +301,6 @@ makeTest {
 
         # Mock backend
         systemd.services.mock-backend-8080 = {
-          description = "Mock backend server";
           after = [ "network.target" ];
           wantedBy = [ "multi-user.target" ];
           serviceConfig = {

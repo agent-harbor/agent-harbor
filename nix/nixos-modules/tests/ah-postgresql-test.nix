@@ -80,7 +80,6 @@ makeTest {
   name = "agent-harbor-postgresql";
 
   meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor PostgreSQL NixOS module";
     maintainers = with maintainers; [ ];
   };
 
@@ -95,7 +94,7 @@ makeTest {
           enable = true;
           database = {
             name = "agent_harbor";
-            user = "agent-harbor";
+            user = "agent_harbor";
             maxConnections = 100;
             # Disable SSL for basic test (no certificates configured)
             enableSSL = false;
@@ -173,7 +172,6 @@ makeTest {
         # Generate self-signed certificate for testing
         # In production, use real certificates from Let's Encrypt
         systemd.services.generate-ssl-cert = {
-          description = "Generate self-signed SSL certificate for testing";
           before = [ "postgresql.service" ];
           wantedBy = [ "postgresql.service" ];
           serviceConfig = {

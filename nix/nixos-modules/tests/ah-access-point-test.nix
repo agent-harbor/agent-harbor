@@ -19,6 +19,7 @@
 {
   pkgs ? import <nixpkgs> { },
   system ? builtins.currentSystem,
+  ah-rest-server ? null,
 }:
 
 let
@@ -34,6 +35,13 @@ let
     AH_API_KEY=test-api-key
   '';
 
+  # Overlay to make ah-rest-server available as pkgs.ah-rest-server in test nodes
+  ahOverlay =
+    _final: _prev:
+    pkgs.lib.optionalAttrs (ah-rest-server != null) {
+      inherit ah-rest-server;
+    };
+
 in
 makeTest {
   name = "agent-harbor-access-point";
@@ -44,6 +52,7 @@ makeTest {
       { config, pkgs, ... }:
       {
         imports = [ ../ah-access-point.nix ];
+        nixpkgs.overlays = [ ahOverlay ];
 
         services.agent-harbor.access-point = {
           enable = true;
@@ -70,6 +79,7 @@ makeTest {
       { config, pkgs, ... }:
       {
         imports = [ ../ah-access-point.nix ];
+        nixpkgs.overlays = [ ahOverlay ];
 
         services.agent-harbor.access-point = {
           enable = true;
@@ -101,6 +111,7 @@ makeTest {
       { config, pkgs, ... }:
       {
         imports = [ ../ah-access-point.nix ];
+        nixpkgs.overlays = [ ahOverlay ];
 
         # Enable PostgreSQL
         services.postgresql = {
@@ -108,7 +119,7 @@ makeTest {
           ensureDatabases = [ "agent_harbor" ];
           ensureUsers = [
             {
-              name = "agent-harbor";
+              name = "agent_harbor";
               ensureDBOwnership = true;
             }
           ];
@@ -119,7 +130,7 @@ makeTest {
           package = pkgs.ah-rest-server;
           settings = {
             port = 3000;
-            databaseUrl = "postgresql://agent-harbor@/agent_harbor?host=/run/postgresql";
+            databaseUrl = "postgresql://agent_harbor@/agent_harbor?host=/run/postgresql";
             deploymentMode = "multi-tenant";
             execution = {
               sandboxEnabled = false;

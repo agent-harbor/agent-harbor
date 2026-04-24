@@ -33,7 +33,6 @@ makeTest {
   name = "spire";
 
   meta = with pkgs.lib; {
-    description = "Integration test for SPIRE Server and Agent NixOS modules";
     maintainers = with maintainers; [ ];
   };
 

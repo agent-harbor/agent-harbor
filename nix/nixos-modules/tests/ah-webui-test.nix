@@ -81,7 +81,6 @@ makeTest {
   name = "agent-harbor-webui";
 
   meta = with pkgs.lib; {
-    description = "Integration test for Agent Harbor WebUI NixOS module";
     maintainers = with maintainers; [ ];
   };
 
