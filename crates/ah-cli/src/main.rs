@@ -156,8 +156,8 @@ async fn main() -> Result<()> {
                 if cli.json {
                     args.output_format = ah_domain_types::OutputFormat::Json;
                 }
-                // Apply ah-lib loader from global flags
-                args.ah_lib = cli.ah_lib();
+                // Apply ah-lib loader from global flags, falling back to config
+                args.ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
                 args.run().await
             }
             AgentCommands::Models(ref args) => {

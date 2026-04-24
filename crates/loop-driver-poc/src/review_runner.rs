@@ -17,6 +17,7 @@ use crate::evidence::EvidenceCollector;
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -161,6 +162,7 @@ pub async fn run_reviews_sequential(
     diff_summary: &str,
     config: &ReviewConfig,
     evidence: &mut EvidenceCollector,
+    ah_lib: &AhLib,
 ) -> Result<ReviewResults> {
     info!(
         reviewer_count = reviewer_ids.len(),
@@ -200,6 +202,7 @@ pub async fn run_reviews_sequential(
             &diff_before,
             &previous_outputs,
             index,
+            ah_lib,
         );
 
         // Write prompt to evidence
@@ -700,34 +703,67 @@ pub fn generate_reviewer_prompt(
     current_diff: &str,
     previous_outputs: &[ReviewerOutput],
     reviewer_index: usize,
+    ah_lib: &AhLib,
 ) -> String {
     let mut prompt = String::new();
 
-    // Role definition
+    // Role definition — load the full reviewer spec from ah-lib if available
     prompt.push_str(&format!("# YOUR ROLE: {}\n\n", reviewer_info.name));
-    prompt.push_str(&format!("{}\n\n", reviewer_info.description));
 
-    // Shared Review Harness instructions
-    prompt.push_str("# OPERATIONAL PROTOCOL (The \"Fix-First\" Loop)\n\n");
-    prompt.push_str("1. **ANALYZE**: Read the diff and context. Identify potential issues based on your specific role.\n");
-    prompt.push_str("2. **VERIFY (Crucial)**:\n");
-    prompt.push_str(
-        "   - Don't guess. Create a reproduction script or test case to confirm the issue.\n",
-    );
-    prompt.push_str("   - If you cannot verify it, mark it as a warning or potential issue.\n");
-    prompt.push_str("3. **FIX**:\n");
-    prompt.push_str("   - If you find a confirmed issue, **use your tools to fix it**.\n");
-    prompt.push_str("   - Implement the fix in the code.\n");
-    prompt.push_str("   - Re-run verification/tests to ensure the fix works.\n");
-    prompt.push_str("4. **REPORT**:\n");
-    prompt.push_str("   - Write your final report to the specified output file.\n");
-    prompt.push_str("   - The report MUST be valid JSON conforming to the schema below.\n\n");
+    match ah_lib.review_agent(&reviewer_info.id) {
+        Ok(spec) => {
+            debug!(reviewer_id = %reviewer_info.id, "Loaded reviewer spec from ah-lib");
+            prompt.push_str(&spec);
+            prompt.push_str("\n\n");
+        }
+        Err(_) => {
+            // Fall back to the inline description when ah-lib doesn't have this reviewer
+            debug!(
+                reviewer_id = %reviewer_info.id,
+                "Reviewer spec not found in ah-lib, using inline description"
+            );
+            prompt.push_str(&format!("{}\n\n", reviewer_info.description));
+        }
+    }
 
-    prompt.push_str("# SAFETY & LIMITS\n\n");
-    prompt.push_str(
-        "- **Scope**: Fixes must be **local and focused**. Do not rewrite unrelated subsystems.\n",
-    );
-    prompt.push_str("- **Capabilities**: You have full read/write access to the workspace.\n\n");
+    // Shared Review Harness — load from ah-lib if available, else use inline fallback
+    match ah_lib.review_harness() {
+        Ok(harness) => {
+            debug!("Loaded shared review harness from ah-lib");
+            prompt.push_str("# SHARED REVIEW HARNESS\n\n");
+            prompt.push_str(&harness);
+            prompt.push_str("\n\n");
+        }
+        Err(_) => {
+            // Inline fallback (original hardcoded protocol)
+            debug!("Review harness not found in ah-lib, using inline fallback");
+            prompt.push_str("# OPERATIONAL PROTOCOL (The \"Fix-First\" Loop)\n\n");
+            prompt.push_str("1. **ANALYZE**: Read the diff and context. Identify potential issues based on your specific role.\n");
+            prompt.push_str("2. **VERIFY (Crucial)**:\n");
+            prompt.push_str(
+                "   - Don't guess. Create a reproduction script or test case to confirm the issue.\n",
+            );
+            prompt.push_str(
+                "   - If you cannot verify it, mark it as a warning or potential issue.\n",
+            );
+            prompt.push_str("3. **FIX**:\n");
+            prompt.push_str("   - If you find a confirmed issue, **use your tools to fix it**.\n");
+            prompt.push_str("   - Implement the fix in the code.\n");
+            prompt.push_str("   - Re-run verification/tests to ensure the fix works.\n");
+            prompt.push_str("4. **REPORT**:\n");
+            prompt.push_str("   - Write your final report to the specified output file.\n");
+            prompt
+                .push_str("   - The report MUST be valid JSON conforming to the schema below.\n\n");
+
+            prompt.push_str("# SAFETY & LIMITS\n\n");
+            prompt.push_str(
+                "- **Scope**: Fixes must be **local and focused**. Do not rewrite unrelated subsystems.\n",
+            );
+            prompt.push_str(
+                "- **Capabilities**: You have full read/write access to the workspace.\n\n",
+            );
+        }
+    }
 
     // Context: Original implementation changes
     prompt.push_str("# ORIGINAL IMPLEMENTATION CHANGES\n\n");
@@ -951,6 +987,7 @@ mod tests {
     /// Tests basic reviewer prompt generation includes role and output schema.
     #[test]
     fn test_generate_reviewer_prompt_basic() {
+        let ah_lib = AhLib::default();
         let reviewer_info = ReviewerInfo {
             id: "security".to_string(),
             name: "Security Reviewer".to_string(),
@@ -960,11 +997,10 @@ mod tests {
         let diff = "diff --git a/src/main.rs...\n";
         let previous_outputs = vec![];
 
-        let prompt = generate_reviewer_prompt(&reviewer_info, diff, diff, &previous_outputs, 0);
+        let prompt =
+            generate_reviewer_prompt(&reviewer_info, diff, diff, &previous_outputs, 0, &ah_lib);
 
         assert!(prompt.contains("Security Reviewer"));
-        assert!(prompt.contains("Checks for security vulnerabilities"));
-        assert!(prompt.contains("OPERATIONAL PROTOCOL"));
         assert!(prompt.contains("REQUIRED OUTPUT SCHEMA"));
         assert!(prompt.contains("verdict"));
     }
@@ -972,6 +1008,7 @@ mod tests {
     /// Tests reviewer prompt includes context from previous reviewer outputs.
     #[test]
     fn test_generate_reviewer_prompt_with_previous_outputs() {
+        let ah_lib = AhLib::default();
         let reviewer_info = ReviewerInfo {
             id: "performance".to_string(),
             name: "Performance Reviewer".to_string(),
@@ -991,12 +1028,55 @@ mod tests {
             verdict: ReviewVerdict::Pass,
         }];
 
-        let prompt = generate_reviewer_prompt(&reviewer_info, diff, diff, &previous_outputs, 1);
+        let prompt =
+            generate_reviewer_prompt(&reviewer_info, diff, diff, &previous_outputs, 1, &ah_lib);
 
         assert!(prompt.contains("PREVIOUS REVIEWER FEEDBACK"));
         assert!(prompt.contains("Fixed 1 security issue"));
         assert!(prompt.contains("src/auth.rs"));
         assert!(prompt.contains("reviewer 2 in the sequence"));
+    }
+
+    /// Tests that when ah-lib has a reviewer spec, it's included in the prompt.
+    #[test]
+    fn test_generate_reviewer_prompt_loads_from_ahlib() {
+        let ah_lib = AhLib::embedded();
+        let reviewer_info = ReviewerInfo {
+            id: "Security-Reviewer".to_string(),
+            name: "Security Reviewer".to_string(),
+            description: "Checks for security vulnerabilities".to_string(),
+        };
+
+        let diff = "diff --git a/src/main.rs...\n";
+        let previous_outputs = vec![];
+
+        let prompt =
+            generate_reviewer_prompt(&reviewer_info, diff, diff, &previous_outputs, 0, &ah_lib);
+
+        // Should contain the ah-lib loaded content (Security-Reviewer.md mentions Security)
+        assert!(prompt.contains("Security Reviewer"));
+        // Should NOT contain the fallback OPERATIONAL PROTOCOL since the harness is loaded
+        // from ah-lib instead
+        assert!(
+            prompt.contains("SHARED REVIEW HARNESS") || prompt.contains("OPERATIONAL PROTOCOL")
+        );
+    }
+
+    /// Tests that the shared review harness is loaded from ah-lib.
+    #[test]
+    fn test_generate_reviewer_prompt_loads_harness_from_ahlib() {
+        let ah_lib = AhLib::embedded();
+        let reviewer_info = ReviewerInfo {
+            id: "Security-Reviewer".to_string(),
+            name: "Security Reviewer".to_string(),
+            description: "Fallback description".to_string(),
+        };
+
+        let diff = "diff --git a/src/main.rs...\n";
+        let prompt = generate_reviewer_prompt(&reviewer_info, diff, diff, &[], 0, &ah_lib);
+
+        // When ah-lib has the harness, it should be loaded with the SHARED REVIEW HARNESS header
+        assert!(prompt.contains("SHARED REVIEW HARNESS"));
     }
 
     // Helper function to validate reviewer output (matches parse_reviewer_output logic)

@@ -23,6 +23,7 @@ ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
+ah-lib-loader = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
 chrono = { workspace = true }

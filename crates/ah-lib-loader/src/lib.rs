@@ -287,6 +287,97 @@ mod tests {
         assert!(result.is_err(), "Base should replace embedded, not augment");
     }
 
+    // === M1 verification tests ===
+
+    /// M1 verification: Desktop automation skill file is loadable from ah-lib.
+    #[test]
+    fn test_desktop_skill_from_ahlib() {
+        let ah_lib = AhLib::embedded();
+        let result = ah_lib.skill("Desktop-Automation");
+        assert!(
+            result.is_ok(),
+            "Desktop-Automation skill should be loadable from ah-lib"
+        );
+        let content = result.unwrap();
+        assert!(
+            !content.is_empty(),
+            "Desktop-Automation skill should not be empty"
+        );
+        // The skill file should contain relevant desktop automation content
+        assert!(
+            content.contains("desktop")
+                || content.contains("Desktop")
+                || content.contains("automation"),
+            "Desktop-Automation skill should contain desktop-related content"
+        );
+    }
+
+    /// M1 verification: All 12 review agent prompts are loadable by name.
+    #[test]
+    fn test_all_review_agents_loadable_by_name() {
+        let ah_lib = AhLib::embedded();
+        let expected_reviewers = [
+            "Accessibility-Reviewer",
+            "Architecture-Layering-Reviewer",
+            "Compatibility-Policy-Reviewer",
+            "Concurrency-Reviewer",
+            "Corner-Cases-Reviewer",
+            "Dependency-Hygiene-Reviewer",
+            "Duplication-DRY-Reviewer",
+            "Goal-Adherence-Reviewer",
+            "Idioms-Conventions-Reviewer",
+            "Performance-Reviewer",
+            "Security-Reviewer",
+            "Test-Integrity-Reviewer",
+        ];
+
+        for name in &expected_reviewers {
+            let result = ah_lib.review_agent(name);
+            assert!(
+                result.is_ok(),
+                "Review agent '{}' should be loadable from ah-lib",
+                name
+            );
+            assert!(
+                !result.unwrap().is_empty(),
+                "Review agent '{}' should not be empty",
+                name
+            );
+        }
+    }
+
+    /// M1 verification: Shared review harness is loadable.
+    #[test]
+    fn test_review_harness_loadable() {
+        let ah_lib = AhLib::embedded();
+        let result = ah_lib.review_harness();
+        assert!(result.is_ok(), "Shared review harness should be loadable");
+        assert!(
+            !result.unwrap().is_empty(),
+            "Shared review harness should not be empty"
+        );
+    }
+
+    /// M1 verification: Agent prompts (Implementation-Agent, Manager-Agent) are loadable.
+    #[test]
+    fn test_agent_prompts_loadable() {
+        let ah_lib = AhLib::embedded();
+
+        let impl_result = ah_lib.agent_prompt("Implementation-Agent");
+        assert!(
+            impl_result.is_ok(),
+            "Implementation-Agent prompt should be loadable"
+        );
+        assert!(!impl_result.unwrap().is_empty());
+
+        let mgr_result = ah_lib.agent_prompt("Manager-Agent");
+        assert!(
+            mgr_result.is_ok(),
+            "Manager-Agent prompt should be loadable"
+        );
+        assert!(!mgr_result.unwrap().is_empty());
+    }
+
     #[test]
     fn test_overlay_augments_base() {
         let base_dir = tempfile::tempdir().unwrap();

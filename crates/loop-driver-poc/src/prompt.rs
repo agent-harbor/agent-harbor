@@ -7,7 +7,9 @@
 //! following the template defined in Implementation-Agent.md.
 
 use crate::status_file::StatusFile;
+use ah_lib_loader::AhLib;
 use std::path::Path;
+use tracing::debug;
 
 /// Generate the implementation agent prompt from a status file.
 ///
@@ -26,9 +28,33 @@ pub fn generate_implementation_prompt(
     _status_file: &StatusFile,
     status_file_path: &Path,
 ) -> String {
+    generate_implementation_prompt_with_ahlib(_status_file, status_file_path, &AhLib::default())
+}
+
+/// Generate the implementation agent prompt, loading the system prompt from
+/// ah-lib when available.
+///
+/// If the `Implementation-Agent.md` spec is found in ah-lib, it is used as the
+/// base system prompt. Otherwise, the inline template is used as a fallback.
+pub fn generate_implementation_prompt_with_ahlib(
+    _status_file: &StatusFile,
+    status_file_path: &Path,
+    ah_lib: &AhLib,
+) -> String {
     let path_str = status_file_path.display().to_string();
 
-    // Build the prompt following the Implementation-Agent.md template
+    // Try to load the Implementation-Agent prompt from ah-lib
+    if let Ok(agent_prompt) = ah_lib.agent_prompt("Implementation-Agent") {
+        debug!("Loaded Implementation-Agent prompt from ah-lib");
+        let mut prompt = agent_prompt;
+        prompt.push_str("\n\n# STATUS FILE\n");
+        prompt.push_str(&format!("{}\n", path_str));
+        return prompt;
+    }
+
+    debug!("Implementation-Agent prompt not found in ah-lib, using inline template");
+
+    // Inline fallback — the original hardcoded prompt
     let mut prompt = String::new();
 
     prompt.push_str("You are an AI coding agent working on a long-horizon development task.\n\n");
@@ -99,7 +125,23 @@ pub fn generate_implementation_prompt_with_context(
     status_file: &StatusFile,
     status_file_path: &Path,
 ) -> String {
-    let base_prompt = generate_implementation_prompt(status_file, status_file_path);
+    generate_implementation_prompt_with_context_ahlib(
+        status_file,
+        status_file_path,
+        &AhLib::default(),
+    )
+}
+
+/// Generate a context-aware prompt that includes milestone details and loads
+/// the agent system prompt from ah-lib when available.
+#[allow(dead_code)]
+pub fn generate_implementation_prompt_with_context_ahlib(
+    status_file: &StatusFile,
+    status_file_path: &Path,
+    ah_lib: &AhLib,
+) -> String {
+    let base_prompt =
+        generate_implementation_prompt_with_ahlib(status_file, status_file_path, ah_lib);
 
     // Add context section if we have a current milestone
     if let Some(milestone) = status_file.get_current_milestone() {
@@ -161,6 +203,27 @@ mod tests {
         assert!(prompt.contains("# YOUR TASK"));
         assert!(prompt.contains("# WORKFLOW"));
         assert!(prompt.contains("# CONSTRAINTS"));
+    }
+
+    /// Tests prompt generation loads from ah-lib when available.
+    #[test]
+    fn test_generate_prompt_with_ahlib() {
+        let ah_lib = AhLib::embedded();
+        let status_file = StatusFile {
+            title: "Test Project".to_string(),
+            current_milestone: "M0".to_string(),
+            next_steps: Some("Implement features".to_string()),
+            last_updated: Some("2026-01-16".to_string()),
+            milestones: vec![],
+        };
+
+        let path = Path::new("/tmp/test.status.org");
+        let prompt = generate_implementation_prompt_with_ahlib(&status_file, path, &ah_lib);
+
+        // Should contain the status file path
+        assert!(prompt.contains("/tmp/test.status.org"));
+        // Should contain content from the Implementation-Agent.md spec
+        assert!(prompt.contains("STATUS FILE"));
     }
 
     /// Tests prompt generation with milestone context and deliverables.

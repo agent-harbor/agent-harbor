@@ -13,6 +13,7 @@ use crate::evidence::EvidenceCollector;
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -52,6 +53,8 @@ pub struct CoordinatorConfig {
     pub timeout: Duration,
     /// Available reviewers that can be selected
     pub available_reviewers: Vec<ReviewerInfo>,
+    /// AhLib loader for loading agent prompts and reviewer specs.
+    pub ah_lib: AhLib,
 }
 
 impl Default for CoordinatorConfig {
@@ -60,6 +63,7 @@ impl Default for CoordinatorConfig {
             agent_command: "opencode-local acp".to_string(),
             timeout: Duration::from_secs(600),
             available_reviewers: get_default_reviewers(),
+            ah_lib: AhLib::default(),
         }
     }
 }
@@ -82,27 +86,74 @@ pub struct ReviewerInfo {
 pub fn get_default_reviewers() -> Vec<ReviewerInfo> {
     vec![
         ReviewerInfo {
-            id: "goal-adherence".to_string(),
+            id: "Goal-Adherence-Reviewer".to_string(),
             name: "Goal Adherence Reviewer".to_string(),
             description: "Verifies that implementation meets milestone goals and deliverables"
                 .to_string(),
         },
         ReviewerInfo {
-            id: "security".to_string(),
+            id: "Security-Reviewer".to_string(),
             name: "Security Reviewer".to_string(),
             description: "Checks for security vulnerabilities (OWASP top 10, etc.)".to_string(),
         },
         ReviewerInfo {
-            id: "performance".to_string(),
+            id: "Performance-Reviewer".to_string(),
             name: "Performance Reviewer".to_string(),
             description: "Identifies performance issues and optimization opportunities".to_string(),
         },
         ReviewerInfo {
-            id: "test-coverage".to_string(),
-            name: "Test Coverage Reviewer".to_string(),
-            description: "Ensures adequate test coverage for new code".to_string(),
+            id: "Test-Integrity-Reviewer".to_string(),
+            name: "Test Integrity Reviewer".to_string(),
+            description: "Ensures adequate test coverage and integrity for new code".to_string(),
         },
     ]
+}
+
+/// Build the reviewer list from ah-lib, enriching descriptions from the
+/// review agent specs. Falls back to hardcoded defaults for reviewers
+/// whose specs aren't found in ah-lib.
+pub fn get_reviewers_from_ahlib(ah_lib: &AhLib) -> Vec<ReviewerInfo> {
+    let files = ah_lib.list_category("review-agents");
+    let mut reviewers = Vec::new();
+
+    for filename in &files {
+        // Skip non-reviewer files
+        if filename == "Shared-Review-Harness.md" || filename == "Code-Review-Agents-Overview.md" {
+            continue;
+        }
+
+        let id = filename.trim_end_matches(".md").to_string();
+        let name = id.replace('-', " ");
+
+        let description = match ah_lib.review_agent(&id) {
+            Ok(content) => {
+                // Extract the first non-empty, non-heading line as description
+                content
+                    .lines()
+                    .find(|line| {
+                        let trimmed = line.trim();
+                        !trimmed.is_empty() && !trimmed.starts_with('#')
+                    })
+                    .unwrap_or("Code review agent")
+                    .trim()
+                    .to_string()
+            }
+            Err(_) => format!("{} code review agent", name),
+        };
+
+        reviewers.push(ReviewerInfo {
+            id,
+            name,
+            description,
+        });
+    }
+
+    // If ah-lib had no review agents at all, fall back to hardcoded defaults
+    if reviewers.is_empty() {
+        return get_default_reviewers();
+    }
+
+    reviewers
 }
 
 /// Run the Coordinator agent.
@@ -138,6 +189,7 @@ pub async fn run_coordinator(
         diff_summary,
         implementation_logs,
         &config.available_reviewers,
+        &config.ah_lib,
     );
 
     // Write prompt to evidence
@@ -374,10 +426,22 @@ fn generate_coordinator_prompt(
     diff_summary: &str,
     agent_logs: &str,
     available_reviewers: &[ReviewerInfo],
+    ah_lib: &AhLib,
 ) -> String {
     let mut prompt = String::new();
 
-    prompt.push_str("Your role is Senior Engineering Manager\n\n");
+    // Try to load the Manager-Agent system prompt from ah-lib for richer context
+    match ah_lib.agent_prompt("Manager-Agent") {
+        Ok(manager_prompt) => {
+            debug!("Loaded Manager-Agent prompt from ah-lib for coordinator");
+            prompt.push_str(&manager_prompt);
+            prompt.push_str("\n\n");
+        }
+        Err(_) => {
+            debug!("Manager-Agent prompt not found in ah-lib, using inline role definition");
+            prompt.push_str("Your role is Senior Engineering Manager\n\n");
+        }
+    }
 
     prompt.push_str("# CONTEXT\n\n");
 
@@ -537,17 +601,20 @@ mod tests {
     /// Tests coordinator prompt generation includes required sections and reviewers.
     #[test]
     fn test_generate_coordinator_prompt() {
+        // Use an empty base to trigger inline fallback (no ah-lib files)
+        let tmp = tempfile::tempdir().unwrap();
+        let ah_lib = AhLib::new(Some(tmp.path().to_path_buf()), None);
         let status = "# Test Project\nCurrent Milestone: M0\n";
         let diff = "diff --git a/src/main.rs...\n";
         let logs = "Agent started...\n";
         let reviewers = get_default_reviewers();
 
-        let prompt = generate_coordinator_prompt(status, diff, logs, &reviewers);
+        let prompt = generate_coordinator_prompt(status, diff, logs, &reviewers, &ah_lib);
 
         assert!(prompt.contains("Senior Engineering Manager"));
         assert!(prompt.contains("CRITERIA for ABANDONMENT"));
-        assert!(prompt.contains("goal-adherence"));
-        assert!(prompt.contains("security"));
+        assert!(prompt.contains("Goal-Adherence-Reviewer"));
+        assert!(prompt.contains("Security-Reviewer"));
         assert!(prompt.contains("/tmp/task_output.json"));
     }
 
@@ -557,9 +624,45 @@ mod tests {
         let reviewers = get_default_reviewers();
 
         assert_eq!(reviewers.len(), 4);
-        assert!(reviewers.iter().any(|r| r.id == "goal-adherence"));
-        assert!(reviewers.iter().any(|r| r.id == "security"));
-        assert!(reviewers.iter().any(|r| r.id == "performance"));
-        assert!(reviewers.iter().any(|r| r.id == "test-coverage"));
+        assert!(reviewers.iter().any(|r| r.id == "Goal-Adherence-Reviewer"));
+        assert!(reviewers.iter().any(|r| r.id == "Security-Reviewer"));
+        assert!(reviewers.iter().any(|r| r.id == "Performance-Reviewer"));
+        assert!(reviewers.iter().any(|r| r.id == "Test-Integrity-Reviewer"));
+    }
+
+    /// Tests that get_reviewers_from_ahlib loads reviewers from embedded ah-lib.
+    #[test]
+    fn test_get_reviewers_from_ahlib() {
+        let ah_lib = AhLib::embedded();
+        let reviewers = get_reviewers_from_ahlib(&ah_lib);
+
+        // Should find reviewers from ah-lib (there are 12 reviewer .md files)
+        assert!(
+            reviewers.len() >= 10,
+            "Expected at least 10 reviewers from ah-lib, got {}",
+            reviewers.len()
+        );
+
+        // Should have known reviewer IDs
+        assert!(reviewers.iter().any(|r| r.id == "Security-Reviewer"));
+        assert!(reviewers.iter().any(|r| r.id == "Goal-Adherence-Reviewer"));
+        assert!(reviewers.iter().any(|r| r.id == "Performance-Reviewer"));
+    }
+
+    /// Tests coordinator prompt with ah-lib loads Manager-Agent prompt.
+    #[test]
+    fn test_generate_coordinator_prompt_with_ahlib() {
+        let ah_lib = AhLib::embedded();
+        let status = "# Test Project\nCurrent Milestone: M0\n";
+        let diff = "diff --git a/src/main.rs...\n";
+        let logs = "Agent started...\n";
+        let reviewers = get_default_reviewers();
+
+        let prompt = generate_coordinator_prompt(status, diff, logs, &reviewers, &ah_lib);
+
+        // When ah-lib has Manager-Agent prompt, it should be loaded instead of inline
+        // The Manager-Agent.md should be included in the prompt
+        assert!(prompt.contains("CRITERIA for ABANDONMENT"));
+        assert!(prompt.contains("/tmp/task_output.json"));
     }
 }

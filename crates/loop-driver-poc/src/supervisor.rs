@@ -25,6 +25,7 @@ use crate::status_file::{Milestone, StatusFile};
 use ah_agents::acp_session::{AcpAgentSession, AcpSessionConfig};
 use ah_core::task_manager::SessionEvent;
 use ah_domain_types::{AcpLaunchCommand, AgentActivitySource, SessionState};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -115,6 +116,9 @@ pub struct SupervisorConfig {
 
     /// Timeout for the supervisor session
     pub timeout: Duration,
+
+    /// AhLib loader for loading agent prompts.
+    pub ah_lib: AhLib,
 }
 
 impl Default for SupervisorConfig {
@@ -122,6 +126,7 @@ impl Default for SupervisorConfig {
         Self {
             agent_command: "opencode-local acp".to_string(),
             timeout: Duration::from_secs(600),
+            ah_lib: AhLib::default(),
         }
     }
 }
@@ -206,6 +211,7 @@ pub async fn run_supervisor(
         review_results,
         &test_results,
         iteration_count,
+        &config.ah_lib,
     )
     .await?;
 
@@ -354,21 +360,33 @@ async fn generate_supervisor_prompt(
     review_results: &ReviewResults,
     test_results: &TestResults,
     iteration_count: usize,
+    ah_lib: &AhLib,
 ) -> Result<String> {
     let mut prompt = String::new();
 
-    // Role definition
-    prompt.push_str("# YOUR ROLE: Supervisor Agent\n\n");
-    prompt.push_str(
-        "You are the supervisor agent responsible for deciding the next step after code reviews complete.\n",
-    );
-    prompt.push_str(
-        "Your job is to analyze the review results, test outcomes, and status file to determine:\n",
-    );
-    prompt.push_str("- Whether the milestone is complete\n");
-    prompt.push_str("- Whether another implementation iteration is needed\n");
-    prompt.push_str("- Whether additional reviews are needed\n");
-    prompt.push_str("- Whether human intervention is required\n\n");
+    // Role definition — load from ah-lib if available
+    match ah_lib.agent_prompt("Manager-Agent") {
+        Ok(manager_prompt) => {
+            debug!("Loaded Manager-Agent prompt from ah-lib for supervisor");
+            prompt.push_str("# YOUR ROLE: Supervisor Agent\n\n");
+            prompt.push_str(&manager_prompt);
+            prompt.push_str("\n\n");
+        }
+        Err(_) => {
+            debug!("Manager-Agent prompt not found in ah-lib, using inline role definition");
+            prompt.push_str("# YOUR ROLE: Supervisor Agent\n\n");
+            prompt.push_str(
+                "You are the supervisor agent responsible for deciding the next step after code reviews complete.\n",
+            );
+            prompt.push_str(
+                "Your job is to analyze the review results, test outcomes, and status file to determine:\n",
+            );
+            prompt.push_str("- Whether the milestone is complete\n");
+            prompt.push_str("- Whether another implementation iteration is needed\n");
+            prompt.push_str("- Whether additional reviews are needed\n");
+            prompt.push_str("- Whether human intervention is required\n\n");
+        }
+    }
 
     // Current iteration context
     prompt.push_str(&format!(

@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M1 (wire ah-lib into existing code paths)
+  :next_steps: Begin M2 (package consolidation - retire CLI/GUI split)
   :last_updated: 2026-04-24
-  :current_milestone: M1
+  :current_milestone: M2
   :status: active
   :END:
 
@@ -74,26 +74,26 @@
 
 ** M1: Wire ah-lib into existing code paths
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Replace all include_str! and hardcoded spec paths with AhLib lookups.
 
 *** Deliverables
-    - [ ] Replace ~include_str!("../../../../specs/Public/Computer-Use/Skills/Desktop-Automation.md")~ in agent/start.rs with ~ah_lib.skill("desktop-automation")~
-    - [ ] Update ~ah review~ command to load reviewer prompts from ~ah_lib.review_agent(name)~ instead of hardcoded paths
-    - [ ] Update coordinator prompt in Long-Horizon spec references to use ah-lib paths
-    - [ ] Update supervisor prompt to load from ah-lib
-    - [ ] Update implementation agent prompt to load from ah-lib
-    - [ ] Add ah-lib path to configuration schema (config key: ~ah-lib.path~, ~ah-lib.overlay-path~)
+    - [X] Replace ~include_str!("../../../../specs/Public/Computer-Use/Skills/Desktop-Automation.md")~ in agent/start.rs with ~ah_lib.skill("desktop-automation")~ (done in M0)
+    - [X] Update ~ah review~ command to load reviewer prompts from ~ah_lib.review_agent(name)~ instead of hardcoded paths
+    - [X] Update coordinator prompt in Long-Horizon spec references to use ah-lib paths
+    - [X] Update supervisor prompt to load from ah-lib
+    - [X] Update implementation agent prompt to load from ah-lib
+    - [X] Add ah-lib path to configuration schema (config key: ~ah-lib.path~, ~ah-lib.overlay-path~)
 
 *** Verification
     - test_name: ah_review_uses_ahlib_prompts
       description: ah review loads reviewer prompts from ah-lib, not hardcoded paths
-      status: pending
+      status: passed
     - test_name: desktop_skill_from_ahlib
       description: Desktop automation skill file is loaded from ah-lib
-      status: pending
+      status: passed
 
 ** M2: Package consolidation — retire CLI/GUI split
    :PROPERTIES:

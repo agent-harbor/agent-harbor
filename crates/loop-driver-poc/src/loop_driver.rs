@@ -16,6 +16,7 @@ use crate::coordinator::{self, CoordinatorConfig, CoordinatorOutput};
 use crate::evidence::EvidenceCollector;
 use crate::review_runner;
 use crate::session::{SessionConfig, SessionResult, SessionRunner};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tracing::info;
@@ -41,6 +42,9 @@ pub struct LoopConfig {
 
     /// Timeout for coordinator agent in seconds
     pub coordinator_timeout_secs: u64,
+
+    /// AhLib loader for loading agent prompts and reviewer specs.
+    pub ah_lib: AhLib,
 }
 
 impl Default for LoopConfig {
@@ -52,6 +56,7 @@ impl Default for LoopConfig {
             coordinator_agent_command: "opencode-local acp".to_string(),
             implementation_timeout_secs: 600,
             coordinator_timeout_secs: 600,
+            ah_lib: AhLib::default(),
         }
     }
 }
@@ -302,6 +307,7 @@ impl LoopDriver {
                         &parallel_config,
                         &mut evidence,
                         extension_client,
+                        &self.config.ah_lib,
                     )
                     .await
                     .context("Review execution failed")?;
@@ -333,6 +339,7 @@ impl LoopDriver {
                         timeout: std::time::Duration::from_secs(
                             self.config.coordinator_timeout_secs,
                         ),
+                        ah_lib: self.config.ah_lib.clone(),
                     };
 
                     let supervisor_output = crate::supervisor::run_supervisor(
@@ -464,7 +471,8 @@ impl LoopDriver {
         let coordinator_config = CoordinatorConfig {
             agent_command: self.config.coordinator_agent_command.clone(),
             timeout: std::time::Duration::from_secs(self.config.coordinator_timeout_secs),
-            available_reviewers: coordinator::get_default_reviewers(),
+            available_reviewers: coordinator::get_reviewers_from_ahlib(&self.config.ah_lib),
+            ah_lib: self.config.ah_lib.clone(),
         };
 
         // Run coordinator

@@ -23,6 +23,7 @@ use crate::acp_extensions::AcpExtensionClient;
 use crate::coordinator::ReviewerInfo;
 use crate::evidence::EvidenceCollector;
 use crate::review_runner::{self, ReviewConfig, ReviewerOutput};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -163,6 +164,7 @@ struct ReviewerBranch {
 /// # Returns
 ///
 /// Parallel review result with timeline and merge information.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_reviews_parallel(
     reviewers: &[String],
     available_reviewers: &[ReviewerInfo],
@@ -171,6 +173,7 @@ pub async fn run_reviews_parallel(
     config: &ParallelReviewConfig,
     evidence: &mut EvidenceCollector,
     extension_client: Option<&AcpExtensionClient>,
+    ah_lib: &AhLib,
 ) -> Result<ParallelReviewResult> {
     // Check if we can run in parallel
     match extension_client {
@@ -188,6 +191,7 @@ pub async fn run_reviews_parallel(
                 config,
                 evidence,
                 client,
+                ah_lib,
             )
             .await
         }
@@ -202,6 +206,7 @@ pub async fn run_reviews_parallel(
                 implementation_diff,
                 config,
                 evidence,
+                ah_lib,
             )
             .await
         }
@@ -214,6 +219,7 @@ pub async fn run_reviews_parallel(
                 implementation_diff,
                 config,
                 evidence,
+                ah_lib,
             )
             .await
         }
@@ -223,6 +229,7 @@ pub async fn run_reviews_parallel(
 /// Internal implementation of parallel review execution.
 ///
 /// This assumes extension client is available and has snapshot support.
+#[allow(clippy::too_many_arguments)]
 async fn run_reviews_parallel_impl(
     reviewers: &[String],
     available_reviewers: &[ReviewerInfo],
@@ -231,6 +238,7 @@ async fn run_reviews_parallel_impl(
     config: &ParallelReviewConfig,
     evidence: &mut EvidenceCollector,
     extension_client: &AcpExtensionClient,
+    ah_lib: &AhLib,
 ) -> Result<ParallelReviewResult> {
     // Phase 1: Create base snapshot
     info!("Creating base snapshot before launching parallel reviewers");
@@ -336,6 +344,7 @@ async fn run_reviews_parallel_impl(
         let available_reviewers_clone = available_reviewers.to_vec();
         let implementation_diff_clone = implementation_diff.to_string();
         let permit = semaphore.clone();
+        let ah_lib_clone = ah_lib.clone();
 
         // Clone evidence collector for this reviewer
         // Note: We'll need to merge evidence later
@@ -365,6 +374,7 @@ async fn run_reviews_parallel_impl(
                 &implementation_diff_clone,
                 &[], // No previous outputs in parallel mode
                 index,
+                &ah_lib_clone,
             );
 
             // Write prompt to evidence
@@ -714,6 +724,7 @@ async fn fallback_to_sequential(
     implementation_diff: &str,
     config: &ParallelReviewConfig,
     evidence: &mut EvidenceCollector,
+    ah_lib: &AhLib,
 ) -> Result<ParallelReviewResult> {
     info!("Running reviews sequentially (fallback mode)");
 
@@ -729,6 +740,7 @@ async fn fallback_to_sequential(
         implementation_diff,
         &review_config,
         evidence,
+        ah_lib,
     )
     .await
     .context("Sequential review execution failed")?;

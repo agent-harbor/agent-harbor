@@ -120,6 +120,29 @@ impl Cli {
             self.ah_lib_overlay.as_ref().map(std::path::PathBuf::from),
         )
     }
+
+    /// Construct an [`AhLib`] loader from CLI flags with config file fallback.
+    ///
+    /// CLI flags (`--ah-lib`, `--ah-lib-overlay`) take precedence over config
+    /// file values (`ah-lib.path`, `ah-lib.overlay-path`).
+    pub fn ah_lib_with_config(
+        &self,
+        config: Option<&crate::config::AhLibConfig>,
+    ) -> ah_lib_loader::AhLib {
+        let base_path = self
+            .ah_lib
+            .as_ref()
+            .or_else(|| config.and_then(|c| c.path.as_ref()))
+            .map(std::path::PathBuf::from);
+
+        let overlay_path = self
+            .ah_lib_overlay
+            .as_ref()
+            .or_else(|| config.and_then(|c| c.overlay_path.as_ref()))
+            .map(std::path::PathBuf::from);
+
+        ah_lib_loader::AhLib::new(base_path, overlay_path)
+    }
 }
 
 #[derive(Subcommand)]

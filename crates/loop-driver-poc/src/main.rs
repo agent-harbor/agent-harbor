@@ -474,6 +474,7 @@ async fn run_full_loop(
         coordinator_agent_command: coordinator_agent.command.clone(),
         implementation_timeout_secs: args.timeout,
         coordinator_timeout_secs: args.timeout,
+        ah_lib: ah_lib_loader::AhLib::default(),
     };
 
     // Create and run loop driver
