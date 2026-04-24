@@ -516,7 +516,7 @@ const TaskFeedContent = (props: {
         <div class="p-4">
           {/* InstructionsCard (drafts) */}
           <Show when={props.drafts.length > 0}>
-            <div class="mb-4">
+            <div class="mb-2">
               <div class="space-y-3">
                 <For each={props.drafts}>
                   {draft => (
@@ -675,7 +675,7 @@ const TaskFeedContent = (props: {
                 </Show>
               </div>
             </div>
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-2 items-start">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
               <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
             </div>
           </Show>
@@ -1657,8 +1657,8 @@ export const NewTaskPage: Story = {
           </div>
 
           {/* CENTER: Fresh InstructionsCard for new task */}
-          <div class="flex-1 min-w-0 flex flex-col bg-surface-overlay p-6">
-            <div class="w-full max-w-3xl mx-auto">
+          <div class="flex-1 min-w-0 flex flex-col bg-surface-overlay px-6 pt-[10vh]">
+            <div class="w-full max-w-[720px] mx-auto">
               <div class="mb-3 font-mono">
                 <h2 class="text-sm font-semibold text-heading">New Task</h2>
               </div>
