@@ -96,13 +96,18 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
       title={`${r.name} (${r.status ?? 'unknown'})${r.isMerge ? ` — merges: ${r.mergeParentNames?.join(', ')}` : ''}`}
       data-testid={`graph-node-${r.sessionId}`}
     >
-      {/* Connector */}
-      <span class="text-gray-600 text-[10px] w-4 flex-shrink-0 select-none">
-        {r.isForked ? '│' : '●'}
+      {/* Rail: continuous vertical line for fork items, dot for spine */}
+      <span class="flex-shrink-0 flex items-center justify-center" style={{ width: '14px' }}>
+        {r.isForked ? (
+          <span class="w-px h-full bg-gray-600 absolute left-[15px] top-0 bottom-0" />
+        ) : null}
+        <span
+          class={`relative z-10 ${r.isForked ? 'w-1 h-1 rounded-full bg-gray-500' : 'w-1.5 h-1.5 rounded-full bg-gray-400'}`}
+        />
       </span>
 
       {/* Status dot */}
-      <span class={`w-2 h-2 rounded-full flex-shrink-0 mx-1.5 ${statusDot()}`} />
+      <span class={`w-2 h-2 rounded-full flex-shrink-0 ml-1.5 mr-1.5 ${statusDot()}`} />
 
       {/* Role abbreviation */}
       <Show when={roleAbbr()}>

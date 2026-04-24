@@ -4,17 +4,10 @@
  *
  * FeatureMap — Scalable feature dependency visualization.
  *
- * Displays features as a compact list with inline dependency indicators.
- * Scales to hundreds of features. Each feature row shows:
- * - Status dot, priority badge, name, complexity
- * - Dependency count (click to expand and see deps)
- * - Reverse dependency count (how many features depend on this)
- *
- * When a feature is selected, a detail panel shows full info and
- * highlights its dependencies and dependents in the list.
- *
- * The list is topologically sorted so dependencies always appear
- * above their dependents.
+ * - Topologically sorted list with inline priority scrubbing
+ * - Click-drag priority badges (like Figma numeric value scrub)
+ * - Draggable divider between table and detail sidebar
+ * - Deferred sorting: "Sort now" button re-applies topological order
  */
 
 import { createSignal, For, Show, type JSX } from 'solid-js';
@@ -52,7 +45,6 @@ const STATUS_DOT: Record<FeatureStatus, string> = {
   deferred: 'bg-gray-600 opacity-50',
 };
 
-/** Priority color gradient: P1 (red/hot) → P10 (gray/cold) */
 function priorityColor(p: FeaturePriority): string {
   const n = parseInt(p.slice(1), 10);
   if (n <= 2) return 'text-red-400 bg-red-500/20';
@@ -71,6 +63,59 @@ const COMPLEXITY_LABEL: Record<FeatureComplexity, { text: string; cls: string }>
 };
 
 const ROW_HEIGHT = 26;
+const MIN_SIDEBAR_WIDTH = 200;
+const MAX_SIDEBAR_WIDTH = 500;
+const DEFAULT_SIDEBAR_WIDTH = 300;
+
+// =============================================================================
+// Priority Scrub Hook
+// =============================================================================
+
+function usePriorityScrub(
+  onPriorityChange: ((id: string, p: FeaturePriority) => void) | undefined,
+  fine: () => boolean,
+) {
+  const [scrubbing, setScrubbing] = createSignal<{
+    featureId: string;
+    startX: number;
+    startPriority: number;
+  } | null>(null);
+  const [scrubPreview, setScrubPreview] = createSignal<FeaturePriority | null>(null);
+
+  const scale = () => (fine() ? FINE_PRIORITIES : COARSE_PRIORITIES);
+
+  function onPointerDown(featureId: string, currentPriority: FeaturePriority, e: PointerEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const startP = parseInt(currentPriority.slice(1), 10);
+    setScrubbing({ featureId, startX: e.clientX, startPriority: startP });
+    setScrubPreview(null);
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+  }
+
+  function onPointerMove(e: PointerEvent) {
+    const s = scrubbing();
+    if (!s) return;
+    const dx = e.clientX - s.startX;
+    const steps = Math.round(dx / 15); // 15px per step
+    const sc = scale();
+    const currentIdx = sc.findIndex(p => parseInt(p.slice(1), 10) === s.startPriority);
+    const newIdx = Math.max(0, Math.min(sc.length - 1, currentIdx - steps)); // left = higher priority
+    setScrubPreview(sc[newIdx]!);
+  }
+
+  function onPointerUp(_e: PointerEvent) {
+    const s = scrubbing();
+    const preview = scrubPreview();
+    if (s && preview) {
+      onPriorityChange?.(s.featureId, preview);
+    }
+    setScrubbing(null);
+    setScrubPreview(null);
+  }
+
+  return { scrubbing, scrubPreview, onPointerDown, onPointerMove, onPointerUp };
+}
 
 // =============================================================================
 // Component
@@ -80,14 +125,21 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [filter, setFilter] = createSignal('');
   const [finePriority, setFinePriority] = createSignal(false);
-  const [editingPriority, setEditingPriority] = createSignal<string | null>(null);
+  const [sidebarWidth, setSidebarWidth] = createSignal(DEFAULT_SIDEBAR_WIDTH);
+  const [isDraggingDivider, setIsDraggingDivider] = createSignal(false);
+  // Sorted features: only re-sorts on explicit "Sort now" or initial load
+  const [sortedFeatures, setSortedFeatures] = createSignal<FeatureEntry[]>(
+    buildDSM(props.features).features,
+  );
+  const [needsSort, setNeedsSort] = createSignal(false);
 
-  const priorityScale = () => (finePriority() ? FINE_PRIORITIES : COARSE_PRIORITIES);
-
-  const dsm = () => buildDSM(props.features);
   const stats = () => computeFeatureMapStats(props.features);
+  const priorityScrub = usePriorityScrub((id, p) => {
+    props.onPriorityChange?.(id, p);
+    setNeedsSort(true);
+  }, finePriority);
 
-  // Build reverse dependency map
+  // Reverse dependency map
   const reverseDeps = () => {
     const map = new Map<string, string[]>();
     for (const f of props.features) {
@@ -100,35 +152,77 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
     return map;
   };
 
-  // Filtered + sorted features
+  // Filtered features (from the stable sorted list, with live priority data)
   const displayFeatures = () => {
-    const sorted = dsm().features;
-    const q = filter().toLowerCase();
-    if (!q) return sorted;
-    return sorted.filter(f => f.name.toLowerCase().includes(q) || f.id.toLowerCase().includes(q));
+    // Merge live priority/status data into the sorted order
+    const liveMap = new Map(props.features.map(f => [f.id, f]));
+    const sorted = sortedFeatures()
+      .map(f => liveMap.get(f.id) ?? f)
+      .filter(f => {
+        const q = filter().toLowerCase();
+        if (!q) return true;
+        return f.name.toLowerCase().includes(q) || f.id.toLowerCase().includes(q);
+      });
+    return sorted;
   };
 
-  // Highlight state: which features are deps/dependents of selected
+  function sortNow() {
+    setSortedFeatures(buildDSM(props.features).features);
+    setNeedsSort(false);
+  }
+
+  // Highlight state
   const highlightDeps = () => {
     const sel = selectedId();
     if (!sel) return new Set<string>();
     const f = props.features.find(x => x.id === sel);
     return new Set(f?.dependsOn ?? []);
   };
-
   const highlightDependents = () => {
     const sel = selectedId();
     if (!sel) return new Set<string>();
     return new Set(reverseDeps().get(sel) ?? []);
   };
-
   const selectedFeature = () => props.features.find(f => f.id === selectedId());
+
+  // Divider drag handling
+  function onDividerPointerDown(e: PointerEvent) {
+    e.preventDefault();
+    setIsDraggingDivider(true);
+    (e.target as HTMLElement).setPointerCapture(e.pointerId);
+  }
+  function onDividerPointerMove(e: PointerEvent) {
+    if (!isDraggingDivider()) return;
+    const container = (e.target as HTMLElement).closest('[data-testid="feature-map"]');
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    const newWidth = Math.max(
+      MIN_SIDEBAR_WIDTH,
+      Math.min(MAX_SIDEBAR_WIDTH, rect.right - e.clientX),
+    );
+    setSidebarWidth(newWidth);
+  }
+  function onDividerPointerUp() {
+    setIsDraggingDivider(false);
+  }
+
+  // Global pointer events for scrubbing
+  function onGlobalPointerMove(e: PointerEvent) {
+    priorityScrub.onPointerMove(e);
+    onDividerPointerMove(e);
+  }
+  function onGlobalPointerUp(e: PointerEvent) {
+    priorityScrub.onPointerUp(e);
+    onDividerPointerUp();
+  }
 
   return (
     <div
       class="relative bg-surface-page border border-default rounded-lg overflow-hidden flex flex-col"
       style={{ 'max-height': '85vh', 'min-height': '200px' }}
       data-testid="feature-map"
+      onPointerMove={onGlobalPointerMove}
+      onPointerUp={onGlobalPointerUp}
     >
       {/* Header */}
       <div class="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.06] flex-shrink-0">
@@ -145,6 +239,18 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
         </div>
 
         <div class="flex items-center gap-2">
+          {/* Sort now button */}
+          <button
+            onClick={() => sortNow()}
+            class={`text-[8px] px-1.5 py-0.5 rounded border cursor-pointer transition-colors ${
+              needsSort()
+                ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
+                : 'border-white/[0.06] text-muted hover:text-primary'
+            }`}
+            title="Re-sort features by priority and dependencies"
+          >
+            {needsSort() ? '↕ Sort now' : '↕ Sort'}
+          </button>
           {/* Priority precision toggle */}
           <button
             onClick={() => setFinePriority(v => !v)}
@@ -159,7 +265,7 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
           >
             {finePriority() ? 'P1-P10' : 'P1-P5'}
           </button>
-          {/* Search/filter */}
+          {/* Filter */}
           <input
             type="text"
             placeholder="Filter..."
@@ -201,9 +307,13 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
               const isDependent = () => highlightDependents().has(feature.id);
               const depCount = () => feature.dependsOn.length;
               const revDepCount = () => (reverseDeps().get(feature.id) ?? []).length;
-              const priColor = () => priorityColor(feature.priority);
               const cplx = () => COMPLEXITY_LABEL[feature.complexity];
-              const isEditingPri = () => editingPriority() === feature.id;
+              const scrubPreview = () => {
+                const s = priorityScrub.scrubbing();
+                if (s && s.featureId === feature.id) return priorityScrub.scrubPreview();
+                return null;
+              };
+              const displayPriority = () => scrubPreview() ?? feature.priority;
 
               return (
                 <button
@@ -228,48 +338,19 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
                     class={`w-1.5 h-1.5 rounded-full flex-shrink-0 mr-1.5 ${STATUS_DOT[feature.status]}`}
                   />
 
-                  {/* Priority — click to change */}
-                  <div class="relative flex-shrink-0">
-                    <span
-                      class={`text-[8px] font-bold px-1 rounded w-7 text-center cursor-pointer inline-block ${priColor()}`}
-                      onClick={e => {
-                        e.stopPropagation();
-                        setEditingPriority(isEditingPri() ? null : feature.id);
-                      }}
-                      title={`Priority: ${feature.priority} (click to change)`}
-                    >
-                      {feature.priority}
-                    </span>
-                    <Show when={isEditingPri()}>
-                      <div
-                        class="fixed inset-0 z-30"
-                        onClick={e => {
-                          e.stopPropagation();
-                          setEditingPriority(null);
-                        }}
-                      />
-                      <div class="absolute top-full left-0 mt-0.5 z-40 flex gap-0.5 bg-surface-page border border-default rounded shadow-lg shadow-black/50 p-0.5">
-                        <For each={priorityScale()}>
-                          {p => (
-                            <button
-                              onClick={e => {
-                                e.stopPropagation();
-                                props.onPriorityChange?.(feature.id, p);
-                                setEditingPriority(null);
-                              }}
-                              class={`text-[7px] font-bold px-1 py-0.5 rounded cursor-pointer transition-colors ${
-                                p === feature.priority
-                                  ? 'bg-cyan-500/20 text-cyan-400'
-                                  : `${priorityColor(p)} hover:brightness-125`
-                              }`}
-                            >
-                              {p}
-                            </button>
-                          )}
-                        </For>
-                      </div>
-                    </Show>
-                  </div>
+                  {/* Priority — click-and-drag to scrub */}
+                  <span
+                    class={`text-[8px] font-bold px-1 rounded w-7 text-center inline-block select-none ${priorityColor(displayPriority())} ${
+                      scrubPreview() ? 'ring-1 ring-cyan-400/50' : ''
+                    }`}
+                    style={{ cursor: 'ew-resize' }}
+                    onPointerDown={e =>
+                      priorityScrub.onPointerDown(feature.id, feature.priority, e)
+                    }
+                    title={`Priority: ${displayPriority()} (drag left/right to change)`}
+                  >
+                    {displayPriority()}
+                  </span>
 
                   {/* Name */}
                   <span class="text-[10px] truncate flex-1 min-w-0 ml-1">{feature.name}</span>
@@ -279,14 +360,12 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
                     {cplx().text}
                   </span>
 
-                  {/* Dependency count (↑ = depends on) */}
+                  {/* Dep counts */}
                   <span
                     class={`text-[9px] w-6 text-center flex-shrink-0 ${depCount() > 0 ? 'text-blue-400' : 'text-gray-700'}`}
                   >
                     {depCount() > 0 ? depCount() : '·'}
                   </span>
-
-                  {/* Reverse dep count (↓ = depended on by) */}
                   <span
                     class={`text-[9px] w-6 text-center flex-shrink-0 ${revDepCount() > 0 ? 'text-green-400' : 'text-gray-700'}`}
                   >
@@ -298,9 +377,22 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
           </For>
         </div>
 
-        {/* Detail panel */}
+        {/* Draggable divider + Detail sidebar */}
         <Show when={selectedFeature()}>
-          <div class="w-72 flex-shrink-0 border-l border-white/[0.06] p-3 overflow-y-auto bg-surface-overlay/20">
+          {/* Divider handle */}
+          <div
+            class={`w-1 flex-shrink-0 cursor-col-resize hover:bg-cyan-500/20 transition-colors ${
+              isDraggingDivider() ? 'bg-cyan-500/30' : 'bg-white/[0.04]'
+            }`}
+            onPointerDown={onDividerPointerDown}
+            title="Drag to resize"
+          />
+
+          {/* Detail panel */}
+          <div
+            class="flex-shrink-0 p-3 overflow-y-auto bg-surface-overlay/20"
+            style={{ width: `${sidebarWidth()}px` }}
+          >
             {(() => {
               const f = selectedFeature()!;
               return (

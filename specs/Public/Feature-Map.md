@@ -157,12 +157,24 @@ The precision setting is stored per project and can be toggled in the feature ma
 
 ### Inline Priority Control
 
-In the feature map table, clicking the priority badge on any row opens a compact inline selector:
+Priorities are adjusted by **click-and-drag** on the priority badge: click and drag left/right to decrease/increase the priority number (like numeric value scrubbing in Figma). A small tooltip shows the current value during drag. The change is persisted immediately with no confirmation dialog.
+
+Alternatively, clicking the badge without dragging opens a compact inline selector:
 
 - In **coarse** mode: 5 clickable options (P1, P3, P5, P7, P10)
 - In **fine** mode: 10 clickable options (P1-P10)
 
-The priority change is immediately persisted to the feature file. No confirmation dialog.
+### Sorting Behavior
+
+When priorities change, the table does **not** re-sort immediately — the user can adjust multiple priorities without the list jumping around. Instead:
+
+- On each page load, features are topologically sorted by dependency order within priority groups (higher priority first)
+- A **"Sort now"** button in the header re-applies the topological sort on demand
+- This allows the user to adjust priorities of several items, then check how the changes affect the implementation order by clicking "Sort now"
+
+### Detail Sidebar
+
+Clicking a feature row opens a description sidebar on the right. The divider between the table and the sidebar is **draggable**, allowing the user to adjust the split to their preference. The sidebar width is persisted per session.
 
 ## Status Lifecycle
 
