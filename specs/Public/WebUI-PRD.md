@@ -392,7 +392,11 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Merging**: A session can have multiple parents (e.g., supervisor merges implementation + review outputs)
         - **Compaction continuations**: When an agent's context is compacted, the continuation session is the same logical session in a new context window. Compaction is visually indicated (not hidden) so users can inspect the starting prompt after compaction and understand where context boundaries fell.
         - **Parallel roots**: Multiple agents starting independently on the same task create multiple root sessions
-      - **Breadcrumb Bar**: Linear canonical path using primary parent chain: "workspace → session-name" (e.g., "my-project → auth-fixes"). Clickable workspace link navigates to task list view.
+      - **Breadcrumb Bar**: Three-segment format: "workspace → task description → fork name [progress bar]"
+        - **Workspace**: Clickable, navigates to dashboard
+        - **Task description**: Human-readable task title (generous width, truncates with ellipsis). Copy button next to it copies the VCS branch name.
+        - **Fork name**: The currently viewed execution fork. Default name matches the selected agent name (e.g., "Claude Opus 4.6"). When the user explicitly forks the timeline, Agent Harbor assigns a descriptive fork name. No dropdown chevron — the fork name is plain text.
+        - **Progress bar**: Compact progress indicator (h-1, matches sidebar style) with "N/M" count. Clicking opens the **Task Progress Viewer** popup which contains both Milestones and Sessions views with a toggle switch.
       - **Compaction Inspection**: When viewing a compaction continuation session:
         - The activity timeline shows a **compaction boundary card** at the top: "Context compacted — continued from [session]" with a clickable link to the prior segment
         - An expandable section shows the **starting prompt after compaction** — the summary/context that was injected to bootstrap the continuation session
