@@ -296,7 +296,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       </Show>
 
       {/* Action bar — single row: model selector + controls */}
-      <div class="flex items-center gap-1.5 px-3 py-2 border-t border-default overflow-visible">
+      <div class="flex items-center gap-1.5 px-3 py-1.5 border-t border-white/[0.06] overflow-visible">
         {/* Model selector (ModelsDropdown with arena modes) */}
         <Show when={props.showModelSelector !== false}>
           <div class="flex-1 min-w-0">

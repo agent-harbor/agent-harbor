@@ -548,7 +548,7 @@ const TaskFeedContent = (props: {
 
           {/* Filters — between InstructionsCard and session grid */}
           <Show when={props.sessions.length > 0}>
-            <div class="flex items-center gap-2 mb-3 text-[10px]">
+            <div class="flex items-center gap-2 mb-2 mt-1 text-[10px]">
               {/* Repo filter dropdown */}
               <div class="relative">
                 <button
@@ -675,7 +675,7 @@ const TaskFeedContent = (props: {
                 </Show>
               </div>
             </div>
-            <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-2 items-start">
               <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
             </div>
           </Show>
@@ -934,7 +934,7 @@ const TaskDetailsContent = (props: {
         </Show>
         {/* Instructions card: at bottom when not branched */}
         <Show when={branchPos() === null}>
-          <div class="border-t border-default p-4">
+          <div class="border-t border-white/[0.15] bg-surface-overlay/50 p-3">
             <InstructionsCard
               onSubmit={text => console.log('Submit:', text)}
               onStop={() => console.log('Stop')}
@@ -1657,18 +1657,22 @@ export const NewTaskPage: Story = {
           </div>
 
           {/* CENTER: Fresh InstructionsCard for new task */}
-          <div class="flex-1 min-w-0 flex flex-col bg-surface-overlay p-8">
-            <div class="w-full max-w-3xl mx-auto flex-1 flex flex-col">
-              <div class="mb-4 font-mono">
+          <div class="flex-1 min-w-0 flex flex-col bg-surface-overlay p-6">
+            <div class="w-full max-w-3xl mx-auto">
+              <div class="mb-3 font-mono">
                 <h2 class="text-sm font-semibold text-heading">New Task</h2>
               </div>
-              <InstructionsCard
-                onSubmit={text => console.log('Submit new task:', text)}
-                availableModels={mockAvailableModels}
-                selectedModels={[]}
-                onModelsChange={s => console.log('Models:', s)}
-                placeholder="Describe your task..."
-              />
+              {/* Taller textarea wrapper for new task context */}
+              <style>{`.new-task-textarea textarea { min-height: 120px !important; }`}</style>
+              <div class="new-task-textarea">
+                <InstructionsCard
+                  onSubmit={text => console.log('Submit new task:', text)}
+                  availableModels={mockAvailableModels}
+                  selectedModels={[]}
+                  onModelsChange={s => console.log('Models:', s)}
+                  placeholder="Describe your task..."
+                />
+              </div>
             </div>
           </div>
         </div>
