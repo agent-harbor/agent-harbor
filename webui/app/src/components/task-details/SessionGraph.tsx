@@ -90,26 +90,25 @@ function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }):
       class={`
         relative flex items-center w-full text-left font-mono cursor-pointer
         transition-colors
-        ${
-          r.isCurrent
-            ? 'bg-cyan-400/12 text-cyan-200 border-l-2 border-l-cyan-400'
-            : 'text-secondary hover:bg-surface-hover/30 border-l-2 border-l-transparent'
-        }
+        ${r.isCurrent ? 'bg-cyan-400/10 text-cyan-200' : 'text-secondary hover:bg-surface-hover/30'}
       `}
       style={{
         height: `${ROW_HEIGHT}px`,
-        'padding-left': `${(r.isForked ? FORK_INDENT : SPINE_X + 10) - 2}px`,
+        'padding-left': `${r.isForked ? FORK_INDENT : SPINE_X + 10}px`,
         'padding-right': `${GRAPH_PADDING}px`,
       }}
       title={`${r.name} (${r.status ?? 'unknown'})${r.isMerge ? ` — merges: ${r.mergeParentNames?.join(', ')}` : ''}`}
       data-testid={`graph-node-${r.sessionId}`}
     >
-      {/* Spine rail */}
+      {/* Current session indicator — left accent bar */}
+      {r.isCurrent && <span class="absolute left-0 top-1 bottom-1 w-[3px] rounded-r bg-cyan-400" />}
+
+      {/* Spine rail — always visible for continuity */}
       <span class="absolute top-0 bottom-0 w-px bg-gray-700" style={{ left: `${SPINE_X}px` }} />
 
-      {/* Fork rail */}
+      {/* Fork rail — secondary vertical line through fork children */}
       {r.isForked && (
-        <span class="absolute top-0 bottom-0 w-px bg-gray-600" style={{ left: `${FORK_X}px` }} />
+        <span class="absolute top-0 bottom-0 w-px bg-gray-500" style={{ left: `${FORK_X}px` }} />
       )}
 
       {/* Status dot */}
@@ -162,15 +161,22 @@ function ForkMarker(props: { kind: 'start' | 'end'; count?: number }): JSX.Eleme
     <div class="relative" style={{ height: `${h}px` }}>
       {/* Spine rail continues through */}
       <span class="absolute top-0 bottom-0 w-px bg-gray-700" style={{ left: `${SPINE_X}px` }} />
-      {/* Fork rail */}
-      <span class="absolute top-0 bottom-0 w-px bg-gray-600" style={{ left: `${FORK_X}px` }} />
+      {/* Fork rail — runs top-to-bottom for start, only top half for end (terminates) */}
+      <span
+        class="absolute w-px bg-gray-500"
+        style={{
+          left: `${FORK_X}px`,
+          top: '0px',
+          bottom: isStart() ? '0px' : `${Math.floor(h / 2)}px`,
+        }}
+      />
       {/* Horizontal connector: spine → fork */}
       <span
-        class="absolute h-px bg-gray-600"
+        class="absolute h-px bg-gray-500"
         style={{
           left: `${SPINE_X}px`,
           width: `${FORK_X - SPINE_X}px`,
-          top: isStart() ? `${h - 1}px` : '0px',
+          top: isStart() ? `${h - 1}px` : `${Math.ceil(h / 2)}px`,
         }}
       />
       {/* Label */}
@@ -217,10 +223,12 @@ function GraphRows(props: { rows: GraphRow[]; onNavigate: (id: string) => void }
 // =============================================================================
 
 /**
- * Detect if the session set has parallel independent branches.
- * Returns the shared root sessions and the independent branch groups.
- * A branch group is a set of sessions rooted at a child of the shared root
- * that has its own children (i.e., a full sub-tree, not just a leaf fork member).
+ * Detect parallel independent branches.
+ *
+ * Two patterns:
+ * 1. Shared root: one Manager spawns multiple children with sub-trees
+ * 2. Independent roots: multiple roots each with their own sub-trees
+ *    (e.g., each agent runs its own Manager)
  */
 function detectParallelBranches(sessions: SessionInfo[]): {
   shared: SessionInfo[];
@@ -231,54 +239,66 @@ function detectParallelBranches(sessions: SessionInfo[]): {
     parentIds: s.parentIds && s.parentIds.length > 0 ? s.parentIds : s.parentId ? [s.parentId] : [],
   }));
 
-  // Find roots (no parents, not compaction)
   const roots = normalized.filter(s => (s.parentIds?.length ?? 0) === 0 && !s.continuesFrom);
-  if (roots.length !== 1) return null; // Multiple roots or no root — not the parallel pattern
 
+  // Pattern 2: Multiple independent roots (each agent has own Manager)
+  if (roots.length >= 2) {
+    const branches: Array<{ root: SessionInfo; sessions: SessionInfo[] }> = [];
+    const usedIds = new Set<string>();
+
+    for (const root of roots) {
+      const branchSessions: SessionInfo[] = [root];
+      usedIds.add(root.id);
+      const queue = [root.id];
+      while (queue.length > 0) {
+        const pid = queue.shift()!;
+        for (const s of normalized) {
+          if (!usedIds.has(s.id) && (s.parentIds?.includes(pid) || s.continuesFrom === pid)) {
+            branchSessions.push(s);
+            usedIds.add(s.id);
+            queue.push(s.id);
+          }
+        }
+      }
+      branches.push({ root, sessions: branchSessions });
+    }
+
+    if (branches.length >= 2) return { shared: [], branches };
+  }
+
+  // Pattern 1: Shared root with multiple children having sub-trees
+  if (roots.length !== 1) return null;
   const root = roots[0]!;
 
-  // Find direct children of root
   const children = normalized.filter(s => s.parentIds?.includes(root.id) && !s.continuesFrom);
-  if (children.length < 2) return null; // Not parallel
+  if (children.length < 2) return null;
 
-  // Check if multiple children have their own sub-trees
   const childrenWithSubTrees = children.filter(child => {
     return normalized.some(s => s.parentIds?.includes(child.id) && s.id !== child.id);
   });
 
-  if (childrenWithSubTrees.length < 2) return null; // Only one child has sub-tree
+  if (childrenWithSubTrees.length < 2) return null;
 
-  // Build branch groups: for each child with sub-tree, collect all descendants
   const branches: Array<{ root: SessionInfo; sessions: SessionInfo[] }> = [];
   const usedIds = new Set<string>([root.id]);
 
   for (const branchRoot of childrenWithSubTrees) {
     const branchSessions: SessionInfo[] = [branchRoot];
     usedIds.add(branchRoot.id);
-
-    // BFS to collect all descendants
     const queue = [branchRoot.id];
     while (queue.length > 0) {
-      const parentId = queue.shift()!;
+      const pid = queue.shift()!;
       for (const s of normalized) {
-        if (!usedIds.has(s.id) && s.parentIds?.includes(parentId)) {
-          branchSessions.push(s);
-          usedIds.add(s.id);
-          queue.push(s.id);
-        }
-        // Also collect compaction continuations
-        if (!usedIds.has(s.id) && s.continuesFrom === parentId) {
+        if (!usedIds.has(s.id) && (s.parentIds?.includes(pid) || s.continuesFrom === pid)) {
           branchSessions.push(s);
           usedIds.add(s.id);
           queue.push(s.id);
         }
       }
     }
-
     branches.push({ root: branchRoot, sessions: branchSessions });
   }
 
-  // Include leaf children (no sub-tree) that aren't in any branch
   const leafChildren = children.filter(c => !childrenWithSubTrees.includes(c));
   for (const leaf of leafChildren) {
     branches.push({ root: leaf, sessions: [leaf] });
