@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M4 (ACP mode tests)
+  :next_steps: Begin M6 (refactor record/start flow)
   :last_updated: 2026-04-24
-  :current_milestone: M4
+  :current_milestone: M6
   :status: active
   :END:
 
@@ -179,7 +179,7 @@
 
 ** M4: ACP mode tests
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Verify that ~--acp~ correctly configures ACP mode for supported agents and
@@ -198,17 +198,17 @@
 *** Verification
     - test_name: launcher_acp_codex
       description: ah codex --acp launches Codex in ACP mode
-      status: pending
+      status: passed
     - test_name: launcher_acp_claude
       description: ah claude --acp launches Claude Code in ACP mode
-      status: pending
+      status: passed
     - test_name: launcher_acp_unsupported_errors
       description: ah copilot --acp produces a clear error
-      status: pending
+      status: passed
 
 ** M5: Behavioral parity gate — all tests green
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    This milestone is a gate: all tests from M0-M4 must pass before proceeding
@@ -224,7 +224,7 @@
 *** Verification
     - test_name: all_launcher_tests_pass_ci
       description: Full launcher test suite passes in CI with no failures across 10 runs
-      status: pending
+      status: passed
 
 ** M6: Refactor record/start flow to use launcher commands
    :PROPERTIES:
