@@ -139,35 +139,470 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 | `reviewer`       | Specialized review agent (security, test integrity, etc.)    |
 | `supervisor`     | Merges fixes, verifies integrity, decides next step          |
 
+### Research & Feature Discovery
+
+When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a Figma clone"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Map** before planning implementation milestones.
+
+#### Phase 1: Broad Feature Discovery
+
+The research phase begins with broad discovery. The Manager Agent:
+
+1. Launches multiple `ah research` commands in parallel, targeting different facets of the requested project type:
+   - Market research: "What are the standard features of [project type]?"
+   - Technical research: "What are the technical components needed for [project type]?"
+   - Competitive analysis: "What features do the top 5 [project type] products offer?"
+   - User expectations: "What do users expect from a modern [project type]?"
+
+2. Research results are collected and deduplicated. Each distinct feature identified becomes a small org-mode file in the project's feature directory (`specs/Public/<Project>/features/`).
+
+3. Initial feature files contain: name, brief description, and rough dependency hints from the research output.
+
+#### Phase 2: Feature Elaboration
+
+For each discovered feature, the system launches targeted research:
+
+1. `ah research` or `ah ask` commands investigate each feature in detail:
+   - What sub-features does it require?
+   - What are the acceptance criteria?
+   - What technical approaches are standard?
+   - What are the edge cases and failure modes?
+
+2. Feature files are updated with detailed descriptions, acceptance criteria checklists, and refined dependency links.
+
+3. New features may be discovered during elaboration — they are added to the map.
+
+#### Phase 3: Coherence Refinement
+
+Research agents work independently and produce potentially contradictory or overlapping outputs. The refinement phase resolves this:
+
+1. All feature files are bundled into a repomix package using `just repomix-specs` or a project-specific target.
+
+2. The bundle is fed to `ah ask --deep-think` (or `--xthink` for very complex projects) with a prompt asking the model to:
+   - Identify contradictions between feature descriptions
+   - Find missing dependencies (feature A implicitly requires feature B but doesn't list it)
+   - Detect circular dependencies
+   - Flag unrealistic complexity estimates
+   - Identify features that should be merged or split
+
+3. Corrections are applied and the process repeats until the feature map is coherent. For `/deepspec` projects, this may take 3-5 refinement iterations.
+
+4. The `Feature-Index.org` file is regenerated after each iteration, providing a snapshot of the full dependency graph.
+
+#### Phase 4: User Review & Prioritization
+
+The refined feature map is presented to the user via the Agent Harbor WebUI:
+
+1. The **Feature Map View** shows an interactive dependency graph where each node represents a feature.
+2. Users can:
+   - Browse the graph visually, seeing how features depend on each other
+   - Click features to see full descriptions and acceptance criteria
+   - Assign priorities: Critical, High, Medium, Low, or Deferred
+   - Provide feedback on individual features (modify descriptions, add criteria, split/merge)
+3. Priority changes and feedback are persisted to the feature files and propagated through the feedback mechanism.
+
+#### Phase 5: Feature Map → Milestone Planning
+
+Once the user has reviewed and prioritized the feature map:
+
+1. Features are grouped into milestones based on:
+   - Dependency ordering (features that unblock others come first)
+   - Priority level (critical/high features in early milestones)
+   - Complexity estimates (balance workload across milestones)
+   - Standard practices (environment setup, CI, and dependency milestones first)
+
+2. For UI-heavy projects, early milestones create UI mockups using Storybook:
+   - Mockups are implemented as Storybook stories with hardcoded ViewModel state
+   - These stories naturally evolve into production code (View components)
+   - User feedback on mockups is collected via the feedback mechanism
+
+3. The mapping is performed by `ah ask --deep-think` with the full feature map as context, or by `ah feature-map to-milestones`.
+
+4. Generated milestone files reference their source features via a `:features:` property.
+
+5. Acceptance criteria from feature files become verification entries in milestone files.
+
+See [Feature-Map.md](Feature-Map.md) for the complete feature map format specification.
+
+#### Research & Feature Discovery Prompts
+
+The following prompts are used by the loop driver during the research and feature discovery phases. Like the coordinator, reviewer, and supervisor prompts, they are structured for LLM API cache efficiency — static framework content first, task-specific content last.
+
+##### Broad Feature Discovery Prompt (Phase 1)
+
+Used with `ah research --all --deep-think`. Launched once per facet (market, technical, competitive, user expectations).
+
+````text
+# ═══════════════════════════════════════════════════════════════════════════════
+# STATIC SECTION (cached across research sessions)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+You are a senior product researcher for Agent Harbor's automated project planning system.
+
+## Your Role
+
+You are conducting feature discovery for a new software project. Your goal is to produce
+a comprehensive list of features that a project of the requested type would need.
+
+## Output Format
+
+Produce a structured feature list in the following format. Each feature must have:
+- A short, unique kebab-case identifier (e.g., `real-time-collaboration`)
+- A concise display name (e.g., "Real-Time Collaboration")
+- A 1-2 sentence description
+- A complexity estimate: trivial, low, medium, high, or very_high
+- A list of dependency identifiers (other features that must exist first)
+- 3-5 acceptance criteria as checklist items
+
+Write your output as a YAML document:
+
+```yaml
+features:
+  - id: user-authentication
+    name: "User Authentication"
+    description: "Sign up, login, OAuth providers, password reset, session management"
+    complexity: medium
+    depends_on: []
+    acceptance_criteria:
+      - "Users can register with email/password"
+      - "OAuth login with Google and GitHub"
+      - "Password reset via email"
+      - "Session tokens with expiry and refresh"
+  - id: ...
+````
+
+## Guidelines
+
+- Be EXHAUSTIVE — include every feature a production-grade product of this type needs
+- Include infrastructure features (CI/CD, monitoring, deployment) not just user-facing ones
+- Include "table stakes" features that users expect from any modern product in this category
+- Group related sub-features under a single feature entry when they are tightly coupled
+- Dependencies should only reference features in your own list
+- Complexity estimates should reflect implementation effort, not conceptual difficulty
+- Acceptance criteria must be objectively verifiable (testable)
+
+## Research Facet
+
+You are researching the following facet:
+
+${research_facet}
+
+Possible facets:
+
+- MARKET: Standard features expected by the market for this product type
+- TECHNICAL: Technical components and infrastructure required
+- COMPETITIVE: Features offered by top 5 competing products
+- USER_EXPECTATIONS: What users expect from a modern product of this type
+
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# TASK-SPECIFIC SECTION (not cached, varies per session)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+
+## Project Request
+
+The user wants to build: ${task_prompt}
+
+## Additional Context
+
+${repo_context}
+
+````
+
+**Variables:**
+
+- `${research_facet}`: One of MARKET, TECHNICAL, COMPETITIVE, USER_EXPECTATIONS
+- `${task_prompt}`: The user's original task description
+- `${repo_context}`: Repository structure summary (if existing repo)
+
+##### Feature Elaboration Prompt (Phase 2)
+
+Used with `ah ask --think` or `ah research`. Launched per feature or per batch of related features.
+
+```text
+You are elaborating a feature for an automated project planning system.
+
+## Feature to Elaborate
+
+${feature_yaml}
+
+## Project Context
+
+This feature is part of: ${project_description}
+
+## Existing Features in the Map
+
+${existing_features_summary}
+
+## Your Task
+
+1. Expand the description to 2-3 paragraphs covering:
+   - What this feature does from the user's perspective
+   - Key technical considerations for implementation
+   - How it interacts with dependent features
+
+2. Refine the acceptance criteria:
+   - Ensure each criterion is objectively testable
+   - Add criteria for edge cases and error handling
+   - Aim for 5-10 criteria total
+
+3. Identify any MISSING dependencies:
+   - Does this feature implicitly require another feature not listed in depends_on?
+   - Does it require infrastructure (e.g., database, message queue) not yet in the map?
+
+4. Identify any NEW features that should be added to the map:
+   - Sub-features that are complex enough to warrant their own entry
+   - Infrastructure features discovered during elaboration
+
+5. Refine the complexity estimate based on your deeper analysis.
+
+## Output Format
+
+Produce updated YAML for this feature, plus a list of suggested new features:
+
+```yaml
+updated_feature:
+  id: ${feature_id}
+  name: "..."
+  description: |
+    Expanded description...
+  complexity: medium
+  depends_on: [dep1, dep2, ...]
+  acceptance_criteria:
+    - "..."
+
+new_features:
+  - id: new-feature-id
+    name: "..."
+    description: "..."
+    complexity: medium
+    depends_on: [...]
+    acceptance_criteria:
+      - "..."
+
+missing_dependencies:
+  - "Feature X implicitly requires Feature Y because..."
+````
+
+````
+
+##### Coherence Refinement Prompt (Phase 3)
+
+Used with `ah ask --deep-think` or `ah ask --xthink`. The full feature map is bundled via repomix and provided as context.
+
+```text
+You are a senior systems architect reviewing a Feature Map for consistency
+and completeness. The Feature Map is a collection of feature files for a
+software project. Your job is to find and report problems.
+
+## Feature Map Contents
+
+${repomix_bundle}
+
+## Review Checklist
+
+Analyze the feature map and produce a structured report covering:
+
+### 1. Contradictions
+Find cases where two features describe conflicting approaches, incompatible
+assumptions, or redundant functionality. For each:
+- Which features conflict
+- What the contradiction is
+- Recommended resolution (merge, split, or reconcile)
+
+### 2. Missing Dependencies
+Find features that implicitly require another feature but don't list it
+in their depends_on field. For each:
+- The feature with the missing dependency
+- The dependency that should be added
+- Why it's required
+
+### 3. Circular Dependencies
+Identify any dependency cycles. For each cycle:
+- The chain of features forming the cycle
+- Recommended break point
+
+### 4. Unrealistic Estimates
+Flag features whose complexity estimate seems wrong given their
+acceptance criteria and dependencies. For each:
+- The feature
+- Current estimate
+- Suggested estimate
+- Reasoning
+
+### 5. Missing Features
+Identify capabilities that a production-grade ${project_type} would need
+but are absent from the map. For each:
+- Feature name and description
+- Where it fits in the dependency graph
+- Estimated complexity
+
+### 6. Merge/Split Recommendations
+Features that are too granular (should merge) or too broad (should split).
+
+## Output Format
+
+Produce a YAML report:
+
+```yaml
+contradictions:
+  - features: [feature-a, feature-b]
+    issue: "..."
+    resolution: "..."
+
+missing_dependencies:
+  - feature: feature-x
+    missing_dep: feature-y
+    reason: "..."
+
+circular_dependencies:
+  - cycle: [feature-a, feature-b, feature-c, feature-a]
+    break_at: feature-b
+
+unrealistic_estimates:
+  - feature: feature-x
+    current: medium
+    suggested: very_high
+    reason: "..."
+
+missing_features:
+  - id: suggested-feature
+    name: "..."
+    description: "..."
+    depends_on: [...]
+    complexity: medium
+
+merge_split:
+  - action: merge
+    features: [feature-a, feature-b]
+    reason: "..."
+  - action: split
+    feature: feature-x
+    into: [sub-a, sub-b]
+    reason: "..."
+````
+
+````
+
+**Variables:**
+
+- `${repomix_bundle}`: Full contents of all feature files bundled via repomix
+- `${project_type}`: The type of project being built (e.g., "design tool", "e-commerce platform")
+
+##### Milestone Planning Prompt (Phase 5)
+
+Used with `ah ask --deep-think` after the feature map is finalized and prioritized.
+
+```text
+You are a senior engineering manager creating a milestone-based development
+plan from a prioritized Feature Map.
+
+## Feature Map
+
+${repomix_bundle}
+
+## Milestone File Format
+
+Milestones must follow the Agent Harbor .milestones.org format. Key rules:
+- Each milestone has deliverables, verification criteria, and dependencies
+- Verification criteria must be automated tests (unit, integration, or E2E)
+- Milestones should be completable in 1-2 days of agent time
+- Each milestone must produce a testable, working increment
+
+## Planning Guidelines
+
+1. **M0: Development Environment** — Always first. Setup: dependencies,
+   build system, CI, linting, test framework. Verification: `just build`
+   and `just test` pass.
+
+2. **Early UI Milestones** (for UI-heavy projects): Create Storybook
+   stories with hardcoded ViewModel state. These become production
+   scaffolding. Verification: `just storybook-build` passes.
+
+3. **Dependency Order**: Features with no dependencies → features that
+   unblock the most other features → leaf features.
+
+4. **Priority Respect**: Critical features before High before Medium.
+   Deferred features are omitted from the initial plan.
+
+5. **Balanced Milestones**: Each milestone should have 3-7 deliverables.
+   Don't overload a single milestone.
+
+6. **Integration Milestones**: After every 3-4 feature milestones, add
+   an integration milestone that verifies cross-feature behavior.
+
+## User Priorities
+
+Features are prioritized as follows (from the Feature Map):
+- Critical (must-have for MVP): ${critical_features}
+- High (important for first release): ${high_features}
+- Medium (expected, can defer): ${medium_features}
+- Low (nice to have): ${low_features}
+- Deferred (explicitly excluded): ${deferred_features}
+
+## Output Format
+
+Produce an Org-mode milestone file following the format in Milestone-Files.md.
+Each milestone must reference the features it implements:
+
+```org
+** M1: Environment Setup & Core Infrastructure
+:PROPERTIES:
+:status: planned
+:depends_on:
+:features: user-authentication canvas-engine
+:END:
+*** Deliverables
+- [ ] Project scaffolding with build system
+- [ ] CI pipeline with lint + test + build
+*** Verification
+- test_name: test_build_passes
+  file: (pending)
+  description: Project builds without errors
+  status: pending
+````
+
+Include at least M0 through M6 (or more for large projects).
+Reference feature IDs in the `:features:` property.
+
+```
+
+**Variables:**
+
+- `${repomix_bundle}`: Full feature map contents
+- `${critical_features}`, `${high_features}`, etc.: Comma-separated feature names grouped by priority
+
 ### Task Lifecycle
 
 ```
+
 ┌─────────────────────────────────────────────────────────────────┐
-│  Task Created (status: queued)                                  │
-│  └─> Start-Up Agent session launched                            │
-│      └─> Strategy selected (one-off, planning, research, custom)│
+│ Task Created (status: queued) │
+│ └─> Start-Up Agent session launched │
+│ └─> Strategy selected (one-off, planning, research, custom)│
 └─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
+│
+▼
 ┌─────────────────────────────────────────────────────────────────┐
-│  Task Running (status: running)                                 │
-│  └─> Loop iterations execute                                    │
-│      ├─> Iteration 1: impl → coord → reviews → supervisor       │
-│      ├─> Iteration 2: impl → coord → reviews → supervisor       │
-│      └─> ...                                                    │
+│ Task Running (status: running) │
+│ └─> Loop iterations execute │
+│ ├─> Iteration 1: impl → coord → reviews → supervisor │
+│ ├─> Iteration 2: impl → coord → reviews → supervisor │
+│ └─> ... │
 └─────────────────────────────────────────────────────────────────┘
-                              │
-                              ▼
+│
+▼
 ┌─────────────────────────────────────────────────────────────────┐
-│  Task Complete (status: completed | failed | cancelled)         │
-│  └─> All sessions archived                                      │
-│  └─> Final milestone file reflects completion                        │
+│ Task Complete (status: completed | failed | cancelled) │
+│ └─> All sessions archived │
+│ └─> Final milestone file reflects completion │
 └─────────────────────────────────────────────────────────────────┘
-```
+
+````
 
 ## Architecture Overview
 
-```
+```text
                          +-------------+
                          | User Prompt |
                          +------+------+
@@ -179,35 +614,37 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
                                 |
            +--------------------+--------------------+
            |                    |                    |
-  +--------v--------+  +--------v--------+  +--------v--------+
-  | ONE-OFF         |  | PLANNING        |  | RESEARCH        |
-  | (Direct exec)   |  | (Create status) |  | (Web search     |
-  +-----------------+  +--------+--------+  |  then plan)     |
-                                |           +--------+--------+
-                                |                    |
-                    +-----------v--------------------v--------+
-                    |              Development Plan           |
-                    |              (.milestones.org)              |
-                    +-------------------+---------------------+
-                                        |
-                    +-------------------v---------------------+
-                    |           Main Execution Loop           |
-                    |  ┌──────────────────────────────────┐   |
-                    |  │ Implementation → Coordinator →   │   |
-                    |  │ Reviews → Supervisor (iterate)   │   |
-                    |  └──────────────────────────────────┘   |
-                    +-------------------+---------------------+
-                                        |
-        +-------------------------------+-------------------------------+
-        |                               |                               |
-+-------v-------+               +-------v-------+               +-------v-------+
-| Implementation|               |  Code Review  |               |   Research    |
-|    Agent      |               |    Agents     |               |    Agent      |
-+-------+-------+               +-------+-------+               +-------+-------+
-        |                               |                               |
-(Localized Anti-                (Fixes & Reports)               (Forks Session)
- Halting Measures)
-```
+
++--------v--------+ +--------v--------+ +--------v--------+
+| ONE-OFF | | PLANNING | | RESEARCH |
+| (Direct exec) | | (Create status) | | (Web search |
++-----------------+ +--------+--------+ | then plan) |
+| +--------+--------+
+| |
++-----------v--------------------v--------+
+| Development Plan |
+| (.milestones.org) |
++-------------------+---------------------+
+|
++-------------------v---------------------+
+| Main Execution Loop |
+| ┌──────────────────────────────────┐ |
+| │ Implementation → Coordinator → │ |
+| │ Reviews → Supervisor (iterate) │ |
+| └──────────────────────────────────┘ |
++-------------------+---------------------+
+|
++-------------------------------+-------------------------------+
+| | |
++-------v-------+ +-------v-------+ +-------v-------+
+| Implementation| | Code Review | | Research |
+| Agent | | Agents | | Agent |
++-------+-------+ +-------+-------+ +-------+-------+
+| | |
+(Localized Anti- (Fixes & Reports) (Forks Session)
+Halting Measures)
+
+````
 
 ### Component Relationships
 
