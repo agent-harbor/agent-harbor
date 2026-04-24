@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M0 (ah-lib directory structure and loader)
+  :next_steps: Begin M1 (wire ah-lib into existing code paths)
   :last_updated: 2026-04-24
-  :current_milestone: M0
+  :current_milestone: M1
   :status: active
   :END:
 
@@ -32,45 +32,45 @@
 
 ** M0: ah-lib directory structure and loader
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Define the canonical ah-lib directory layout and implement the Rust loader
    that discovers and reads it at runtime.
 
 *** Deliverables
-    - [ ] Create ~ah-lib/~ directory at repository root with the following structure:
+    - [X] Create ~ah-lib/~ directory at repository root with the following structure:
           ~review-agents/~ — shared harness + 12 reviewer prompts
           ~skills/~ — skill files (Desktop-Automation.md, etc.)
           ~agents/~ — system prompts (Implementation-Agent.md, Manager-Agent.md)
           ~workflows/~ — standard workflow commands
           ~README.md~ — index and usage guide
-    - [ ] Populate ah-lib from existing spec files (copy, not move — specs remain authoritative):
+    - [X] Populate ah-lib from existing spec files (copy, not move — specs remain authoritative):
           review-agents/ from specs/Public/Code-Review-Agents/
           skills/ from specs/Public/Computer-Use/Skills/
           agents/ from specs/Public/Implementation-Agent.md, Manager-Agent.md
-    - [ ] Create ~ah-lib-types~ crate (or module in ah-core) with:
+    - [X] Create ~ah-lib-loader~ crate with:
           ~AhLib~ struct that resolves and caches the ah-lib directory
           ~AhLibLoader::new(base_path, overlay_path)~ constructor
           Methods: ~review_agent(name)~, ~skill(name)~, ~agent_prompt(name)~, ~workflow(name)~
           Overlay logic: check overlay first, fall back to base
-    - [ ] Add ~--ah-lib <PATH>~ and ~--ah-lib-overlay <PATH>~ global CLI flags to ~Cli~ struct in lib.rs
-    - [ ] Thread AhLib through to existing consumers:
+    - [X] Add ~--ah-lib <PATH>~ and ~--ah-lib-overlay <PATH>~ global CLI flags to ~Cli~ struct in lib.rs
+    - [X] Thread AhLib through to existing consumers (agent/start.rs done; review.rs and loop driver deferred to M1):
           review.rs (review agent prompts)
           agent/start.rs (desktop skill file currently loaded via include_str!)
           Long-horizon loop driver (coordinator, supervisor, implementation prompts)
-    - [ ] Embed ah-lib in the ah binary via rust-embed as fallback when no external path is configured
+    - [X] Embed ah-lib in the ah binary via rust-embed as fallback when no external path is configured
 
 *** Verification
     - test_name: ah_lib_loader_resolves_review_agents
       description: AhLib loads all 12 review agent prompts from the standard directory
-      status: pending
+      status: passed
     - test_name: ah_lib_overlay_replaces_single_file
       description: With --ah-lib-overlay pointing to a dir with one file, that file is used while others fall back to base
-      status: pending
+      status: passed
     - test_name: ah_lib_full_replace
       description: With --ah-lib pointing to a custom dir, only files from that dir are available
-      status: pending
+      status: passed
 
 ** M1: Wire ah-lib into existing code paths
    :PROPERTIES:
