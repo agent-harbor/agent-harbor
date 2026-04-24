@@ -1022,15 +1022,48 @@ This differs from the `NOTIFY_MANAGEMENT` decision which pauses the loop entirel
 | `confirmation` | Yes/no decision           | Boolean               |
 | `information`  | Informational message     | Acknowledgment only   |
 
-### Rich Content via HTML
+### Rich Media Attachments
 
-A picture is worth a thousand words. Feedback requests use **HTML** as the universal rich content format. Agents prepare an HTML document with all necessary resources (images, videos, stylesheets, scripts) in a dedicated feedback directory, and the user views it in their browser.
+Agents can attach media to both the **question itself** and to **individual options**. This allows creative presentation of choices — visual comparisons, live previews, screen recordings, diagrams.
 
-**Feedback Content Directory Structure:**
+#### Attachment Types
+
+| Type    | Description                                           | Rendered as          |
+| ------- | ----------------------------------------------------- | -------------------- |
+| `image` | Screenshot, mockup, diagram (PNG, SVG, JPEG)          | `<img>` tag          |
+| `video` | Screen recording, demo (MP4, WebM)                    | `<video>` tag        |
+| `url`   | Public internet URL or agent's server URL (HTML page) | Sandboxed `<iframe>` |
+
+#### Viewport Control
+
+Each attachment can specify a preferred `width` and `height` in pixels. The WebUI adapts:
+
+- If all option attachments fit **side by side** within the available width, they display as columns for easy comparison
+- If they are **too wide** to fit, the UI switches to a **carousel** with left/right navigation
+- The agent can use this to control the presentation — e.g., two 600px-wide screenshots for side-by-side comparison, or a single 1200px-wide panoramic mockup
+
+#### Attachment Model
+
+```typescript
+interface MediaAttachment {
+  type: 'image' | 'video' | 'url';
+  /** URL to the media resource (served via REST API or public URL) */
+  src: string;
+  /** Preferred display width in pixels */
+  width?: number;
+  /** Preferred display height in pixels */
+  height?: number;
+  /** Caption displayed below the media */
+  caption?: string;
+}
+```
+
+#### Content Directory Structure
+
+Agents prepare media files in a dedicated feedback directory:
 
 ```
 .ah/feedback/{task_id}/{feedback_id}/
-├── index.html              # Main feedback content
 ├── assets/
 │   ├── sidebar-layout.png  # Screenshots, mockups
 │   ├── topnav-layout.png
@@ -1159,12 +1192,16 @@ Agents use a simple SDK to request feedback. The SDK handles creating the feedba
 ```typescript
 interface FeedbackRequest {
   type: 'question' | 'options' | 'confirmation' | 'information';
+  // Markdown-formatted question text
   question: string;
-  // For 'options' type: list of selectable options
-  options?: Array<{ id: string; label: string }>;
-  // Path to HTML content directory (relative to workspace)
-  // If provided, user sees rich content; otherwise just the question text
-  contentDir?: string;
+  // Media attachments on the question itself
+  attachments?: MediaAttachment[];
+  // For 'options' type: list of selectable options, each with optional attachments
+  options?: Array<{
+    id: string;
+    label: string;
+    attachments?: MediaAttachment[];
+  }>;
   // Max wait time before auto-cancelling
   timeout?: string;
 }
@@ -1172,13 +1209,40 @@ interface FeedbackRequest {
 // Blocking style (pauses agent until response)
 const response = await feedback.ask({
   type: 'options',
-  question: 'Which authentication method should we use?',
-  options: [
-    { id: 'jwt', label: 'JWT Tokens' },
-    { id: 'sessions', label: 'Session Cookies' },
+  question: 'Which dashboard layout should we implement?',
+  attachments: [
+    { type: 'image', src: 'assets/comparison-chart.svg', caption: 'UX metrics comparison' },
   ],
-  // Agent has prepared HTML content at this path
-  contentDir: '.ah/feedback/current/auth-method',
+  options: [
+    {
+      id: 'sidebar',
+      label: 'Option A: Sidebar Navigation',
+      attachments: [
+        {
+          type: 'image',
+          src: 'assets/sidebar-layout.png',
+          width: 600,
+          height: 400,
+          caption: 'Desktop view',
+        },
+        { type: 'url', src: 'previews/sidebar/', width: 600, height: 400, caption: 'Live preview' },
+      ],
+    },
+    {
+      id: 'topnav',
+      label: 'Option B: Top Navigation',
+      attachments: [
+        {
+          type: 'image',
+          src: 'assets/topnav-layout.png',
+          width: 600,
+          height: 400,
+          caption: 'Desktop view',
+        },
+        { type: 'url', src: 'previews/topnav/', width: 600, height: 400, caption: 'Live preview' },
+      ],
+    },
+  ],
   timeout: '24h',
 });
 

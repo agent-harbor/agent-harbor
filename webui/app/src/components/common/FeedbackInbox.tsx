@@ -17,9 +17,20 @@ import { createSignal, For, Show, type JSX } from 'solid-js';
 
 export type FeedbackType = 'question' | 'options' | 'confirmation' | 'information';
 
+export type MediaType = 'image' | 'video' | 'url';
+
+export interface MediaAttachment {
+  type: MediaType;
+  src: string;
+  width?: number;
+  height?: number;
+  caption?: string;
+}
+
 export interface FeedbackOption {
   id: string;
   label: string;
+  attachments?: MediaAttachment[];
 }
 
 export interface FeedbackRequest {
@@ -28,10 +39,11 @@ export interface FeedbackRequest {
   taskName: string;
   sessionName: string;
   type: FeedbackType;
+  /** Markdown-formatted question text */
   question: string;
+  /** Media attachments on the question itself */
+  attachments?: MediaAttachment[];
   options?: FeedbackOption[];
-  /** URL to rich HTML content prepared by the agent (served via REST API) */
-  contentUrl?: string;
   createdAt: string;
 }
 
@@ -51,6 +63,105 @@ export interface FeedbackInboxProps {
 // Sub-components
 // =============================================================================
 
+/** Renders media attachments — side-by-side if they fit, carousel if not. */
+function MediaGallery(props: { attachments: MediaAttachment[]; compact?: boolean }): JSX.Element {
+  const [carouselIdx, setCarouselIdx] = createSignal(0);
+
+  // Determine if we need carousel (total width > 360px which is the panel width)
+  const totalWidth = () => props.attachments.reduce((sum, a) => sum + (a.width ?? 200), 0);
+  const useCarousel = () => totalWidth() > 340;
+  const maxH = () => (props.compact ? 120 : 200);
+
+  return (
+    <div class="mt-1.5 mb-1.5">
+      <Show
+        when={useCarousel()}
+        fallback={
+          <div class="flex gap-1.5 overflow-x-auto">
+            <For each={props.attachments}>
+              {att => <MediaItem attachment={att} maxHeight={maxH()} />}
+            </For>
+          </div>
+        }
+      >
+        {/* Carousel mode */}
+        <div class="relative">
+          <MediaItem attachment={props.attachments[carouselIdx()]!} maxHeight={maxH()} />
+          <Show when={props.attachments.length > 1}>
+            <div class="flex items-center justify-between mt-1">
+              <button
+                onClick={() => setCarouselIdx(i => Math.max(0, i - 1))}
+                disabled={carouselIdx() === 0}
+                class="text-[9px] text-muted hover:text-primary cursor-pointer disabled:opacity-30"
+              >
+                ← prev
+              </button>
+              <span class="text-[8px] text-muted">
+                {carouselIdx() + 1} / {props.attachments.length}
+              </span>
+              <button
+                onClick={() => setCarouselIdx(i => Math.min(props.attachments.length - 1, i + 1))}
+                disabled={carouselIdx() === props.attachments.length - 1}
+                class="text-[9px] text-muted hover:text-primary cursor-pointer disabled:opacity-30"
+              >
+                next →
+              </button>
+            </div>
+          </Show>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+/** Renders a single media attachment. */
+function MediaItem(props: { attachment: MediaAttachment; maxHeight: number }): JSX.Element {
+  const a = props.attachment;
+  const w = () => a.width ?? 'auto';
+  const h = () => Math.min(a.height ?? props.maxHeight, props.maxHeight);
+
+  return (
+    <div class="flex-shrink-0">
+      <Show when={a.type === 'image'}>
+        <img
+          src={a.src}
+          alt={a.caption ?? ''}
+          class="rounded border border-white/[0.06] object-contain"
+          style={{
+            'max-width': '100%',
+            'max-height': `${h()}px`,
+            width: typeof w() === 'number' ? `${w()}px` : 'auto',
+          }}
+        />
+      </Show>
+      <Show when={a.type === 'video'}>
+        <video
+          src={a.src}
+          controls
+          class="rounded border border-white/[0.06]"
+          style={{ 'max-width': '100%', 'max-height': `${h()}px` }}
+        />
+      </Show>
+      <Show when={a.type === 'url'}>
+        <iframe
+          src={a.src}
+          class="rounded border border-white/[0.06] bg-white"
+          style={{
+            width: typeof w() === 'number' ? `${w()}px` : '100%',
+            height: `${h()}px`,
+            'max-width': '100%',
+          }}
+          sandbox="allow-same-origin allow-scripts"
+          title={a.caption ?? 'Embedded content'}
+        />
+      </Show>
+      <Show when={a.caption}>
+        <span class="text-[8px] text-muted block mt-0.5">{a.caption}</span>
+      </Show>
+    </div>
+  );
+}
+
 function FeedbackItem(props: {
   request: FeedbackRequest;
   onRespond: FeedbackInboxProps['onRespond'];
@@ -58,7 +169,6 @@ function FeedbackItem(props: {
 }): JSX.Element {
   const [text, setText] = createSignal('');
   const [selectedOption, setSelectedOption] = createSignal<string | null>(null);
-  const [showContent, setShowContent] = createSignal(false);
   const r = props.request;
 
   function submit() {
@@ -87,38 +197,9 @@ function FeedbackItem(props: {
       {/* Question */}
       <p class="text-[11px] text-primary leading-relaxed mb-2">{r.question}</p>
 
-      {/* Rich content iframe */}
-      <Show when={r.contentUrl}>
-        <div class="mb-2">
-          <button
-            onClick={() => setShowContent(v => !v)}
-            class="text-[9px] text-cyan-400 hover:text-cyan-300 cursor-pointer mb-1 flex items-center gap-1"
-          >
-            <svg
-              class={`w-3 h-3 transition-transform ${showContent() ? 'rotate-90' : ''}`}
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                stroke-width="2"
-                d="M9 5l7 7-7 7"
-              />
-            </svg>
-            {showContent() ? 'Hide details' : 'View details'}
-          </button>
-          <Show when={showContent()}>
-            <iframe
-              src={r.contentUrl}
-              class="w-full rounded border border-white/[0.06] bg-white"
-              style={{ height: '300px' }}
-              sandbox="allow-same-origin allow-scripts"
-              title={`Feedback content for: ${r.question.slice(0, 50)}`}
-            />
-          </Show>
-        </div>
+      {/* Question media attachments */}
+      <Show when={r.attachments && r.attachments.length > 0}>
+        <MediaGallery attachments={r.attachments!} />
       </Show>
 
       {/* Response form */}
@@ -145,7 +226,7 @@ function FeedbackItem(props: {
       </Show>
 
       <Show when={r.type === 'options' && r.options}>
-        <div class="space-y-1">
+        <div class="space-y-1.5">
           <For each={r.options}>
             {opt => (
               <button
@@ -153,13 +234,16 @@ function FeedbackItem(props: {
                   setSelectedOption(opt.id);
                   props.onRespond(r.id, { selectedOptionId: opt.id });
                 }}
-                class={`w-full text-left text-[10px] px-2 py-1 rounded border cursor-pointer transition-colors ${
+                class={`w-full text-left text-[10px] px-2 py-1.5 rounded border cursor-pointer transition-colors ${
                   selectedOption() === opt.id
                     ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-300'
                     : 'border-white/[0.06] text-secondary hover:bg-surface-hover/30'
                 }`}
               >
-                {opt.label}
+                <span class="font-medium">{opt.label}</span>
+                <Show when={opt.attachments && opt.attachments.length > 0}>
+                  <MediaGallery attachments={opt.attachments!} compact />
+                </Show>
               </button>
             )}
           </For>

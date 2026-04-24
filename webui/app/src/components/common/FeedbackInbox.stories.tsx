@@ -77,22 +77,54 @@ export const WithRequests: Story = {
   },
 };
 
-/** Request with rich HTML content (agent-prepared comparison page). */
-export const WithRichContent: Story = {
+/** Request with media attachments on options. */
+export const WithMediaAttachments: Story = {
   args: {
     requests: [
       {
-        id: 'fb-rich',
+        id: 'fb-media',
         taskId: 'task-3',
         taskName: 'Design dashboard layout',
         sessionName: 'Implementation (M1)',
         type: 'options',
         question: 'Which dashboard layout should we implement?',
-        options: [
-          { id: 'sidebar', label: 'Option A: Sidebar Navigation' },
-          { id: 'topnav', label: 'Option B: Top Navigation' },
+        attachments: [
+          {
+            type: 'image' as const,
+            src: 'https://placehold.co/300x100/1f2937/9ca3af?text=UX+Comparison+Chart',
+            width: 300,
+            height: 100,
+            caption: 'UX metrics comparison',
+          },
         ],
-        contentUrl: 'https://example.com/feedback/layout-comparison',
+        options: [
+          {
+            id: 'sidebar',
+            label: 'Option A: Sidebar Navigation',
+            attachments: [
+              {
+                type: 'image' as const,
+                src: 'https://placehold.co/280x180/1f2937/22d3ee?text=Sidebar+Layout',
+                width: 280,
+                height: 180,
+                caption: 'Desktop view',
+              },
+            ],
+          },
+          {
+            id: 'topnav',
+            label: 'Option B: Top Navigation',
+            attachments: [
+              {
+                type: 'image' as const,
+                src: 'https://placehold.co/280x180/1f2937/facc15?text=Top+Nav+Layout',
+                width: 280,
+                height: 180,
+                caption: 'Desktop view',
+              },
+            ],
+          },
+        ],
         createdAt: '2026-04-24T14:00:00Z',
       },
     ],
