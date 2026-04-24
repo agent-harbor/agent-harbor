@@ -265,7 +265,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
           onKeyDown={handleKeyDown}
           placeholder={props.placeholder ?? 'Enter your instructions...'}
           disabled={isDisabled()}
-          rows={2}
+          rows={3}
           class={`
             w-full bg-transparent text-primary text-[11px] font-mono
             placeholder-muted resize-none outline-none

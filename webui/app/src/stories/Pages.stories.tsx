@@ -47,7 +47,6 @@ import type { PortalDashboardSummary } from '../services/portal/types';
 import { SupportTicketForm } from '../components/portal/SupportTicketForm';
 import { BranchInsertionPoint } from '../components/task-details/BranchInsertionPoint';
 import { AccountMenu } from '../components/layout/AccountMenu';
-import agentHarborIcon from '../assets/agent-harbor-icon.png';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { ThoughtCard } from '../components/task-details/cards/ThoughtCard';
 import { EditedCard } from '../components/task-details/cards/EditedCard';
@@ -328,8 +327,6 @@ const AppPageLayout = (props: {
             {/* Left: sidebar toggle + logo + breadcrumbs */}
             <div class="flex items-center gap-2 flex-shrink-0">
               {props.headerLeft}
-              {/* Agent Harbor logo */}
-              <img src={agentHarborIcon} alt="Agent Harbor" class="h-6 w-6 flex-shrink-0" />
               {props.headerCenter}
             </div>
             {/* Right: search + account menu + sidebar toggle */}
@@ -353,7 +350,7 @@ const AppPageLayout = (props: {
                   <input
                     type="text"
                     placeholder="Search specs, tasks, sessions..."
-                    class="w-48 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono focus:w-64 transition-all"
+                    class="w-56 bg-transparent text-xs text-primary placeholder-muted outline-none font-mono"
                     value={searchQuery()}
                     onInput={e => setSearchQuery(e.currentTarget.value)}
                   />
@@ -378,10 +375,18 @@ const AppPageLayout = (props: {
           {props.children}
         </main>
         <footer class="flex items-center justify-between border-t border-default bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
-          <span>
-            <span class="text-secondary font-bold">Ctrl+N</span> New task
-            <span class="mx-2">·</span>
-            <span class="text-secondary font-bold">↑↓</span> Navigate
+          <span class="flex items-center gap-1">
+            <button
+              class="hover:text-brand transition-colors cursor-pointer"
+              onClick={() => console.log('New task')}
+              title="Create new draft task"
+            >
+              <span class="text-secondary font-bold">Ctrl+N</span> New task
+            </button>
+            <span class="mx-1">·</span>
+            <span>
+              <span class="text-secondary font-bold">↑↓</span> Navigate
+            </span>
           </span>
           <span class="text-muted">Agent Harbor v0.7.0</span>
         </footer>
@@ -524,7 +529,7 @@ const TaskFeedContent = (props: {
                         draft.onSubmit();
                         console.log('Submit draft:', text);
                       }}
-                      onRemove={draft.onRemove}
+                      {...(props.drafts.length > 1 ? { onRemove: draft.onRemove } : {})}
                       showModelSelector={true}
                       availableModels={mockAvailableModels}
                       selectedModels={draft.agentSelections.map(a => ({
@@ -576,6 +581,7 @@ const TaskFeedContent = (props: {
                   </svg>
                 </button>
                 <Show when={repoDropdownOpen()}>
+                  <div class="fixed inset-0 z-40" onClick={() => setRepoDropdownOpen(false)} />
                   <div class="absolute top-full left-0 mt-1 z-50 w-48 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1">
                     <For each={repos}>
                       {repo => (
@@ -638,6 +644,7 @@ const TaskFeedContent = (props: {
                   </svg>
                 </button>
                 <Show when={statusDropdownOpen()}>
+                  <div class="fixed inset-0 z-40" onClick={() => setStatusDropdownOpen(false)} />
                   <div class="absolute top-full left-0 mt-1 z-50 w-40 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1">
                     <For each={statuses}>
                       {status => (
