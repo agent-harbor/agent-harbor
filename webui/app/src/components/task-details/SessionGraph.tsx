@@ -2,21 +2,23 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * SessionGraph — directory-tree style session listing.
+ * SessionGraph — Flat iteration-aware session listing.
  *
- * Renders sessions as a tree (like `tree` command) with ├──, └──, │
- * connectors. Siblings listed vertically under their parent.
- * No cascading horizontal lanes — just clean indentation.
+ * Renders the execution loop as a flat vertical list with fork/merge
+ * markers. The spine (Manager → Impl → Supervisor → next Impl) is
+ * left-aligned. Fork children (reviewers, coordinator) are indented
+ * one level between fork-start and fork-end markers.
+ *
+ * No deep nesting — matches the actual execution loop structure.
  */
 
 import { For, Show, type JSX } from 'solid-js';
 import type { SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
 import {
-  layoutSessionTree,
-  INDENT_WIDTH,
+  layoutSessionGraph,
   ROW_HEIGHT,
-  TREE_PADDING,
-  type TreeNode,
+  GRAPH_PADDING,
+  type GraphRow,
 } from '~/viewmodel/session-graph-vm';
 
 // =============================================================================
@@ -71,107 +73,84 @@ const STATUS_DOT: Record<string, string> = {
 // Sub-components
 // =============================================================================
 
-/** Tree connector characters rendered with CSS */
-function TreeConnectors(props: { node: TreeNode }): JSX.Element {
-  const depth = () => props.node.depth;
-
-  return (
-    <span
-      class="inline-flex items-center flex-shrink-0 text-gray-600 select-none"
-      style={{ width: `${depth() * INDENT_WIDTH}px` }}
-    >
-      {/* Ancestor vertical lines */}
-      <For each={props.node.ancestorHasMore}>
-        {hasMore => (
-          <span class="inline-block text-center" style={{ width: `${INDENT_WIDTH}px` }}>
-            {hasMore ? '│' : ' '}
-          </span>
-        )}
-      </For>
-    </span>
-  );
-}
-
-/** Branch connector (├── or └──) */
-function BranchConnector(props: { connector: TreeNode['connector'] }): JSX.Element {
-  return (
-    <Show when={props.connector !== 'root'}>
-      <span
-        class="inline-flex items-center text-gray-600 select-none flex-shrink-0"
-        style={{ width: `${INDENT_WIDTH}px` }}
-      >
-        {props.connector === 'last-child' ? '└─' : '├─'}
-      </span>
-    </Show>
-  );
-}
-
-/** A single tree row */
-function TreeRow(props: { node: TreeNode; onNavigate: (id: string) => void }): JSX.Element {
-  const roleColor = () => ROLE_COLORS[props.node.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
-  const roleAbbr = () => ROLE_ABBR[props.node.role ?? 'unknown'] ?? '';
-  const statusDot = () => STATUS_DOT[props.node.status ?? ''] ?? 'bg-gray-500';
+function SessionRow(props: { row: GraphRow; onNavigate: (id: string) => void }): JSX.Element {
+  const r = props.row;
+  const roleColor = () => ROLE_COLORS[r.role ?? 'unknown'] ?? ROLE_COLORS['unknown'];
+  const roleAbbr = () => ROLE_ABBR[r.role ?? 'unknown'] ?? '';
+  const statusDot = () => STATUS_DOT[r.status ?? ''] ?? 'bg-gray-500';
+  const indent = () => (r.isForked ? 24 : 0);
 
   return (
     <button
-      onClick={() =>
-        props.onNavigate(
-          props.node.segmentIds[props.node.segmentIds.length - 1] ?? props.node.sessionId,
-        )
-      }
+      onClick={() => props.onNavigate(r.segmentIds?.[r.segmentIds.length - 1] ?? r.sessionId ?? '')}
       class={`
         flex items-center w-full text-left font-mono cursor-pointer
         transition-colors hover:bg-surface-hover/30
-        ${props.node.isCurrent ? 'bg-cyan-500/8 text-cyan-300' : 'text-secondary'}
+        ${r.isCurrent ? 'bg-cyan-500/8 text-cyan-300' : 'text-secondary'}
       `}
       style={{
         height: `${ROW_HEIGHT}px`,
-        'padding-left': `${TREE_PADDING}px`,
-        'padding-right': `${TREE_PADDING}px`,
+        'padding-left': `${GRAPH_PADDING + indent()}px`,
+        'padding-right': `${GRAPH_PADDING}px`,
       }}
-      title={`${props.node.name} (${props.node.status ?? 'unknown'})${
-        props.node.isMerge ? ` — merges: ${props.node.mergeParentNames.join(', ')}` : ''
-      }`}
-      data-testid={`graph-node-${props.node.sessionId}`}
+      title={`${r.name} (${r.status ?? 'unknown'})${r.isMerge ? ` — merges: ${r.mergeParentNames?.join(', ')}` : ''}`}
+      data-testid={`graph-node-${r.sessionId}`}
     >
-      {/* Tree structure lines */}
-      <TreeConnectors node={props.node} />
-      <BranchConnector connector={props.node.connector} />
+      {/* Connector */}
+      <span class="text-gray-600 text-[10px] w-4 flex-shrink-0 select-none">
+        {r.isForked ? '│' : '●'}
+      </span>
 
       {/* Status dot */}
-      <span class={`w-2 h-2 rounded-full flex-shrink-0 mx-1 ${statusDot()}`} />
+      <span class={`w-2 h-2 rounded-full flex-shrink-0 mx-1.5 ${statusDot()}`} />
 
       {/* Role abbreviation */}
       <Show when={roleAbbr()}>
-        <span class="text-[8px] font-bold w-8 flex-shrink-0" style={{ color: roleColor() }}>
+        <span class="text-[8px] font-bold w-9 flex-shrink-0" style={{ color: roleColor() }}>
           {roleAbbr()}
         </span>
       </Show>
 
       {/* Session name */}
-      <span class={`text-[11px] truncate ${props.node.isCurrent ? 'font-medium' : ''}`}>
-        {props.node.name}
-      </span>
+      <span class={`text-[11px] truncate ${r.isCurrent ? 'font-medium' : ''}`}>{r.name}</span>
 
-      {/* Compaction count */}
-      <Show when={props.node.segmentCount > 1}>
+      {/* Compaction */}
+      <Show when={(r.segmentCount ?? 1) > 1}>
         <span class="text-[8px] px-1 rounded bg-gray-700 text-gray-400 flex-shrink-0 ml-1">
-          ×{props.node.segmentCount}
+          ×{r.segmentCount}
         </span>
       </Show>
 
-      {/* Merge indicator */}
-      <Show when={props.node.isMerge}>
+      {/* Merge */}
+      <Show when={r.isMerge}>
         <span class="text-[8px] text-yellow-400/70 flex-shrink-0 ml-1">
-          ⟨{props.node.mergeParentNames.length}⟩
+          ⟨{r.mergeParentNames?.length}⟩
         </span>
       </Show>
 
-      {/* Current indicator */}
-      <Show when={props.node.isCurrent}>
+      {/* Current */}
+      <Show when={r.isCurrent}>
         <span class="text-cyan-400 text-[8px] flex-shrink-0 ml-1">◄</span>
       </Show>
     </button>
+  );
+}
+
+function ForkMarker(props: { kind: 'start' | 'end'; count?: number }): JSX.Element {
+  return (
+    <div
+      class="flex items-center text-gray-600 select-none"
+      style={{
+        height: `${Math.round(ROW_HEIGHT * 0.6)}px`,
+        'padding-left': `${GRAPH_PADDING}px`,
+      }}
+    >
+      <span class="text-[9px] mr-1.5">{props.kind === 'start' ? '┬' : '┴'}</span>
+      <div class="flex-1 h-px bg-gray-700/50" />
+      <Show when={props.kind === 'start' && props.count}>
+        <span class="text-[8px] text-muted ml-1.5 mr-2">{props.count} parallel</span>
+      </Show>
+    </div>
   );
 }
 
@@ -180,12 +159,12 @@ function TreeRow(props: { node: TreeNode; onNavigate: (id: string) => void }): J
 // =============================================================================
 
 export function SessionGraph(props: SessionGraphProps): JSX.Element {
-  const tree = () => layoutSessionTree(props.sessions, props.currentSessionId);
+  const layout = () => layoutSessionGraph(props.sessions, props.currentSessionId);
 
   return (
     <div
       class="relative bg-surface-page border border-default rounded-lg overflow-auto"
-      style={{ 'max-height': '80vh', 'min-height': '100px' }}
+      style={{ 'max-height': '80vh', 'min-height': '60px' }}
       data-testid="session-graph"
     >
       {/* Header */}
@@ -206,15 +185,27 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
         </Show>
       </div>
 
-      {/* Tree listing */}
-      <div class="py-1">
-        <For each={tree().nodes}>
-          {node => <TreeRow node={node} onNavigate={props.onNavigate} />}
+      {/* Rows */}
+      <div class="py-0.5">
+        <For each={layout().rows}>
+          {row => (
+            <Show
+              when={row.kind === 'node'}
+              fallback={
+                <ForkMarker
+                  kind={row.kind === 'fork-start' ? 'start' : 'end'}
+                  {...(row.forkCount ? { count: row.forkCount } : {})}
+                />
+              }
+            >
+              <SessionRow row={row} onNavigate={props.onNavigate} />
+            </Show>
+          )}
         </For>
       </div>
 
       <Show when={props.sessions.length === 0}>
-        <div class="flex items-center justify-center py-8 text-sm text-muted">No sessions yet</div>
+        <div class="flex items-center justify-center py-6 text-sm text-muted">No sessions yet</div>
       </Show>
     </div>
   );
