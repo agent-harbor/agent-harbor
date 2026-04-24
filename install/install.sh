@@ -65,7 +65,7 @@ Options:
   --native            Use native package manager installation (APT/YUM/DNF/APK/Brew)
   --with-agents       Install AI coding agents without prompting (Nix only)
   --without-agents    Skip AI coding agent installation (Nix only)
-  --variant NAME      Package variant to install (agent-harbor, agent-harbor-cli, agent-harbor-fs)
+  --variant NAME      Package variant to install (agent-harbor, agent-harbor-fs)
   --version VERSION   Specific version to install (default: latest)
   --yes, -y           Skip confirmation prompts (same as --no-confirm)
   --no-confirm        Skip confirmation prompts (for automation)
@@ -115,8 +115,8 @@ Examples:
   # Nix install
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix
 
-  # Native install (CLI tools only)
-  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --native --variant agent-harbor-cli
+  # Native install (FUSE filesystem only)
+  curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --native --variant agent-harbor-fs
 
   # Specific version via Nix
   curl -fsSL https://install.agent-harbor.com/install.sh | bash -s -- --nix --version v1.2.3

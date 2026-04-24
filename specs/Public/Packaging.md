@@ -239,7 +239,7 @@ with bundled libs) or musl static binaries. These declare system dependencies li
 - Formats: `.deb`, `.rpm`, `.pkg.tar.zst` (Arch), `.apk` (Alpine)
 - Pro: small, fast, uses standard system package conventions
 - Con: portable variants require glibc 2.39+ (Ubuntu 24.04+); musl static works everywhere
-- Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-cli.yaml`, `agent-harbor-fs.yaml`
+- Config files: `packaging/nfpm/agent-harbor.yaml`, `agent-harbor-fs.yaml`, `agent-harbor-ai-tools.yaml`
 
 #### 3. Portable Tarballs
 

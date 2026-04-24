@@ -7,7 +7,7 @@
 #
 # Usage:
 #   ./install-native.sh [options]
-#   PACKAGE_VARIANT=agent-harbor-cli ./install-native.sh
+#   PACKAGE_VARIANT=agent-harbor-fs ./install-native.sh
 
 set -euo pipefail
 
@@ -29,7 +29,8 @@ ARCH_REPO_URL="${ARCH_REPO_URL:-https://arch.agent-harbor.com}"
 APK_REPO_URL="${APK_REPO_URL:-https://apk.agent-harbor.com}"
 MACOS_DMG_BASE_URL="${MACOS_DMG_BASE_URL:-https://downloads.agent-harbor.com/macos}"
 
-# Package variant (agent-harbor, agent-harbor-cli, agent-harbor-fs)
+# Package variant (agent-harbor, agent-harbor-fs)
+# M2: agent-harbor-cli has been merged into agent-harbor (unified package)
 PACKAGE_VARIANT="${PACKAGE_VARIANT:-agent-harbor}"
 VERSION="${VERSION:-latest}"
 

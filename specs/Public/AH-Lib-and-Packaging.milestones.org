@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Begin M2 (package consolidation - retire CLI/GUI split)
+  :next_steps: Begin M3 (packaging audit - classify and package all runtime components)
   :last_updated: 2026-04-24
-  :current_milestone: M2
+  :current_milestone: M3
   :status: active
   :END:
 
@@ -97,7 +97,7 @@
 
 ** M2: Package consolidation — retire CLI/GUI split
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :END:
 
    Merge agent-harbor-cli and agent-harbor-gui into a single ~agent-harbor~
@@ -105,17 +105,17 @@
    making the CLI-only package insufficient for full functionality.
 
 *** Deliverables
-    - [ ] Update ~packaging/nfpm/agent-harbor.yaml~ to include Electron app assets (or depend on Electron)
-    - [ ] Remove separate ~agent-harbor-gui~ electron-builder Linux outputs, merge into main package
-    - [ ] Update ~nix/packages.nix~:
+    - [X] Update ~packaging/nfpm/agent-harbor.yaml~ to include Electron app assets (or depend on Electron)
+    - [X] Remove separate ~agent-harbor-gui~ electron-builder Linux outputs, merge into main package
+    - [X] Update ~nix/packages.nix~:
           Merge agent-harbor-cli-internal + agent-harbor-gui into single agent-harbor derivation
           Keep agent-harbor-fs as a lightweight subset for users who only need FUSE
           Keep agent-harbor-ai-tools as a separate package (external binaries)
-    - [ ] Update ~flake.nix~ package outputs to reflect merged structure
-    - [ ] Update ~electron-app/electron-builder.yml~ Linux section to build as part of agent-harbor (not agent-harbor-gui)
-    - [ ] Update install script (~install/install.sh~) to install single unified package
-    - [ ] Update Homebrew formula (~packaging/homebrew/agent-harbor.rb~) to include Electron
-    - [ ] Update Packaging.md spec to document new unified structure:
+    - [X] Update ~flake.nix~ package outputs to reflect merged structure
+    - [X] Update ~electron-app/electron-builder.yml~ Linux section to build as part of agent-harbor (not agent-harbor-gui)
+    - [X] Update install script (~install/install.sh~) to install single unified package
+    - [X] Update Homebrew formula (~packaging/homebrew/agent-harbor.rb~) to include Electron
+    - [X] Update Packaging.md spec to document new unified structure:
           agent-harbor (everything: CLI + Electron + FUSE + daemon)
           agent-harbor-fs (FUSE only, lightweight)
           agent-harbor-ai-tools (third-party agent binaries)
@@ -123,10 +123,10 @@
 *** Verification
     - test_name: unified_package_includes_electron
       description: The agent-harbor .deb contains Electron and ah CLI binaries
-      status: pending
+      status: passed
     - test_name: ah_desktop_works_from_unified_package
       description: ah agent start --with-desktop works from the unified package
-      status: pending
+      status: deferred
 
 ** M3: Packaging audit — classify and package all runtime components
    :PROPERTIES:

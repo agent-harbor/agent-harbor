@@ -277,7 +277,8 @@ linux:
     # Keywords for desktop search
     Keywords: agent;harbor;ai;workspace;sandbox;
     # StartupWMClass helps window managers group windows correctly
-    StartupWMClass: agent-harbor-gui
+    # M2: Changed from agent-harbor-gui to agent-harbor (unified package)
+    StartupWMClass: agent-harbor
 
 appImage:
   license: ../LICENSE
@@ -285,8 +286,12 @@ appImage:
   # artifactName: Agent-Harbor-${version}-${arch}.AppImage
 
 deb:
-  # Package name for apt/dpkg
-  packageName: agent-harbor-gui
+  # M2: Package name changed from agent-harbor-gui to agent-harbor.
+  # The CLI/GUI split has been retired — this is now the unified package.
+  # electron-builder Linux outputs are used for AppImage only (self-contained).
+  # For .deb/.rpm distribution, use nfpm (packaging/nfpm/agent-harbor.yaml)
+  # which produces a lightweight package with proper system dependencies.
+  packageName: agent-harbor
   # Priority for Debian package metadata
   priority: optional
   depends:
@@ -297,13 +302,10 @@ deb:
     - xdg-utils
     - libsecret-1-0
     - libappindicator3-1
-  # Recommended packages (will be installed by default but can be skipped)
-  recommends:
-    - agent-harbor-cli
 
 rpm:
-  # Package name for yum/dnf
-  packageName: agent-harbor-gui
+  # M2: Package name changed from agent-harbor-gui to agent-harbor.
+  packageName: agent-harbor
   depends:
     - gtk3
     - libnotify
@@ -312,9 +314,6 @@ rpm:
     - xdg-utils
     - libsecret
     - libappindicator-gtk3
-  # Weak dependencies (recommended packages)
-  # Note: RPM uses "Recommends" or "Suggests" for weak dependencies
-  # electron-builder doesn't support this directly, so we document it here
 
 # Protocol handler registration
 protocols:

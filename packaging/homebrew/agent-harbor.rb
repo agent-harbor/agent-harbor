@@ -1,7 +1,12 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Homebrew formula for Agent Harbor CLI.
+# Homebrew formula for Agent Harbor (unified package).
+#
+# M2: CLI and GUI are merged into a single package. On macOS, the primary
+# distribution is the DMG app bundle which includes the Electron GUI, CLI
+# binaries, and FSKit extension. This Homebrew formula installs the CLI
+# components and Electron app for terminal-first users who prefer Homebrew.
 #
 # This formula is designed to live in the agent-harbor/homebrew-tap
 # repository. During development it lives in-repo at packaging/homebrew/
@@ -12,8 +17,9 @@
 # See: https://docs.brew.sh/Formula-Cookbook
 
 class AgentHarbor < Formula
-  desc "AI coding agent orchestration platform"
+  desc "AI coding agent orchestration platform with desktop GUI"
   depends_on "tmux"
+  depends_on "node"
   homepage "https://agent-harbor.com"
 
   # The URL and sha256 are updated automatically by the release pipeline.
@@ -38,6 +44,14 @@ class AgentHarbor < Formula
     bin.install "ah"
     bin.install "ah-fs-snapshots-daemon"
     bin.install "llm-api-proxy"
+
+    # M2: Install ah-lib standard library
+    (share/"agent-harbor/ah-lib").install Dir["ah-lib/*"] if Dir.exist?("ah-lib")
+
+    # M2: Install Electron app if present in tarball
+    if Dir.exist?("electron")
+      (libexec/"electron").install Dir["electron/*"]
+    end
 
     # Generate and install shell completions.
     generate_completions_from_executable(bin/"ah", "completions", shells: [:bash, :zsh, :fish])

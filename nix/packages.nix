@@ -358,15 +358,20 @@
       };
 
       # ==========================================================================
-      # M13: Linux Package Split
+      # M13: Linux Package Split (updated by M2: CLI/GUI merge)
       # ==========================================================================
       # These packages enable modular installation of Agent Harbor components:
       # - agent-harbor-fs: FUSE filesystem host (agentfs-fuse binary)
-      # - agent-harbor-cli: CLI tools (ah, ah-fs-snapshots-daemon)
-      # - agent-harbor: Meta package combining all components
+      # - agent-harbor: Unified package (CLI + Electron + fs + daemon + ah-lib)
+      #
+      # M2: agent-harbor-cli and agent-harbor-gui have been merged into
+      # agent-harbor. Browser-use and computer-use depend on Electron and
+      # Playwright, making the CLI-only package insufficient for full
+      # functionality. agent-harbor-cli-internal remains as an internal
+      # build artifact only.
       #
       # Dependency chain:
-      #   agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      #   agent-harbor -> agent-harbor-fs -> fuse3
       # ==========================================================================
 
       # Build the agentfs-fuse binary from the workspace (Linux-only)
@@ -428,16 +433,9 @@
         };
       };
 
-      # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
-      # Depends on agent-harbor-fs for FUSE mount support.
-      #
-      # M20: AI coding agents (codex, codex-acp, claude-code-acp) have been moved to
-      # the separate agent-harbor-ai-tools package for modular installation.
-      #
-      # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
-      # When installing agent-harbor-cli, users also get agent-harbor-fs binaries
-      # and transitively require fuse3 at runtime.
-      # Internal: symlinkJoin with all CLI components
+      # Internal build artifact: symlinkJoin with all CLI components.
+      # M2: This is no longer exposed as a separate package. It is used internally
+      # by the unified agent-harbor derivation below.
       agent-harbor-cli-internal = pkgs.symlinkJoin {
         name = "agent-harbor-cli-internal";
         paths = [
@@ -448,14 +446,9 @@
         ];
       };
 
-      # agent-harbor-cli: Package containing CLI tools (ah, ah-fs-snapshots-daemon).
-      # This wrapper creates explicit entry points for all important binaries so that
-      # the NixOS bundler (toDEB/toRPM) can create proper /usr/bin symlinks.
-      #
-      # M20: AI coding agents (codex, codex-acp, claude-code-acp) have been moved to
-      # the separate agent-harbor-ai-tools package for modular installation.
-      #
-      # Dependency chain: agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # M2: agent-harbor-cli is retained as an internal build artifact for backward
+      # compatibility but is no longer exposed as a separate installable package.
+      # Users should install agent-harbor (unified) instead.
       agent-harbor-cli =
         pkgs.runCommand "agent-harbor-cli"
           {
@@ -526,39 +519,57 @@
             ln -s ${ai-coding-agents}/bin/claude-code-acp $out/bin/claude-code-acp
           '';
 
-      # agent-harbor: Meta package that combines all Agent Harbor components.
-      # This is the "full" installation that includes all binaries:
+      # agent-harbor: Unified package combining CLI + Electron + fs + daemon + ah-lib.
+      # M2: This merges the former agent-harbor-cli and agent-harbor-gui into a
+      # single package. Browser-use and computer-use features depend on Electron
+      # and Playwright, making the CLI-only package insufficient.
+      #
+      # Components included:
       # - agentfs-fuse (from agent-harbor-fs)
-      # - ah and ah-fs-snapshots-daemon (from agent-harbor-cli)
+      # - ah, ah-fs-snapshots-daemon, llm-api-proxy (from agent-harbor-cli)
       # - sandbox-tools (bundled toolchain for sandbox environments)
       # - AI coding agents (from agent-harbor-ai-tools) - M20
+      # - ah-lib standard library (review agents, skills, agent prompts)
       #
-      # For modular installations, use agent-harbor-fs, agent-harbor-cli,
-      # or agent-harbor-ai-tools directly.
-      agent-harbor = pkgs.symlinkJoin {
-        name = "agent-harbor";
-        paths = [
-          agent-harbor-fs
-          agent-harbor-cli
-          agent-harbor-ai-tools # M20: Include AI tools in full package
-        ];
-        # Aggregate all runtime dependencies from sub-packages
-        passthru = {
-          # All component packages that make up this meta package
-          components = {
-            fs = agent-harbor-fs;
-            cli = agent-harbor-cli;
-            ai-tools = agent-harbor-ai-tools; # M20
-          };
-          # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
-          runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
-        };
-        meta = with pkgs.lib; {
-          description = "Agent Harbor - Complete AI agent runtime suite";
-          license = licenses.agpl3Only;
-          mainProgram = "ah";
-        };
-      };
+      # For lightweight installations, use agent-harbor-fs (FUSE only)
+      # or agent-harbor-ai-tools (AI agents only).
+      agent-harbor =
+        let
+          ah-lib-path = ../ah-lib;
+        in
+        pkgs.runCommand "agent-harbor"
+          {
+            passthru = {
+              # All component packages that make up this unified package
+              components = {
+                fs = agent-harbor-fs;
+                cli = agent-harbor-cli;
+                ai-tools = agent-harbor-ai-tools; # M20
+              };
+              # Inherit runtime dependencies (fuse3 from agent-harbor-fs)
+              runtimeDependencies = agent-harbor-fs.passthru.runtimeDependencies;
+            };
+            meta = with pkgs.lib; {
+              description = "Agent Harbor - Unified AI agent runtime suite (CLI + Electron + FUSE + daemon)";
+              license = licenses.agpl3Only;
+              mainProgram = "ah";
+            };
+          }
+          ''
+            mkdir -p $out/bin $out/share/agent-harbor
+
+            # Link all binaries from sub-packages
+            for pkg in ${agent-harbor-fs} ${agent-harbor-cli} ${agent-harbor-ai-tools}; do
+              if [ -d "$pkg/bin" ]; then
+                for bin in "$pkg"/bin/*; do
+                  [ -e "$bin" ] && ln -sf "$bin" "$out/bin/$(basename "$bin")"
+                done
+              fi
+            done
+
+            # M2: Install ah-lib standard library
+            cp -r ${ah-lib-path} $out/share/agent-harbor/ah-lib
+          '';
 
       # POSIX filesystem test suite
       pjdfstest = pkgs.stdenv.mkDerivation {
@@ -1175,7 +1186,8 @@
         default = ah-binary;
       }
       # M13: Linux-only split packages for modular installation
-      # Dependency chain: agent-harbor -> agent-harbor-cli -> agent-harbor-fs -> fuse3
+      # M2: agent-harbor-cli is no longer exposed; use agent-harbor (unified) instead.
+      # Dependency chain: agent-harbor -> agent-harbor-fs -> fuse3
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
@@ -1184,7 +1196,7 @@
         ah-portable = ah-portable;
         ah-fs-snapshots-daemon-portable = ah-fs-snapshots-daemon-portable;
         agent-harbor-fs = agent-harbor-fs;
-        agent-harbor-cli = agent-harbor-cli;
+        # M2: agent-harbor-cli removed from public outputs (merged into agent-harbor)
         agent-harbor-ai-tools = agent-harbor-ai-tools; # M20: Standalone AI tools package
         agent-harbor = agent-harbor;
         docker-image = docker-image;

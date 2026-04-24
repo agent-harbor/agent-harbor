@@ -1,7 +1,12 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 #
-# nfpm configuration for agent-harbor (complete package)
+# nfpm configuration for agent-harbor (unified package)
+#
+# M2: CLI and GUI are merged into a single package. Browser-use and computer-use
+# depend on Electron and Playwright, making the CLI-only package insufficient for
+# full functionality. This unified package includes all CLI binaries, the Electron
+# app, ah-lib standard library, and declares Electron as a dependency.
 #
 # This produces lightweight deb/rpm/archlinux/apk packages from portable binaries.
 # Core binaries (ah, agentfs-fuse, ah-fs-snapshots-daemon) are statically linked
@@ -15,9 +20,12 @@
 #   /usr/bin/ah-fs-snapshots-daemon    - Filesystem snapshot daemon (musl static)
 #   /usr/bin/llm-api-proxy             - LLM API proxy (musl static)
 #   /usr/bin/agentfs-fuse              - FUSE filesystem host (musl static)
+#   /usr/share/agent-harbor/ah-lib/    - Standard library (review agents, skills, prompts)
+#   /opt/agent-harbor/electron/        - Electron app (when ELECTRON_DIR is set)
 #
 # Dependencies (installed automatically):
 #   agent-harbor-ai-tools              - AI coding assistants (codex, codex-acp, claude-code-acp)
+#   electron                           - Browser automation host and desktop GUI
 #
 # Build with:
 #   nfpm package -f packaging/nfpm/agent-harbor.yaml -p deb -t dist/
@@ -34,9 +42,11 @@ release: 1
 epoch: 0
 maintainer: 'Schelling Point Labs <support@schellingpoint.ai>'
 description: |
-  Agent Harbor - Complete AI Agent Runtime Suite
+  Agent Harbor - Unified AI Agent Runtime Suite
 
-  Includes the ah CLI, agentfs-fuse filesystem host, and snapshot daemon.
+  Includes the ah CLI, agentfs-fuse filesystem host, snapshot daemon,
+  Electron desktop app, and ah-lib standard library. Browser-use and
+  computer-use features depend on Electron and Playwright.
   Depends on agent-harbor-ai-tools for AI coding assistants
   (codex, codex-acp, claude-code-acp).
 vendor: 'Schelling Point Labs Inc'
@@ -46,17 +56,27 @@ section: 'devel'
 priority: 'optional'
 
 # Runtime dependencies
+# M2: Electron is now a hard dependency (browser-use and computer-use require it)
 # M20: agent-harbor-ai-tools provides AI coding assistants
 # M21: tmux is required for session management
 depends:
   - fuse3
   - agent-harbor-ai-tools
   - tmux
+  - nodejs
 
 # Soft dependencies - installed by default on apt but user can skip with --no-install-recommends
 # zellij is an alternative terminal multiplexer to tmux
+# Electron GUI-related deps from the former agent-harbor-gui package
 recommends:
   - zellij
+  - libgtk-3-0
+  - libnotify4
+  - libnss3
+  - libxtst6
+  - xdg-utils
+  - libsecret-1-0
+  - libappindicator3-1
 
 # Package contents
 contents:
@@ -84,6 +104,24 @@ contents:
   # systemd service unit for ah-fs-snapshots-daemon (M21)
   - src: ${SYSTEMD_DIR}/ah-fs-snapshots-daemon.service
     dst: /usr/lib/systemd/system/ah-fs-snapshots-daemon.service
+    file_info:
+      mode: 0644
+
+  # M2: ah-lib standard library (review agents, skills, agent prompts, workflows)
+  - src: ${AHLIB_DIR}/
+    dst: /usr/share/agent-harbor/ah-lib/
+    type: tree
+
+  # M2: Electron app assets (browser-use and desktop GUI)
+  # ELECTRON_DIR should point to the built electron-app output directory.
+  # When building without Electron assets, set ELECTRON_DIR to an empty directory.
+  - src: ${ELECTRON_DIR}/
+    dst: /opt/agent-harbor/electron/
+    type: tree
+
+  # M2: Desktop entry for Electron app
+  - src: ${DESKTOP_DIR}/agent-harbor.desktop
+    dst: /usr/share/applications/agent-harbor.desktop
     file_info:
       mode: 0644
 

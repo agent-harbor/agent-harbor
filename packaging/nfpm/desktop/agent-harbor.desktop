@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Agent Harbor
+Comment=AI coding agent orchestration platform
+Exec=/opt/agent-harbor/electron/agent-harbor %u
+Icon=agent-harbor
+Type=Application
+Categories=Development;IDE;Utility;
+Keywords=agent;harbor;ai;workspace;sandbox;
+MimeType=x-scheme-handler/agent-harbor;
+StartupWMClass=agent-harbor
