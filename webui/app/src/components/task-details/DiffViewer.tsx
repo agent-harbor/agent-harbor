@@ -224,8 +224,15 @@ function renderLineContent(
   }
 
   // If we have Shiki HTML and no intra-line ranges, use it directly
+  // The "shiki" class is needed so the CSS rule `:root .shiki span { color: var(--shiki-dark) }` applies
   if (highlightedHtml && (!highlightRanges || highlightRanges.length === 0)) {
-    return <span style={{ 'white-space': 'pre', 'tab-size': '4' }} innerHTML={highlightedHtml} />;
+    return (
+      <span
+        class="shiki"
+        style={{ 'white-space': 'pre', 'tab-size': '4' }}
+        innerHTML={highlightedHtml}
+      />
+    );
   }
 
   // If we have intra-line ranges, render with character-level highlighting
@@ -266,7 +273,13 @@ function renderLineContent(
 
   // Fallback: Shiki HTML or plain text
   if (highlightedHtml) {
-    return <span style={{ 'white-space': 'pre', 'tab-size': '4' }} innerHTML={highlightedHtml} />;
+    return (
+      <span
+        class="shiki"
+        style={{ 'white-space': 'pre', 'tab-size': '4' }}
+        innerHTML={highlightedHtml}
+      />
+    );
   }
 
   return <span style={{ 'white-space': 'pre', 'tab-size': '4' }}>{content}</span>;
