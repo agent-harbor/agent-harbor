@@ -292,7 +292,7 @@ An empty task card is always visible at the top of the task feed for immediate t
   - **Save Status**: A small, unobtrusive indicator (not a button-sized badge) — shown only when unsaved/saving/error, hidden when saved
   - **Persistent Selection**: Last-used agent selection is persisted via `GET/PUT /api/v1/user/preferences/agent-selection` so choices made in the TUI are reflected in the WebUI and vice versa. On first load, the selector pre-populates from this endpoint.
 - **TAB navigation** between controls
-- **Multiple draft tasks** supported - users can have several draft tasks in progress, new ones inserted at the top
+- **Multiple draft tasks** supported - users can have several draft tasks in progress, new ones inserted at the top. The delete/remove button on each draft card is only shown when there are 2 or more drafts on screen. When there is exactly 1 draft, the delete button is hidden since the user always needs at least one draft card.
 - **Auto-save drafts** to server and restore across sessions and devices (debounced, 500ms delay)
 - **Default values** from last used selections
 - **Context-sensitive keyboard shortcuts**:

@@ -18,6 +18,10 @@ import { For, Show, type JSX } from 'solid-js';
 
 import { InstructionsCard, type InstructionsCardProps } from '../task-details/InstructionsCard';
 import { FilterBar, type FilterBarProps } from './FilterBar';
+import {
+  InputRequiredIndicator,
+  type InputRequiredIndicatorProps,
+} from '../common/InputRequiredIndicator';
 
 // =============================================================================
 // Types
@@ -34,6 +38,8 @@ export interface DashboardContentProps {
   filters: FilterBarProps;
   /** Called when Ctrl+N is pressed (create new draft) */
   onNewDraft?: () => void;
+  /** Watch/inbox indicator props — shown on the filter bar line */
+  watchIndicator?: InputRequiredIndicatorProps;
 }
 
 // =============================================================================
@@ -79,9 +85,16 @@ export function DashboardContent(props: DashboardContentProps) {
             </div>
           </Show>
 
-          {/* Filters + Sessions */}
+          {/* Filters + Watch + Sessions */}
           <Show when={props.hasSession}>
-            <FilterBar {...props.filters} />
+            <div class="flex items-center mb-2 mt-1">
+              <FilterBar {...props.filters} />
+              <Show when={props.watchIndicator}>
+                <div class="ml-auto">
+                  <InputRequiredIndicator {...props.watchIndicator!} />
+                </div>
+              </Show>
+            </div>
             {props.renderSessions()}
           </Show>
 

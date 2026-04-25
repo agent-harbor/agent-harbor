@@ -122,7 +122,7 @@ export function FilterBar(props: FilterBarProps) {
     props.statuses.find(s => s.value === props.selectedStatus) ?? props.statuses[0];
 
   return (
-    <div class="flex items-center gap-2 mb-2 mt-1 text-[10px]">
+    <div class="flex items-center gap-2 text-[10px]">
       {/* Repo filter */}
       <FilterDropdown
         options={props.repos}

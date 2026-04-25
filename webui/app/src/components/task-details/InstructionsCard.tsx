@@ -214,7 +214,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
             ? 'border-yellow-500/50 ring-1 ring-yellow-500/20'
             : isFocused()
               ? 'border-cyan-500/30'
-              : 'border-default hover:border-default'
+              : 'border-white/[0.08] hover:border-white/[0.12]'
         }
       `}
       data-testid="instructions-card"
