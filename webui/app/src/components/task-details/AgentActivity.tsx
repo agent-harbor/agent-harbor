@@ -5,20 +5,18 @@
  * AgentActivity -- Connected wrapper component.
  *
  * This component integrates with SSE events via the useActivityTimeline hook
- * to display real-time agent activity. Falls back to mock data when no
- * sessionId is provided or when running in mock mode.
+ * to display real-time agent activity. Shows an empty/loading state when no
+ * sessionId is provided.
  *
  * **M0.5 Implementation**: Bridges SSE events to ViewModels for live updates.
  *
  * Consumers can import `AgentActivity` with optional props:
- * - No props: Uses mock data (backwards compatible)
  * - sessionId: Subscribes to SSE events for the session
  */
 
 import { createMemo, Show } from 'solid-js';
 import { useParams } from '@solidjs/router';
 
-import { mockAgentEvents } from './mock-data';
 import { AgentActivityView } from './AgentActivityView';
 import { AgentActivityVM } from '../../viewmodel/agent-activity-vm';
 import type { AgentEvent } from '../../viewmodel/agent-activity-vm';
@@ -31,15 +29,9 @@ import type { ActivityCard } from '../../viewmodel/activity-timeline-vm';
 export interface AgentActivityProps {
   /**
    * Session ID to subscribe to for SSE events.
-   * If undefined, uses mock data.
+   * If undefined, shows an empty/loading state.
    */
   sessionId?: string;
-
-  /**
-   * Whether to use mock data instead of SSE subscription.
-   * Defaults to true when sessionId is not provided.
-   */
-  useMockData?: boolean;
 }
 
 /**
@@ -130,7 +122,7 @@ function activityCardToAgentEvent(card: ActivityCard): AgentEvent | null {
  * Connected AgentActivity wrapper.
  *
  * Integrates with SSE events via useActivityTimeline hook when a sessionId
- * is provided. Falls back to mock data for backwards compatibility.
+ * is provided. Shows an empty state when no session is available.
  */
 export const AgentActivity = (props: AgentActivityProps = {}) => {
   // Get session ID from route params if not provided via props
@@ -147,51 +139,25 @@ export const AgentActivity = (props: AgentActivityProps = {}) => {
     return sessionIdFromRoute();
   });
 
-  // Determine if we should use mock data
-  const shouldUseMock = createMemo(() => {
-    // Explicit mock mode
-    if (props.useMockData === true) {
-      return true;
-    }
-    // If useMockData is false, never use mock
-    if (props.useMockData === false) {
-      return false;
-    }
-    // Default: use mock if no sessionId
-    return !effectiveSessionId();
-  });
-
-  // Use the SSE hook when not in mock mode
+  // Use the SSE hook
   const {
     timeline,
     isLoading,
     error: _error,
     connectionState,
     updateTrigger,
-  } = useActivityTimeline(
-    // Only pass sessionId when not using mock data
-    () => (shouldUseMock() ? undefined : effectiveSessionId()),
-    {
-      autoSubscribe: true,
-      onError: err => {
-        console.error('[AgentActivity] SSE error:', err);
-      },
-      onConnectionStateChange: state => {
-        console.log('[AgentActivity] Connection state:', state);
-      },
+  } = useActivityTimeline(() => effectiveSessionId(), {
+    autoSubscribe: true,
+    onError: err => {
+      console.error('[AgentActivity] SSE error:', err);
     },
-  );
+    onConnectionStateChange: state => {
+      console.log('[AgentActivity] Connection state:', state);
+    },
+  });
 
-  // Compute view props based on mode (mock vs SSE)
+  // Compute view props from SSE data
   const viewProps = createMemo(() => {
-    if (shouldUseMock()) {
-      // Use mock data (backwards compatible behavior)
-      const events = mockAgentEvents as AgentEvent[];
-      const vm = new AgentActivityVM({ events });
-      return vm.viewProps;
-    }
-
-    // Use SSE data via the timeline ViewModel
     // Access updateTrigger to establish reactive dependency
     updateTrigger();
 
@@ -219,7 +185,7 @@ export const AgentActivity = (props: AgentActivityProps = {}) => {
       <Show when={showConnectionStatus()}>
         <ConnectionStatusBadge state={connectionState()} />
       </Show>
-      <Show when={isLoading() && !shouldUseMock()}>
+      <Show when={isLoading()}>
         <LoadingIndicator />
       </Show>
       <AgentActivityView {...viewProps()} />

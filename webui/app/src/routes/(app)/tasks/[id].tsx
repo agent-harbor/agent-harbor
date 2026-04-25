@@ -6,9 +6,8 @@
  *
  * Displays a session's details including modified files, agent activity,
  * and file diffs. Integrates with SSE events via `useSessionDetails` for
- * live updates when a session is active, falling back to mock data when
- * the SSE connection has no file data (e.g., for completed sessions where
- * we haven't yet implemented historical event replay).
+ * live updates when a session is active, falling back to REST API diff
+ * data for completed sessions.
  *
  * **M0.5 Integration**: The `useSessionDetails` hook orchestrates two
  * SSE-to-ViewModel adapters:
@@ -21,9 +20,7 @@
  * form above the ModifiedFiles panel.
  *
  * **M4 Integration**: The task diff is fetched via `apiClient.getTaskDiff()`
- * and parsed into per-file chunks. When the API call succeeds, real diff
- * data replaces the mock `getDiffContentForFile()` calls and the mock
- * `mockModifiedFiles` fallback. A `TaskDiffSummary` component shows a
+ * and parsed into per-file chunks. A `TaskDiffSummary` component shows a
  * compact stat bar above the diff view area.
  *
  * **M5 Integration**: The `useTokenUsage` hook subscribes to TurnComplete
@@ -53,10 +50,6 @@ import { useNavigate, useParams } from '@solidjs/router';
 
 import { useBreadcrumbs } from '../../../contexts/BreadcrumbContext';
 import { apiClient } from '../../../lib/api.js';
-import {
-  mockModifiedFiles,
-  getDiffContentForFile,
-} from '../../../components/task-details/mock-data';
 import type { ModifiedFile } from '../../../components/task-details/file-types';
 import { ModifiedFiles } from '../../../components/task-details/ModifiedFiles';
 import { ActivityTimeline } from '../../../components/task-details/ActivityTimeline';
@@ -203,13 +196,11 @@ export default function TaskDetailsPage() {
   });
 
   /**
-   * Get diff content for a file path, preferring real API data over mock.
+   * Get diff content for a file path from the parsed API diff data.
+   * Returns an empty string when no diff is available for the file.
    */
   const getDiffForFile = (filePath: string): string => {
-    const diffs = parsedDiffs();
-    const realDiff = diffs.get(filePath);
-    if (realDiff) return realDiff;
-    return getDiffContentForFile(filePath);
+    return parsedDiffs().get(filePath) ?? '';
   };
 
   const pendingFeedbackItems = createMemo((): FeedbackResponseItem[] => {
@@ -293,7 +284,7 @@ export default function TaskDetailsPage() {
    * When the SSE connection is active and file_edit events have been
    * received, this will be true. For completed sessions or when no
    * file edits have arrived yet, this will be false and we fall back
-   * to mock data.
+   * to REST API diff data.
    */
   const hasLiveFiles = createMemo(() => {
     // Access the update trigger to establish a reactive dependency
@@ -304,11 +295,11 @@ export default function TaskDetailsPage() {
 
   /**
    * The list of modified files to display, drawn from either live SSE
-   * data or mock data.
+   * data or REST API diff data.
    *
    * When live SSE data is available (at least one file_edit event has
    * been received), uses the VM's filtered and sorted results. Otherwise,
-   * applies the search query and status filter manually to mock data.
+   * applies the search query and status filter to diff-derived files.
    */
   const filteredModifiedFiles = createMemo((): ModifiedFile[] => {
     if (hasLiveFiles()) {
@@ -317,8 +308,8 @@ export default function TaskDetailsPage() {
       return sessionDetails.modifiedFiles().filteredFiles;
     }
 
-    // Fallback: prefer diff-derived files, then mock data
-    const baseFiles = diffModifiedFiles() ?? mockModifiedFiles;
+    // Fallback: use diff-derived files or empty list
+    const baseFiles = diffModifiedFiles() ?? [];
     const query = searchQuery().toLowerCase();
     const status = statusFilter();
 
