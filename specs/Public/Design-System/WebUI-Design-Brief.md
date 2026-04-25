@@ -1,49 +1,47 @@
-# WebUI Dashboard — Visual Review Brief
+# WebUI — Visual Review Brief
 
 **Inherits**: Read [Design-System.md](Design-System.md) first. Evaluate against that palette and spacing system exclusively.
 
 ## What You're Reviewing
 
-The Agent Harbor WebUI Dashboard — a task-centric interface for creating and monitoring AI coding sessions. Dark theme, terminal-inspired aesthetic. Used by developers who expect a polished, IDE-like experience.
+The Agent Harbor WebUI — a task-centric interface for creating and monitoring AI coding sessions. Dark theme, terminal-inspired aesthetic. Used by developers who expect a polished, IDE-like experience comparable to VS Code, Cursor, or Figma.
 
-## Product-Specific Patterns
+## Pages
 
-- Task cards: fixed-height, bordered, with status-colored indicators
-- Draft cards: variable height with textarea and compact inline controls
-- Activity rows: 3 fixed-height lines per active task, SSE-updated
-- Keyboard navigation: blue border on keyboard-selected cards (never on click)
-- Footer: context-sensitive shortcuts bar, micro text (9px)
+### Dashboard
 
-## Evaluation Priorities (in order)
+- **InstructionsCard**: Draft task input with agent selector, compact action bar
+- **Adaptive TaskCards**: Scale across hero/expanded/compact tiers based on task count. Phase-aware content (research threads, feature maps, milestone timelines)
+- **Filter bar**: Repo and status dropdowns + "Auto-show Inbox" toggle docked right
+- **Footer**: Context-sensitive keyboard shortcuts, micro text (9px)
 
-1. Card layout consistency — fixed heights maintained, no content overflow
-2. Information density — compact but readable, no wasted space
-3. Status indicators — correct colors per status, immediately distinguishable
-4. Typography hierarchy — clear distinction between title, metadata, activity
-5. Professional polish — shipping product, not prototype
+### Task Details (3-column layout)
+
+- **Left sidebar**: Task list with progress bars, collapsible
+- **Center**: Agent activity timeline (chat-style cards: thinking, read, edited, ran, user input). Follow-up InstructionsCard pinned at bottom.
+- **Right panel**: File diff viewer with syntax highlighting, file navigation tabs
+
+## Design Principles
+
+1. **Content-first**: Borders, chrome, and separators should be nearly invisible. They exist to provide structure, not to draw attention. The content (code, text, status indicators) should dominate.
+2. **Consistent indentation**: All activity cards (agent and user) share the same left edge. No card type should be indented differently.
+3. **Typographic hierarchy**: Clear distinction between titles (semibold, larger), metadata (smaller, muted), and content (readable, primary color).
+4. **Color semantics**: Emerald=running, amber=blocked/paused, cyan=feedback, red=failed, blue=progress bars, violet=research, green=file edits, purple=thinking.
+
+## Evaluation Criteria (in order)
+
+1. **Border subtlety** — Borders must be near-invisible (white/6-8% or the design system's --border-default). No border should be the first thing your eye sees. Column separators, card borders, file separators, diff gutters, sticky headers — all should recede behind content.
+2. **Typography consistency** — Font sizes and weights should be consistent across the same hierarchy level. All card headers at one size, all metadata at another, all body text at another. No two cards in the same timeline should use different text sizes for the same type of content.
+3. **Spacing rhythm** — Consistent padding within cards, between cards, and between sections. The gap between the sidebar and center panel should match the visual weight of the gap between center and right panel.
+4. **Color harmony** — All accent colors should feel part of the same palette. No jarring or overly saturated elements. Status indicators should be immediately distinguishable without being loud.
+5. **Information density** — Compact without being cramped. Every pixel should earn its place. No excessive whitespace, but adequate breathing room between content blocks.
+6. **Professional polish** — This should look like a shipping product from a well-funded company, not a prototype or side project.
 
 ## How to Report
 
-Under 200 words. Lead with 1-sentence overall impression. List specific issues with locations. End with 1-2 highest-priority fixes. Rate 1-10.
-
-**Consistency rule**: Do not evaluate against a different palette or spacing system than Design-System.md defines.
-
-## Electron App Evaluation
-
-The WebUI runs both in-browser and as an Electron desktop app. When reviewing Electron screenshots, additionally evaluate:
-
-- **Title bar integration** — on macOS, `hiddenInset` style blends the title bar into the app. Content should not overlap the traffic light buttons. On Windows/Linux, the system title bar sits above the content.
-- **Window edge spacing** — content should have adequate padding from window borders, especially the top edge where the title bar integrates.
-- **Scroll and resize** — layout should adapt without clipping at the window boundary. Sidebar and main content should resize proportionally.
-- **Focus rings** — should stay inset from the window frame, not extend to edges.
-- **Native feel** — the app should feel like a native desktop tool, not a web page in a frame. Scrollbars, selection, and drag behavior should feel platform-appropriate.
-
-## Dual Theme Evaluation
-
-Both themes (Dark Neon Cyan and Light Figma Clean) must pass the same evaluation criteria. When reviewing, check that all elements render correctly in both themes. Report any elements that look correct in one theme but broken in the other.
+Under 250 words. Lead with 1-sentence overall impression. List specific issues with exact locations (e.g., "center panel sticky header: border too visible"). End with top 3 priority fixes with specific CSS-level suggestions. Rate 1-10.
 
 ## See Also
 
-- [WebUI-PRD.md](../WebUI-PRD.md) — full product requirements for the dashboard
-- [How to Add WebUI Features](../../docs/contributors/how-to-add-webui-features.md) — implementation process
+- [WebUI-PRD.md](../WebUI-PRD.md) — full product requirements
 - [How to Iterate on Visual Designs](../../docs/contributors/how-to-iterate-on-visual-designs.md) — visual review methodology

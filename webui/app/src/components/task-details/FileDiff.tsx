@@ -32,7 +32,7 @@ export const FileDiff = (props: FileDiffProps) => {
         last:border-b-0
       `}
     >
-      <div class="sticky top-0 z-10 border-b border-default bg-surface-card backdrop-blur-sm px-4 py-2">
+      <div class="sticky top-0 z-10 border-b border-white/[0.04] bg-surface-card backdrop-blur-sm px-4 py-2">
         <div class="flex items-center justify-between">
           <div class="flex items-center space-x-2">
             <span
@@ -57,9 +57,9 @@ export const FileDiff = (props: FileDiffProps) => {
           <div class="flex space-x-2">
             <button
               class={`
-                rounded-lg bg-surface-hover px-3 py-1 text-sm text-primary
+                rounded px-2 py-1 text-xs text-muted
                 transition-colors duration-150
-                hover:bg-surface-hover hover:text-brand
+                hover:text-brand
               `}
               onClick={handleLoadFullFile}
             >
@@ -67,10 +67,10 @@ export const FileDiff = (props: FileDiffProps) => {
             </button>
             <button
               class={`
-                rounded-lg bg-surface-hover px-3 py-1 text-sm text-primary
+                rounded px-2 py-1 text-xs text-muted
                 transition-colors duration-150
-                hover:bg-surface-hover
-                disabled:cursor-not-allowed disabled:opacity-50 disabled:text-muted
+                hover:text-primary
+                disabled:cursor-not-allowed disabled:opacity-30 disabled:text-muted
               `}
               disabled={props.index === 0}
               onClick={() => props.onNavigate('prev', props.index)}
@@ -79,10 +79,10 @@ export const FileDiff = (props: FileDiffProps) => {
             </button>
             <button
               class={`
-                rounded-lg bg-surface-hover px-3 py-1 text-sm text-primary
+                rounded px-2 py-1 text-xs text-muted
                 transition-colors duration-150
-                hover:bg-surface-hover
-                disabled:cursor-not-allowed disabled:opacity-50 disabled:text-muted
+                hover:text-primary
+                disabled:cursor-not-allowed disabled:opacity-30 disabled:text-muted
               `}
               disabled={props.index === props.totalFiles - 1}
               onClick={() => props.onNavigate('next', props.index)}

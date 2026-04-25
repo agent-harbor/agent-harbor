@@ -415,7 +415,7 @@ const AppPageLayout = (props: {
   return (
     <StorybookProviders>
       <div class="flex h-screen flex-col bg-surface-page">
-        <header class="relative border-b border-white/10 bg-surface-page/80 px-4 py-2 backdrop-blur-md z-30">
+        <header class="relative border-b border-white/[0.04] bg-surface-page px-4 py-2 z-30">
           <div class="flex items-center gap-3">
             {/* Leftmost: sidebar toggle */}
             {props.headerLeft}
@@ -477,7 +477,7 @@ const AppPageLayout = (props: {
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>
-        <footer class="flex items-center justify-between border-t border-white/[0.06] bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
+        <footer class="flex items-center justify-between border-t border-white/[0.04] bg-surface-page px-4 py-2 font-mono text-[9px] text-muted/50">
           <span class="flex items-center gap-1">
             <button
               class="hover:text-brand transition-colors cursor-pointer"
@@ -901,9 +901,9 @@ const TaskDetailsContent = (props: {
     <div class="flex h-full bg-surface-page" data-testid="task-details">
       {/* LEFT: Task history sidebar (collapsible) */}
       <Show when={props.isTaskListVisible}>
-        <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
+        <div class="w-72 flex-shrink-0 flex flex-col border-r border-white/[0.04] bg-surface-overlay">
           <div class="p-2">
-            <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-brand/10 border border-brand/30 text-brand text-xs font-bold hover:bg-brand/20 transition-colors cursor-pointer">
+            <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-brand/10 border border-brand/20 text-brand/70 text-xs font-bold hover:bg-brand/20 hover:text-brand hover:border-brand/40 transition-colors cursor-pointer">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
@@ -925,7 +925,7 @@ const TaskDetailsContent = (props: {
 
       {/* CENTER: Agent Activity + Instructions (always visible) */}
       <div
-        class={`flex-1 min-w-0 flex flex-col bg-surface-overlay ${props.isFilesVisible ? 'border-r border-default' : ''}`}
+        class={`flex-1 min-w-0 flex flex-col bg-surface-overlay ${props.isFilesVisible ? 'border-r border-white/[0.04]' : ''}`}
       >
         {/* Activity timeline with fork insertion points */}
         <div class="relative flex-1">
@@ -989,7 +989,7 @@ const TaskDetailsContent = (props: {
         </Show>
         {/* Instructions card: at bottom when not branched */}
         <Show when={branchPos() === null}>
-          <div class="border-t border-white/[0.15] bg-surface-overlay/50 p-3">
+          <div class="border-t border-white/[0.06] bg-surface-overlay/50 p-3">
             <InstructionsCard
               onSubmit={text => console.log('Submit:', text)}
               onStop={() => console.log('Stop')}
@@ -1009,9 +1009,9 @@ const TaskDetailsContent = (props: {
       <Show when={props.isFilesVisible}>
         <div class="flex-1 flex flex-col bg-surface-page">
           {/* Diff header with clickable file summary */}
-          <div class="sticky top-0 z-20 border-b border-default bg-surface-page px-4 py-3">
+          <div class="sticky top-0 z-20 border-b border-white/[0.04] bg-surface-page px-4 py-3">
             <div class="flex items-center justify-between">
-              <h2 class="text-lg font-medium text-heading">{props.session.prompt}</h2>
+              <h2 class="text-base font-medium text-heading">{props.session.prompt}</h2>
               <span class="text-sm text-orange-400">● running</span>
             </div>
             {/* Clickable diff summary — opens file list popup */}

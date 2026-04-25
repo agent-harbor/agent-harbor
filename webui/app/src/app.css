@@ -32,9 +32,9 @@
   --text-heading: #f7f5fd;
   --text-inverse: #05070d;
 
-  /* Borders — subtle, low-contrast to avoid harsh lines on dark surfaces */
-  --border-default: #1c2438;
-  --border-subtle: #111a2e;
+  /* Borders — near-invisible, content-first: borders should recede, not compete */
+  --border-default: #111827;
+  --border-subtle: #0c1018;
   --border-active: rgba(143, 245, 255, 0.5);
 
   /* Brand — aligned to website's softer cyan */

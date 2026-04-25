@@ -410,14 +410,14 @@ const LAZY_LOAD_THRESHOLD = 100;
  * Uses JetBrains Mono for diff content (applied at container level).
  */
 const lineClasses = {
-  /** Hunk header styling - distinct blue border for navigation */
-  hunk: 'bg-surface-overlay text-secondary px-2 py-1 text-xs border-l-4 border-blue-400',
+  /** Hunk header styling - subtle blue accent for navigation */
+  hunk: 'bg-white/[0.02] text-muted/50 px-2 py-1 text-xs border-l-4 border-blue-500/30',
   /** Added lines - green-tinted background (#193223) */
   addition: 'text-green-300 border-l-4 border-green-400',
   /** Removed lines - red-tinted background (#3c1923) */
   deletion: 'text-red-300 border-l-4 border-red-400',
   /** Context lines - neutral dark background */
-  context: 'bg-surface-overlay text-secondary border-l-4 border-default',
+  context: 'bg-surface-overlay text-secondary border-l-4 border-transparent',
 };
 
 /**
@@ -502,7 +502,7 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
       data-diff-line-type={lineType()}
     >
       <div
-        class="w-12 pr-2 text-right text-muted select-none"
+        class="w-12 pr-2 text-right text-muted/40 select-none"
         role="cell"
         aria-label={lineNumber() ? `Line ${lineNumber()}` : undefined}
       >
