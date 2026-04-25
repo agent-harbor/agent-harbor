@@ -106,13 +106,15 @@ export async function highlightLines(code: string, language?: string): Promise<s
       defaultColor: false,
     });
 
-    // Shiki wraps code in <pre><code>...lines as <span class="line">...</span>...</code></pre>
-    // Extract the content of each .line span
-    const lineRegex = /<span class="line">(.*?)<\/span>/g;
+    // Shiki wraps each line in <span class="line">...tokens...</span>
+    // Split on the line marker and extract inner HTML
+    const parts = html.split('<span class="line">');
     const lines: string[] = [];
-    let match: RegExpExecArray | null;
-    while ((match = lineRegex.exec(html)) !== null) {
-      lines.push(match[1]!);
+    for (let i = 1; i < parts.length; i++) {
+      // Each part ends with </span> (closing the line span), strip it
+      const part = parts[i]!;
+      const endIdx = part.lastIndexOf('</span>');
+      lines.push(endIdx >= 0 ? part.substring(0, endIdx) : part);
     }
 
     return lines.length > 0 ? lines : code.split('\n').map(line => escapeHtml(line));
