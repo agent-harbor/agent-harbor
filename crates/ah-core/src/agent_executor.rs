@@ -645,18 +645,47 @@ impl AgentExecutor {
             }
         }
 
-        // Sandbox settings (only basic sandbox support exists)
+        // Sandbox settings.
+        //
+        // `get_agent_command` always adds `--no-sandbox` for launcher/ACP commands
+        // (since sandbox is on by default for those). When sandbox IS requested via
+        // a sandbox_profile, we need to remove the `--no-sandbox` flag that was
+        // added earlier, and for `ah agent start` we add `--sandbox`.
+        let is_acp = agent_cli_arg.eq_ignore_ascii_case("acp");
+        let is_launcher = matches!(
+            agent_cli_arg,
+            "codex"
+                | "claude"
+                | "copilot"
+                | "gemini"
+                | "goose"
+                | "amp"
+                | "cursor-cli"
+                | "opencode"
+                | "qwen"
+        );
+        let uses_launcher_sandbox_semantics = is_launcher || is_acp;
+
         if let Some(sandbox_profile) = params.sandbox_profile() {
             if sandbox_profile == "disabled" {
-                // No sandbox - don't add any sandbox flags
-            } else if !sandbox_profile.is_empty() && sandbox_profile != "local" {
-                // Enable sandbox with custom type
-                agent_args.push("--sandbox".to_string());
-                agent_args.push("--sandbox-type".to_string());
-                agent_args.push(sandbox_profile.to_string());
+                // No sandbox requested.
+                // For launchers: --no-sandbox was already added by get_agent_command.
+                // For `ah agent start`: sandbox is off by default, no flag needed.
             } else {
-                // Enable basic sandbox
-                agent_args.push("--sandbox".to_string());
+                // Sandbox IS requested — enable it.
+                if uses_launcher_sandbox_semantics {
+                    // Remove the --no-sandbox that get_agent_command added.
+                    agent_args.retain(|a| a != "--no-sandbox");
+                } else {
+                    // `ah agent start` needs explicit --sandbox
+                    agent_args.push("--sandbox".to_string());
+                }
+
+                // Add sandbox type if non-default
+                if !sandbox_profile.is_empty() && sandbox_profile != "local" {
+                    agent_args.push("--sandbox-type".to_string());
+                    agent_args.push(sandbox_profile.to_string());
+                }
             }
         }
 
@@ -944,14 +973,27 @@ impl AgentExecutor {
                 }
             };
 
-            // Append extra CLI arguments (e.g., sandbox configuration args)
+            // Append extra CLI arguments (e.g., sandbox configuration args).
+            //
+            // The special `__enable_sandbox` sentinel signals that sandbox should be
+            // enabled for a launcher/ACP command (which has sandbox on by default).
+            // In this case, we remove the `--no-sandbox` flag that `get_agent_command`
+            // added, rather than passing `--sandbox` (which launchers don't accept).
             if !extra_cli_args.is_empty() {
-                info!(
-                    extra_args_count = extra_cli_args.len(),
-                    extra_args = %extra_cli_args.join(" "),
-                    "Appending extra CLI arguments to agent command"
-                );
-                command_args.extend(extra_cli_args);
+                let has_enable_sandbox = extra_cli_args.iter().any(|a| a == "__enable_sandbox");
+                if has_enable_sandbox {
+                    command_args.retain(|a| a != "--no-sandbox");
+                }
+                let filtered: Vec<String> =
+                    extra_cli_args.into_iter().filter(|a| a != "__enable_sandbox").collect();
+                if !filtered.is_empty() {
+                    info!(
+                        extra_args_count = filtered.len(),
+                        extra_args = %filtered.join(" "),
+                        "Appending extra CLI arguments to agent command"
+                    );
+                    command_args.extend(filtered);
+                }
             }
 
             info!("Executing command: {}", command_args.join(" "));

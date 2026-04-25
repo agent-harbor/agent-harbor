@@ -356,8 +356,16 @@ impl CommonAgentFlags {
             prompt: None, // Set by the caller (launcher macro or code.rs)
             agent_flags: None,
             mcp_config: self.mcp_config,
-            task_manager_socket: None,
-            session_id: None,
+            // Inherit task manager socket and session ID from env vars.
+            // When a launcher command (ah codex, ah acp client, etc.) is spawned
+            // inside `ah agent record`, the recorder sets AH_TASK_MANAGER_SOCKET
+            // and AH_SESSION_ID so the inner process can forward structured events.
+            // AgentStartArgs normally reads these via clap `env = "..."` annotations,
+            // but manual construction here bypasses clap, so we read them directly.
+            task_manager_socket: std::env::var("AH_TASK_MANAGER_SOCKET")
+                .ok()
+                .map(std::path::PathBuf::from),
+            session_id: std::env::var("AH_SESSION_ID").ok(),
             task_executor: self.task_executor,
             nodejs_interpreter: "auto".to_string(),
             with_desktop: self.desktop,
@@ -718,22 +726,40 @@ mod tests {
 
     #[test]
     fn session_id_not_set_by_default() {
+        // Temporarily remove env vars that into_agent_start_args now reads
+        let saved = std::env::var("AH_SESSION_ID").ok();
+        std::env::remove_var("AH_SESSION_ID");
+
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert!(
             args.session_id.is_none(),
-            "session_id should be None by default (set externally by recording infra)"
+            "session_id should be None when env var is not set"
         );
+
+        // Restore
+        if let Some(val) = saved {
+            std::env::set_var("AH_SESSION_ID", val);
+        }
     }
 
     #[test]
     fn task_manager_socket_not_set_by_default() {
+        // Temporarily remove env vars that into_agent_start_args now reads
+        let saved = std::env::var("AH_TASK_MANAGER_SOCKET").ok();
+        std::env::remove_var("AH_TASK_MANAGER_SOCKET");
+
         let flags = default_flags();
         let args = flags.into_agent_start_args(AgentSoftware::Codex).unwrap();
         assert!(
             args.task_manager_socket.is_none(),
-            "task_manager_socket should be None by default (set externally by recording infra)"
+            "task_manager_socket should be None when env var is not set"
         );
+
+        // Restore
+        if let Some(val) = saved {
+            std::env::set_var("AH_TASK_MANAGER_SOCKET", val);
+        }
     }
 
     #[test]
