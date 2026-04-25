@@ -436,7 +436,7 @@ const AppPageLayout = (props: {
               />
               {/* Search box (right-aligned) */}
               <div class="relative">
-                <div class="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
+                <div class="flex items-center gap-1.5 rounded-lg border border-white/[0.06] bg-transparent hover:bg-surface-hover/20 px-2 py-1 focus-within:bg-surface-hover/30 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
                   <svg
                     class="w-3.5 h-3.5 text-muted flex-shrink-0"
                     fill="none"
@@ -903,7 +903,7 @@ const TaskDetailsContent = (props: {
       <Show when={props.isTaskListVisible}>
         <div class="w-72 flex-shrink-0 flex flex-col border-r border-white/[0.04] bg-surface-overlay">
           <div class="p-2">
-            <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-brand/10 border border-brand/20 text-brand/70 text-xs font-bold hover:bg-brand/20 hover:text-brand hover:border-brand/40 transition-colors cursor-pointer">
+            <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-transparent border border-brand/15 text-brand/60 text-xs font-medium hover:bg-brand/10 hover:text-brand hover:border-brand/30 transition-colors cursor-pointer">
               <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
                   stroke-linecap="round"
@@ -1012,7 +1012,7 @@ const TaskDetailsContent = (props: {
           <div class="sticky top-0 z-20 border-b border-white/[0.04] bg-surface-page px-4 py-3">
             <div class="flex items-center justify-between">
               <h2 class="text-base font-medium text-heading">{props.session.prompt}</h2>
-              <span class="text-sm text-orange-400">● running</span>
+              <span class="text-xs text-orange-400/80">● running</span>
             </div>
             {/* Clickable diff summary — opens file list popup */}
             <div class="relative mt-2">
@@ -1021,7 +1021,7 @@ const TaskDetailsContent = (props: {
                 onClick={() => setFileListOpen(v => !v)}
                 title="Click to show changed files"
               >
-                <span class="underline decoration-dotted underline-offset-2">
+                <span class="hover:underline hover:decoration-dotted hover:underline-offset-2">
                   {mockModifiedFiles.length} files changed
                 </span>
                 <span class="text-status-success">
@@ -1310,17 +1310,17 @@ const TaskDetailsBreadcrumbs = (props: { onProgressClick?: () => void }) => (
       <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
     </svg>
     {/* Fork name (plain text, no dropdown) */}
-    <span class="text-xs text-cyan-300 font-medium truncate max-w-[120px]">Claude Opus 4.6</span>
+    <span class="text-xs text-cyan-300/70 font-medium truncate max-w-[120px]">Claude Opus 4.6</span>
     {/* Clickable progress bar — opens TaskProgressViewer */}
     <button
       onClick={() => props.onProgressClick?.()}
       class="flex items-center gap-1 cursor-pointer group ml-1"
       title="Click to view milestones & sessions"
     >
-      <div class="w-14 h-1 bg-gray-800 rounded-full overflow-hidden group-hover:bg-gray-700 transition-colors">
-        <div class="h-full bg-cyan-400 rounded-full" style={{ width: '40%' }} />
+      <div class="w-12 h-0.5 bg-white/[0.06] rounded-full overflow-hidden group-hover:bg-white/[0.1] transition-colors">
+        <div class="h-full bg-blue-400/50 rounded-full" style={{ width: '40%' }} />
       </div>
-      <span class="text-[8px] text-muted group-hover:text-primary transition-colors">2/5</span>
+      <span class="text-[8px] text-muted/60 group-hover:text-primary transition-colors">2/5</span>
     </button>
   </div>
 );

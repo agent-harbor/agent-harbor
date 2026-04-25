@@ -68,8 +68,8 @@ export function InputRequiredIndicator(props: InputRequiredIndicatorProps): JSX.
         {/* Counter badge */}
         <Show when={totalCount() > 0}>
           <span
-            class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[16px] h-4 px-1 rounded-full text-[8px] font-bold text-surface-page ${
-              hasBlocked() ? 'bg-amber-400' : 'bg-cyan-500'
+            class={`absolute -top-0.5 -right-0.5 flex items-center justify-center min-w-[14px] h-3.5 px-0.5 rounded-full text-[8px] font-bold text-surface-page ${
+              hasBlocked() ? 'bg-amber-400/85' : 'bg-cyan-500/85'
             }`}
           >
             {totalCount()}

@@ -502,7 +502,7 @@ function DiffLine(props: { line: DiffLineProps }): JSX.Element {
       data-diff-line-type={lineType()}
     >
       <div
-        class="w-12 pr-2 text-right text-muted/40 select-none"
+        class="w-12 pr-2 text-right text-white/[0.25] text-[12px] select-none"
         role="cell"
         aria-label={lineNumber() ? `Line ${lineNumber()}` : undefined}
       >

@@ -223,8 +223,8 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
           >
             <span class="text-xs font-semibold text-primary">{props.senderName}</span>
             <Show when={props.actionLabel}>
-              <span class="text-muted text-[10px]">·</span>
-              <span class="text-[10px] text-muted">{props.actionLabel}</span>
+              <span class="text-muted/50 text-[10px]">·</span>
+              <span class="text-[10px] text-muted/50">{props.actionLabel}</span>
             </Show>
           </Show>
         </div>
