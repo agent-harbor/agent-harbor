@@ -14,6 +14,11 @@ import { DraftTaskCardView } from './DraftTaskCardView';
 import type { DraftCardViewProps } from '../../../viewmodel/draft-card-vm';
 import { truncateDraftPrompt } from '../../../viewmodel/draft-card-vm';
 import type { SaveStatusType } from './SaveStatus';
+import {
+  mockAvailableRepositories,
+  mockAvailableBranches,
+  mockAvailableModels,
+} from '../../../stories/fixtures/task-details';
 
 // =============================================================================
 // Helper to build view props from a minimal description
@@ -47,6 +52,9 @@ const createViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCardView
     agentSummary:
       overrides?.agentSummary ??
       (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
+    availableRepositories: overrides?.availableRepositories ?? mockAvailableRepositories,
+    availableBranches: overrides?.availableBranches ?? mockAvailableBranches,
+    availableModels: overrides?.availableModels ?? mockAvailableModels,
     selectedRepository: overrides?.selectedRepository ?? null,
     selectedBranch: overrides?.selectedBranch ?? '',
     canSubmit,

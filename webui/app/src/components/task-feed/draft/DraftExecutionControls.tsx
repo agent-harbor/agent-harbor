@@ -8,42 +8,6 @@ import { TomSelectComponent } from '../../common/TomSelect';
 import type { DraftRepository } from './draftCardUtils';
 import { useDraftCardState } from '../../../contexts/DraftContext';
 
-export const DEFAULT_DRAFT_REPOSITORIES: DraftRepository[] = [
-  {
-    id: '1',
-    name: 'agent-harbor',
-    url: 'https://github.com/agent-harbor/agent-harbor.git',
-    keywords: ['ah', 'main', 'mono', 'monorepo'],
-  },
-  {
-    id: '2',
-    name: 'platform',
-    url: 'https://github.com/agent-harbor/platform.git',
-    keywords: ['plat', 'commercial', 'billing', 'auth'],
-  },
-  {
-    id: '3',
-    name: 'agent-harbor.com',
-    url: 'https://github.com/agent-harbor/agent-harbor.com.git',
-    keywords: ['website', 'landing', 'marketing'],
-  },
-  {
-    id: '4',
-    name: 'docs',
-    url: 'https://github.com/agent-harbor/docs.git',
-    keywords: ['documentation', 'guides'],
-  },
-];
-
-export const DEFAULT_BRANCH_OPTIONS = [
-  'main',
-  'develop',
-  'feature/oauth2-pkce',
-  'feature/arena-mode',
-  'fix/session-reconnect',
-  'release/v0.7',
-];
-
 /**
  * Arena modes appear at the top of the model picker, separated by a divider.
  * When selected, the server pairs two models of comparable ELO for blind comparison.
@@ -56,29 +20,21 @@ export const ARENA_MODEL_OPTIONS = [
   '⚔ Arena: Random',
 ];
 
-export const DEFAULT_MODEL_OPTIONS = [
-  // Arena modes (blind ELO-paired comparison)
-  ...ARENA_MODEL_OPTIONS,
-  // Anthropic
-  'Claude Opus 4.6',
-  'Claude Sonnet 4.6',
-  'Claude Haiku 4.5',
-  // OpenAI
-  'GPT-4o',
-  'GPT-4 Turbo',
-  'o3',
-  // Google
-  'Gemini 2.5 Pro',
-  'Gemini 2.5 Flash',
-  // Codex (OpenAI agent)
-  'Codex',
-  // Other agents
-  'Windsurf',
-  'Cursor',
-];
+export interface DraftExecutionControlsProps {
+  /** Available repositories to choose from */
+  availableRepositories?: DraftRepository[];
+  /** Available branch names to choose from */
+  availableBranches?: string[];
+  /** Available model names to choose from */
+  availableModels?: string[];
+}
 
-export const DraftExecutionControls = () => {
+export const DraftExecutionControls = (props: DraftExecutionControlsProps) => {
   const state = useDraftCardState();
+
+  const repositories = () => props.availableRepositories ?? [];
+  const branches = () => props.availableBranches ?? [];
+  const models = () => props.availableModels ?? [];
 
   return (
     <div class="flex flex-wrap items-center gap-3">
@@ -88,7 +44,7 @@ export const DraftExecutionControls = () => {
         </label>
         <TomSelectComponent<DraftRepository>
           id="repo-select"
-          items={DEFAULT_DRAFT_REPOSITORIES}
+          items={repositories()}
           selectedItem={state.selectedRepository()}
           onSelect={state.changeRepository}
           getDisplayText={(repository: DraftRepository) => repository.name}
@@ -109,7 +65,7 @@ export const DraftExecutionControls = () => {
         </label>
         <TomSelectComponent
           id="branch-select"
-          items={DEFAULT_BRANCH_OPTIONS}
+          items={branches()}
           selectedItem={state.selectedBranch()}
           onSelect={state.changeBranch}
           getDisplayText={(branch: string) => branch}
@@ -126,7 +82,7 @@ export const DraftExecutionControls = () => {
           Models
         </label>
         <ModelMultiSelect
-          availableModels={DEFAULT_MODEL_OPTIONS}
+          availableModels={models()}
           selectedModels={state.AgentSelections()}
           onSelectionChange={state.changeAgentSelections}
           placeholder="Models"

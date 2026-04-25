@@ -60,6 +60,9 @@ function createTestDraft(id = 'draft-1', prompt = 'Initial prompt'): DraftTask {
 /** Default factory options with no-op callbacks for testing. */
 const defaultFactoryOptions: DraftCardVMFactoryOptions = {
   isSelected: false,
+  availableRepositories: [],
+  availableBranches: [],
+  availableModels: [],
   agentSelections: [{ model: 'Claude 3.5 Sonnet', instances: 1 }],
   canSubmit: true,
   isSubmitting: false,

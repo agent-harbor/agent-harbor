@@ -94,6 +94,9 @@ function createTestConfig(overrides?: Partial<DraftCardVMConfig>): DraftCardVMCo
     isSelected: false,
     prompt: 'Implement authentication',
     saveStatus: 'saved',
+    availableRepositories: [],
+    availableBranches: [],
+    availableModels: [],
     selectedRepository: {
       id: '1',
       name: 'project',

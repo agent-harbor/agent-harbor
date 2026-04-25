@@ -144,6 +144,9 @@ const createDraftViewProps = (overrides?: Partial<DraftCardViewProps>): DraftCar
     agentSummary:
       overrides?.agentSummary ??
       (totalInstances > 0 ? `${totalInstances} instances` : 'No agents selected'),
+    availableRepositories: overrides?.availableRepositories ?? [],
+    availableBranches: overrides?.availableBranches ?? [],
+    availableModels: overrides?.availableModels ?? [],
     selectedRepository: overrides?.selectedRepository ?? null,
     selectedBranch: overrides?.selectedBranch ?? '',
     canSubmit,

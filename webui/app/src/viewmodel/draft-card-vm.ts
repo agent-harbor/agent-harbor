@@ -179,6 +179,15 @@ export interface DraftCardViewProps {
 
   // -- Repository / Branch --
 
+  /** Available repositories to choose from */
+  availableRepositories: DraftRepository[];
+
+  /** Available branch names to choose from */
+  availableBranches: string[];
+
+  /** Available model names to choose from */
+  availableModels: string[];
+
   /** Currently selected repository, or null */
   selectedRepository: DraftRepository | null;
 
@@ -263,6 +272,15 @@ export interface DraftCardVMConfig {
 
   /** Current save status (from auto-save hook) */
   saveStatus: SaveStatusType;
+
+  /** Available repositories to choose from */
+  availableRepositories: DraftRepository[];
+
+  /** Available branch names to choose from */
+  availableBranches: string[];
+
+  /** Available model names to choose from */
+  availableModels: string[];
 
   /** Currently selected repository (derived from draft data) */
   selectedRepository: DraftRepository | null;
@@ -406,7 +424,24 @@ export class DraftCardVM {
     return formatAgentSummary(this.config.agentSelections);
   }
 
-  // -- Repository / Branch --
+  // -- Repository / Branch / Models (available options) --
+
+  /** Available repositories to choose from. */
+  get availableRepositories(): DraftRepository[] {
+    return this.config.availableRepositories;
+  }
+
+  /** Available branch names to choose from. */
+  get availableBranches(): string[] {
+    return this.config.availableBranches;
+  }
+
+  /** Available model names to choose from. */
+  get availableModels(): string[] {
+    return this.config.availableModels;
+  }
+
+  // -- Repository / Branch (selected) --
 
   /** Currently selected repository, or null. */
   get selectedRepository(): DraftRepository | null {
@@ -533,6 +568,9 @@ export class DraftCardVM {
       hasAgentsSelected: this.hasAgentsSelected,
       totalAgentInstances: this.totalAgentInstances,
       agentSummary: this.agentSummary,
+      availableRepositories: this.availableRepositories,
+      availableBranches: this.availableBranches,
+      availableModels: this.availableModels,
       selectedRepository: this.selectedRepository,
       selectedBranch: this.selectedBranch,
       canSubmit: this.canSubmit,
@@ -565,6 +603,15 @@ export class DraftCardVM {
 export interface DraftCardVMFactoryOptions {
   /** Whether this card is currently selected (keyboard navigation) */
   isSelected: boolean;
+
+  /** Available repositories to choose from */
+  availableRepositories: DraftRepository[];
+
+  /** Available branch names to choose from */
+  availableBranches: string[];
+
+  /** Available model names to choose from */
+  availableModels: string[];
 
   /** Agent selections for this draft */
   agentSelections: AgentSelection[];
@@ -641,6 +688,9 @@ export function createDraftCardVMFromState(
     isSelected: options.isSelected,
     prompt: draft.prompt,
     saveStatus: saveState.status,
+    availableRepositories: options.availableRepositories,
+    availableBranches: options.availableBranches,
+    availableModels: options.availableModels,
     selectedRepository,
     selectedBranch: draft.repo?.branch ?? '',
     agentSelections: options.agentSelections,

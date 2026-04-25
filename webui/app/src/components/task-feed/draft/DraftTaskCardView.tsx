@@ -20,11 +20,6 @@ import { ModelMultiSelect } from './ModelMultiSelect';
 import { TomSelectComponent } from '../../common/TomSelect';
 import { Icon } from '../../common/Icon';
 import type { DraftRepository } from './draftCardUtils';
-import {
-  DEFAULT_DRAFT_REPOSITORIES,
-  DEFAULT_BRANCH_OPTIONS,
-  DEFAULT_MODEL_OPTIONS,
-} from './DraftExecutionControls';
 import { LaunchOptionsModal } from './LaunchOptionsModal';
 import { SpecSuggestionsPanel } from './SpecSuggestionsPanel';
 
@@ -160,7 +155,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             </span>
             <TomSelectComponent<DraftRepository>
               id="repo-select"
-              items={DEFAULT_DRAFT_REPOSITORIES}
+              items={props.availableRepositories}
               selectedItem={props.selectedRepository}
               onSelect={props.onRepositoryChange}
               getDisplayText={(repository: DraftRepository) => repository.name}
@@ -184,7 +179,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
             </span>
             <TomSelectComponent
               id="branch-select"
-              items={DEFAULT_BRANCH_OPTIONS}
+              items={props.availableBranches}
               selectedItem={props.selectedBranch}
               onSelect={props.onBranchChange}
               getDisplayText={(branch: string) => branch}
@@ -212,7 +207,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               </Show>
             </span>
             <ModelMultiSelect
-              availableModels={DEFAULT_MODEL_OPTIONS}
+              availableModels={props.availableModels}
               selectedModels={props.agentSelections}
               onSelectionChange={props.onAgentSelectionsChange}
               placeholder="Models"

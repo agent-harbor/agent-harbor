@@ -18,9 +18,16 @@ import { type DraftTask } from '../../../lib/api.js';
 import { DraftCardStateProvider, useDraftCardState } from '../../../contexts/DraftContext';
 import { DraftTaskCardView } from './DraftTaskCardView';
 import { DraftCardVM } from '../../../viewmodel/draft-card-vm';
+import type { DraftRepository } from './draftCardUtils';
 
 export type DraftTaskCardProps = {
   draft: DraftTask;
+  /** Available repositories to choose from (from API) */
+  availableRepositories?: DraftRepository[];
+  /** Available branch names to choose from (from API) */
+  availableBranches?: string[];
+  /** Available model names to choose from (from API) */
+  availableModels?: string[];
 };
 
 /**
@@ -32,7 +39,11 @@ export type DraftTaskCardProps = {
  */
 export const DraftTaskCard = (props: DraftTaskCardProps) => (
   <DraftCardStateProvider draft={props.draft}>
-    <DraftTaskCardContent />
+    <DraftTaskCardContent
+      availableRepositories={props.availableRepositories ?? []}
+      availableBranches={props.availableBranches ?? []}
+      availableModels={props.availableModels ?? []}
+    />
   </DraftCardStateProvider>
 );
 
@@ -40,7 +51,11 @@ export const DraftTaskCard = (props: DraftTaskCardProps) => (
  * Inner connected component that reads DraftCardState context, builds
  * a DraftCardVM, and passes the resulting view props to DraftTaskCardView.
  */
-const DraftTaskCardContent = () => {
+const DraftTaskCardContent = (props: {
+  availableRepositories: DraftRepository[];
+  availableBranches: string[];
+  availableModels: string[];
+}) => {
   const state = useDraftCardState();
 
   // Build the VM reactively -- SolidJS will re-run this memo when any
@@ -51,6 +66,9 @@ const DraftTaskCardContent = () => {
       isSelected: state.isSelected(),
       prompt: state.prompt(),
       saveStatus: state.saveStatus(),
+      availableRepositories: props.availableRepositories,
+      availableBranches: props.availableBranches,
+      availableModels: props.availableModels,
       selectedRepository: state.selectedRepository(),
       selectedBranch: state.selectedBranch(),
       agentSelections: state.AgentSelections(),
