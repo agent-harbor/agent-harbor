@@ -658,7 +658,10 @@ const TaskFeedContent = (props: {
       drafts={draftCards()}
       hasSession={props.sessions.length > 0}
       renderSessions={() => (
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+        <div
+          class="grid gap-3 items-start"
+          style={{ 'grid-template-columns': 'repeat(auto-fill, minmax(320px, 1fr))' }}
+        >
           <TaskCard
             taskId="t1"
             title="Add unit tests for authentication module"
