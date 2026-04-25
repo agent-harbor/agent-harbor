@@ -779,10 +779,43 @@ impl TaskExecutor {
 
         // Build sandbox CLI arguments from session's sandbox config.
         // These will be appended to the agent command line.
-        // Per CLI.md, when sandbox config is provided, we enable sandbox mode (defaults to "local").
+        //
+        // Launcher commands (ah codex, ah claude, ah acp client, …) have sandbox
+        // enabled by default. `get_agent_command` adds `--no-sandbox` as a baseline.
+        // When sandbox IS requested, we omit `--sandbox` (launchers don't accept it
+        // as a flag — they use `--no-sandbox` to disable instead) and instead strip
+        // the `--no-sandbox` from the base command via a special `__enable_sandbox`
+        // marker that `spawn_agent_process_with_env` processes.
+        //
+        // For `ah agent start` (legacy path), sandbox is off by default so we need
+        // the explicit `--sandbox` flag.
+        // Does this agent use launcher-style sandbox semantics (on by default)?
+        // ACP agents or agents with direct launcher commands (ah codex, ah claude, etc.)
+        // have sandbox enabled by default and use --no-sandbox to disable.
+        let has_acp_cmd = internal_session.session.agent.acp_stdio_launch_command.is_some();
+        let uses_launcher = has_acp_cmd
+            || matches!(
+                internal_session.session.agent.agent.software,
+                AgentSoftware::Codex
+                    | AgentSoftware::Claude
+                    | AgentSoftware::Copilot
+                    | AgentSoftware::CursorCli
+                    | AgentSoftware::Gemini
+                    | AgentSoftware::Goose
+                    | AgentSoftware::Amp
+                    | AgentSoftware::Opencode
+                    | AgentSoftware::Qwen
+            );
+
         let mut extra_cli_args = if let Some(ref sandbox_config) = internal_session.session.sandbox
         {
-            let mut args = vec!["--sandbox".to_string()];
+            let mut args = if uses_launcher {
+                // For launchers: signal that --no-sandbox should be removed.
+                vec!["__enable_sandbox".to_string()]
+            } else {
+                // For `ah agent start`: explicitly enable sandbox
+                vec!["--sandbox".to_string()]
+            };
             args.extend(ah_core::AgentExecutor::sandbox_config_to_cli_args(
                 sandbox_config,
             ));
