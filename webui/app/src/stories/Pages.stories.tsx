@@ -417,15 +417,15 @@ const AppPageLayout = (props: {
       <div class="flex h-screen flex-col bg-surface-page">
         <header class="relative border-b border-white/10 bg-surface-page/80 px-4 py-2 backdrop-blur-md z-30">
           <div class="flex items-center gap-3">
-            {/* Left: hamburger/account menu + sidebar toggle + breadcrumbs */}
+            {/* Leftmost: sidebar toggle */}
+            {props.headerLeft}
+            {/* Left: hamburger/account menu + breadcrumbs */}
             <div class="flex items-center gap-2 flex-shrink-0">
               <AccountMenu data={mockAccountData} />
-              {props.headerLeft}
               {props.headerCenter}
             </div>
-            {/* Right: sidebar toggle + inbox + search */}
+            {/* Right: inbox + search */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
-              {props.headerRight}
               {/* Inbox indicator */}
               <InputRequiredIndicator
                 blockedCount={1}
@@ -457,7 +457,7 @@ const AppPageLayout = (props: {
                     value={searchQuery()}
                     onInput={e => setSearchQuery(e.currentTarget.value)}
                   />
-                  <kbd class="hidden sm:inline rounded border border-default bg-surface-hover px-1 py-0.5 text-[8px] text-muted font-mono flex-shrink-0">
+                  <kbd class="hidden sm:inline rounded border border-white/[0.08] bg-surface-hover px-1 py-0.5 text-[8px] text-muted font-mono flex-shrink-0">
                     ⌘K
                   </kbd>
                 </div>
@@ -470,6 +470,8 @@ const AppPageLayout = (props: {
                 </Show>
               </div>
             </div>
+            {/* Rightmost: sidebar toggle */}
+            {props.headerRight}
           </div>
         </header>
         <main id="main" class="flex-1 overflow-hidden">
