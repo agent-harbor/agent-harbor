@@ -24,7 +24,7 @@ anthropic-ai-sdk = "0.2"
 # Error handling
 anyhow = "1.0"
 async-openai = "0.29"
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
 
 # SSZ encoding for binary protocol

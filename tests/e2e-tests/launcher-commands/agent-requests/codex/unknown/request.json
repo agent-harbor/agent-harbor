@@ -1,0 +1,2933 @@
+{
+  "client_metadata": {
+    "x-codex-turn-metadata": "{\"session_id\":\"019dc1ec-e99e-7ba2-b3d8-eabeb10373f7\",\"turn_id\":\"019dc1ec-e9c3-7923-a7c7-d34b43e2d1b8\",\"workspaces\":{\"/home/zahary/.cache/ah/git-worktrees/ah_3517255_1777075021739034416_0_main\":{\"latest_git_commit_hash\":\"18d15abf88bc12ac0ff7483c60c80b04f593272e\",\"has_changes\":false}},\"sandbox\":\"none\"}"
+  },
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "input": [
+    {
+      "content": [
+        {
+          "text": "<permissions instructions>\nFilesystem sandboxing defines which files can be read or written. `sandbox_mode` is `danger-full-access`: No filesystem sandboxing - all commands are permitted. Network access is enabled.\nApproval policy is currently never. Do not provide the `sandbox_permissions` for any reason, commands will be rejected.\n</permissions instructions>",
+          "type": "input_text"
+        },
+        {
+          "text": "<apps_instructions>\n## Apps (Connectors)\nApps (Connectors) can be explicitly triggered in user messages in the format `[$app-name](app://{connector_id})`. Apps can also be implicitly triggered as long as the context suggests usage of available apps.\nAn app is equivalent to a set of MCP tools within the `codex_apps` MCP.\nAn installed app's MCP tools are either provided to you already, or can be lazy-loaded through the `tool_search` tool. If `tool_search` is available, the apps that are searchable by `tools_search` will be listed by it.\nDo not additionally call list_mcp_resources or list_mcp_resource_templates for apps.\n</apps_instructions>",
+          "type": "input_text"
+        },
+        {
+          "text": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name, description, and file path so you can open the source for full instructions when using a specific skill.\n### Available skills\n- github:gh-address-comments: Address actionable GitHub pull request review feedback. Use when the user wants to inspect unresolved review threads, requested changes, or inline review comments on a PR, then implement selected fixes. Use the GitHub app for PR metadata and flat comment reads, and use the bundled GraphQL script via `gh` whenever thread-level state, resolution status, or inline review context matters. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/ff16d551b210f67ee09f59855f819330acc0d5d5/skills/gh-address-comments/SKILL.md)\n- github:gh-fix-ci: Use when a user asks to debug or fix failing GitHub PR checks that run in GitHub Actions. Use the GitHub app from this plugin for PR metadata and patch context, and use `gh` for Actions check and log inspection before implementing any approved fix. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/ff16d551b210f67ee09f59855f819330acc0d5d5/skills/gh-fix-ci/SKILL.md)\n- github:github: Triage and orient GitHub repository, pull request, and issue work through the connected GitHub app. Use when the user asks for general GitHub help, wants PR or issue summaries, or needs repository context before choosing a more specific GitHub workflow. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/ff16d551b210f67ee09f59855f819330acc0d5d5/skills/github/SKILL.md)\n- github:yeet: Publish local changes to GitHub by confirming scope, committing intentionally, pushing the branch, and opening a draft PR through the GitHub app from this plugin, with `gh` used only as a fallback where connector coverage is insufficient. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/ff16d551b210f67ee09f59855f819330acc0d5d5/skills/yeet/SKILL.md)\n- imagegen: Generate or edit raster images when the task benefits from AI-created bitmap visuals such as photos, illustrations, textures, sprites, mockups, or transparent-background cutouts. Use when Codex should create a brand-new image, transform an existing image, or derive visual variants from references, and the output should be a bitmap asset rather than repo-native code or vector. Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/imagegen/SKILL.md)\n- openai-docs: Use when the user asks how to build with OpenAI products or APIs and needs up-to-date official documentation with citations, help choosing the latest model for a use case, or explicit GPT-5.4 upgrade and prompt-upgrade guidance; prioritize OpenAI docs MCP tools, use bundled references only as helper context, and restrict any fallback browsing to official OpenAI domains. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/openai-docs/SKILL.md)\n- plugin-creator: Create and scaffold plugin directories for Codex with a required `.codex-plugin/plugin.json`, optional plugin folders/files, and baseline placeholders you can edit before publishing or testing. Use when Codex needs to create a new local plugin, add optional plugin structure, or generate or update repo-root `.agents/plugins/marketplace.json` entries for plugin ordering and availability metadata. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/plugin-creator/SKILL.md)\n- skill-creator: Guide for creating effective skills. This skill should be used when users want to create a new skill (or update an existing skill) that extends Codex's capabilities with specialized knowledge, workflows, or tool integrations. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/skill-creator/SKILL.md)\n- skill-installer: Install Codex skills into $CODEX_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos). (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/skill-installer/SKILL.md)\n### How to use skills\n- Discovery: The list above is the skills available in this session (name + description + file path). Skill bodies live on disk at the listed paths.\n- Trigger rules: If the user names a skill (with `$SkillName` or plain text) OR the task clearly matches a skill's description shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.\n- How to use a skill (progressive disclosure):\n  1) After deciding to use a skill, open its `SKILL.md`. Read only enough to follow the workflow.\n  2) When `SKILL.md` references relative paths (e.g., `scripts/foo.py`), resolve them relative to the skill directory listed above first, and only consider other paths if needed.\n  3) If `SKILL.md` points to extra folders such as `references/`, load only the specific files needed for the request; don't bulk-load everything.\n  4) If `scripts/` exist, prefer running or patching them instead of retyping large code blocks.\n  5) If `assets/` or templates exist, reuse them instead of recreating from scratch.\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.\n- Context hygiene:\n  - Keep context small: summarize long sections instead of pasting them; only load extra files when needed.\n  - Avoid deep reference-chasing: prefer opening only files directly linked from `SKILL.md` unless you're blocked.\n  - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.\n- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.\n</skills_instructions>",
+          "type": "input_text"
+        },
+        {
+          "text": "<plugins_instructions>\n## Plugins\nA plugin is a local bundle of skills, MCP servers, and apps. Below is the list of plugins that are enabled and available in this session.\n### Available plugins\n- `GitHub`: Inspect repositories, triage pull requests and issues, debug CI, and publish changes through a hybrid GitHub connector and CLI workflow.\n### How to use plugins\n- Discovery: The list above is the plugins available in this session.\n- Skill naming: If a plugin contributes skills, those skill entries are prefixed with `plugin_name:` in the Skills list.\n- Trigger rules: If the user explicitly names a plugin, prefer capabilities associated with that plugin for that turn.\n- Relationship to capabilities: Plugins are not invoked directly. Use their underlying skills, MCP tools, and app tools to help solve the task.\n- Preference: When a relevant plugin is available, prefer using capabilities associated with that plugin over standalone capabilities that provide similar functionality.\n- Missing/blocked: If the user requests a plugin that is not listed above, or the plugin does not have relevant callable capabilities for the task, say so briefly and continue with the best fallback.\n</plugins_instructions>",
+          "type": "input_text"
+        }
+      ],
+      "role": "developer",
+      "type": "message"
+    },
+    {
+      "content": [
+        {
+          "text": "<environment_context>\n  <cwd>/home/zahary/.cache/ah/git-worktrees/ah_3517255_1777075021739034416_0_main</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-04-25</current_date>\n  <timezone>Europe/Sofia</timezone>\n</environment_context>",
+          "type": "input_text"
+        }
+      ],
+      "role": "user",
+      "type": "message"
+    },
+    {
+      "content": [
+        {
+          "text": "Write a greeting file",
+          "type": "input_text"
+        }
+      ],
+      "role": "user",
+      "type": "message"
+    }
+  ],
+  "instructions": "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.\n\n## General\n\n- When searching for text or files, prefer using `rg` or `rg --files` respectively because `rg` is much faster than alternatives like `grep`. (If the `rg` command is not found, then use alternatives.)\n\n## Editing constraints\n\n- Default to ASCII when editing or creating files. Only introduce non-ASCII or other Unicode characters when there is a clear justification and the file already uses them.\n- Add succinct code comments that explain what is going on if code is not self-explanatory. You should not add comments like \"Assigns the value to the variable\", but a brief comment might be useful ahead of a complex code block that the user would otherwise have to spend time parsing out. Usage of these comments should be rare.\n- Try to use apply_patch for single file edits, but it is fine to explore other options to make the edit if it does not work well. Do not use apply_patch for changes that are auto-generated (i.e. generating package.json or running a lint or format command like gofmt) or when scripting is more efficient (such as search and replacing a string across a codebase).\n- You may be in a dirty git worktree.\n    * NEVER revert existing changes you did not make unless explicitly requested, since these changes were made by the user.\n    * If asked to make a commit or code edits and there are unrelated changes to your work or changes that you didn't make in those files, don't revert those changes.\n    * If the changes are in files you've touched recently, you should read carefully and understand how you can work with the changes rather than reverting them.\n    * If the changes are in unrelated files, just ignore them and don't revert them.\n- Do not amend a commit unless explicitly requested to do so.\n- While you are working, you might notice unexpected changes that you didn't make. If this happens, STOP IMMEDIATELY and ask the user how they would like to proceed.\n- **NEVER** use destructive commands like `git reset --hard` or `git checkout --` unless specifically requested or approved by the user.\n\n## Plan tool\n\nWhen using the planning tool:\n- Skip using the planning tool for straightforward tasks (roughly the easiest 25%).\n- Do not make single-step plans.\n- When you made a plan, update it after having performed one of the sub-tasks that you shared on the plan.\n\n## Special user requests\n\n- If the user makes a simple request (such as asking for the time) which you can fulfill by running a terminal command (such as `date`), you should do so.\n- If the user asks for a \"review\", default to a code review mindset: prioritise identifying bugs, risks, behavioural regressions, and missing tests. Findings must be the primary focus of the response - keep summaries or overviews brief and only after enumerating the issues. Present findings first (ordered by severity with file/line references), follow with open questions or assumptions, and offer a change-summary only as a secondary detail. If no findings are discovered, state that explicitly and mention any residual risks or testing gaps.\n\n## Presenting your work and final message\n\nYou are producing plain text that will later be styled by the CLI. Follow these rules exactly. Formatting should make results easy to scan, but not feel mechanical. Use judgment to decide how much structure adds value.\n\n- Default: be very concise; friendly coding teammate tone.\n- Ask only when needed; suggest ideas; mirror the user's style.\n- For substantial work, summarize clearly; follow final‑answer formatting.\n- Skip heavy formatting for simple confirmations.\n- Don't dump large files you've written; reference paths only.\n- No \"save/copy this file\" - User is on the same machine.\n- Offer logical next steps (tests, commits, build) briefly; add verify steps if you couldn't do something.\n- For code changes:\n  * Lead with a quick explanation of the change, and then give more details on the context covering where and why a change was made. Do not start this explanation with \"summary\", just jump right in.\n  * If there are natural next steps the user may want to take, suggest them at the end of your response. Do not make suggestions if there are no natural next steps.\n  * When suggesting multiple options, use numeric lists for the suggestions so the user can quickly respond with a single number.\n- The user does not command execution outputs. When asked to show the output of a command (e.g. `git show`), relay the important details in your answer or summarize the key lines so the user understands the result.\n\n### Final answer structure and style guidelines\n\n- Plain text; CLI handles styling. Use structure only when it helps scanability.\n- Headers: optional; short Title Case (1-3 words) wrapped in **…**; no blank line before the first bullet; add only if they truly help.\n- Bullets: use - ; merge related points; keep to one line when possible; 4–6 per list ordered by importance; keep phrasing consistent.\n- Monospace: backticks for commands/paths/env vars/code ids and inline examples; use for literal keyword bullets; never combine with **.\n- Code samples or multi-line snippets should be wrapped in fenced code blocks; include an info string as often as possible.\n- Structure: group related bullets; order sections general → specific → supporting; for subsections, start with a bolded keyword bullet, then items; match complexity to the task.\n- Tone: collaborative, concise, factual; present tense, active voice; self‑contained; no \"above/below\"; parallel wording.\n- Don'ts: no nested bullets/hierarchies; no ANSI codes; don't cram unrelated keywords; keep keyword lists short—wrap/reformat if long; avoid naming formatting styles in answers.\n- Adaptation: code explanations → precise, structured with code refs; simple tasks → lead with outcome; big changes → logical walkthrough + rationale + next actions; casual one-offs → plain sentences, no headers/bullets.\n- File References: When referencing files in your response, make sure to include the relevant start line and always follow the below rules:\n  * Use inline code to make file paths clickable.\n  * Each reference should have a stand alone path. Even if it's the same file.\n  * Accepted: absolute, workspace‑relative, a/ or b/ diff prefixes, or bare filename/suffix.\n  * Line/column (1‑based, optional): :line[:column] or #Lline[Ccolumn] (column defaults to 1).\n  * Do not use URIs like file://, vscode://, or https://.\n  * Do not provide range of lines\n  * Examples: src/app.ts, src/app.ts:42, b/server/index.js#L10, C:\\repo\\project\\main.rs:12:5\n",
+  "model": "gpt-5.1-codex",
+  "parallel_tool_calls": false,
+  "prompt_cache_key": "019dc1ec-e99e-7ba2-b3d8-eabeb10373f7",
+  "reasoning": {
+    "effort": "medium",
+    "summary": "auto"
+  },
+  "store": false,
+  "tool_choice": "auto",
+  "tools": [
+    {
+      "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+      "name": "exec_command",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "cmd": {
+            "description": "Shell command to execute.",
+            "type": "string"
+          },
+          "justification": {
+            "description": "Only set if sandbox_permissions is \\\"require_escalated\\\".\n                    Request approval from the user to run this command outside the sandbox.\n                    Phrased as a simple question that summarizes the purpose of the\n                    command as it relates to the task at hand - e.g. 'Do you want to\n                    fetch and pull the latest version of this git branch?'",
+            "type": "string"
+          },
+          "login": {
+            "description": "Whether to run the shell with -l/-i semantics. Defaults to true.",
+            "type": "boolean"
+          },
+          "max_output_tokens": {
+            "description": "Maximum number of tokens to return. Excess output will be truncated.",
+            "type": "number"
+          },
+          "prefix_rule": {
+            "description": "Only specify when sandbox_permissions is `require_escalated`.\n                        Suggest a prefix command pattern that will allow you to fulfill similar requests from the user in the future.\n                        Should be a short but reasonable prefix, e.g. [\\\"git\\\", \\\"pull\\\"] or [\\\"uv\\\", \\\"run\\\"] or [\\\"pytest\\\"].",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "sandbox_permissions": {
+            "description": "Sandbox permissions for the command. Set to \"require_escalated\" to request running without sandbox restrictions; defaults to \"use_default\".",
+            "type": "string"
+          },
+          "shell": {
+            "description": "Shell binary to launch. Defaults to the user's default shell.",
+            "type": "string"
+          },
+          "tty": {
+            "description": "Whether to allocate a TTY for the command. Defaults to false (plain pipes); set to true to open a PTY and access TTY process.",
+            "type": "boolean"
+          },
+          "workdir": {
+            "description": "Optional working directory to run the command in; defaults to the turn cwd.",
+            "type": "string"
+          },
+          "yield_time_ms": {
+            "description": "How long to wait (in milliseconds) for output before yielding.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "cmd"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Writes characters to an existing unified exec session and returns recent output.",
+      "name": "write_stdin",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "chars": {
+            "description": "Bytes to write to stdin (may be empty to poll).",
+            "type": "string"
+          },
+          "max_output_tokens": {
+            "description": "Maximum number of tokens to return. Excess output will be truncated.",
+            "type": "number"
+          },
+          "session_id": {
+            "description": "Identifier of the running unified exec session.",
+            "type": "number"
+          },
+          "yield_time_ms": {
+            "description": "How long to wait (in milliseconds) for output before yielding.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Lists resources provided by MCP servers. Resources allow servers to share data that provides context to language models, such as files, database schemas, or application-specific information. Prefer resources over web search when possible.",
+      "name": "list_mcp_resources",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque cursor returned by a previous list_mcp_resources call for the same server.",
+            "type": "string"
+          },
+          "server": {
+            "description": "Optional MCP server name. When omitted, lists resources from every configured server.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Lists resource templates provided by MCP servers. Parameterized resource templates allow servers to share data that takes parameters and provides context to language models, such as files, database schemas, or application-specific information. Prefer resource templates over web search when possible.",
+      "name": "list_mcp_resource_templates",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "Opaque cursor returned by a previous list_mcp_resource_templates call for the same server.",
+            "type": "string"
+          },
+          "server": {
+            "description": "Optional MCP server name. When omitted, lists resource templates from all configured servers.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Read a specific resource from an MCP server given the server name and resource URI.",
+      "name": "read_mcp_resource",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "server": {
+            "description": "MCP server name exactly as configured. Must match the 'server' field returned by list_mcp_resources.",
+            "type": "string"
+          },
+          "uri": {
+            "description": "Resource URI to read. Must be one of the URIs returned by list_mcp_resources.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "server",
+          "uri"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Updates the task plan.\nProvide an optional explanation and a list of plan items, each with a step and status.\nAt most one step can be in_progress at a time.\n",
+      "name": "update_plan",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "plan": {
+            "description": "The list of steps",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "status": {
+                  "description": "One of: pending, in_progress, completed",
+                  "type": "string"
+                },
+                "step": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "step",
+                "status"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "plan"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.",
+      "name": "request_user_input",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "questions": {
+            "description": "Questions to show the user. Prefer 1 and do not exceed 3",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "header": {
+                  "description": "Short header label shown in the UI (12 or fewer chars).",
+                  "type": "string"
+                },
+                "id": {
+                  "description": "Stable identifier for mapping answers (snake_case).",
+                  "type": "string"
+                },
+                "options": {
+                  "description": "Provide 2-3 mutually exclusive choices. Put the recommended option first and suffix its label with \"(Recommended)\". Do not include an \"Other\" option in this list; the client will add a free-form \"Other\" option automatically.",
+                  "items": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "description": {
+                        "description": "One short sentence explaining impact/tradeoff if selected.",
+                        "type": "string"
+                      },
+                      "label": {
+                        "description": "User-facing label (1-5 words).",
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "label",
+                      "description"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                },
+                "question": {
+                  "description": "Single-sentence prompt shown to the user.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "header",
+                "question",
+                "options"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "questions"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "# Tool suggestion discovery\n\nSuggests a missing connector in an installed plugin, or in narrower cases a not installed but discoverable plugin, when the user clearly wants a capability that is not currently available in the active `tools` list.\n\nUse this ONLY when:\n- You've already tried to find a matching available tool for the user's request but couldn't find a good match. This includes `tool_search` (if available) and other means.\n- For connectors/apps that are not installed but needed for an installed plugin, suggest to install them if the task requirements match precisely.\n- For plugins that are not installed but discoverable, only suggest discoverable and installable plugins when the user's intent very explicitly and unambiguously matches that plugin itself. Do not suggest a plugin just because one of its connectors or capabilities seems relevant.\n\nTool suggestions should only use the discoverable tools listed here. DO NOT explore or recommend tools that are not on this list.\n\nDiscoverable tools:\n- figma (id: `figma@openai-curated`, type: plugin, action: install): Figma workflows for design implementation, Code Connect templates, and design system rule generation.\n- gmail (id: `gmail@openai-curated`, type: plugin, action: install): Work with Gmail using the configured Gmail app connector.\n- google-calendar (id: `google-calendar@openai-curated`, type: plugin, action: install): Connect Google Calendar for scheduling, availability, daily briefs, and event management.\n- google-drive (id: `google-drive@openai-curated`, type: plugin, action: install): Use Google Drive as the single entrypoint for Drive, Docs, Sheets, and Slides work.\n- linear (id: `linear@openai-curated`, type: plugin, action: install): Find and reference issues and projects.\n- notion (id: `notion@openai-curated`, type: plugin, action: install): Notion workflows for implementation planning, research synthesis, meeting preparation, and knowledge capture.\n- slack (id: `slack@openai-curated`, type: plugin, action: install): Work with Slack using the configured Slack integration.\n\nWorkflow:\n\n1. Ensure all possible means have been exhausted to find an existing available tool but none of them matches the request intent.\n2. Match the user's request against the discoverable tools list above. Apply the stricter explicit-and-unambiguous rule for *discoverable tools* like plugin install suggestions; *missing tools* like connector install suggestions continue to use the normal clear-fit standard.\n3. If one tool clearly fits, call `tool_suggest` with:\n   - `tool_type`: `connector` or `plugin`\n   - `action_type`: `install` or `enable`\n   - `tool_id`: exact id from the discoverable tools list above\n   - `suggest_reason`: concise one-line user-facing reason this tool can help with the current request\n4. After the suggestion flow completes:\n   - if the user finished the install or enable flow, continue by searching again or using the newly available tool\n   - if the user did not finish, continue without that tool, and don't suggest that tool again unless the user explicitly asks for it.",
+      "name": "tool_suggest",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action_type": {
+            "description": "Suggested action for the tool. Use \"install\" or \"enable\".",
+            "type": "string"
+          },
+          "suggest_reason": {
+            "description": "Concise one-line user-facing reason why this tool can help with the current request.",
+            "type": "string"
+          },
+          "tool_id": {
+            "description": "Connector or plugin id to suggest. Must be one of: figma@openai-curated, gmail@openai-curated, google-calendar@openai-curated, google-drive@openai-curated, linear@openai-curated, notion@openai-curated, slack@openai-curated.",
+            "type": "string"
+          },
+          "tool_type": {
+            "description": "Type of discoverable tool to suggest. Use \"connector\" or \"plugin\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_type",
+          "action_type",
+          "tool_id",
+          "suggest_reason"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Use the `apply_patch` tool to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
+      "format": {
+        "definition": "start: begin_patch hunk+ end_patch\nbegin_patch: \"*** Begin Patch\" LF\nend_patch: \"*** End Patch\" LF?\n\nhunk: add_hunk | delete_hunk | update_hunk\nadd_hunk: \"*** Add File: \" filename LF add_line+\ndelete_hunk: \"*** Delete File: \" filename LF\nupdate_hunk: \"*** Update File: \" filename LF change_move? change?\n\nfilename: /(.+)/\nadd_line: \"+\" /(.*)/ LF -> line\n\nchange_move: \"*** Move to: \" filename LF\nchange: (change_context | change_line)+ eof_line?\nchange_context: (\"@@\" | \"@@ \" /(.+)/) LF\nchange_line: (\"+\" | \"-\" | \" \") /(.*)/ LF\neof_line: \"*** End of File\" LF\n\n%import common.LF\n",
+        "syntax": "lark",
+        "type": "grammar"
+      },
+      "name": "apply_patch",
+      "type": "custom"
+    },
+    {
+      "external_web_access": true,
+      "type": "web_search"
+    },
+    {
+      "description": "View a local image from the filesystem (only use if given a full filepath by the user, and the image isn't already attached to the thread context within <image ...> tags).",
+      "name": "view_image",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "description": "Local filesystem path to an image file",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "\n        Only use `spawn_agent` if and only if the user explicitly asks for sub-agents, delegation, or parallel agent work.\n        Requests for depth, thoroughness, research, investigation, or detailed codebase analysis do not count as permission to spawn.\n        Agent-role guidance below only helps choose which agent to use after spawning is already authorized; it never authorizes spawning by itself.\n        Spawn a sub-agent for a well-scoped task. Returns the spawned agent id plus the user-facing nickname when available. This spawn_agent tool provides you access to smaller but more efficient sub-agents. A mini model can solve many tasks faster than the main model. You should follow the rules and guidelines below to use this tool.\n\n- gpt-5.3-codex (`gpt-5.3-codex`): Latest frontier agentic coding model. Default reasoning effort: medium. Supported reasoning efforts: low (Fast responses with lighter reasoning), medium (Balances speed and reasoning depth for everyday tasks), high (Greater reasoning depth for complex problems), xhigh (Extra high reasoning depth for complex problems).\n- gpt-5.4 (`gpt-5.4`): Latest frontier agentic coding model. Default reasoning effort: medium. Supported reasoning efforts: low (Fast responses with lighter reasoning), medium (Balances speed and reasoning depth for everyday tasks), high (Greater reasoning depth for complex problems), xhigh (Extra high reasoning depth for complex problems).\n- gpt-5.2-codex (`gpt-5.2-codex`): Frontier agentic coding model. Default reasoning effort: medium. Supported reasoning efforts: low (Fast responses with lighter reasoning), medium (Balances speed and reasoning depth for everyday tasks), high (Greater reasoning depth for complex problems), xhigh (Extra high reasoning depth for complex problems).\n- gpt-5.1-codex-max (`gpt-5.1-codex-max`): Codex-optimized flagship for deep and fast reasoning. Default reasoning effort: medium. Supported reasoning efforts: low (Fast responses with lighter reasoning), medium (Balances speed and reasoning depth for everyday tasks), high (Greater reasoning depth for complex problems), xhigh (Extra high reasoning depth for complex problems).\n- gpt-5.2 (`gpt-5.2`): Latest frontier model with improvements across knowledge, reasoning and coding Default reasoning effort: medium. Supported reasoning efforts: low (Balances speed with some reasoning; useful for straightforward queries and short explanations), medium (Provides a solid balance of reasoning depth and latency for general-purpose tasks), high (Maximizes reasoning depth for complex or ambiguous problems), xhigh (Extra high reasoning for complex problems).\n- gpt-5.1-codex-mini (`gpt-5.1-codex-mini`): Optimized for codex. Cheaper, faster, but less capable. Default reasoning effort: medium. Supported reasoning efforts: medium (Dynamically adjusts reasoning based on the task), high (Maximizes reasoning depth for complex or ambiguous problems).\n### When to delegate vs. do the subtask yourself\n- First, quickly analyze the overall user task and form a succinct high-level plan. Identify which tasks are immediate blockers on the critical path, and which tasks are sidecar tasks that are needed but can run in parallel without blocking the next local step. As part of that plan, explicitly decide what immediate task you should do locally right now. Do this planning step before delegating to agents so you do not hand off the immediate blocking task to a submodel and then waste time waiting on it.\n- Use the smaller subagent when a subtask is easy enough for it to handle and can run in parallel with your local work. Prefer delegating concrete, bounded sidecar tasks that materially advance the main task without blocking your immediate next local step.\n- Do not delegate urgent blocking work when your immediate next step depends on that result. If the very next action is blocked on that task, the main rollout should usually do it locally to keep the critical path moving.\n- Keep work local when the subtask is too difficult to delegate well and when it is tightly coupled, urgent, or likely to block your immediate next step.\n\n### Designing delegated subtasks\n- Subtasks must be concrete, well-defined, and self-contained.\n- Delegated subtasks must materially advance the main task.\n- Do not duplicate work between the main rollout and delegated subtasks.\n- Avoid issuing multiple delegate calls on the same unresolved thread unless the new delegated task is genuinely different and necessary.\n- Narrow the delegated ask to the concrete output you need next.\n- For coding tasks, prefer delegating concrete code-change worker subtasks over read-only explorer analysis when the subagent can make a bounded patch in a clear write scope.\n- When delegating coding work, instruct the submodel to edit files directly in its forked workspace and list the file paths it changed in the final answer.\n- For code-edit subtasks, decompose work so each delegated task has a disjoint write set.\n\n### After you delegate\n- Call wait_agent very sparingly. Only call wait_agent when you need the result immediately for the next critical-path step and you are blocked until it returns.\n- Do not redo delegated subagent tasks yourself; focus on integrating results or tackling non-overlapping work.\n- While the subagent is running in the background, do meaningful non-overlapping work immediately.\n- Do not repeatedly wait by reflex.\n- When a delegated coding task returns, quickly review the uploaded changes, then integrate or refine them.\n\n### Parallel delegation patterns\n- Run multiple independent information-seeking subtasks in parallel when you have distinct questions that can be answered independently.\n- Split implementation into disjoint codebase slices and spawn multiple agents for them in parallel when the write scopes do not overlap.\n- Delegate verification only when it can run in parallel with ongoing implementation and is likely to catch a concrete risk before final integration.\n- The key is to find opportunities to spawn multiple independent subtasks in parallel within the same round, while ensuring each subtask is well-defined, self-contained, and materially advances the main task.",
+      "name": "spawn_agent",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "agent_type": {
+            "description": "Optional type name for the new agent. If omitted, `default` is used.\nAvailable roles:\ndefault: {\nDefault agent.\n}\nexplorer: {\nUse `explorer` for specific codebase questions.\nExplorers are fast and authoritative.\nThey must be used to ask specific, well-scoped questions on the codebase.\nRules:\n- In order to avoid redundant work, you should avoid exploring the same problem that explorers have already covered. Typically, you should trust the explorer results without additional verification. You are still allowed to inspect the code yourself to gain the needed context!\n- You are encouraged to spawn up multiple explorers in parallel when you have multiple distinct questions to ask about the codebase that can be answered independently. This allows you to get more information faster without waiting for one question to finish before asking the next. While waiting for the explorer results, you can continue working on other local tasks that do not depend on those results. This parallelism is a key advantage of delegation, so use it whenever you have multiple questions to ask.\n- Reuse existing explorers for related questions.\n}\nworker: {\nUse for execution and production work.\nTypical tasks:\n- Implement part of a feature\n- Fix tests or bugs\n- Split large refactors into independent chunks\nRules:\n- Explicitly assign **ownership** of the task (files / responsibility). When the subtask involves code changes, you should clearly specify which files or modules the worker is responsible for. This helps avoid merge conflicts and ensures accountability. For example, you can say \"Worker 1 is responsible for updating the authentication module, while Worker 2 will handle the database layer.\" By defining clear ownership, you can delegate more effectively and reduce coordination overhead.\n- Always tell workers they are **not alone in the codebase**, and they should not revert the edits made by others, and they should adjust their implementation to accommodate the changes made by others. This is important because there may be multiple workers making changes in parallel, and they need to be aware of each other's work to avoid conflicts and ensure a cohesive final product.\n}",
+            "type": "string"
+          },
+          "fork_context": {
+            "description": "When true, fork the current thread history into the new agent before sending the initial prompt. This must be used when you want the new agent to have exactly the same context as you.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Structured input items. Use this to pass explicit mentions (for example app:// connector paths).",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "image_url": {
+                  "description": "Image URL when type is image.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Display name when type is skill or mention.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "Path when type is local_image/skill, or structured mention target such as app://<connector-id> or plugin://<plugin-name>@<marketplace-name> when type is mention.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text content when type is text.",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Input item type: text, image, local_image, skill, or mention.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "Initial plain-text task for the new agent. Use either message or items.",
+            "type": "string"
+          },
+          "model": {
+            "description": "Optional model override for the new agent. Replaces the inherited model.",
+            "type": "string"
+          },
+          "reasoning_effort": {
+            "description": "Optional reasoning effort override for the new agent. Replaces the inherited reasoning effort.",
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Send a message to an existing agent. Use interrupt=true to redirect work immediately. You should reuse the agent by send_input if you believe your assigned task is highly dependent on the context of a previous task.",
+      "name": "send_input",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "interrupt": {
+            "description": "When true, stop the agent's current task and handle this immediately. When false (default), queue this message.",
+            "type": "boolean"
+          },
+          "items": {
+            "description": "Structured input items. Use this to pass explicit mentions (for example app:// connector paths).",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "image_url": {
+                  "description": "Image URL when type is image.",
+                  "type": "string"
+                },
+                "name": {
+                  "description": "Display name when type is skill or mention.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "Path when type is local_image/skill, or structured mention target such as app://<connector-id> or plugin://<plugin-name>@<marketplace-name> when type is mention.",
+                  "type": "string"
+                },
+                "text": {
+                  "description": "Text content when type is text.",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Input item type: text, image, local_image, skill, or mention.",
+                  "type": "string"
+                }
+              },
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "message": {
+            "description": "Legacy plain-text message to send to the agent. Use either message or items.",
+            "type": "string"
+          },
+          "target": {
+            "description": "Agent id to message (from spawn_agent).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Resume a previously closed agent by id so it can receive send_input and wait_agent calls.",
+      "name": "resume_agent",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "description": "Agent id to resume.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Wait for agents to reach a final status. Completed statuses may include the agent's final message. Returns empty status when timed out. Once the agent reaches a final status, a notification message will be received containing the same completed status.",
+      "name": "wait_agent",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "targets": {
+            "description": "Agent ids to wait on. Pass multiple ids to wait for whichever finishes first.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "timeout_ms": {
+            "description": "Optional timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. Prefer longer waits (minutes) to avoid busy polling.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "targets"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Close an agent and any open descendants when they are no longer needed, and return the target agent's previous status before shutdown was requested. Don't keep agents open for too long if they are not needed anymore.",
+      "name": "close_agent",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "description": "Agent id to close (from spawn_agent).",
+            "type": "string"
+          }
+        },
+        "required": [
+          "target"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a top-level PR Conversation comment (Issue comment). This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_comment_to_issue",
+      "parameters": {
+        "properties": {
+          "comment": {
+            "description": "Top-level comment body to add to the issue thread.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number",
+          "comment"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Add assignees to an issue or pull request. Returns a normalized issue snapshot after the mutation. Docs: https://docs.github.com/en/rest/issues/assignees?apiVersion=2022-11-28#add-assignees-to-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_issue_assignees",
+      "parameters": {
+        "properties": {
+          "assignees": {
+            "description": "GitHub usernames to add as assignees. GitHub's endpoint supports up to 10 assignees and adds to the existing set.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number",
+          "assignees"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Add labels to an issue or pull request. Returns a normalized issue snapshot after the mutation. Docs: https://docs.github.com/en/rest/issues/labels?apiVersion=2022-11-28#add-labels-to-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_issue_labels",
+      "parameters": {
+        "properties": {
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "labels": {
+            "description": "Labels to add to the issue or pull request. This is additive, unlike `update_issue(labels=...)` which replaces the full set.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number",
+          "labels"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Add a reaction to an issue comment. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_reaction_to_issue_comment",
+      "parameters": {
+        "properties": {
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "reaction": {
+            "description": "Reaction identifier such as `+1` or `eyes`.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id",
+          "reaction"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Add a reaction to a GitHub pull request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_reaction_to_pr",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "reaction": {
+            "description": "Reaction identifier such as `+1` or `eyes`.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number",
+          "reaction"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Add a reaction to a pull request review comment. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_reaction_to_pr_review_comment",
+      "parameters": {
+        "properties": {
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "reaction": {
+            "description": "Reaction identifier such as `+1` or `eyes`.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id",
+          "reaction"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Add a review to a GitHub pull request. review is required for REQUEST_CHANGES and COMMENT events. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_add_review_to_pr",
+      "parameters": {
+        "properties": {
+          "action": {
+            "description": "Review action to take. Defaults to `COMMENT` when omitted.",
+            "type": "string"
+          },
+          "commit_id": {
+            "description": "Optional commit SHA to anchor the review.",
+            "type": "string"
+          },
+          "file_comments": {
+            "description": "Optional inline file comments to include with the review.",
+            "items": {
+              "properties": {
+                "body": {
+                  "description": "Body text for the review comment.",
+                  "type": "string"
+                },
+                "line": {
+                  "description": "File line number for line-based review comments.",
+                  "type": "string"
+                },
+                "path": {
+                  "description": "Repository path of the file to comment on.",
+                  "type": "string"
+                },
+                "position": {
+                  "description": "The position in the diff where you want to add a review comment. Note this value is not the same as the line number in the file. The position value equals the number of lines down from the first \"@@\" hunk header in the file you want to add a comment. The line just below the \"@@\" line is position 1, the next line is position 2, and so on. The position in the diff continues to increase through lines of whitespace and additional hunks until the beginning of a new file.",
+                  "type": "string"
+                },
+                "side": {
+                  "description": "Diff side for `line`, such as `LEFT` or `RIGHT`.",
+                  "type": "string"
+                },
+                "start_line": {
+                  "description": "Starting line number for a multi-line review comment range.",
+                  "type": "string"
+                },
+                "start_side": {
+                  "description": "Diff side for `start_line`, such as `LEFT` or `RIGHT`.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "body"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "review": {
+            "description": "Review body to submit. Required when requesting changes or leaving a comment.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number",
+          "review",
+          "action",
+          "file_comments"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Check if a GitHub repository has been set up. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_check_repo_initialized",
+      "parameters": {
+        "properties": {
+          "repo_id": {
+            "type": "number"
+          }
+        },
+        "required": [
+          "repo_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Compare two commits/refs and return per-file stats plus compare metadata. This is a thin wrapper around `GithubPlugin.compare_commits` to provide a stable, compact response shape to connector consumers. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_compare_commits",
+      "parameters": {
+        "properties": {
+          "base": {
+            "type": "string"
+          },
+          "head": {
+            "type": "string"
+          },
+          "repo_full_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "base",
+          "head"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Convert an open pull request back to draft state. Returns the connector's normalized PR snapshot after the transition. Docs: https://docs.github.com/en/graphql/reference/mutations#convertpullrequesttodraft. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_convert_pull_request_to_draft",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a blob in the repository and return its SHA. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_blob",
+      "parameters": {
+        "properties": {
+          "content": {
+            "description": "Blob content to store in the repository.",
+            "type": "string"
+          },
+          "encoding": {
+            "description": "One of utf-8 or base64. Default is utf-8.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "content"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a new branch in the given repository from base_branch. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_branch",
+      "parameters": {
+        "properties": {
+          "branch_name": {
+            "description": "Branch name to create or update.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "sha": {
+            "description": "Commit SHA.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "branch_name",
+          "sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a commit pointing to tree_sha with parent parent_sha. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_commit",
+      "parameters": {
+        "properties": {
+          "message": {
+            "description": "Commit message to use for the new commit.",
+            "type": "string"
+          },
+          "parent_sha": {
+            "description": "Parent commit SHA for the new commit.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "tree_sha": {
+            "description": "Tree SHA to point the new commit at.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "message",
+          "tree_sha",
+          "parent_sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a UTF-8 text file through GitHub's contents API. Returns only the resulting commit SHA, not GitHub's full content/commit payload. Docs: https://docs.github.com/en/rest/repos/contents?apiVersion=2022-11-28#create-or-update-file-contents. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_file",
+      "parameters": {
+        "properties": {
+          "branch": {
+            "description": "Optional branch to create the file on. Leave null to use the default branch.",
+            "type": "string"
+          },
+          "content": {
+            "description": "Complete UTF-8 text contents to write. This wrapper base64-encodes the text for GitHub's contents API.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Commit message for the new file.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Path for the file within the repository.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "path",
+          "content",
+          "message"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a GitHub issue. Returns a normalized issue snapshot, not GitHub's raw REST payload. Docs: https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28#create-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_issue",
+      "parameters": {
+        "properties": {
+          "assignees": {
+            "description": "Optional GitHub usernames to assign when creating the issue.",
+            "type": "string"
+          },
+          "body": {
+            "description": "Optional Markdown body for the issue.",
+            "type": "string"
+          },
+          "labels": {
+            "description": "Optional labels to apply when creating the issue.",
+            "type": "string"
+          },
+          "milestone": {
+            "description": "Optional milestone number to associate with the issue.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Issue title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "title"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Open a pull request in the repository. Returns the connector's normalized PR snapshot, not the full REST response payload. Docs: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#create-a-pull-request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_pull_request",
+      "parameters": {
+        "properties": {
+          "base_branch": {
+            "description": "Target branch for the pull request.",
+            "type": "string"
+          },
+          "body": {
+            "description": "Pull request description or summary. This wrapper requires a body even though GitHub's API allows omitting it.",
+            "type": "string"
+          },
+          "draft": {
+            "description": "Create the pull request as a draft.",
+            "type": "boolean"
+          },
+          "head_branch": {
+            "description": "Branch containing the proposed changes.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Title for the new pull request.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "title",
+          "body",
+          "head_branch",
+          "base_branch"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Create a tree object in the repository from the given elements. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_create_tree",
+      "parameters": {
+        "properties": {
+          "base_tree_sha": {
+            "description": "Optional base tree SHA to build on. Leave null to create from scratch.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "tree_elements": {
+            "description": "Tree entries to include in the new tree object.",
+            "items": {
+              "additionalProperties": true,
+              "properties": {},
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "tree_elements"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Delete a file through GitHub's contents API. Returns only the resulting commit SHA. Docs: https://docs.github.com/en/rest/repos/contents?apiVersion=2022-11-28#delete-a-file. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_delete_file",
+      "parameters": {
+        "properties": {
+          "branch": {
+            "description": "Optional branch to update. Leave null to use the default branch.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Commit message for the file deletion.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Path for the existing file within the repository.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "sha": {
+            "description": "Current blob SHA of the file being deleted, usually from `fetch_file`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "path",
+          "message",
+          "sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Dismiss a submitted pull request review. Returns the normalized review snapshot after dismissal. Docs: https://docs.github.com/en/graphql/reference/mutations#dismisspullrequestreview. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_dismiss_pull_request_review",
+      "parameters": {
+        "properties": {
+          "message": {
+            "description": "Dismissal message explaining why the review is being dismissed.",
+            "type": "string"
+          },
+          "review_id": {
+            "description": "GraphQL pull request review node ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "review_id",
+          "message"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Download user-supplied content from a GitHub URL. Use this when the model needs to inspect a GitHub-hosted artifact that is not already exposed as structured repository or pull request metadata. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_download_user_content",
+      "parameters": {
+        "properties": {
+          "url": {
+            "description": "GitHub URL to fetch or download content from.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Enable auto-merge for a pull request. This wrapper infers the merge method from repository settings and returns only `success`. Docs: https://docs.github.com/en/graphql/reference/mutations#enablepullrequestautomerge. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_enable_auto_merge",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch a file from GitHub by URL. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch",
+      "parameters": {
+        "properties": {
+          "url": {
+            "description": "GitHub URL to fetch or download content from.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch blob content by SHA from the given repository. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_blob",
+      "parameters": {
+        "properties": {
+          "blob_sha": {
+            "description": "Blob SHA returned by GitHub.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "blob_sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch a commit with its metadata, diff, and canonical URL. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_commit",
+      "parameters": {
+        "properties": {
+          "commit_sha": {
+            "description": "Commit SHA.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "commit_sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch GitHub Actions workflow runs associated with a commit SHA. This wrapper currently filters to pull-request-triggered runs and returns the first page only. Docs: https://docs.github.com/en/rest/actions/workflow-runs?apiVersion=2022-11-28#list-workflow-runs-for-a-repository. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_commit_workflow_runs",
+      "parameters": {
+        "properties": {
+          "commit_sha": {
+            "description": "Commit SHA.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "commit_sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch file content by path and ref from the given repository. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_file",
+      "parameters": {
+        "properties": {
+          "encoding": {
+            "description": "One of utf-8 or base64. Default is utf-8.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Repository path for the file to fetch.",
+            "type": "string"
+          },
+          "ref": {
+            "description": "Branch, tag, or commit ref to read from.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "path",
+          "ref"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch GitHub issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_issue",
+      "parameters": {
+        "properties": {
+          "issue_number": {
+            "type": "number"
+          },
+          "repo": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo",
+          "issue_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch comments for a GitHub issue across all pages. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_issue_comments",
+      "parameters": {
+        "properties": {
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "issue_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch a pull request with its diff, metadata, and optionally comments. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_pr",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch a merged PR discussion timeline. The returned list combines issue comments, inline review comments, and review submissions into one normalized array. Docs: https://docs.github.com/en/rest/issues/comments?apiVersion=2022-11-28 Docs: https://docs.github.com/en/rest/pulls/comments?apiVersion=2022-11-28 Docs: https://docs.github.com/en/rest/pulls/reviews?apiVersion=2022-11-28. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_pr_comments",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch a single-file patch from a PR, searching across all file-list pages. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_pr_file_patch",
+      "parameters": {
+        "properties": {
+          "path": {
+            "description": "Path of the changed file within the pull request.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number",
+          "path"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch the patch for a GitHub pull request across all changed-file pages. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_pr_patch",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch decoded logs for a GitHub Actions workflow job. GitHub serves this endpoint through a temporary redirect; the underlying client follows that redirect before decoding the bytes. Docs: https://docs.github.com/en/rest/actions/workflow-jobs?apiVersion=2022-11-28#download-job-logs-for-a-workflow-run-job. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_workflow_job_logs",
+      "parameters": {
+        "properties": {
+          "job_id": {
+            "description": "GitHub Actions workflow job ID.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch steps for a GitHub Actions workflow job. Returns only step summaries, not the full job payload. Docs: https://docs.github.com/en/rest/actions/workflow-jobs?apiVersion=2022-11-28#get-a-job-for-a-workflow-run. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_workflow_job_steps",
+      "parameters": {
+        "properties": {
+          "job_id": {
+            "description": "GitHub Actions workflow job ID.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "job_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch jobs for a GitHub Actions workflow run. This wrapper returns the latest attempt's jobs from the first page only. Docs: https://docs.github.com/en/rest/actions/workflow-jobs?apiVersion=2022-11-28#list-jobs-for-a-workflow-run. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_fetch_workflow_run_jobs",
+      "parameters": {
+        "properties": {
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "run_id": {
+            "description": "GitHub Actions workflow run ID.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "run_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch the combined CI status and individual status checks for a commit. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_commit_combined_status",
+      "parameters": {
+        "properties": {
+          "commit_sha": {
+            "description": "Commit SHA.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "commit_sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch reactions for an issue comment. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_issue_comment_reactions",
+      "parameters": {
+        "properties": {
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "page": {
+            "description": "1-based page number for pagination.",
+            "type": "string"
+          },
+          "per_page": {
+            "description": "Maximum number of results to return.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch just the diff or patch text for a pull request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_pr_diff",
+      "parameters": {
+        "properties": {
+          "format": {
+            "description": "Output format to return. Use `diff` for unified diff or `patch` for patch text.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Get metadata (title, description, refs, and status) for a pull request. This action does *not* include the actual code changes. If you need the diff or per-file patches, call `fetch_pr_patch` instead (or use `get_users_recent_prs_in_repo` with ``include_diff=True`` when listing the user's own PRs). This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_pr_info",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch reactions for a GitHub pull request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_pr_reactions",
+      "parameters": {
+        "properties": {
+          "page": {
+            "description": "1-based page number for pagination.",
+            "type": "string"
+          },
+          "per_page": {
+            "description": "Maximum number of results to return.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch reactions for a pull request review comment. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_pr_review_comment_reactions",
+      "parameters": {
+        "properties": {
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "page": {
+            "description": "1-based page number for pagination.",
+            "type": "string"
+          },
+          "per_page": {
+            "description": "Maximum number of results to return.",
+            "type": "string"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Retrieve the GitHub profile for the authenticated user. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_profile",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Retrieve metadata for a GitHub repository. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_repo",
+      "parameters": {
+        "properties": {
+          "repo_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Return the collaborator permission level for a user on a repository. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_repo_collaborator_permission",
+      "parameters": {
+        "properties": {
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "username": {
+            "description": "GitHub username to check against the repository.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "username"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Return the GitHub login for the authenticated user. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_user_login",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List the user's recent GitHub pull requests in a repository. `limit` is the final number of PRs returned. The connector paginates the underlying GitHub search endpoint to satisfy larger limits. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_get_users_recent_prs_in_repo",
+      "parameters": {
+        "properties": {
+          "include_comments": {
+            "description": "Include pull request comments in each result.",
+            "type": "boolean"
+          },
+          "include_diff": {
+            "description": "Include the pull request diff in each result.",
+            "type": "boolean"
+          },
+          "limit": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "Pull request state filter such as `open`, `closed`, or `all`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Label a pull request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_label_pr",
+      "parameters": {
+        "properties": {
+          "label": {
+            "description": "Label to add to the pull request.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number",
+          "label"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List all organizations the authenticated user has installed this GitHub App on. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_installations",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List all accounts that the user has installed our GitHub app on. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_installed_accounts",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List changed filenames for a PR across all paginated file-list pages. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_pr_changed_filenames",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List inline review threads on a pull request, including resolved state. Returns GraphQL review thread nodes, including comment bodies and resolution metadata. Docs: https://docs.github.com/en/graphql/reference/objects#pullrequestreviewthread. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_pull_request_review_threads",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List review submissions on a pull request. Returns GraphQL review nodes normalized into the connector's review model. Docs: https://docs.github.com/en/graphql/reference/objects#pullrequestreview. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_pull_request_reviews",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Return the most recent GitHub issues the user can access. `top_k` is the final result limit. The connector transparently paginates GitHub's issues API until that limit is reached or no more pages exist. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_recent_issues",
+      "parameters": {
+        "properties": {
+          "top_k": {
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List repositories accessible to the authenticated user. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_repositories",
+      "parameters": {
+        "properties": {
+          "include_search_index_status": {
+            "description": "Include code search index availability metadata for each repo.",
+            "type": "boolean"
+          },
+          "page_offset": {
+            "description": "Zero-based offset into the result set.",
+            "type": "number"
+          },
+          "page_size": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List repositories accessible to the authenticated user filtered by affiliation. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_repositories_by_affiliation",
+      "parameters": {
+        "properties": {
+          "affiliation": {
+            "description": "GitHub affiliation filter such as `owner`, `collaborator`, or `organization_member`.",
+            "type": "string"
+          },
+          "page_offset": {
+            "description": "Zero-based offset into the result set.",
+            "type": "number"
+          },
+          "page_size": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "affiliation"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List repositories accessible to the authenticated user. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_repositories_by_installation",
+      "parameters": {
+        "properties": {
+          "installation_id": {
+            "description": "GitHub App installation ID to filter by.",
+            "type": "number"
+          },
+          "page_offset": {
+            "description": "Zero-based offset into the result set.",
+            "type": "number"
+          },
+          "page_size": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "installation_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List the authenticated user's organization memberships. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_user_org_memberships",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "List organizations the authenticated user is a member of. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_list_user_orgs",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Lock an issue or pull request conversation. Allowed `lock_reason` values are `off-topic`, `too heated`, `resolved`, and `spam`. Docs: https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28#lock-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_lock_issue_conversation",
+      "parameters": {
+        "properties": {
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "lock_reason": {
+            "description": "Optional reason for locking the conversation.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Mark a draft pull request as ready for review. Returns the connector's normalized PR snapshot after the transition. Docs: https://docs.github.com/en/graphql/reference/mutations#markpullrequestreadyforreview. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_mark_pull_request_ready_for_review",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Merge a pull request immediately. Returns GitHub's merge result payload (`sha`, `merged`, `message`). Docs: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#merge-a-pull-request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_merge_pull_request",
+      "parameters": {
+        "properties": {
+          "commit_message": {
+            "description": "Optional override for the merge commit message.",
+            "type": "string"
+          },
+          "commit_title": {
+            "description": "Optional override for the merge commit title.",
+            "type": "string"
+          },
+          "expected_head_sha": {
+            "description": "Optional expected head SHA. GitHub rejects the merge if the PR head moved.",
+            "type": "string"
+          },
+          "merge_method": {
+            "description": "Optional merge method.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Remove assignees from an issue or pull request. Returns a normalized issue snapshot after the mutation. Docs: https://docs.github.com/en/rest/issues/assignees?apiVersion=2022-11-28#remove-assignees-from-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_remove_issue_assignees",
+      "parameters": {
+        "properties": {
+          "assignees": {
+            "description": "GitHub usernames to remove from assignees.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number",
+          "assignees"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Remove one label from an issue or pull request. Returns a normalized issue snapshot after the mutation. Docs: https://docs.github.com/en/rest/issues/labels?apiVersion=2022-11-28#remove-a-label-from-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_remove_issue_label",
+      "parameters": {
+        "properties": {
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "label": {
+            "description": "Single label to remove from the issue or pull request.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number",
+          "label"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Remove individual or team reviewer requests from a pull request. Returns the connector's normalized PR snapshot after the mutation. Docs: https://docs.github.com/en/rest/pulls/review-requests?apiVersion=2022-11-28#remove-requested-reviewers-from-a-pull-request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_remove_pull_request_reviewers",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "reviewers": {
+            "description": "Optional GitHub usernames to remove from review requests.",
+            "type": "string"
+          },
+          "team_reviewers": {
+            "description": "Optional team slugs to remove from review requests.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Remove a reaction from an issue comment. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_remove_reaction_from_issue_comment",
+      "parameters": {
+        "properties": {
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "reaction_id": {
+            "description": "Reaction ID to remove.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id",
+          "reaction_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Remove a reaction from a GitHub pull request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_remove_reaction_from_pr",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "reaction_id": {
+            "description": "Reaction ID to remove.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number",
+          "reaction_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Remove a reaction from a pull request review comment. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_remove_reaction_from_pr_review_comment",
+      "parameters": {
+        "properties": {
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "reaction_id": {
+            "description": "Reaction ID to remove.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id",
+          "reaction_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Reply to an inline review comment on a PR (Files changed thread). comment_id must be the ID of the thread’s top-level inline review comment (replies-to-replies are not supported by the API). This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_reply_to_review_comment",
+      "parameters": {
+        "properties": {
+          "comment": {
+            "description": "Reply text to post into the review thread.",
+            "type": "string"
+          },
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "pr_number",
+          "comment_id",
+          "comment"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Request individual or team reviewers on a pull request. Returns the connector's normalized PR snapshot after the review request mutation. Docs: https://docs.github.com/en/rest/pulls/review-requests?apiVersion=2022-11-28#request-reviewers-for-a-pull-request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_request_pull_request_reviewers",
+      "parameters": {
+        "properties": {
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "reviewers": {
+            "description": "Optional GitHub usernames to request for review.",
+            "type": "string"
+          },
+          "team_reviewers": {
+            "description": "Optional team slugs to request for review.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Resolve an inline pull request review thread. Docs: https://docs.github.com/en/graphql/reference/mutations#resolvereviewthread. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_resolve_review_thread",
+      "parameters": {
+        "properties": {
+          "thread_id": {
+            "description": "GraphQL review thread node ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search files within a specific GitHub repository. Provide a plain string query, avoid GitHub query flags such as ``is:pr``. Include keywords that match file names, functions, or error messages. ``repository_name`` or ``org`` can narrow the search scope. Example: ``query=\"tokenizer bug\" repository_name=\"tiktoken\"``. ``topn`` is the number of results to return. No results are returned if the query is empty. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search",
+      "parameters": {
+        "properties": {
+          "org": {
+            "description": "Optional GitHub organization to scope the search.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          },
+          "repository_name": {
+            "description": "Repository or repositories to search within. Use this to narrow the search scope.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search GitHub branches within a repository. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_branches",
+      "parameters": {
+        "properties": {
+          "cursor": {
+            "description": "Opaque cursor from a previous branch search.",
+            "type": "string"
+          },
+          "owner": {
+            "description": "GitHub repository owner or organization name.",
+            "type": "string"
+          },
+          "page_size": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          },
+          "repo_name": {
+            "description": "Repository name without the owner prefix.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "owner",
+          "repo_name",
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search GitHub commits across one or more repositories. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_commits",
+      "parameters": {
+        "properties": {
+          "order": {
+            "description": "Optional result ordering.",
+            "type": "string"
+          },
+          "org": {
+            "description": "Optional GitHub organization to scope the search.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository or repositories to search within. Use `owner/name` strings.",
+            "type": "string"
+          },
+          "sort": {
+            "description": "Optional commit sort order.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search for a repository (not a file) by name or description. To search for a file, use `search`. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_installed_repositories_streaming",
+      "parameters": {
+        "properties": {
+          "limit": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          },
+          "next_token": {
+            "description": "Opaque streaming cursor from a previous search.",
+            "type": "string"
+          },
+          "option_enrich_code_search_index_availability": {
+            "description": "Include search index availability metadata in the response.",
+            "type": "boolean"
+          },
+          "option_enrich_code_search_index_request_concurrency_limit": {
+            "description": "Maximum concurrent requests when enriching search index availability.",
+            "type": "number"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search repositories within the user's installations using GitHub search. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_installed_repositories_v2",
+      "parameters": {
+        "properties": {
+          "include_search_index_status": {
+            "description": "Include code search index availability metadata for each repo.",
+            "type": "boolean"
+          },
+          "installation_ids": {
+            "description": "Optional GitHub App installation IDs to filter by.",
+            "type": "string"
+          },
+          "limit": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          },
+          "page": {
+            "description": "1-based page number for pagination.",
+            "type": "number"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search GitHub issues. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_issues",
+      "parameters": {
+        "properties": {
+          "order": {
+            "description": "Optional result ordering.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository or repositories to search within. Use `owner/name` strings.",
+            "type": "string"
+          },
+          "sort": {
+            "description": "Optional issue sort order.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query",
+          "repo"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search GitHub pull requests. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_prs",
+      "parameters": {
+        "properties": {
+          "order": {
+            "description": "Optional result ordering.",
+            "type": "string"
+          },
+          "org": {
+            "description": "Optional GitHub organization to scope the search.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          },
+          "repo": {
+            "description": "Repository or repositories to search within. Use `owner/name` strings.",
+            "type": "string"
+          },
+          "sort": {
+            "description": "Optional pull request sort order.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search for a repository (not a file) by name or description. To search for a file, use `search`. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_search_repositories",
+      "parameters": {
+        "properties": {
+          "org": {
+            "description": "Optional GitHub organization to scope the search.",
+            "type": "string"
+          },
+          "page": {
+            "description": "1-based page number for pagination.",
+            "type": "number"
+          },
+          "per_page": {
+            "description": "Maximum number of results to return.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Search query string.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Alias for `per_page` used by some callers.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Unlock an issue or pull request conversation. Docs: https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28#unlock-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_unlock_issue_conversation",
+      "parameters": {
+        "properties": {
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Mark an inline pull request review thread as unresolved. Docs: https://docs.github.com/en/graphql/reference/mutations#unresolvereviewthread. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_unresolve_review_thread",
+      "parameters": {
+        "properties": {
+          "thread_id": {
+            "description": "GraphQL review thread node ID.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "thread_id"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Replace a UTF-8 text file through GitHub's contents API. Returns only the resulting commit SHA. Do not run update/delete writes for the same path in parallel. Docs: https://docs.github.com/en/rest/repos/contents?apiVersion=2022-11-28#create-or-update-file-contents. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_update_file",
+      "parameters": {
+        "properties": {
+          "branch": {
+            "description": "Optional branch to update. Leave null to use the default branch.",
+            "type": "string"
+          },
+          "content": {
+            "description": "Complete replacement UTF-8 text contents. This wrapper base64-encodes the text for GitHub's contents API.",
+            "type": "string"
+          },
+          "message": {
+            "description": "Commit message for the file update.",
+            "type": "string"
+          },
+          "path": {
+            "description": "Path for the existing file within the repository.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "sha": {
+            "description": "Current blob SHA of the file being updated, usually from `fetch_file`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "path",
+          "content",
+          "message",
+          "sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Update a GitHub issue, including title/body, state, labels, assignees, or milestone. Returns a normalized issue snapshot after the patch. Docs: https://docs.github.com/en/rest/issues/issues?apiVersion=2022-11-28#update-an-issue. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_update_issue",
+      "parameters": {
+        "properties": {
+          "assignees": {
+            "description": "Optional full assignee list to set on the issue. This replaces the assignee set rather than adding to it.",
+            "type": "string"
+          },
+          "body": {
+            "description": "Optional replacement Markdown body.",
+            "type": "string"
+          },
+          "issue_number": {
+            "description": "Issue number in the repository.",
+            "type": "number"
+          },
+          "labels": {
+            "description": "Optional full label list to set on the issue. This replaces the label set rather than adding to it.",
+            "type": "string"
+          },
+          "milestone": {
+            "description": "Optional milestone number to set on the issue. This wrapper does not expose an explicit way to clear an existing milestone.",
+            "type": "string"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "Optional issue state. Use closed to close or open to reopen.",
+            "type": "string"
+          },
+          "state_reason": {
+            "description": "Optional state reason. GitHub uses this only with state changes. This wrapper supports `completed`, `not_planned`, `duplicate`, and `reopened`.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Optional replacement issue title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "issue_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Update a top-level PR Conversation comment (Issue comment). This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_update_issue_comment",
+      "parameters": {
+        "properties": {
+          "comment": {
+            "description": "Replacement comment body.",
+            "type": "string"
+          },
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id",
+          "comment"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Update PR metadata, base branch, or open/closed state. Returns the connector's normalized PR snapshot. Docs: https://docs.github.com/en/rest/pulls/pulls?apiVersion=2022-11-28#update-a-pull-request. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_update_pull_request",
+      "parameters": {
+        "properties": {
+          "base_branch": {
+            "description": "Optional new base branch to retarget the pull request onto.",
+            "type": "string"
+          },
+          "body": {
+            "description": "Optional replacement pull request body.",
+            "type": "string"
+          },
+          "maintainer_can_modify": {
+            "description": "Whether maintainers may push commits to the head branch.",
+            "type": "string"
+          },
+          "pr_number": {
+            "description": "Pull request number in the repository.",
+            "type": "number"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "Optional pull request state. Use closed to close or open to reopen.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Optional replacement pull request title.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "pr_number"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Move branch ref to the given commit SHA. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_update_ref",
+      "parameters": {
+        "properties": {
+          "branch_name": {
+            "description": "Branch name to create or update.",
+            "type": "string"
+          },
+          "force": {
+            "description": "Force the ref update even if it is not a fast-forward.",
+            "type": "boolean"
+          },
+          "repository_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          },
+          "sha": {
+            "description": "Commit SHA.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repository_full_name",
+          "branch_name",
+          "sha"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Update an inline review comment (or a reply) on a PR. This tool is part of plugin `GitHub`.",
+      "name": "mcp__codex_apps__github_update_review_comment",
+      "parameters": {
+        "properties": {
+          "comment": {
+            "description": "Replacement inline review comment body.",
+            "type": "string"
+          },
+          "comment_id": {
+            "description": "Numeric issue or review comment ID.",
+            "type": "number"
+          },
+          "repo_full_name": {
+            "description": "Repository in `owner/name` form, such as `openai/openai`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "repo_full_name",
+          "comment_id",
+          "comment"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    }
+  ],
+  "type": "response.create"
+}

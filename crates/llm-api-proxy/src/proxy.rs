@@ -909,6 +909,8 @@ impl LlmApiProxy {
             .map(|m| {
                 serde_json::json!({
                     "id": m,
+                    "slug": m,
+                    "display_name": m,
                     "object": "model",
                     "created": 0,
                     "owned_by": "system"
@@ -920,7 +922,10 @@ impl LlmApiProxy {
             status: 200,
             payload: serde_json::json!({
                 "object": "list",
-                "data": model_objects
+                // Standard OpenAI format uses "data", but some clients (e.g., Codex
+                // v0.118+) expect "models". Include both for compatibility.
+                "data": model_objects,
+                "models": model_objects
             }),
             headers: HashMap::new(),
             sse_data: None,

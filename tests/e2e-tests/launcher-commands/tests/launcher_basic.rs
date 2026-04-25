@@ -82,7 +82,7 @@ async fn test_codex_basic_launcher() -> Result<()> {
              Or run the full suite: just test-rust",
     );
 
-    let llm_api_url = proxy.base_url();
+    let llm_api_url = format!("{}/v1", proxy.base_url());
 
     // Run `ah codex` as a real process (prompt is positional)
     let output = Command::new(&ah_bin)

@@ -307,6 +307,7 @@ async fn run_proxy_server(
     // Create Axum router for HTTP endpoints (same as test server)
     let proxy_for_chat = proxy.clone();
     let proxy_for_responses = proxy.clone();
+    let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_models = proxy.clone();
@@ -331,6 +332,12 @@ async fn run_proxy_server(
                     body,
                     event_tx_responses.clone(),
                 )
+            })
+            .get({
+                let p = proxy_for_responses_ws.clone();
+                move |ws: axum::extract::WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |socket| handle_openai_responses_websocket(p, socket))
+                }
             }),
         )
         .route(
@@ -476,6 +483,7 @@ async fn run_test_server(
     // Test server does not use notification socket, so pass None for event sender
     let proxy_for_chat = proxy.clone();
     let proxy_for_responses = proxy.clone();
+    let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_models = proxy.clone();
@@ -490,6 +498,12 @@ async fn run_test_server(
             "/v1/responses",
             post(move |headers: HeaderMap, body| {
                 handle_openai_responses(proxy_for_responses.clone(), headers, body, None)
+            })
+            .get({
+                let p = proxy_for_responses_ws.clone();
+                move |ws: axum::extract::WebSocketUpgrade| async move {
+                    ws.on_upgrade(move |socket| handle_openai_responses_websocket(p, socket))
+                }
             }),
         )
         .route(
@@ -931,6 +945,104 @@ async fn handle_openai_responses(
                 .unwrap()
         }
     }
+}
+
+/// Handle WebSocket connections on `/v1/responses`.
+///
+/// Newer versions of the Codex agent (v0.118+) use WebSocket instead of HTTP POST
+/// for the Responses API. The client sends a JSON request as a text message and
+/// receives SSE-style events back as text messages.
+async fn handle_openai_responses_websocket(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    mut socket: axum::extract::ws::WebSocket,
+) {
+    use axum::extract::ws::Message;
+
+    tracing::info!("WebSocket connection opened for /v1/responses");
+
+    // Wait for the request message from the client
+    let request_body: serde_json::Value = loop {
+        match socket.recv().await {
+            Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                Ok(val) => break val,
+                Err(e) => {
+                    tracing::warn!("Invalid JSON in WebSocket message: {}", e);
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            },
+            Some(Ok(Message::Ping(data))) => {
+                let _ = socket.send(Message::Pong(data)).await;
+                continue;
+            }
+            Some(Ok(_)) => continue,
+            Some(Err(e)) => {
+                tracing::warn!("WebSocket receive error: {}", e);
+                return;
+            }
+            None => {
+                tracing::info!("WebSocket closed before request received");
+                return;
+            }
+        }
+    };
+
+    tracing::info!("Received WebSocket request for OpenAI Responses API");
+    let proxy_guard = proxy.read().await;
+
+    let mode = if proxy_guard.is_scenario_mode() {
+        llm_api_proxy::proxy::ProxyMode::Scenario
+    } else {
+        llm_api_proxy::proxy::ProxyMode::Live
+    };
+
+    let request_id = format!("req-{}", uuid::Uuid::new_v4());
+    let proxy_request = llm_api_proxy::proxy::ProxyRequest {
+        client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
+        mode,
+        payload: request_body,
+        headers: Default::default(),
+        request_id,
+        streaming: true,
+    };
+
+    match proxy_guard.proxy_request(proxy_request).await {
+        Ok(response) => {
+            // Send SSE events as WebSocket text messages.
+            // The response may contain SSE data (for streaming) or a JSON payload.
+            if let Some(sse_data) = &response.sse_data {
+                // Split SSE data into individual events and send each as a WebSocket message
+                for line in sse_data.split("\n\n") {
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Err(e) = socket.send(Message::Text(line.to_string().into())).await {
+                        tracing::warn!("Failed to send WebSocket message: {}", e);
+                        break;
+                    }
+                }
+            } else {
+                // Non-streaming: send the full response as a single message
+                let json = serde_json::to_string(&response.payload).unwrap_or_default();
+                let _ = socket.send(Message::Text(json.into())).await;
+            }
+        }
+        Err(e) => {
+            tracing::error!("Proxy error in WebSocket handler: {}", e);
+            let error_msg = serde_json::json!({
+                "type": "error",
+                "error": { "message": format!("Proxy error: {}", e) }
+            });
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::to_string(&error_msg).unwrap_or_default().into(),
+                ))
+                .await;
+        }
+    }
+
+    let _ = socket.send(Message::Close(None)).await;
 }
 
 /// Handle OpenAI responses streaming endpoint with deterministic events
