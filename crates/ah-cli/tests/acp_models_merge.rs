@@ -26,6 +26,10 @@ fn which(bin: &str) -> bool {
     which::which(bin).is_ok()
 }
 
+fn ah_bin() -> PathBuf {
+    assert_cmd::cargo::cargo_bin("ah")
+}
+
 /// Tests access-point merges models from multiple agents with prefixes.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
@@ -37,8 +41,8 @@ async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
         tracing::info!("skipping: opencode-local not on PATH");
         return Ok(());
     }
-    if !which("ah") || !which("mock-agent") {
-        tracing::info!("skipping: required binaries (ah, mock-agent) not on PATH");
+    if !which("mock-agent") {
+        tracing::info!("skipping: required binary (mock-agent) not on PATH");
         return Ok(());
     }
 
@@ -62,7 +66,7 @@ timeline: []
     fs::write(&scenario_path, scenario).await?;
 
     // Spawn access-point with mock-agent + opencode
-    let mut ap = Command::new("ah");
+    let mut ap = Command::new(ah_bin());
     ap.arg("agent")
         .arg("access-point")
         .arg("--acp-standard-agents")
@@ -95,7 +99,7 @@ timeline: []
     );
 
     // Spawn ah acp connected to that socket
-    let mut ah = Command::new("ah");
+    let mut ah = Command::new(ah_bin());
     ah.arg("acp")
         .arg("server")
         .arg("--endpoint")
