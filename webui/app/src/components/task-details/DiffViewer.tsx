@@ -38,16 +38,32 @@ const highlightSyntax = (code: string) => {
   }
 
   const keywords = [
-    'fn',
-    'let',
-    'mut',
+    // Shared
     'if',
     'else',
     'for',
     'while',
+    'return',
+    'true',
+    'false',
+    'as',
+    'new',
+    'this',
+    'throw',
+    'try',
+    'catch',
+    'finally',
+    'typeof',
+    'instanceof',
+    'in',
+    'of',
+    'delete',
+    // Rust
+    'fn',
+    'let',
+    'mut',
     'loop',
     'match',
-    'return',
     'struct',
     'enum',
     'impl',
@@ -59,42 +75,129 @@ const highlightSyntax = (code: string) => {
     'super',
     'Self',
     'self',
-    'true',
-    'false',
     'Some',
     'None',
     'Ok',
     'Err',
+    'dyn',
+    'ref',
+    'move',
+    'where',
+    'async',
+    'await',
+    // TypeScript / JavaScript
+    'const',
+    'var',
+    'function',
+    'class',
+    'interface',
+    'type',
+    'export',
+    'import',
+    'from',
+    'default',
+    'extends',
+    'implements',
+    'static',
+    'get',
+    'set',
+    'switch',
+    'case',
+    'break',
+    'continue',
+    'do',
+    'void',
+    'null',
+    'undefined',
+    'yield',
+    'debugger',
+    'with',
+    'abstract',
+    'declare',
+    'readonly',
+    'keyof',
+    'namespace',
+    'module',
+    'require',
+    'satisfies',
+    // Python
+    'def',
+    'class',
+    'import',
+    'from',
+    'pass',
+    'raise',
+    'with',
+    'yield',
+    'lambda',
+    'nonlocal',
+    'global',
+    'assert',
+    'elif',
+    'except',
+    'not',
+    'and',
+    'or',
+    'is',
+    // Go
+    'func',
+    'package',
+    'defer',
+    'go',
+    'chan',
+    'select',
+    'range',
+    'map',
+    'make',
+  ];
+
+  const types = [
+    // Rust
+    'i32',
+    'u32',
+    'i64',
+    'u64',
+    'usize',
+    'isize',
+    'f32',
+    'f64',
+    'bool',
+    'char',
     'Result',
     'Box',
     'Vec',
     'HashMap',
     'String',
-    'println',
-    'eprintln',
-    'format',
-    'std',
-    'collections',
-    'io',
-    'error',
-    'process',
-    'env',
-    'args',
-    'collect',
-    'exit',
-    'path',
-    'Path',
-    'exists',
-    'fs',
-    'read_to_string',
-    'dyn',
+    'Option',
     'Error',
-    'into',
-    'as',
-    'ref',
+    // TypeScript
+    'string',
+    'number',
+    'boolean',
+    'any',
+    'never',
+    'unknown',
+    'object',
+    'symbol',
+    'Array',
+    'Map',
+    'Set',
+    'Promise',
+    'Record',
+    'Partial',
+    'Required',
+    'Readonly',
+    // Python
+    'int',
+    'float',
+    'str',
+    'list',
+    'dict',
+    'tuple',
+    'set',
+    'bytes',
+    'None',
   ];
-
-  const types = ['i32', 'u32', 'i64', 'u64', 'usize', 'isize', 'f32', 'f64', 'bool', 'char'];
 
   const tokens = code
     .split(/(\s+|[{}();,.=<>!+\-*/&|?:[\]]|\w+|"[^"]*"|'[^']*'|\/\/.*)/g)
@@ -105,22 +208,22 @@ const highlightSyntax = (code: string) => {
       <For each={tokens}>
         {(token: string) => {
           if (keywords.includes(token)) {
-            return <span class="font-medium text-purple-600">{token}</span>;
+            return <span class="font-medium text-purple-400">{token}</span>;
           }
           if (types.includes(token)) {
-            return <span class="font-medium text-orange-600">{token}</span>;
+            return <span class="font-medium text-amber-400">{token}</span>;
           }
           if (token.startsWith('"') && token.endsWith('"')) {
-            return <span class="text-green-600">{token}</span>;
+            return <span class="text-green-400">{token}</span>;
           }
           if (token.startsWith("'") && token.endsWith("'")) {
-            return <span class="text-green-600">{token}</span>;
+            return <span class="text-green-400">{token}</span>;
           }
-          if (token.startsWith('//')) {
-            return <span class="text-muted italic">{token}</span>;
+          if (token.startsWith('//') || token.startsWith('#')) {
+            return <span class="text-gray-500 italic">{token}</span>;
           }
           if (/^[{}();,.=<>!+\-*/&|?:[\]]+$/.test(token)) {
-            return <span class="text-blue-500">{token}</span>;
+            return <span class="text-gray-400">{token}</span>;
           }
           return <span>{token}</span>;
         }}

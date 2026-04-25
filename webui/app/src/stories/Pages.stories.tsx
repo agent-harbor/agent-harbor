@@ -989,7 +989,7 @@ const TaskDetailsContent = (props: {
         </Show>
         {/* Instructions card: at bottom when not branched */}
         <Show when={branchPos() === null}>
-          <div class="border-t border-white/[0.06] bg-surface-overlay/50 p-3">
+          <div class="relative z-20 border-t border-white/[0.04] bg-surface-overlay/50 p-3 overflow-visible">
             <InstructionsCard
               onSubmit={text => console.log('Submit:', text)}
               onStop={() => console.log('Stop')}
@@ -1264,7 +1264,7 @@ const TaskDetailsBreadcrumbs = (props: { onProgressClick?: () => void }) => (
       onClick={() => console.log('Back to workspace')}
       class="flex items-center gap-1 px-1.5 py-1 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors text-xs"
     >
-      <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+      <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
         <path
           stroke-linecap="round"
           stroke-linejoin="round"
@@ -1317,10 +1317,12 @@ const TaskDetailsBreadcrumbs = (props: { onProgressClick?: () => void }) => (
       class="flex items-center gap-1 cursor-pointer group ml-1"
       title="Click to view milestones & sessions"
     >
-      <div class="w-12 h-0.5 bg-white/[0.06] rounded-full overflow-hidden group-hover:bg-white/[0.1] transition-colors">
+      <div class="w-14 h-1 bg-white/[0.08] rounded-full overflow-hidden group-hover:bg-white/[0.12] transition-colors">
         <div class="h-full bg-blue-400/50 rounded-full" style={{ width: '40%' }} />
       </div>
-      <span class="text-[8px] text-muted/60 group-hover:text-primary transition-colors">2/5</span>
+      <span class="text-[9px] text-muted/70 font-mono group-hover:text-primary transition-colors">
+        2/5
+      </span>
     </button>
   </div>
 );
