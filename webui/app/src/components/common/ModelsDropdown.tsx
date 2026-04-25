@@ -282,7 +282,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Control area — consistent height, clickable to open */}
       <div
         ref={controlRef}
-        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-default hover:border-default'}`}
+        class={`flex items-center gap-2 rounded-lg border bg-surface-card cursor-pointer min-h-[2rem] ${compact() ? 'px-2 py-0.5' : 'px-3 py-1'} ${isOpen() ? 'border-brand/50 ring-1 ring-brand/20' : 'border-white/[0.1] hover:border-white/[0.18]'}`}
         role="group"
         aria-label="Selected models"
         onClick={e => {

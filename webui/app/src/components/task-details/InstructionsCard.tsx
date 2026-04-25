@@ -344,7 +344,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
                 setShowOptions(true);
               }
             }}
-            class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-default hover:text-primary hover:border-default transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
+            class="flex items-center justify-center h-7 w-7 border rounded-md text-muted border-white/[0.1] hover:text-primary hover:border-white/[0.18] transition-colors cursor-pointer focus-visible:ring-2 focus-visible:ring-cyan-400"
             title="Advanced launch options"
             aria-label="Launch options"
             data-testid="options-button"

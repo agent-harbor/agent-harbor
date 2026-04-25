@@ -48,21 +48,22 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 The main page is the **Agent Harbor Dashboard** (formerly "Task Feed"). It follows
 a simple, task-focused design with two main areas:
 
-- **Header**: Navigation controls, centered search/breadcrumbs, input required indicator, watching mode toggle, and account menu.
-  - **Input Required Indicator** (header bar): A notification icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
+- **Header**: Navigation controls, centered search/breadcrumbs, input required indicator, and account menu.
+  - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
     - Clicking the indicator opens the **Input Required Modal** (see below).
-  - **Watching Mode Toggle** (header bar): A toggle button (eye icon) that enables "watching" mode. When active:
+  - **Auto-inbox Toggle** (dashboard filter bar only, docked right): A toggle button with bell icon and "Auto-inbox" label. When active:
     - Any new task that requires input immediately displays the Input Required Modal
-    - The indicator glows to show watching is active
-    - After the user addresses all pending input, the modal closes but watching mode stays on — it re-opens automatically for the next request
-    - The user can turn watching mode off at any time via the header toggle
+    - The toggle glows amber to show auto-inbox is active
+    - After the user addresses all pending input, the modal closes but auto-inbox stays on --- it re-opens automatically for the next request
+    - The user can turn auto-inbox off at any time via the toggle
+    - This is a dashboard-only feature --- it does not appear on the task details page
 
   #### Input Required Modal
 
   A focused, full-screen modal for addressing all tasks that need user input. Designed like a mail inbox with next/prev navigation.
-  - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via watching mode
+  - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via auto-inbox
   - **Content**:
     - The modal shows one task at a time, starting with the task that was clicked (or the most urgent)
     - **Context panel**: Recent agent activity for the task (last ~10 activity events) so the user can understand what the agent was doing before requesting input
@@ -72,7 +73,7 @@ a simple, task-focused design with two main areas:
     - **Progress indicator**: "2 of 5 tasks need input" with dots showing position
   - **Dismissal**:
     - After answering the current task's input, the modal automatically advances to the next task requiring input
-    - When all tasks are addressed, the modal closes. If watching mode is on, it enters the watching state (no modal, but ready to re-open)
+    - When all tasks are addressed, the modal closes. If auto-inbox is on, it enters the watching state (no modal, but ready to re-open)
     - The user can close the modal at any time without answering (the tasks remain in the requiring-input state)
   - **Voice input**: The modal supports voice input with three user-selectable modes (configured in settings, remembered per session):
     - **Click to talk**: Press a microphone button to start recording, press again to stop and send

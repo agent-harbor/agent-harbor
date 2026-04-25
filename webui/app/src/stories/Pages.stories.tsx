@@ -49,6 +49,7 @@ import { AccountMenu } from '../components/layout/AccountMenu';
 import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
+import { InputRequiredIndicator } from '../components/common/InputRequiredIndicator';
 import { TaskCard } from '../components/task-feed/session/TaskCard';
 import { TaskProgressViewer } from '../components/task-details/TaskProgressViewer';
 import type { FeedbackRequest } from '../components/common/FeedbackInbox';
@@ -425,9 +426,17 @@ const AppPageLayout = (props: {
             {/* Right: sidebar toggle + inbox + search */}
             <div class="flex items-center gap-2 ml-auto flex-shrink-0">
               {props.headerRight}
+              {/* Inbox indicator */}
+              <InputRequiredIndicator
+                blockedCount={1}
+                feedbackCount={1}
+                isWatching={false}
+                onToggleWatching={() => {}}
+                onOpenModal={() => console.log('Open inbox')}
+              />
               {/* Search box (right-aligned) */}
               <div class="relative">
-                <div class="flex items-center gap-1.5 rounded-lg border border-default bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
+                <div class="flex items-center gap-1.5 rounded-lg border border-white/[0.1] bg-surface-hover/30 px-2 py-1 focus-within:border-brand/50 focus-within:ring-1 focus-within:ring-brand/20 transition-all">
                   <svg
                     class="w-3.5 h-3.5 text-muted flex-shrink-0"
                     fill="none"
@@ -466,7 +475,7 @@ const AppPageLayout = (props: {
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>
-        <footer class="flex items-center justify-between border-t border-default bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
+        <footer class="flex items-center justify-between border-t border-white/[0.06] bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
           <span class="flex items-center gap-1">
             <button
               class="hover:text-brand transition-colors cursor-pointer"
@@ -749,13 +758,8 @@ const TaskFeedContent = (props: {
         selectedStatus: statusFilter(),
         onStatusChange: setStatusFilter,
       }}
-      watchIndicator={{
-        blockedCount: 1,
-        feedbackCount: 1,
-        isWatching: false,
-        onToggleWatching: () => {},
-        onOpenModal: () => console.log('Open inbox'),
-      }}
+      autoInbox={false}
+      onToggleAutoInbox={() => console.log('Toggle auto-inbox')}
       onNewDraft={() => console.log('New draft')}
     />
   );
