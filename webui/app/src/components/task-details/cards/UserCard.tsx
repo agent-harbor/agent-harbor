@@ -200,7 +200,6 @@ export function UserCard(props: UserCardProps): JSX.Element {
           <div
             class={`
               relative
-              px-3 py-2
               ${!props.isConfirmed && props.isConfirmed !== undefined ? 'opacity-70' : ''}
             `}
             data-testid="user-content-box"
@@ -214,7 +213,7 @@ export function UserCard(props: UserCardProps): JSX.Element {
           </div>
 
           {/* Status + edit controls — inline below content */}
-          <div class="flex items-center justify-between px-3 pt-1">
+          <div class="flex items-center justify-between pt-1">
             <div class="flex-shrink-0" data-testid="status-indicator">
               <Show when={props.isConfirmed === false}>
                 <Spinner />
