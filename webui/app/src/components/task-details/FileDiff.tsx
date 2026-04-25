@@ -95,7 +95,7 @@ export const FileDiff = (props: FileDiffProps) => {
 
       <div class="p-4">
         <div class="overflow-x-auto rounded-lg bg-surface-card">
-          <DiffViewer content={props.diffContent} />
+          <DiffViewer content={props.diffContent} filePath={props.file.path} />
         </div>
       </div>
     </div>

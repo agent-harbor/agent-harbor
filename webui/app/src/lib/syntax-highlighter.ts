@@ -7,6 +7,10 @@
  * Provides theme-aware code highlighting that works with both
  * dark (Neon Cyan) and light (Figma Clean) themes.
  *
+ * Used by:
+ * - CodeBlock (markdown code snippets from agents)
+ * - DiffViewer (file diffs with per-line highlighting)
+ *
  * Uses Shiki's dual-theme support to generate HTML with CSS variables,
  * so theme switching works without re-highlighting.
  */
@@ -59,20 +63,7 @@ export async function getHighlighter(): Promise<Highlighter> {
 export async function highlightCode(code: string, language?: string): Promise<string> {
   try {
     const highlighter = await getHighlighter();
-
-    // Normalize language name
-    const lang = normalizeLanguage(language);
-
-    // Check if language is loaded, load on demand if not
-    const loadedLangs = highlighter.getLoadedLanguages();
-    if (lang && !loadedLangs.includes(lang as BundledLanguage)) {
-      try {
-        await highlighter.loadLanguage(lang as BundledLanguage);
-      } catch {
-        // Language not supported by Shiki, fall back to plain text
-        return escapeHtml(code);
-      }
-    }
+    const lang = await ensureLanguage(highlighter, language);
 
     return highlighter.codeToHtml(code, {
       lang: lang || 'text',
@@ -80,23 +71,95 @@ export async function highlightCode(code: string, language?: string): Promise<st
         dark: 'github-dark',
         light: 'github-light',
       },
-      // This generates CSS variables like --shiki-dark and --shiki-light
-      // that we can map to our theme system
       defaultColor: false,
     });
   } catch {
-    // Fallback to plain text on any error
     return escapeHtml(code);
   }
+}
+
+/**
+ * Highlight code and return individual lines as HTML strings.
+ *
+ * Used by DiffViewer to highlight each line independently while
+ * preserving cross-line token context (e.g., multi-line strings).
+ *
+ * The approach: highlight the full block, then split the output by lines.
+ * This preserves Shiki's stateful tokenization across lines.
+ *
+ * @param code - Full source code to highlight
+ * @param language - Language identifier (e.g., 'typescript', 'rust')
+ * @returns Array of HTML strings, one per line. Falls back to escaped text.
+ */
+export async function highlightLines(code: string, language?: string): Promise<string[]> {
+  try {
+    const highlighter = await getHighlighter();
+    const lang = await ensureLanguage(highlighter, language);
+
+    // Highlight the full block and extract per-line HTML
+    const html = highlighter.codeToHtml(code, {
+      lang: lang || 'text',
+      themes: {
+        dark: 'github-dark',
+        light: 'github-light',
+      },
+      defaultColor: false,
+    });
+
+    // Shiki wraps code in <pre><code>...lines as <span class="line">...</span>...</code></pre>
+    // Extract the content of each .line span
+    const lineRegex = /<span class="line">(.*?)<\/span>/g;
+    const lines: string[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = lineRegex.exec(html)) !== null) {
+      lines.push(match[1]!);
+    }
+
+    return lines.length > 0 ? lines : code.split('\n').map(line => escapeHtml(line));
+  } catch {
+    return code.split('\n').map(line => escapeHtml(line));
+  }
+}
+
+/**
+ * Infer language from a file path extension.
+ */
+export function languageFromPath(filePath: string): string | undefined {
+  const ext = filePath.split('.').pop()?.toLowerCase();
+  if (!ext) return undefined;
+  return normalizeLanguage(ext);
+}
+
+// =============================================================================
+// Internal helpers
+// =============================================================================
+
+async function ensureLanguage(
+  highlighter: Highlighter,
+  language?: string,
+): Promise<string | undefined> {
+  const lang = normalizeLanguage(language);
+  if (!lang) return undefined;
+
+  const loadedLangs = highlighter.getLoadedLanguages();
+  if (!loadedLangs.includes(lang as BundledLanguage)) {
+    try {
+      await highlighter.loadLanguage(lang as BundledLanguage);
+    } catch {
+      return undefined;
+    }
+  }
+  return lang;
 }
 
 function normalizeLanguage(lang?: string): string | undefined {
   if (!lang) return undefined;
   const lower = lang.toLowerCase().trim();
-  // Map common aliases
   const aliases: Record<string, string> = {
     ts: 'typescript',
+    tsx: 'tsx',
     js: 'javascript',
+    jsx: 'jsx',
     py: 'python',
     rb: 'ruby',
     sh: 'bash',
@@ -114,7 +177,7 @@ function normalizeLanguage(lang?: string): string | undefined {
   return aliases[lower] ?? lower;
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
