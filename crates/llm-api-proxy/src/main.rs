@@ -1011,13 +1011,18 @@ async fn handle_openai_responses_websocket(
             // Send SSE events as WebSocket text messages.
             // The response may contain SSE data (for streaming) or a JSON payload.
             if let Some(sse_data) = &response.sse_data {
-                // Split SSE data into individual events and send each as a WebSocket message
-                for line in sse_data.split("\n\n") {
-                    let line = line.trim();
-                    if line.is_empty() {
+                // Split SSE data into individual events and extract JSON data payloads.
+                // SSE format is "event: <type>\ndata: <json>\n\n" but WebSocket
+                // clients (e.g. codex) expect raw JSON objects, not SSE framing.
+                for chunk in sse_data.split("\n\n") {
+                    let chunk = chunk.trim();
+                    if chunk.is_empty() {
                         continue;
                     }
-                    if let Err(e) = socket.send(Message::Text(line.to_string().into())).await {
+                    // Extract the JSON payload from the "data: " line
+                    let json_data =
+                        chunk.lines().find_map(|line| line.strip_prefix("data: ")).unwrap_or(chunk);
+                    if let Err(e) = socket.send(Message::Text(json_data.to_string().into())).await {
                         tracing::warn!("Failed to send WebSocket message: {}", e);
                         break;
                     }

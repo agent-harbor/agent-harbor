@@ -1473,6 +1473,28 @@ impl ScenarioSession {
                         }
                     }
                     self.current_event_index += 1;
+
+                    // Look-ahead: collect consecutive agentToolUse/agentEdits
+                    // events that immediately follow, same as llm_response_after_index.
+                    while self.current_event_index < scenario.timeline.len() {
+                        let look = &scenario.timeline[self.current_event_index];
+                        if !self.event_visible(look) {
+                            self.current_event_index += 1;
+                            continue;
+                        }
+                        match &look.event {
+                            TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                                response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
+                                self.current_event_index += 1;
+                            }
+                            TimelineEvent::AgentEdits { agent_edits, .. } => {
+                                response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                                self.current_event_index += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+
                     let aggregated = self.process_response_parts(response_parts)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
@@ -2461,13 +2483,57 @@ impl ScenarioSession {
                     created_event
                 ));
 
-                // 2. Stream text deltas if there's assistant text
-                // Use response.output_text.delta events for streaming chunks
+                // 2. Stream text deltas if there's assistant text.
+                // The Responses API streaming protocol requires the following
+                // sequence before text deltas:
+                //   response.output_item.added  (item_id, type=message)
+                //   response.content_part.added  (content_index, type=output_text)
+                //   response.output_text.delta   (repeated)
+                //   response.content_part.done
+                //   response.output_item.done
+                let message_item_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
                 if !assistant_text.is_empty() {
+                    // 2a. output_item.added
+                    let item_added = serde_json::json!({
+                        "type": "response.output_item.added",
+                        "output_index": 0,
+                        "item": {
+                            "id": &message_item_id,
+                            "type": "message",
+                            "role": "assistant",
+                            "status": "in_progress",
+                            "content": []
+                        }
+                    });
+                    sse_events.push(format!(
+                        "event: response.output_item.added\ndata: {}\n\n",
+                        item_added
+                    ));
+
+                    // 2b. content_part.added
+                    let part_added = serde_json::json!({
+                        "type": "response.content_part.added",
+                        "item_id": &message_item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {
+                            "type": "output_text",
+                            "text": ""
+                        }
+                    });
+                    sse_events.push(format!(
+                        "event: response.content_part.added\ndata: {}\n\n",
+                        part_added
+                    ));
+
+                    // 2c. Text deltas
                     let chunks = self.chunk_text(&assistant_text, client_format);
                     for chunk_text in chunks {
                         let delta_event = serde_json::json!({
                             "type": "response.output_text.delta",
+                            "item_id": &message_item_id,
+                            "output_index": 0,
+                            "content_index": 0,
                             "delta": chunk_text
                         });
                         sse_events.push(format!(
@@ -2475,14 +2541,44 @@ impl ScenarioSession {
                             delta_event
                         ));
                     }
+
+                    // 2d. response.output_text.done
+                    let text_done = serde_json::json!({
+                        "type": "response.output_text.done",
+                        "item_id": &message_item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "text": assistant_text
+                    });
+                    sse_events.push(format!(
+                        "event: response.output_text.done\ndata: {}\n\n",
+                        text_done
+                    ));
+
+                    // 2e. content_part.done
+                    let part_done = serde_json::json!({
+                        "type": "response.content_part.done",
+                        "item_id": &message_item_id,
+                        "output_index": 0,
+                        "content_index": 0,
+                        "part": {
+                            "type": "output_text",
+                            "text": assistant_text
+                        }
+                    });
+                    sse_events.push(format!(
+                        "event: response.content_part.done\ndata: {}\n\n",
+                        part_done
+                    ));
                 }
 
                 // 3. response.output_item.done - Emit completed message item
-                // This is the key event that Codex waits for - it contains the full message
                 if !assistant_text.is_empty() || tool_calls.is_empty() {
                     let message_item = serde_json::json!({
                         "type": "response.output_item.done",
+                        "output_index": 0,
                         "item": {
+                            "id": &message_item_id,
                             "type": "message",
                             "role": "assistant",
                             "content": [{
@@ -2497,22 +2593,119 @@ impl ScenarioSession {
                     ));
                 }
 
-                // 4. Emit tool calls as function_call items
-                for tool_call in &tool_calls {
-                    let function_call_item = serde_json::json!({
-                        "type": "response.output_item.done",
-                        "item": {
+                // Known freeform tools: these use `custom_tool_call` item
+                // type instead of `function_call`, and take raw text input
+                // rather than JSON-encoded arguments.
+                const FREEFORM_TOOLS: &[&str] = &["apply_patch", "js_repl"];
+
+                // 4. Emit tool calls
+                for (i, tool_call) in tool_calls.iter().enumerate() {
+                    let output_index = if assistant_text.is_empty() { i } else { i + 1 };
+                    let is_freeform = FREEFORM_TOOLS.contains(&tool_call.name.as_str());
+
+                    if is_freeform {
+                        // Freeform tool: emit as custom_tool_call
+                        let input_str = tool_call
+                            .args
+                            .get("patch")
+                            .and_then(|v| match v {
+                                serde_yaml::Value::String(s) => Some(s.clone()),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                tool_call.args.values().find_map(|v| match v {
+                                    serde_yaml::Value::String(s) => Some(s.clone()),
+                                    _ => None,
+                                })
+                            })
+                            .unwrap_or_default();
+
+                        let item = serde_json::json!({
+                            "type": "custom_tool_call",
+                            "id": tool_call.id,
+                            "name": tool_call.name,
+                            "call_id": tool_call.id,
+                            "status": "completed",
+                            "input": input_str
+                        });
+                        let added = serde_json::json!({
+                            "type": "response.output_item.added",
+                            "output_index": output_index,
+                            "item": {
+                                "type": "custom_tool_call",
+                                "id": tool_call.id,
+                                "name": tool_call.name,
+                                "call_id": tool_call.id,
+                                "status": "in_progress",
+                                "input": ""
+                            }
+                        });
+                        sse_events.push(format!(
+                            "event: response.output_item.added\ndata: {}\n\n",
+                            added
+                        ));
+                        let done = serde_json::json!({
+                            "type": "response.output_item.done",
+                            "output_index": output_index,
+                            "item": item
+                        });
+                        sse_events.push(format!(
+                            "event: response.output_item.done\ndata: {}\n\n",
+                            done
+                        ));
+                    } else {
+                        // Regular function call
+                        let args_str = serde_json::to_string(&tool_call.args).unwrap_or_default();
+                        let call_item = serde_json::json!({
                             "type": "function_call",
                             "id": tool_call.id,
                             "name": tool_call.name,
                             "call_id": tool_call.id,
-                            "arguments": serde_json::to_string(&tool_call.args).unwrap_or_default()
-                        }
-                    });
-                    sse_events.push(format!(
-                        "event: response.output_item.done\ndata: {}\n\n",
-                        function_call_item
-                    ));
+                            "status": "in_progress",
+                            "arguments": ""
+                        });
+                        sse_events.push(format!(
+                            "event: response.output_item.added\ndata: {}\n\n",
+                            serde_json::json!({
+                                "type": "response.output_item.added",
+                                "output_index": output_index,
+                                "item": call_item
+                            })
+                        ));
+                        sse_events.push(format!(
+                            "event: response.function_call_arguments.delta\ndata: {}\n\n",
+                            serde_json::json!({
+                                "type": "response.function_call_arguments.delta",
+                                "item_id": tool_call.id,
+                                "output_index": output_index,
+                                "delta": args_str
+                            })
+                        ));
+                        sse_events.push(format!(
+                            "event: response.function_call_arguments.done\ndata: {}\n\n",
+                            serde_json::json!({
+                                "type": "response.function_call_arguments.done",
+                                "item_id": tool_call.id,
+                                "output_index": output_index,
+                                "arguments": args_str
+                            })
+                        ));
+                        sse_events.push(format!(
+                            "event: response.output_item.done\ndata: {}\n\n",
+                            serde_json::json!({
+                                "type": "response.output_item.done",
+                                "output_index": output_index,
+                                "item": {
+                                    "type": "function_call",
+                                    "id": tool_call.id,
+                                    "name": tool_call.name,
+                                    "call_id": tool_call.id,
+                                    "status": "completed",
+                                    "arguments": args_str
+                                }
+                            })
+                        ));
+                    }
                 }
 
                 // 5. response.completed - Final completion event with usage stats

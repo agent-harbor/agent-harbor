@@ -90,6 +90,8 @@ async fn test_codex_basic_launcher() -> Result<()> {
             "codex",
             "--non-interactive",
             "--no-sandbox",
+            "--working-copy",
+            "in-place",
             "--llm-api",
             &llm_api_url,
             "--cwd",

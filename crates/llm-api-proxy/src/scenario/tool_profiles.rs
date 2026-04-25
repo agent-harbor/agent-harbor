@@ -171,49 +171,71 @@ impl ToolProfiles {
         result
     }
 
-    /// Initialize Codex tool mappings
+    /// Initialize Codex tool mappings.
+    ///
+    /// Codex v0.118+ uses `apply_patch` (freeform) for file operations and
+    /// `exec_command` for shell commands. The scenario format uses canonical
+    /// names like `writeFile` and `runCmd` which are mapped here.
     fn initialize_codex_tools(&mut self) {
         let mut codex_tools = std::collections::HashSet::new();
+        codex_tools.insert("apply_patch".to_string());
+        codex_tools.insert("exec_command".to_string());
+        codex_tools.insert("write_stdin".to_string());
+        // Keep legacy names for backward compat with older codex versions
         codex_tools.insert("write_file".to_string());
         codex_tools.insert("read_file".to_string());
         codex_tools.insert("run_command".to_string());
-        codex_tools.insert("append_file".to_string());
-        codex_tools.insert("replace_in_file".to_string());
 
         self.valid_tools.insert(AgentSoftware::Codex, codex_tools);
 
         let mut codex_mappings = HashMap::new();
 
-        // Canonical tool names from Scenario Format
+        // Canonical tool names from Scenario Format → Codex v0.118+ tools.
+        // `writeFile` maps to `apply_patch` with a freeform patch body.
         codex_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "write_file".to_string(),
-                direct: true,
-                args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("content".to_string(), "text".to_string()),
-                ]
-                .into_iter()
-                .collect(),
-                template_args: None,
+                name: "apply_patch".to_string(),
+                direct: false,
+                args_map: HashMap::new(),
+                template_args: Some(
+                    [(
+                        "patch".to_string(),
+                        serde_yaml::Value::String(
+                            "*** Begin Patch\n*** Add File: {path}\n+{text}\n*** End Patch\n"
+                                .to_string(),
+                        ),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         );
 
         codex_mappings.insert(
             "readFile".to_string(),
             ToolMapping {
-                name: "read_file".to_string(),
-                direct: true,
-                args_map: [("path".to_string(), "path".to_string())].into_iter().collect(),
-                template_args: None,
+                name: "exec_command".to_string(),
+                direct: false,
+                args_map: HashMap::new(),
+                template_args: Some(
+                    [(
+                        "command".to_string(),
+                        serde_yaml::Value::Sequence(vec![
+                            serde_yaml::Value::String("cat".to_string()),
+                            serde_yaml::Value::String("{path}".to_string()),
+                        ]),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         );
 
         codex_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "run_command".to_string(),
+                name: "exec_command".to_string(),
                 direct: true,
                 args_map: [
                     ("cmd".to_string(), "command".to_string()),
@@ -229,25 +251,20 @@ impl ToolProfiles {
         codex_mappings.insert(
             "write_file".to_string(),
             ToolMapping {
-                name: "write_file".to_string(),
-                direct: true,
-                args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("text".to_string(), "text".to_string()),
-                ]
-                .into_iter()
-                .collect(),
-                template_args: None,
-            },
-        );
-
-        codex_mappings.insert(
-            "read_file".to_string(),
-            ToolMapping {
-                name: "read_file".to_string(),
-                direct: true,
-                args_map: [("path".to_string(), "path".to_string())].into_iter().collect(),
-                template_args: None,
+                name: "apply_patch".to_string(),
+                direct: false,
+                args_map: HashMap::new(),
+                template_args: Some(
+                    [(
+                        "patch".to_string(),
+                        serde_yaml::Value::String(
+                            "*** Begin Patch\n*** Add File: {path}\n+{text}\n*** End Patch\n"
+                                .to_string(),
+                        ),
+                    )]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         );
 

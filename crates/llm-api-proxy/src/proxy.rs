@@ -904,31 +904,58 @@ impl LlmApiProxy {
             vec!["gpt-4o".to_string()]
         };
 
-        let model_objects: Vec<serde_json::Value> = models
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "id": m,
-                    "slug": m,
-                    "display_name": m,
-                    "object": "model",
-                    "created": 0,
-                    "owned_by": "system"
-                })
-            })
-            .collect();
+        let model_objects: Vec<serde_json::Value> =
+            models.iter().map(|m| Self::build_model_info(m)).collect();
 
         Ok(ProxyResponse {
             status: 200,
             payload: serde_json::json!({
                 "object": "list",
-                // Standard OpenAI format uses "data", but some clients (e.g., Codex
-                // v0.118+) expect "models". Include both for compatibility.
+                // Standard OpenAI format uses "data"; Codex v0.118+ expects "models".
                 "data": model_objects,
                 "models": model_objects
             }),
             headers: HashMap::new(),
             sse_data: None,
+        })
+    }
+
+    /// Build a model info object compatible with the Codex `ModelInfo` struct.
+    ///
+    /// Codex v0.118+ deserializes the models response strictly — every field in
+    /// the `ModelInfo` struct must be present. This returns a minimal but valid
+    /// model descriptor for a given slug.
+    fn build_model_info(model_slug: &str) -> serde_json::Value {
+        serde_json::json!({
+            "slug": model_slug,
+            "display_name": model_slug,
+            "description": null,
+            "default_reasoning_level": null,
+            "supported_reasoning_levels": [],
+            "shell_type": "default",
+            "visibility": "list",
+            "supported_in_api": true,
+            "priority": 99,
+            "availability_nux": null,
+            "upgrade": null,
+            "base_instructions": "",
+            "model_messages": null,
+            "supports_reasoning_summaries": false,
+            "default_reasoning_summary": "auto",
+            "support_verbosity": false,
+            "default_verbosity": null,
+            "apply_patch_tool_type": null,
+            "web_search_tool_type": "text",
+            "truncation_policy": { "mode": "bytes", "limit": 10000 },
+            "supports_parallel_tool_calls": false,
+            "supports_image_detail_original": false,
+            "context_window": 128000,
+            "auto_compact_token_limit": null,
+            "effective_context_window_percent": 95,
+            "experimental_supported_tools": [],
+            "input_modalities": ["text"],
+            "prefer_websockets": false,
+            "supports_search_tool": false
         })
     }
 
