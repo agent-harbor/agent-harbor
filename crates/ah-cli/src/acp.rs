@@ -783,6 +783,9 @@ mod tests {
                     logs: "logs".into(),
                 },
                 fleet: None,
+                phase: None,
+                executive_summary: None,
+                elapsed_ms: None,
             })
         }
 

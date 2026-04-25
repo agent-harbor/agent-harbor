@@ -63,6 +63,8 @@ export type {
   // Task types
   CreateTaskRequest,
   CreateTaskResponse,
+  TaskResponse,
+  TaskStatus,
   // Session types
   SessionStatus,
   Session,

@@ -253,6 +253,8 @@ export interface CreateTaskRequest {
  * Contains information about the created session(s).
  */
 export interface CreateTaskResponse {
+  /** Unique task identifier */
+  task_id: string;
   /** IDs of sessions created for this task */
   session_ids: string[];
   /** Current status of the task */
@@ -266,6 +268,80 @@ export interface CreateTaskResponse {
     /** Link to logs */
     logs: string;
   };
+  /**
+   * Current execution phase from the loop driver (e.g., "startup",
+   * "implementation", "review", "completed").
+   * Undefined for one-off tasks or when the loop driver hasn't started.
+   */
+  phase?: string;
+  /**
+   * Executive summary of the task's current progress.
+   * Undefined when not available.
+   */
+  executive_summary?: string;
+  /**
+   * Elapsed time in milliseconds since task creation.
+   * Undefined when the creation time is not available.
+   */
+  elapsed_ms?: number;
+}
+
+/**
+ * Task status values.
+ */
+export type TaskStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+
+/**
+ * Response from GET /api/v1/tasks/{id}.
+ *
+ * Contains full task details including loop driver metadata when available.
+ */
+export interface TaskResponse {
+  /** Unique task identifier */
+  id: string;
+  /** User's original task prompt/description */
+  prompt: string;
+  /** Execution strategy for this task */
+  loop_type: string;
+  /** Arbitrary state data for the loop driver */
+  loop_state: unknown;
+  /** Current iteration of the main loop (0-indexed) */
+  iteration: number;
+  /** Current status of this task */
+  status: TaskStatus;
+  /** Path to the workspace directory for this task */
+  workspace_path?: string;
+  /** Total number of sessions created for this task */
+  session_count: number;
+  /** ISO 8601 timestamp when this task was created */
+  created_at: string;
+  /** ISO 8601 timestamp when this task was last updated */
+  updated_at: string;
+  /** Links to related resources */
+  links: {
+    /** Link to this task */
+    self: string;
+    /** Link to task's sessions */
+    sessions: string;
+    /** Link to task's events */
+    events: string;
+  };
+  /**
+   * Current execution phase from the loop driver (e.g., "startup",
+   * "implementation", "review", "completed").
+   * Undefined for one-off tasks or when the loop driver hasn't started.
+   */
+  phase?: string;
+  /**
+   * Executive summary of the task's current progress.
+   * Undefined when not available.
+   */
+  executive_summary?: string;
+  /**
+   * Elapsed time in milliseconds since task creation.
+   * Undefined when the creation time is not available.
+   */
+  elapsed_ms?: number;
 }
 
 // =============================================================================

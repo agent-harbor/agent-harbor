@@ -228,6 +228,8 @@ export interface CreateTaskRequest {
  * Contains information about the created session(s).
  */
 export interface CreateTaskResponse {
+    /** Unique task identifier */
+    task_id: string;
     /** IDs of sessions created for this task */
     session_ids: string[];
     /** Current status of the task */
@@ -241,6 +243,78 @@ export interface CreateTaskResponse {
         /** Link to logs */
         logs: string;
     };
+    /**
+     * Current execution phase from the loop driver (e.g., "startup",
+     * "implementation", "review", "completed").
+     * Undefined for one-off tasks or when the loop driver hasn't started.
+     */
+    phase?: string;
+    /**
+     * Executive summary of the task's current progress.
+     * Undefined when not available.
+     */
+    executive_summary?: string;
+    /**
+     * Elapsed time in milliseconds since task creation.
+     * Undefined when the creation time is not available.
+     */
+    elapsed_ms?: number;
+}
+/**
+ * Task status values.
+ */
+export type TaskStatus = 'pending' | 'running' | 'paused' | 'completed' | 'failed' | 'cancelled';
+/**
+ * Response from GET /api/v1/tasks/{id}.
+ *
+ * Contains full task details including loop driver metadata when available.
+ */
+export interface TaskResponse {
+    /** Unique task identifier */
+    id: string;
+    /** User's original task prompt/description */
+    prompt: string;
+    /** Execution strategy for this task */
+    loop_type: string;
+    /** Arbitrary state data for the loop driver */
+    loop_state: unknown;
+    /** Current iteration of the main loop (0-indexed) */
+    iteration: number;
+    /** Current status of this task */
+    status: TaskStatus;
+    /** Path to the workspace directory for this task */
+    workspace_path?: string;
+    /** Total number of sessions created for this task */
+    session_count: number;
+    /** ISO 8601 timestamp when this task was created */
+    created_at: string;
+    /** ISO 8601 timestamp when this task was last updated */
+    updated_at: string;
+    /** Links to related resources */
+    links: {
+        /** Link to this task */
+        self: string;
+        /** Link to task's sessions */
+        sessions: string;
+        /** Link to task's events */
+        events: string;
+    };
+    /**
+     * Current execution phase from the loop driver (e.g., "startup",
+     * "implementation", "review", "completed").
+     * Undefined for one-off tasks or when the loop driver hasn't started.
+     */
+    phase?: string;
+    /**
+     * Executive summary of the task's current progress.
+     * Undefined when not available.
+     */
+    executive_summary?: string;
+    /**
+     * Elapsed time in milliseconds since task creation.
+     * Undefined when the creation time is not available.
+     */
+    elapsed_ms?: number;
 }
 /**
  * All possible session status values.
@@ -1487,7 +1561,7 @@ export interface MemorySearchResult {
 /**
  * Result type for semantic search across the workspace index.
  */
-export type SearchResultType = 'spec' | 'milestone' | 'code_doc' | 'memory';
+export type SearchResultType = 'spec' | 'milestone' | 'code_doc' | 'memory' | 'task' | 'session';
 /**
  * A single result from a semantic search query.
  */
@@ -1581,6 +1655,69 @@ export interface NotificationChannel {
     lastUsed?: string;
     /** Current connection status */
     status: ChannelStatus;
+}
+/**
+ * Channel-specific configuration for Slack connections.
+ */
+export interface SlackChannelConfig {
+    /** Slack incoming webhook URL */
+    webhook_url: string;
+    /** Slack bot token (optional, for richer integrations) */
+    bot_token?: string;
+    /** Slack channel name (e.g., "#dev-agents") */
+    channel_name: string;
+}
+/**
+ * Channel-specific configuration for Discord connections.
+ */
+export interface DiscordChannelConfig {
+    /** Discord webhook URL */
+    webhook_url: string;
+    /** Discord server (guild) ID */
+    server_id?: string;
+}
+/**
+ * Channel-specific configuration for Email connections.
+ */
+export interface EmailChannelConfig {
+    /** SMTP server hostname */
+    smtp_host: string;
+    /** SMTP server port */
+    smtp_port: string;
+    /** Sender email address */
+    from_address: string;
+    /** Comma-separated recipient email addresses */
+    to_addresses: string;
+}
+/**
+ * Channel-specific configuration for generic Webhook connections.
+ */
+export interface WebhookChannelConfig {
+    /** Webhook endpoint URL */
+    url: string;
+    /** Shared secret for request signing */
+    secret?: string;
+    /** HTTP method (defaults to "POST") */
+    method?: string;
+}
+/**
+ * Request body for creating a new notification channel.
+ *
+ * The `config` object shape depends on `type`:
+ * - `slack`: {@link SlackChannelConfig}
+ * - `discord`: {@link DiscordChannelConfig} (mapped to Record<string, string>)
+ * - `email`: {@link EmailChannelConfig}
+ * - `webhook`: {@link WebhookChannelConfig}
+ *
+ * All config values are transmitted as `Record<string, string>` on the wire.
+ */
+export interface CreateChannelRequest {
+    /** Channel type */
+    type: ChannelType;
+    /** Human-readable channel name */
+    name: string;
+    /** Channel-specific configuration */
+    config: Record<string, string>;
 }
 /**
  * Request body for updating a notification channel.

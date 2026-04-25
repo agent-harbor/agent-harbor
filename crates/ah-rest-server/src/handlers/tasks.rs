@@ -701,6 +701,9 @@ pub async fn create_task(
             logs: format!("/api/v1/sessions/{}/logs", first_session_id),
         },
         fleet: fleet_assignment,
+        phase: None,
+        executive_summary: None,
+        elapsed_ms: None,
     }))
 }
 
@@ -729,16 +732,132 @@ pub async fn list_tasks(
     ))
 }
 
-/// Get a specific task by ID - STUB
+/// Get a specific task by ID.
 ///
 /// GET /api/v1/tasks/{task_id}
+///
+/// Returns the task record from the database, enriched with loop driver
+/// metadata (phase, executive_summary) read from the task's workspace
+/// `.ah/loop-state/loop-state.json` file when available.
 pub async fn get_task(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<String>,
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
 ) -> ServerResult<Json<LongHorizonTaskResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task retrieval is now handled by the loop driver.".to_string(),
-    ))
+    tracing::debug!(task_id = %task_id, "Fetching task details");
+
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_id_typed = ah_local_db::TaskId(task_id.clone());
+    let task = task_store
+        .get(&task_id_typed)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    // Try to read loop-state.json from the task's workspace
+    let (phase, executive_summary) = if let Some(ref ws_path) = task.workspace_path {
+        read_loop_state_metadata(ws_path)
+    } else {
+        (None, None)
+    };
+
+    // Calculate elapsed_ms from created_at
+    let elapsed_ms = chrono::DateTime::parse_from_rfc3339(&task.created_at).ok().map(|created| {
+        let now = chrono::Utc::now();
+        let elapsed = now.signed_duration_since(created);
+        elapsed.num_milliseconds().max(0) as u64
+    });
+
+    // Count sessions for this task
+    let session_count = task_store
+        .get_sessions(&task_id_typed)
+        .await
+        .map(|sessions| sessions.len() as i64)
+        .unwrap_or(0);
+
+    // Map DB status to TaskStatus
+    let status = match task.status.as_str() {
+        "running" => ah_rest_api_contract::TaskStatus::Running,
+        "paused" => ah_rest_api_contract::TaskStatus::Paused,
+        "completed" => ah_rest_api_contract::TaskStatus::Completed,
+        "failed" => ah_rest_api_contract::TaskStatus::Failed,
+        "cancelled" => ah_rest_api_contract::TaskStatus::Cancelled,
+        _ => ah_rest_api_contract::TaskStatus::Pending,
+    };
+
+    Ok(Json(LongHorizonTaskResponse {
+        id: task_id.clone(),
+        prompt: task.prompt,
+        loop_type: ah_rest_api_contract::LoopType::OneOff,
+        loop_state: serde_json::Value::Null,
+        iteration: 0,
+        status,
+        workspace_path: task.workspace_path,
+        session_count,
+        created_at: task.created_at,
+        updated_at: task.updated_at,
+        links: ah_rest_api_contract::TaskResourceLinks {
+            self_link: format!("/api/v1/tasks/{}", task_id),
+            sessions: format!("/api/v1/tasks/{}/sessions", task_id),
+            events: format!("/api/v1/tasks/{}/events", task_id),
+        },
+        phase,
+        executive_summary,
+        elapsed_ms,
+    }))
+}
+
+/// Read loop driver metadata from the task's workspace.
+///
+/// Attempts to find and parse `.ah/loop-state/loop-state.json` in the
+/// workspace directory. Returns `(phase, executive_summary)` — both `None`
+/// if the file doesn't exist or parsing fails.
+fn read_loop_state_metadata(workspace_path: &str) -> (Option<String>, Option<String>) {
+    // Try the standard location first
+    let loop_state_path = FilePath::new(workspace_path)
+        .join(".ah")
+        .join("loop-state")
+        .join("loop-state.json");
+
+    let content = match std::fs::read_to_string(&loop_state_path) {
+        Ok(c) => c,
+        Err(_) => {
+            // Also try finding loop-state.json in any dump subdirectory
+            // The loop driver writes to {dumpDir}/{timestamp}_{taskname}/loop-state.json
+            let dump_base = FilePath::new(workspace_path).join(".ah").join("loop-state");
+            if let Ok(entries) = std::fs::read_dir(&dump_base) {
+                for entry in entries.flatten() {
+                    if entry.path().is_dir() {
+                        let candidate = entry.path().join("loop-state.json");
+                        if let Ok(c) = std::fs::read_to_string(&candidate) {
+                            return parse_loop_state_fields(&c);
+                        }
+                    }
+                }
+            }
+            return (None, None);
+        }
+    };
+
+    parse_loop_state_fields(&content)
+}
+
+/// Parse phase and executive_summary from loop-state.json content.
+fn parse_loop_state_fields(content: &str) -> (Option<String>, Option<String>) {
+    let parsed: serde_json::Value = match serde_json::from_str(content) {
+        Ok(v) => v,
+        Err(_) => return (None, None),
+    };
+
+    let phase = parsed.get("phase").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    let executive_summary = parsed
+        .get("executiveSummary")
+        .or_else(|| parsed.get("executive_summary"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    (phase, executive_summary)
 }
 
 /// Pause a task - STUB

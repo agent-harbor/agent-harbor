@@ -45,6 +45,9 @@ impl SessionService {
                 logs: format!("/api/v1/tasks/{}/logs", session_ids.join(",")),
             },
             fleet: None, // Fleet assignment is handled in the task handler
+            phase: None,
+            executive_summary: None,
+            elapsed_ms: None,
         })
     }
 

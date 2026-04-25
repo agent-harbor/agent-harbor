@@ -417,6 +417,45 @@ The server implements a sophisticated task execution workflow designed for perfo
    - LRU eviction ensures the cache stays within disk capacity limits
    - Snapshots are keyed by repository URL and commit hash
 
+#### Get Task
+
+- `GET /api/v1/tasks/{id}`
+
+Returns full task details including loop driver metadata when available.
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "prompt": "Fix the login bug",
+  "loop_type": "ONE_OFF",
+  "loop_state": null,
+  "iteration": 0,
+  "status": "running",
+  "workspace_path": "/home/user/project",
+  "session_count": 2,
+  "created_at": "2026-04-25T10:00:00Z",
+  "updated_at": "2026-04-25T10:05:00Z",
+  "links": {
+    "self": "/api/v1/tasks/01HVZ6K9T1...",
+    "sessions": "/api/v1/tasks/01HVZ6K9T1.../sessions",
+    "events": "/api/v1/tasks/01HVZ6K9T1.../events"
+  },
+  "phase": "implementation",
+  "executive_summary": "Working on milestone M2: implementing auth flow",
+  "elapsed_ms": 300000
+}
+```
+
+Optional fields (present only when available):
+
+- `phase`: Current execution phase from the loop driver's `loop-state.json` file. Values: `startup`, `implementation`, `coordination`, `review`, `supervision`, `planning`, `completed`, `failed`, `paused`. Absent for one-off tasks or before the loop driver starts.
+- `executive_summary`: Human-readable summary of task progress from the loop driver. Absent when not written by the loop driver.
+- `elapsed_ms`: Milliseconds elapsed since `created_at`. Server-computed.
+
+Response `404 Not Found` when the task does not exist.
+
 #### List Sessions
 
 - `GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20`

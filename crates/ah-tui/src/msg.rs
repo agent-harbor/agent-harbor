@@ -43,7 +43,7 @@ pub enum RestSuccessMsg {
     /// Agents list response
     AgentsList(Vec<ah_rest_api_contract::AgentCapability>),
     /// Task creation response
-    TaskCreated(ah_rest_api_contract::CreateTaskResponse),
+    TaskCreated(Box<ah_rest_api_contract::CreateTaskResponse>),
 }
 
 /// Convert crossterm events to our Msg types

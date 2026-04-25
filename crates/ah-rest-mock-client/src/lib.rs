@@ -461,6 +461,9 @@ impl ah_core::RestApiClient for MockRestClient {
                         ),
                     },
                     fleet: None, // Mock client doesn't support fleet assignment
+                    phase: None,
+                    executive_summary: None,
+                    elapsed_ms: None,
                 })
             }
             ah_core::TaskLaunchResult::Failure { error } => {

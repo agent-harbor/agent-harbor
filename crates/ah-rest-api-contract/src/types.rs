@@ -726,6 +726,25 @@ pub struct CreateTaskResponse {
     /// Only present when the request included a `fleet` configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fleet: Option<crate::fleet::FleetAssignment>,
+    /// Current execution phase from the loop driver (e.g., "startup",
+    /// "implementation", "review", "completed").
+    ///
+    /// Read from `.ah/loop-state/loop-state.json` in the task's workspace.
+    /// `None` for one-off tasks or when the loop driver hasn't started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// Executive summary of the task's current progress.
+    ///
+    /// Read from `.ah/loop-state/loop-state.json` in the task's workspace.
+    /// `None` when not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executive_summary: Option<String>,
+    /// Elapsed time in milliseconds since task creation.
+    ///
+    /// Calculated from the task's `created_at` timestamp.
+    /// `None` when the creation time is not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 /// Links for task/session resources
@@ -2459,6 +2478,25 @@ pub struct LongHorizonTaskResponse {
     pub updated_at: String,
     /// Links to related resources
     pub links: TaskResourceLinks,
+    /// Current execution phase from the loop driver (e.g., "startup",
+    /// "implementation", "review", "completed").
+    ///
+    /// Read from the loop-state.json file in the task's dump directory.
+    /// `None` for one-off tasks or when the loop driver hasn't started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    /// Executive summary of the task's current progress.
+    ///
+    /// Read from the loop-state.json file in the task's dump directory.
+    /// `None` when not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub executive_summary: Option<String>,
+    /// Elapsed time in milliseconds since task creation.
+    ///
+    /// Calculated from the task's `created_at` timestamp.
+    /// `None` when the creation time is not available.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 // Type alias for backwards compatibility
