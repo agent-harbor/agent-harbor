@@ -102,31 +102,52 @@ a simple, task-focused design with two main areas:
   - **Footer**: Keyboard shortcuts on left, "Agent Harbor v{version}" on right.
 
 - **Tasks**: Chronological list of recent tasks (completed, active, merged) displayed as bordered cards, with draft tasks always visible at the top, sorted newest first.
-  - **Responsive Grid Layout**: On wider viewports, tasks display in a multi-column grid:
-    - **Wide screens** (≥1200px): Up to 2 columns of task cards
-    - **Medium screens** (768-1199px): Single column
-    - **Mobile** (<768px): Single column, full width
-    - Cards stretch to fill available column width
+  - **Adaptive Grid Layout**: Task cards use an auto-fill responsive grid with `auto-fill grid with 320px minimum column width`. Cards adapt their size tier based on how many active tasks exist:
+    - **1 task (Hero)**: Full-width card with rich detail --- phase badge, elapsed time, phase-specific panels (research threads, feature map, milestone timeline), expanded activity log (up to 8 lines), larger typography (18px title, 12px metadata)
+    - **2--3 tasks (Expanded)**: Medium cards with phase badges, phase-specific panels, 5 activity lines, 15px titles
+    - **4+ tasks (Compact)**: Dense cards with inline phase badge, 3 activity lines, 13px titles
     - Draft cards always span full width (not gridded)
 
 #### Task States
 
-Tasks display in five different states with optimized heights:
+Tasks display in different states with optimized heights:
 
-- **Merged**: Compact 2-line card (title + metadata)
-- **Completed**: Compact 2-line card (title + metadata) - no SSE activity area needed
-- **Active**: Full 5-line card (title + metadata + 3 fixed-height activity rows)
+- **Completed**: Compact card (dimmed surface, checkmark icon) — no activity area needed
+- **Failed**: Compact card with red left-border accent
+- **Active**: Adaptive-height card driven by card size tier and execution phase
 - **Draft**: Variable height card with text area and controls (keyboard navigable, Enter to submit)
+
+#### Adaptive Card Sizing
+
+Cards intelligently scale based on task count. The parent container computes the `cardSize` prop:
+
+| Active Tasks | Card Size | Title | Activity Lines | Phase Panels      |
+| ------------ | --------- | ----- | -------------- | ----------------- |
+| 1            | hero      | 18px  | 8              | Full panels       |
+| 2-3          | expanded  | 15px  | 5              | Phase panels      |
+| 4+           | compact   | 13px  | 3              | Inline badge only |
+
+#### Phase-Specific Content
+
+Cards display different content sections depending on the current execution phase:
+
+- **Research phase**: Research Threads panel showing active/completed `ah research` and `ah ask` queries with status dots. Active threads pulse. Clicking a thread jumps to its session.
+- **Planning phase**: Feature Map panel showing status breakdown bar (proposed/approved/in-progress/completed) and top features by priority. Provides at-a-glance view of the feature map as it builds up.
+- **Implementation phase**: Milestone Timeline panel listing all milestones with status dots (completed with line-through styling, in-progress pulsing, pending dimmed). Current milestone highlighted.
+- **Review phase**: Standard activity with prominent feedback banner. Review status visible in executive summary.
 
 #### Task Feed Cards
 
 Each active task displays as a card with the following content:
 
-- **Title**: Human-readable task description (truncated)
-- **Progress bar**: Clickable milestone progress indicator (opens TaskProgressViewer)
+- **Phase badge**: Colored pill showing current execution phase (Research/Planning/Implementation/Review). Displayed prominently in hero/expanded, inline with progress bar in compact.
+- **Elapsed time**: Time since task started (hero/expanded only)
+- **Title**: Human-readable task description (truncated in compact, full in hero)
+- **Progress bar**: Clickable milestone progress indicator (opens TaskProgressViewer). Blue fill (not cyan — cyan reserved for feedback state).
 - **Current milestone**: Name of the milestone currently being worked on
-- **Executive summary**: One-line high-level status from the `:executive_summary:` property (max 120 chars). Updated by the Manager Agent. Includes any compromises or deviations.
-- **Activity preview**: Last 3 lines of agent activity with elapsed time indicators to help spot stuck agents (e.g., "2m ago: Running npm test", "5m ago: Thinking...", "12m ago: Edited src/auth.ts")
+- **Executive summary**: One-line high-level status from the `:executive_summary:` property (max 120 chars). Updated by the Manager Agent. 11px in compact, 13px in hero.
+- **Phase-specific panels**: Research threads, feature map, or milestone timeline (see above). Only shown in hero/expanded size.
+- **Activity preview**: Last N lines of agent activity with elapsed time indicators (N depends on card size tier)
 - **Input state color coding**:
   - **Blocked (needs input)**: Amber/warm accent border — agent has stopped and awaits response
   - **Feedback requested**: Subtle cyan accent — agent is still working but has a question
