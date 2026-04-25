@@ -1623,7 +1623,7 @@ The Manager Agent's lifecycle is:
    - Current `.milestones.org` file
 2. **Merge Fixes**: Apply reviewer patches, resolving conflicts if multiple reviewers modified the same files
 3. **Verify Integrity**: Run the project's full test suite to ensure merged changes don't break the build
-4. **Update Status**: Reflect progress in the `.milestones.org` file
+4. **Update Status**: Reflect progress in the `.milestones.org` file. This includes updating the `:executive_summary:` property — a one-line (~120 char) high-level status visible on the dashboard. The summary should mention: current milestone, overall progress percentage, and any compromises or deviations from the original plan (e.g., "M2/5 Rate Limiting 40% — switched from Redis to in-process due to latency requirements").
 5. **Decide Next Step**:
    - **Continue Current Milestone**: If work is incomplete or needs more iteration
    - **Next Milestone**: If all verification criteria are met

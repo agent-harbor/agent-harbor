@@ -120,17 +120,21 @@ Tasks display in five different states with optimized heights:
 
 #### Task Feed Cards
 
-Each task displays as a bordered card with status-appropriate styling:
+Each active task displays as a card with the following content:
 
-- **Fixed height - NEVER changes**: Cards maintain constant height regardless of content
-- **Compact layout**: All metadata (repo, branch, agent, timestamp) fits on single lines
-- **Status indicators**: Color-coded icons (✓ completed, ● active, 📝 draft, 🔀 merged)
-- **Visual separators** between cards
-- **Quick actions**: Stop, Pause/Resume, IDE Launch (contextual based on state)
-- **Keyboard navigation**: Arrow keys (↑↓) navigate between ALL cards (draft tasks first, then sessions newest first) with visual selection state
-  - **Keyboard-only selection**: Cards display blue border and blue background **ONLY when selected via keyboard navigation**
-  - **Click behavior**: Clicking anywhere on a card does NOT select it - click the task title to navigate to details
-  - **Title click navigation**: Task title is a clickable link that navigates to the task details page
+- **Title**: Human-readable task description (truncated)
+- **Progress bar**: Clickable milestone progress indicator (opens TaskProgressViewer)
+- **Current milestone**: Name of the milestone currently being worked on
+- **Executive summary**: One-line high-level status from the `:executive_summary:` property (max 120 chars). Updated by the Manager Agent. Includes any compromises or deviations.
+- **Activity preview**: Last 3 lines of agent activity with elapsed time indicators to help spot stuck agents (e.g., "2m ago: Running npm test", "5m ago: Thinking...", "12m ago: Edited src/auth.ts")
+- **Input state color coding**:
+  - **Blocked (needs input)**: Amber/warm accent border — agent has stopped and awaits response
+  - **Feedback requested**: Subtle cyan accent — agent is still working but has a question
+  - **Normal**: Standard card border
+- **Quick actions**: Stop, Cancel (contextual)
+- **Keyboard navigation**: Arrow keys (↑↓) navigate between cards
+  - **Keyboard-only selection**: Cards display blue border **ONLY when selected via keyboard**
+  - **Click behavior**: Click title to navigate to task details; click progress bar for TaskProgressViewer
   - **Draft card keyboard behavior**: When a draft card is keyboard-selected:
     - The task textarea automatically receives focus
     - User can immediately start typing

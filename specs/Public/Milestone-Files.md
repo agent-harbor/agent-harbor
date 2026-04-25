@@ -109,12 +109,13 @@ Milestone files have a strict structure with **exactly these sections** in order
 
 Document-level properties are placed in a `* Document` section at the top of the file (after `#+TITLE`):
 
-| Property              | Required | Description                                          |
-| --------------------- | -------- | ---------------------------------------------------- |
-| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"             |
-| `:next_steps:`        | Yes      | Current actionable next steps (updated each session) |
-| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                     |
-| `:current_milestone:` | Yes      | ID of milestone currently being worked on            |
+| Property              | Required | Description                                                                                                                         |
+| --------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `#+TITLE`             | Yes      | Initiative name followed by "Milestones"                                                                                            |
+| `:next_steps:`        | Yes      | Current actionable next steps (updated each session)                                                                                |
+| `:last_updated:`      | Yes      | Date of last update (YYYY-MM-DD)                                                                                                    |
+| `:current_milestone:` | Yes      | ID of milestone currently being worked on                                                                                           |
+| `:executive_summary:` | Yes      | One-line (~120 chars) high-level status for dashboard display. Updated by the Manager Agent. Includes any compromises or deviations |
 
 ### Introduction Section Properties
 
