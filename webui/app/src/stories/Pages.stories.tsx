@@ -21,7 +21,6 @@ import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import { StorybookProviders } from './MockProviders';
-import { SessionCardView } from '../components/task-feed/session/SessionCardView';
 import type { SessionCardViewProps } from '../viewmodel/session-card-vm';
 import type { DraftCardViewProps } from '../viewmodel/draft-card-vm';
 import { truncateDraftPrompt } from '../viewmodel/draft-card-vm';
@@ -51,6 +50,7 @@ import { DashboardContent } from '../components/layout/DashboardContent';
 import type { FilterOption } from '../components/layout/FilterBar';
 import type { AccountMenuData } from '../viewmodel/account-menu-vm';
 import { InputRequiredIndicator } from '../components/common/InputRequiredIndicator';
+import { TaskCard } from '../components/task-feed/session/TaskCard';
 import { TaskProgressViewer } from '../components/task-details/TaskProgressViewer';
 import type { FeedbackRequest } from '../components/common/FeedbackInbox';
 import type { Milestone } from '../viewmodel/milestone-vm';
@@ -632,8 +632,6 @@ const TaskFeedContent = (props: {
 }) => {
   const [repoFilter, setRepoFilter] = createSignal('all');
   const [statusFilter, setStatusFilter] = createSignal('all');
-  const [watching, setWatching] = createSignal(false);
-
   // Map draft VM props to InstructionsCard props
   const draftCards = () =>
     props.drafts.map(draft => ({
@@ -660,40 +658,93 @@ const TaskFeedContent = (props: {
       drafts={draftCards()}
       hasSession={props.sessions.length > 0}
       renderSessions={() => (
-        <div>
-          {/* Watching mode toggle — next to filters */}
-          <div class="flex items-center justify-end mb-2">
-            <button
-              onClick={() => setWatching(v => !v)}
-              class={`flex items-center gap-1.5 text-[10px] px-2 py-1 rounded border cursor-pointer transition-colors ${
-                watching()
-                  ? 'border-cyan-500/30 text-cyan-400 bg-cyan-500/10'
-                  : 'border-white/[0.06] text-muted hover:text-primary'
-              }`}
-              title={
-                watching() ? 'Watching: auto-open inbox for new input' : 'Enable watching mode'
-              }
-            >
-              <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                />
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
-                />
-              </svg>
-              {watching() ? 'Watching' : 'Watch'}
-            </button>
-          </div>
-          <div class="grid grid-cols-1 lg:grid-cols-2 gap-2">
-            <For each={props.sessions}>{session => <SessionCardView {...session} />}</For>
-          </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
+          <TaskCard
+            taskId="t1"
+            title="Add unit tests for authentication module"
+            agentName="Claude Opus 4.6"
+            currentMilestone="Test Coverage"
+            progress={{ completed: 1, total: 3 }}
+            executiveSummary="M1/3 — auth module, targeting 80% coverage"
+            inputState="normal"
+            status="running"
+            activity={[
+              { text: 'Analyzing test coverage gaps', type: 'thinking', elapsed: '30s' },
+              { text: 'npx vitest run tests/auth/', type: 'tool', elapsed: '2m' },
+              { text: 'tests/auth.test.ts (+50 -0)', type: 'file_edit', elapsed: '4m' },
+            ]}
+            onStop={() => console.log('Stop')}
+          />
+          <TaskCard
+            taskId="t2"
+            title="Fix TypeScript compilation errors in dashboard"
+            agentName="Claude Sonnet 4.6"
+            progress={{ completed: 1, total: 1 }}
+            executiveSummary="Completed — 3 files fixed (+42 -18), 12 min"
+            inputState="normal"
+            status="completed"
+            activity={[]}
+          />
+          <TaskCard
+            taskId="t3"
+            title="Refactor database queries for better performance"
+            agentName="Claude Opus 4.6"
+            currentMilestone="Query Optimization"
+            progress={{ completed: 0, total: 2 }}
+            executiveSummary="M0/2 — profiling slow queries with EXPLAIN ANALYZE"
+            inputState="normal"
+            status="running"
+            activity={[
+              { text: 'Identifying slow queries', type: 'thinking', elapsed: '1m' },
+              { text: 'psql -c "EXPLAIN ANALYZE ..."', type: 'tool', elapsed: '3m' },
+            ]}
+            onStop={() => console.log('Stop')}
+          />
+          <TaskCard
+            taskId="t4"
+            title="Deploy application to staging environment"
+            agentName="Claude Opus 4.6"
+            progress={{ completed: 0, total: 1 }}
+            inputState="normal"
+            status="failed"
+            executiveSummary="Docker build failed — missing env variables"
+            activity={[
+              { text: 'docker build failed with exit code 1', type: 'tool', elapsed: '25m' },
+            ]}
+          />
+          <TaskCard
+            taskId="t5"
+            title="Migrate user table schema and update API endpoints"
+            agentName="Claude Opus 4.6"
+            currentMilestone="Schema Migration"
+            progress={{ completed: 1, total: 3 }}
+            executiveSummary="M1/3 — destructive migration pending approval"
+            inputState="blocked"
+            status="paused"
+            feedbackPreview="Drop users_v1 table (2.3M rows)?"
+            activity={[
+              { text: 'Waiting for user confirmation', type: 'thinking', elapsed: '15m' },
+              { text: 'pg_dump backup completed', type: 'tool', elapsed: '18m' },
+              { text: 'migrations/003_drop_v1.sql', type: 'file_edit', elapsed: '20m' },
+            ]}
+          />
+          <TaskCard
+            taskId="t6"
+            title="Update CI pipeline for ARM64 builds"
+            agentName="Gemini Pro"
+            currentMilestone="CI Configuration"
+            progress={{ completed: 2, total: 4 }}
+            executiveSummary="M2/4 — ARM64 cross-compile working, testing matrix next"
+            inputState="feedback"
+            status="running"
+            feedbackPreview="Use QEMU or native runners?"
+            activity={[
+              { text: 'Configuring GitHub Actions matrix', type: 'file_edit', elapsed: '45s' },
+              { text: '.github/workflows/ci.yml (+30)', type: 'file_edit', elapsed: '2m' },
+              { text: 'Reading ARM64 runner docs', type: 'read', elapsed: '5m' },
+            ]}
+            onStop={() => console.log('Stop')}
+          />
         </div>
       )}
       filters={{

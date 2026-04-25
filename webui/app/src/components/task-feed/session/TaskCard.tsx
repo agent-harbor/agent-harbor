@@ -107,7 +107,11 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
   return (
     <div
       class={`rounded-lg border p-3 transition-colors hover:border-white/[0.12] cursor-pointer ${borderClass()}`}
-      style={{ 'min-height': '120px' }}
+      style={{
+        ...(props.status !== 'completed' && props.status !== 'failed'
+          ? { 'min-height': '120px' }
+          : {}),
+      }}
       onClick={() => props.onClick?.()}
       data-testid={`task-card-${props.taskId}`}
     >
@@ -175,7 +179,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
 
       {/* Blocked/feedback indicator */}
       <Show when={props.inputState === 'blocked'}>
-        <div class="flex items-center gap-1.5 mb-1.5 px-1.5 py-1 rounded bg-amber-500/10 border border-amber-500/20">
+        <div class="flex items-center gap-1.5 mb-1.5 mx-0.5 px-1.5 py-1 rounded bg-amber-500/10 border border-amber-500/20">
           <span class="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
           <span class="text-[9px] text-amber-400 font-medium">Needs your input</span>
           <Show when={props.feedbackPreview}>
@@ -186,7 +190,7 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
         </div>
       </Show>
       <Show when={props.inputState === 'feedback'}>
-        <div class="flex items-center gap-1.5 mb-1.5 px-1.5 py-1 rounded bg-cyan-500/8 border border-cyan-500/15">
+        <div class="flex items-center gap-1.5 mb-1.5 mx-0.5 px-1.5 py-1 rounded bg-cyan-500/8 border border-cyan-500/15">
           <span class="w-1.5 h-1.5 rounded-full bg-cyan-400" />
           <span class="text-[9px] text-cyan-400 font-medium">Feedback requested</span>
           <Show when={props.feedbackPreview}>
