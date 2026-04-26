@@ -15,6 +15,10 @@ telling you their differentiators — they assume you already know the dozens
 of standard features that surround those differentiators. You must discover
 and enumerate ALL of them.
 
+This is the FIRST pass of an iterative process. Your output will be reviewed
+and expanded in subsequent iterations, so focus on breadth — capture as many
+features as you can. Later passes will fill gaps and add depth.
+
 ## Project
 
 {{PROJECT_DESCRIPTION}}

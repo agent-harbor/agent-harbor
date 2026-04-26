@@ -109,6 +109,10 @@ pub struct ResearchArgs {
     #[arg(long, conflicts_with = "stream")]
     pub no_stream: bool,
 
+    /// Number of expansion iterations after initial discovery (default: 2).
+    #[arg(long, default_value = "2", value_name = "N")]
+    pub iterations: u32,
+
     /// JSON output mode.
     #[arg(long)]
     pub json: bool,
@@ -324,13 +328,15 @@ impl ResearchArgs {
             "Selected providers for feature discovery"
         );
 
+        let total_passes = 1 + self.iterations;
+
         eprintln!("Researching features for: {}", description);
         eprintln!(
             "Using provider(s): {}",
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
 
-        // Query providers with the feature discovery prompt
+        // Query config is shared across all passes
         let query_config = QueryConfig {
             timeout_secs: timeout,
             stream,
@@ -341,45 +347,7 @@ impl ResearchArgs {
             deep_research: true,
         };
 
-        let results = parallel_query::query_parallel(&prompt, &providers, &query_config).await;
-
-        // Find the first successful result
-        let successful_result = results
-            .iter()
-            .find(|r| r.error.is_none() && !r.content.is_empty())
-            .ok_or_else(|| {
-                let errors: Vec<_> = results
-                    .iter()
-                    .filter_map(|r| r.error.as_ref().map(|e| format!("[{}] {}", r.provider, e)))
-                    .collect();
-                anyhow::anyhow!(
-                    "All providers failed to return features.\n{}",
-                    errors.join("\n")
-                )
-            })?;
-
-        eprintln!(
-            "Got response from {} ({})",
-            successful_result.provider,
-            successful_result
-                .duration_ms
-                .map(|d| format!("{:.1}s", d as f64 / 1000.0))
-                .unwrap_or_else(|| "?".to_string())
-        );
-
-        // Parse features from the response
-        let features = parse_features(&successful_result.content)?;
-
-        if features.is_empty() {
-            anyhow::bail!(
-                "No features could be parsed from the AI response.\n\
-                 The raw response has been printed above for debugging."
-            );
-        }
-
-        eprintln!("Discovered {} features", features.len());
-
-        // Create output directory
+        // Create output directory upfront
         std::fs::create_dir_all(&output_dir).with_context(|| {
             format!(
                 "Failed to create output directory: {}",
@@ -387,30 +355,261 @@ impl ResearchArgs {
             )
         })?;
 
-        // Write feature files
-        for feature in &features {
-            let filename = feature.filename();
-            let path = output_dir.join(&filename);
-            let content = feature.to_org();
-            std::fs::write(&path, &content)
-                .with_context(|| format!("Failed to write {}", path.display()))?;
-            eprintln!("  Created: {}", path.display());
+        // Load the expansion template if we'll need it
+        let expand_template = if self.iterations > 0 {
+            Some(
+                ah_lib
+                    .workflow("feature-discovery-expand.md")
+                    .context("Failed to load feature-discovery-expand template from ah-lib")?,
+            )
+        } else {
+            None
+        };
+
+        // Accumulate all features across passes
+        let mut all_features: Vec<Feature> = Vec::new();
+
+        for pass in 0..total_passes {
+            let pass_label = if pass == 0 {
+                "Initial discovery"
+            } else {
+                "Expanding catalog"
+            };
+            eprintln!("\nPass {}/{}: {}", pass + 1, total_passes, pass_label);
+
+            // Build the prompt for this pass
+            let pass_prompt = if pass == 0 {
+                // Bootstrap: use the original feature-discovery template
+                prompt.clone()
+            } else {
+                // Expansion: use the expand template with existing features summary
+                let existing_summary = build_existing_features_summary(&output_dir)?;
+                let output_dir_str = output_dir.to_str().unwrap_or("specs/features");
+                expand_template
+                    .as_ref()
+                    .unwrap()
+                    .replace("{{PROJECT_DESCRIPTION}}", description)
+                    .replace("{{OUTPUT_DIR}}", output_dir_str)
+                    .replace("{{EXISTING_FEATURES}}", &existing_summary)
+            };
+
+            let results =
+                parallel_query::query_parallel(&pass_prompt, &providers, &query_config).await;
+
+            // Find the first successful result
+            let successful_result = match results
+                .iter()
+                .find(|r| r.error.is_none() && !r.content.is_empty())
+            {
+                Some(r) => r,
+                None => {
+                    let errors: Vec<_> = results
+                        .iter()
+                        .filter_map(|r| r.error.as_ref().map(|e| format!("[{}] {}", r.provider, e)))
+                        .collect();
+                    if pass == 0 {
+                        // Bootstrap failure is fatal
+                        anyhow::bail!(
+                            "All providers failed to return features.\n{}",
+                            errors.join("\n")
+                        );
+                    } else {
+                        eprintln!(
+                            "Warning: expansion pass {} failed, stopping iterations.\n{}",
+                            pass + 1,
+                            errors.join("\n")
+                        );
+                        break;
+                    }
+                }
+            };
+
+            eprintln!(
+                "Got response from {} ({})",
+                successful_result.provider,
+                successful_result
+                    .duration_ms
+                    .map(|d| format!("{:.1}s", d as f64 / 1000.0))
+                    .unwrap_or_else(|| "?".to_string())
+            );
+
+            // Parse features from the response
+            let new_features = match parse_features(&successful_result.content) {
+                Ok(f) => f,
+                Err(e) => {
+                    if pass == 0 {
+                        return Err(e.context(
+                            "No features could be parsed from the AI response.\n\
+                             The raw response has been printed above for debugging.",
+                        ));
+                    } else {
+                        eprintln!(
+                            "Warning: could not parse features from expansion pass {}: {}",
+                            pass + 1,
+                            e
+                        );
+                        break;
+                    }
+                }
+            };
+
+            if new_features.is_empty() {
+                if pass == 0 {
+                    anyhow::bail!(
+                        "No features could be parsed from the AI response.\n\
+                         The raw response has been printed above for debugging."
+                    );
+                } else {
+                    eprintln!(
+                        "Expansion pass {} returned no new features, stopping.",
+                        pass + 1
+                    );
+                    break;
+                }
+            }
+
+            eprintln!("Discovered {} features in this pass", new_features.len());
+
+            // Merge: add new features, skip duplicates by filename
+            let existing_filenames: std::collections::HashSet<String> =
+                all_features.iter().map(|f| f.filename()).collect();
+            let mut added = 0usize;
+            for feature in new_features {
+                if !existing_filenames.contains(&feature.filename()) {
+                    all_features.push(feature);
+                    added += 1;
+                }
+            }
+            if added < all_features.len() - added + added {
+                // just report how many were actually new
+            }
+            eprintln!(
+                "  {} new features added (total: {})",
+                added,
+                all_features.len()
+            );
+
+            // Write/overwrite feature files
+            for feature in &all_features {
+                let filename = feature.filename();
+                let path = output_dir.join(&filename);
+                let content = feature.to_org();
+                std::fs::write(&path, &content)
+                    .with_context(|| format!("Failed to write {}", path.display()))?;
+            }
+
+            // Regenerate Feature-Index.org after each pass
+            let index_path = output_dir.join("Feature-Index.org");
+            let index_content = generate_feature_index(description, &all_features);
+            std::fs::write(&index_path, &index_content)
+                .with_context(|| format!("Failed to write {}", index_path.display()))?;
         }
 
-        // Generate Feature-Index.org
-        let index_path = output_dir.join("Feature-Index.org");
-        let index_content = generate_feature_index(description, &features);
-        std::fs::write(&index_path, &index_content)
-            .with_context(|| format!("Failed to write {}", index_path.display()))?;
-        eprintln!("  Created: {}", index_path.display());
-
         eprintln!(
-            "\nFeature discovery complete. {} features written to {}",
-            features.len(),
+            "\nFeature discovery complete: {} features in {}",
+            all_features.len(),
             output_dir.display()
         );
 
         Ok(())
+    }
+}
+
+// =============================================================================
+// Existing Features Summary (for expansion passes)
+// =============================================================================
+
+/// Build a compact summary of existing features by reading `.org` files from the output directory.
+///
+/// Reads each `.org` file (skipping `Feature-Index.org`), extracts key metadata,
+/// and formats it as a compact list suitable for the `{{EXISTING_FEATURES}}` placeholder.
+fn build_existing_features_summary(output_dir: &std::path::Path) -> Result<String> {
+    let mut entries: Vec<String> = Vec::new();
+
+    let dir_entries = std::fs::read_dir(output_dir)
+        .with_context(|| format!("Failed to read output directory: {}", output_dir.display()))?;
+
+    for entry in dir_entries {
+        let entry = entry?;
+        let path = entry.path();
+
+        // Only process .org files, skip the index
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !file_name.ends_with(".org") || file_name == "Feature-Index.org" {
+            continue;
+        }
+
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+
+        let feature_id = file_name.strip_suffix(".org").unwrap_or(file_name);
+        let title =
+            extract_org_field(&content, "#+TITLE:").unwrap_or_else(|| feature_id.to_string());
+        let priority = extract_org_property(&content, ":priority:").unwrap_or_default();
+        let complexity = extract_org_property(&content, ":complexity:").unwrap_or_default();
+        let depends_on = extract_org_property(&content, ":depends_on:").unwrap_or_default();
+
+        // Extract description: text between :END: and the next * heading
+        let description = extract_org_description(&content).unwrap_or_default();
+
+        let mut entry_text = format!(
+            "### {}: {} ({}, {})",
+            feature_id, title, priority, complexity
+        );
+        if !description.is_empty() {
+            entry_text.push('\n');
+            entry_text.push_str(&description);
+        }
+        if !depends_on.trim().is_empty() {
+            entry_text.push_str(&format!("\nDepends on: {}", depends_on.trim()));
+        }
+
+        entries.push(entry_text);
+    }
+
+    entries.sort(); // deterministic order
+    Ok(entries.join("\n\n"))
+}
+
+/// Extract a top-level org field value like `#+TITLE: Something`.
+fn extract_org_field(content: &str, prefix: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract a property value from a `:PROPERTIES:` drawer, e.g. `:priority: P1`.
+fn extract_org_property(content: &str, key: &str) -> Option<String> {
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix(key) {
+            let val = rest.trim();
+            if !val.is_empty() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract the description text between `:END:` and the next `*` heading.
+fn extract_org_description(content: &str) -> Option<String> {
+    let end_marker = ":END:";
+    let end_pos = content.find(end_marker)?;
+    let after_end = &content[end_pos + end_marker.len()..];
+    let desc_end = after_end.find("\n*").unwrap_or(after_end.len());
+    let desc = after_end[..desc_end].trim();
+    if desc.is_empty() {
+        None
+    } else {
+        Some(desc.to_string())
     }
 }
 
