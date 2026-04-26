@@ -12,6 +12,7 @@ describe('ApiClient Service', () => {
   describe('test_api_client_wraps_fetch', () => {
     it('should wrap REST client createTask method correctly', async () => {
       const mockResponse: CreateTaskResponse = {
+        task_id: 'task-1',
         session_ids: ['session-123'],
         status: 'queued',
         links: {
