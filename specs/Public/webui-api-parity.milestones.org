@@ -1,0 +1,96 @@
+#+TITLE: WebUI Backend API Parity
+#+PROPERTY: next_steps All milestones completed
+#+PROPERTY: last_updated 2026-04-26
+#+PROPERTY: current_milestone completed
+#+PROPERTY: executive_summary All WebUI features now have backend API support
+
+* Document
+
+Ensure every feature visualized in Storybook has its corresponding backend
+REST API fully specified, implemented, and tested. Remove hardcoded mock
+data from production code. Add ViewModel contract tests.
+
+* Milestones
+
+** M1: Remove mock-data.ts fallback from production route
+:PROPERTIES:
+:status: completed
+:depends_on:
+:END:
+
+Removed =mockModifiedFiles= and =getDiffContentForFile= imports from
+=tasks/[id].tsx= and =AgentActivity.tsx=. Production code no longer falls
+back to hardcoded mock data.
+
+** M2: Replace hardcoded defaults in DraftExecutionControls
+:PROPERTIES:
+:status: completed
+:depends_on: M1
+:END:
+
+Moved =DEFAULT_DRAFT_REPOSITORIES=, =DEFAULT_BRANCH_OPTIONS=, and
+=DEFAULT_MODEL_OPTIONS= from component code to story fixtures. Components
+now accept these as props with empty array defaults.
+
+** M3: Add task phase and executive_summary to REST API
+:PROPERTIES:
+:status: completed
+:depends_on: M2
+:END:
+
+Extended =GET /api/v1/tasks/:id= with optional =phase=, =executive_summary=,
+and =elapsed_ms= fields. Handler reads from =.ah/loop-state/loop-state.json=.
+
+** M4: Add parent_session_ids to Session API for DAG support
+:PROPERTIES:
+:status: completed
+:depends_on: M3
+:END:
+
+Added =parentSessionIds= and =continuesFrom= fields to Session response type
+in both Rust and TypeScript. Enables SessionGraph DAG visualization.
+
+** M5: Add research threads API endpoint
+:PROPERTIES:
+:status: completed
+:depends_on: M4
+:END:
+
+New =GET /api/v1/tasks/:id/research-threads= endpoint. Returns sessions
+mapped to research threads with id, query, and status fields.
+
+** M6: Add feature maps API endpoints
+:PROPERTIES:
+:status: completed
+:depends_on: M5
+:END:
+
+New =GET /api/v1/tasks/:id/features= endpoint. Returns feature map from
+=.ah/loop-state/feature-map.json= with status breakdown counts.
+
+** M7: Add conversation export API endpoint
+:PROPERTIES:
+:status: completed
+:depends_on: M6
+:END:
+
+New =GET /api/v1/sessions/:id/conversation?format=markdown= endpoint.
+Serializes session events to markdown format.
+
+** M8: Add user preferences API endpoint
+:PROPERTIES:
+:status: completed
+:depends_on: M7
+:END:
+
+New =GET/PUT /api/v1/user/preferences= endpoint. File-based storage at
+=~/.config/agent-harbor/preferences.json= with merge semantics on PUT.
+
+** M9: Add ViewModel contract tests
+:PROPERTIES:
+:status: completed
+:depends_on: M8
+:END:
+
+15 contract tests verifying ViewModels work with real API response shapes.
+Fixture factories use exact types from =@agent-harbor/rest-client=.

@@ -1,0 +1,215 @@
+#+TITLE: ah Workflow Commands — Phase-Oriented CLI
+#+PROPERTY: next_steps Implement M1 first, then M2-M5 sequentially
+#+PROPERTY: last_updated 2026-04-26
+#+PROPERTY: current_milestone M1
+#+PROPERTY: executive_summary Restructure ah CLI to provide phase-oriented workflow commands
+
+* Document
+
+This milestone plan covers adding phase-oriented workflow commands to the
+=ah= CLI: =ah research=, =ah spec=, =ah plan=, =ah implement=. These
+commands map to the execution phases described in Long-Horizon-Task-Execution.md,
+each producing a well-defined set of output files.
+
+The existing =ah research= command is folded into =ah ask --deep-research=.
+The new =ah research= produces feature discovery output (feature map files).
+=ah spec= produces a complete specification suite. =ah plan= produces milestone
+files. =ah implement= runs the implementation loop.
+
+* Milestones
+
+** M1: Refactor existing ah research → ah ask --deep-research
+:PROPERTIES:
+:status: pending
+:depends_on:
+:END:
+
+Fold the current =ah research= deep research functionality into =ah ask= with
+a =--deep-research= flag (or =--research= for short). The current =ah research=
+behavior (deep thinking, long timeout, file output) becomes a mode of =ah ask=.
+This frees the =ah research= command name for the new feature-discovery workflow.
+
+*** Deliverables
+- [ ] =ah ask --deep-research= works identically to current =ah research=
+- [ ] =ah ask --deep-research --all --output-dir= batch mode works
+- [ ] =ah research= is now a separate command (feature discovery, see M2)
+- [ ] Backward compatibility: =ah research= with old flags shows deprecation notice pointing to =ah ask --deep-research=
+
+*** Verification
+- [ ] =ah ask --deep-research "What is Rust's borrow checker?"= produces output
+- [ ] =ah ask --deep-research --all --output-dir /tmp/research --topic borrow-checker= produces per-provider files
+- [ ] Unit tests for argument parsing
+- [ ] Integration test with mock service
+
+*** Key Source Files
+- =crates/ah-cli/src/ask.rs=
+- =crates/ah-cli/src/research_cmd.rs=
+- =crates/ah-cli/src/lib.rs= (command enum)
+
+** M2: New ah research — feature discovery workflow
+:PROPERTIES:
+:status: pending
+:depends_on: M1
+:END:
+
+New =ah research= command that performs feature discovery for a project idea.
+Fans out research queries to multiple AI services, consolidates findings into
+a feature map (collection of small org-mode files).
+
+*** Deliverables
+- [ ] =ah research "Build me a Figma clone"= launches feature discovery
+- [ ] Produces feature map files in =specs/Public/<Project>/features/=
+- [ ] Each feature file follows Feature-Map.md org-mode format
+- [ ] Auto-generates =Feature-Index.org= with dependency graph summary
+- [ ] Supports =--output-dir= to override output location
+- [ ] Uses =ah ask --deep-research --all= internally for broad discovery
+- [ ] Consolidation step: synthesizes multiple research responses into features
+
+*** Verification
+- [ ] Feature files are valid org-mode with required properties
+- [ ] Feature-Index.org accurately reflects dependencies
+- [ ] =ah milestone check= can validate the generated feature files
+- [ ] Integration test with mock AI responses
+
+*** Key Source Files
+- =crates/ah-cli/src/research_cmd.rs= (rewritten for feature discovery)
+- =specs/Public/Feature-Map.md= (format spec)
+
+** M3: ah spec — specification generation workflow
+:PROPERTIES:
+:status: pending
+:depends_on: M2
+:END:
+
+New =ah spec= command that generates a complete specification suite for a project.
+Two modes: =ah spec --quick= (quickspec, 1 iteration) and =ah spec --deep=
+(deepspec, 3-5 iterations with coherence refinement).
+
+*** Deliverables
+- [ ] =ah spec "Build me a Figma clone"= generates specification files
+- [ ] =--quick= mode: 1 research iteration, produces minimal spec
+- [ ] =--deep= mode: 3-5 iterations with coherence refinement
+- [ ] Produces: PRD, Architecture doc, API contracts
+- [ ] Uses feature map from =ah research= as input if available
+- [ ] Generates =Spec-Index.md= listing all produced spec files
+- [ ] Output directory: =specs/Public/<Project>/=
+
+*** Verification
+- [ ] Generated spec files follow existing spec patterns
+- [ ] Spec-Index.md is complete and valid
+- [ ] =ah spec --quick= completes in reasonable time
+- [ ] Integration test with mock AI responses
+
+*** Key Source Files
+- =crates/ah-cli/src/spec.rs= (new module)
+- =specs/Public/Long-Horizon-Task-Execution.md= (SPEC_WRITING strategy)
+
+** M4: ah plan — milestone plan generation
+:PROPERTIES:
+:status: pending
+:depends_on: M3
+:END:
+
+New =ah plan= command that generates a =.milestones.org= file from feature maps
+and specs. Uses an AI agent to analyze the feature graph, determine implementation
+order based on dependencies and priorities, and produce a structured milestone plan.
+
+*** Deliverables
+- [ ] =ah plan= generates =.milestones.org= from feature map + specs
+- [ ] Respects feature priorities (P1 features → early milestones)
+- [ ] Respects feature dependencies (dependency ordering)
+- [ ] Each milestone has deliverables and verification criteria
+- [ ] Supports =--milestones N= to set target milestone count
+- [ ] Supports =--input-dir= to specify where features/specs live
+- [ ] =ah plan --from-spec specs/Public/MyProject/= reads existing spec
+- [ ] Integrates with =ah milestone create= for file creation
+
+*** Verification
+- [ ] Generated milestones file passes =ah milestone check=
+- [ ] Milestone ordering respects feature dependencies
+- [ ] Deliverables reference specific feature acceptance criteria
+- [ ] Integration test with sample feature map
+
+*** Key Source Files
+- =crates/ah-cli/src/plan.rs= (new module)
+- =crates/ah-cli/src/milestone.rs= (reuse creation logic)
+- =specs/Public/Milestone-Files.md= (format spec)
+
+** M5: ah implement — milestone execution loop
+:PROPERTIES:
+:status: pending
+:depends_on: M4
+:END:
+
+New =ah implement= command that runs the standard implementation loop for a
+milestones plan. Supports implementing the full plan or specific milestones.
+Orchestrates: implementation → review → supervisor loop.
+
+*** Deliverables
+- [ ] =ah implement= runs full milestones plan from =.milestones.org=
+- [ ] =ah implement M3= implements a specific milestone
+- [ ] =ah implement M3-M5= implements a range of milestones
+- [ ] Uses the standard loop: implementation → code review → supervisor
+- [ ] Tracks progress in milestones file (updates status properties)
+- [ ] Supports =--agent= to specify which agent to use
+- [ ] Supports =--parallel= to run multiple milestone agents
+- [ ] Integrates with =ah review= for automated code review at milestone boundaries
+- [ ] Supports =--dry-run= to show what would happen without executing
+
+*** Verification
+- [ ] Milestone status updated from pending → in_progress → completed
+- [ ] =ah review= called at milestone boundaries
+- [ ] =--dry-run= produces readable execution plan
+- [ ] Integration test with mock agent + mock LLM
+
+*** Key Source Files
+- =crates/ah-cli/src/implement.rs= (new module)
+- =crates/ah-cli/src/review.rs= (reuse review logic)
+- =specs/Public/Long-Horizon-Task-Execution.md= (loop architecture)
+
+** M6: ah task --dry-run and workspace manager integration
+:PROPERTIES:
+:status: pending
+:depends_on: M5
+:END:
+
+Modify =ah task= to execute tasks through the Agent Harbor workspace manager
+(REST API). Add =--dry-run= mode that shows the prompts and programs the
+manager would use without actually executing.
+
+*** Deliverables
+- [ ] =ah task --dry-run= shows execution plan as markdown
+- [ ] Dry run output includes: selected strategy, agent config, prompts
+- [ ] =ah task= (without --dry-run) creates task via REST API
+- [ ] Task creation uses the workspace manager for proper orchestration
+- [ ] Shows task URL for monitoring in WebUI
+
+*** Verification
+- [ ] =--dry-run= produces readable, correct execution plan
+- [ ] Real task creation works end-to-end via REST API
+- [ ] E2E test with RestTaskHarness
+
+*** Key Source Files
+- =crates/ah-cli/src/task.rs=
+- =crates/ah-rest-server/src/handlers/tasks.rs=
+
+** M7: Document phase outputs and update specs
+:PROPERTIES:
+:status: pending
+:depends_on: M6
+:END:
+
+Update all relevant specs to document what files each phase produces and how
+the commands chain together.
+
+*** Deliverables
+- [ ] Long-Horizon-Task-Execution.md updated with command-to-phase mapping
+- [ ] CLI.md updated with new command documentation
+- [ ] Feature-Map.md updated with =ah research= integration
+- [ ] Each command's =--help= text is accurate and complete
+- [ ] Add a workflow guide: research → spec → plan → implement
+
+*** Verification
+- [ ] All command help text matches implementation
+- [ ] Spec cross-references are consistent
+- [ ] Markdown linting passes
