@@ -159,7 +159,7 @@ pub enum Commands {
     },
     /// Ask AI a question (quick answer from chat services or local agents)
     Ask(ask::AskArgs),
-    /// Deep research using AI (produces research documents)
+    /// Deep research using AI (deprecated: use `ah ask --deep-research`)
     Research(research_cmd::ResearchArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {

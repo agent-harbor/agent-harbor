@@ -5,16 +5,19 @@
 //!
 //! This module implements the top-level `ah ask` command, which queries AI
 //! services for quick answers. It supports multi-provider fan-out, thinking
-//! level control, and both browser-automated services and local agent CLIs.
+//! level control, deep research mode, and both browser-automated services
+//! and local agent CLIs.
 
 use crate::cloud_coding::{ChatService, ProviderResult};
 use crate::config::Config;
-use crate::parallel_query::{self, QueryConfig};
+use crate::parallel_query::{self, QueryConfig, render_filename_template};
 use crate::provider_discovery::{self, SelectionMode};
 use ah_config_types::ask::{AskConfig, ThinkingLevel};
+use ah_config_types::research::ResearchConfig;
 use anyhow::{Context, Result};
 use clap::Args;
 use std::io::{self, Read};
+use std::path::PathBuf;
 use tracing::debug;
 
 /// Arguments for the `ah ask` command.
@@ -45,6 +48,12 @@ use tracing::debug;
 
     # JSON output
     ah ask --json "What is 2+2?"
+
+    # Deep research mode (longer timeout, deep thinking)
+    ah ask --deep-research "What are the latest advances in quantum error correction?"
+
+    # Deep research with file output
+    ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 
 CONFIGURATION:
     Settings in ~/.config/agent-harbor/config.toml:
@@ -137,18 +146,45 @@ pub struct AskArgs {
     /// Maximum reasoning depth (slowest but most capable).
     #[arg(long, group = "thinking")]
     pub deep_think: bool,
+
+    // Deep research mode
+    /// Enable deep research mode (default thinking: deep-think, timeout: 600s).
+    #[arg(long)]
+    pub deep_research: bool,
+
+    // Output file flags (usable always, but deep-research sets sensible defaults)
+    /// Write response to a markdown file instead of stdout.
+    #[arg(short, long, value_name = "FILE")]
+    pub output: Option<PathBuf>,
+
+    /// Directory for output files (default: current dir).
+    #[arg(long, value_name = "DIR")]
+    pub output_dir: Option<PathBuf>,
+
+    /// Topic name used in auto-generated filenames.
+    #[arg(long, value_name = "NAME")]
+    pub topic: Option<String>,
+
+    /// Custom template for output filenames.
+    /// Supports: {topic}, {provider}, {model}, {date}, {timestamp}
+    #[arg(long, value_name = "TEMPLATE")]
+    pub filename_template: Option<String>,
 }
 
 impl AskArgs {
+    /// Default timeout for deep research mode (10 minutes).
+    const DEEP_RESEARCH_TIMEOUT: u64 = 600;
+
     /// Execute the `ah ask` command.
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self, config: &Config) -> Result<()> {
         let ask_config = config.ask().cloned().unwrap_or_default();
+        let research_config = config.research().cloned().unwrap_or_default();
 
         // Resolve question from positional arg, --prompt-file, or stdin
         let question = self.resolve_question()?;
 
-        // Resolve thinking level
+        // Resolve thinking level (deep-research defaults to deep-think)
         let _thinking_level = self.resolve_thinking_level(&ask_config);
 
         // Resolve streaming
@@ -156,12 +192,27 @@ impl AskArgs {
             true
         } else if self.no_stream {
             false
+        } else if self.deep_research {
+            research_config.stream_enabled()
         } else {
             ask_config.stream_enabled()
         };
 
-        // Resolve timeout
-        let timeout = self.timeout.unwrap_or_else(|| ask_config.timeout_or_default());
+        // Resolve timeout (deep-research defaults to 600s)
+        let timeout = self.timeout.unwrap_or_else(|| {
+            if self.deep_research {
+                research_config.timeout.unwrap_or(Self::DEEP_RESEARCH_TIMEOUT)
+            } else {
+                ask_config.timeout_or_default()
+            }
+        });
+
+        // Resolve deep research flag
+        let deep_research = if self.deep_research {
+            research_config.deep_research.unwrap_or(true)
+        } else {
+            false
+        };
 
         // Determine selection mode
         let mode = if self.only_agents {
@@ -229,14 +280,26 @@ impl AskArgs {
                 .browser_executable
                 .clone()
                 .or(ask_config.browser_executable.clone()),
-            deep_research: false,
+            deep_research,
         };
 
         let results = parallel_query::query_parallel(&question, &providers, &query_config).await;
 
-        // Format and output results
-        if self.json {
+        // Handle output
+        if self.should_write_files() {
+            self.write_output_files(&results, &research_config)?;
+        } else if self.json {
             self.output_json(&question, &results)?;
+        } else if let Some(ref output_path) = self.output {
+            // Single --output file
+            if let Some(result) = results.first() {
+                if let Some(ref err) = result.error {
+                    anyhow::bail!("[{}] Error: {}", result.provider, err);
+                }
+                std::fs::write(output_path, &result.content)
+                    .with_context(|| format!("Failed to write to {}", output_path.display()))?;
+                eprintln!("Written to {}", output_path.display());
+            }
         } else if results.len() == 1 {
             self.output_single(&results[0])?;
         } else {
@@ -290,6 +353,9 @@ impl AskArgs {
     }
 
     /// Resolve the thinking level from flags and config.
+    ///
+    /// When `--deep-research` is active and no explicit thinking flag is set,
+    /// defaults to `DeepThink` instead of the normal ask default (`Instant`).
     fn resolve_thinking_level(&self, config: &AskConfig) -> ThinkingLevel {
         if self.deep_think {
             ThinkingLevel::DeepThink
@@ -299,9 +365,75 @@ impl AskArgs {
             ThinkingLevel::Think
         } else if self.instant {
             ThinkingLevel::Instant
+        } else if self.deep_research {
+            // Deep research defaults to deep-think unless overridden
+            ThinkingLevel::DeepThink
         } else {
             config.thinking_level_or_default()
         }
+    }
+
+    /// Check if we should write output files (--topic or --output-dir present).
+    fn should_write_files(&self) -> bool {
+        self.topic.is_some() || self.output_dir.is_some()
+    }
+
+    /// Write results to output files using topic/template naming.
+    #[allow(clippy::disallowed_methods)]
+    fn write_output_files(
+        &self,
+        results: &[ProviderResult],
+        research_config: &ResearchConfig,
+    ) -> Result<()> {
+        let output_dir = self
+            .output_dir
+            .as_deref()
+            .or(research_config.output_dir.as_deref())
+            .unwrap_or_else(|| std::path::Path::new("."));
+
+        // Create output directory if it doesn't exist
+        std::fs::create_dir_all(output_dir).with_context(|| {
+            format!(
+                "Failed to create output directory: {}",
+                output_dir.display()
+            )
+        })?;
+
+        let template = self
+            .filename_template
+            .as_deref()
+            .unwrap_or_else(|| research_config.filename_template_or_default());
+
+        for result in results {
+            if result.error.is_some() && result.content.is_empty() {
+                eprintln!(
+                    "[{}] Skipped (error: {})",
+                    result.provider,
+                    result.error.as_deref().unwrap_or("unknown")
+                );
+                continue;
+            }
+
+            let filename = render_filename_template(
+                template,
+                self.topic.as_deref(),
+                &result.provider,
+                result.model.as_deref(),
+            );
+
+            let path = output_dir.join(&filename);
+            std::fs::write(&path, &result.content)
+                .with_context(|| format!("Failed to write to {}", path.display()))?;
+
+            let duration = result
+                .duration_ms
+                .map(|d| format!(" ({:.1}s)", d as f64 / 1000.0))
+                .unwrap_or_default();
+
+            eprintln!("Written: {}{}", path.display(), duration);
+        }
+
+        Ok(())
     }
 
     /// Output a single provider result directly to stdout.

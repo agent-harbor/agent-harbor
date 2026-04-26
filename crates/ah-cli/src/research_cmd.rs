@@ -1,23 +1,18 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah research` — Deep research using AI services.
+//! `ah research` — Deep research using AI services (deprecated).
 //!
-//! This module implements the top-level `ah research` command, which produces
-//! research documents by querying AI chat services. It supports batch production
-//! with auto-generated filenames, custom templates, and multi-provider fan-out.
+//! This module implements the top-level `ah research` command. Deep research
+//! functionality has been moved to `ah ask --deep-research`. This command is
+//! kept for backward compatibility and will be repurposed for feature discovery.
 
-use crate::cloud_coding::{ChatService, ProviderResult};
+use crate::ask::AskArgs;
+use crate::cloud_coding::ChatService;
 use crate::config::Config;
-use crate::parallel_query::{self, QueryConfig, render_filename_template};
-use crate::provider_discovery::{self, SelectionMode};
-use ah_config_types::ask::ThinkingLevel;
-use ah_config_types::research::{ResearchConfig, ResearchService};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Args;
-use std::io::{self, Read};
 use std::path::PathBuf;
-use tracing::debug;
 
 /// Arguments for the `ah research` command.
 #[derive(Args, Clone)]
@@ -155,331 +150,46 @@ pub struct ResearchArgs {
 }
 
 impl ResearchArgs {
-    /// Default timeout for research (10 minutes).
-    const DEFAULT_TIMEOUT: u64 = 600;
-
-    /// Default research service preference (deep research capable services first).
-    const DEFAULT_SERVICE_PREFERENCE: &'static [ResearchService] = &[
-        ResearchService::Chatgpt,
-        ResearchService::Gemini,
-        ResearchService::Claude,
-        ResearchService::Grok,
-    ];
-
     /// Execute the `ah research` command.
+    ///
+    /// This delegates to `ah ask --deep-research` after printing a deprecation notice.
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self, config: &Config) -> Result<()> {
-        let research_config = config.research().cloned().unwrap_or_default();
-
-        // Resolve question
-        let question = self.resolve_question()?;
-
-        // Resolve thinking level (default: deep-think for research)
-        let _thinking_level = self.resolve_thinking_level(&research_config);
-
-        // Resolve streaming
-        let stream = if self.stream {
-            true
-        } else if self.no_stream {
-            false
-        } else {
-            research_config.stream_enabled()
-        };
-
-        // Resolve timeout (default: 600s for research)
-        let timeout = self.timeout.or(research_config.timeout).unwrap_or(Self::DEFAULT_TIMEOUT);
-
-        // Resolve deep research mode (default: true for research)
-        let deep_research = research_config.deep_research.unwrap_or(true);
-
-        // Determine selection mode
-        let mode = if self.only_agents {
-            SelectionMode::OnlyAgents
-        } else if self.all {
-            SelectionMode::All
-        } else if let Some(service) = self.service {
-            SelectionMode::Specific(service)
-        } else {
-            SelectionMode::First
-        };
-
-        // Discover available providers
-        let browser_profile =
-            self.browser_profile.as_deref().or(research_config.browser_profile.as_deref());
-
-        let chat_services = if matches!(mode, SelectionMode::OnlyAgents) {
-            Vec::new()
-        } else {
-            provider_discovery::discover_chat_services(browser_profile)
-        };
-
-        let agents = if self.with_agents || matches!(mode, SelectionMode::OnlyAgents) {
-            provider_discovery::discover_agents().await
-        } else {
-            Vec::new()
-        };
-
-        let service_pref = research_config
-            .service_preference
-            .clone()
-            .unwrap_or_else(|| Self::DEFAULT_SERVICE_PREFERENCE.to_vec());
-        let agent_pref = research_config.agent_preference.clone().unwrap_or_else(|| {
-            vec![
-                "claude".to_string(),
-                "codex".to_string(),
-                "copilot".to_string(),
-                "cursor".to_string(),
-                "gemini".to_string(),
-                "amp".to_string(),
-            ]
-        });
-
-        let providers = provider_discovery::select_providers(
-            chat_services,
-            agents,
-            &service_pref,
-            &agent_pref,
-            &mode,
-            self.with_agents,
-            self.include.as_deref(),
-            self.exclude.as_deref(),
+        eprintln!(
+            "Note: `ah research` for deep research has been moved to `ah ask --deep-research`. \
+             The `ah research` command will be repurposed for feature discovery."
         );
 
-        if providers.is_empty() {
-            anyhow::bail!(
-                "No available providers found for research.\n\n\
-                 To set up a browser profile:\n  \
-                 ah browser-profiles create default && ah browser-profiles login\n\n\
-                 To use local agents:\n  \
-                 ah research --only-agents \"your question\""
-            );
-        }
-
-        debug!(
-            providers = ?providers.iter().map(|p| p.name()).collect::<Vec<_>>(),
-            "Selected research providers"
-        );
-
-        // Query providers
-        let query_config = QueryConfig {
-            timeout_secs: timeout,
-            stream,
-            browser_executable: self
-                .browser_executable
-                .clone()
-                .or(research_config.browser_executable.clone()),
-            deep_research,
+        // Convert ResearchArgs into AskArgs with --deep-research enabled
+        let ask_args = AskArgs {
+            question: self.question,
+            prompt_file: self.prompt_file,
+            service: self.service,
+            all: self.all,
+            with_agents: self.with_agents,
+            only_agents: self.only_agents,
+            include: self.include,
+            exclude: self.exclude,
+            allow_login: self.allow_login,
+            model: self.model,
+            browser_profile: self.browser_profile,
+            timeout: self.timeout,
+            stream: self.stream,
+            no_stream: self.no_stream,
+            json: self.json,
+            browser_executable: self.browser_executable,
+            instant: self.instant,
+            think: self.think,
+            xthink: self.xthink,
+            deep_think: self.deep_think,
+            // Enable deep research mode
+            deep_research: true,
+            output: self.output,
+            output_dir: self.output_dir,
+            topic: self.topic,
+            filename_template: self.filename_template,
         };
 
-        let results = parallel_query::query_parallel(&question, &providers, &query_config).await;
-
-        // Handle output
-        if self.should_write_files() {
-            self.write_output_files(&results, &research_config)?;
-        } else if self.json {
-            self.output_json(&question, &results)?;
-        } else if let Some(ref output_path) = self.output {
-            // Single --output file
-            if let Some(result) = results.first() {
-                if let Some(ref err) = result.error {
-                    anyhow::bail!("[{}] Error: {}", result.provider, err);
-                }
-                std::fs::write(output_path, &result.content)
-                    .with_context(|| format!("Failed to write to {}", output_path.display()))?;
-                eprintln!("Written to {}", output_path.display());
-            }
-        } else if results.len() == 1 {
-            self.output_single(&results[0])?;
-        } else {
-            self.output_multi(&results)?;
-        }
-
-        // Check if any provider had errors
-        let errors: Vec<_> = results.iter().filter(|r| r.error.is_some()).collect();
-        if errors.len() == results.len() {
-            anyhow::bail!("All providers failed");
-        }
-
-        Ok(())
-    }
-
-    /// Resolve the question from positional arg, file, or stdin.
-    fn resolve_question(&self) -> Result<String> {
-        if let Some(ref q) = self.question {
-            return Ok(q.clone());
-        }
-
-        if let Some(ref path) = self.prompt_file {
-            let content = std::fs::read_to_string(path)
-                .with_context(|| format!("Failed to read prompt file: {}", path.display()))?;
-            if content.trim().is_empty() {
-                anyhow::bail!("Prompt file is empty: {}", path.display());
-            }
-            return Ok(content);
-        }
-
-        if !atty::is(atty::Stream::Stdin) {
-            let mut input = String::new();
-            io::stdin().read_to_string(&mut input).context("Failed to read from stdin")?;
-            if input.trim().is_empty() {
-                anyhow::bail!("No question provided via stdin");
-            }
-            return Ok(input);
-        }
-
-        anyhow::bail!(
-            "No research question provided.\n\n\
-             Usage:\n  \
-             ah research \"Your research question\"\n  \
-             ah research --prompt-file brief.md\n  \
-             cat brief.md | ah research"
-        );
-    }
-
-    /// Resolve thinking level from flags and config.
-    fn resolve_thinking_level(&self, config: &ResearchConfig) -> ThinkingLevel {
-        if self.deep_think {
-            ThinkingLevel::DeepThink
-        } else if self.xthink {
-            ThinkingLevel::Xthink
-        } else if self.think {
-            ThinkingLevel::Think
-        } else if self.instant {
-            ThinkingLevel::Instant
-        } else {
-            config.thinking_level_or_default()
-        }
-    }
-
-    /// Check if we should write output files (--all + --topic, or --output-dir).
-    fn should_write_files(&self) -> bool {
-        self.topic.is_some() || self.output_dir.is_some()
-    }
-
-    /// Write results to output files using topic/template naming.
-    #[allow(clippy::disallowed_methods)]
-    fn write_output_files(
-        &self,
-        results: &[ProviderResult],
-        research_config: &ResearchConfig,
-    ) -> Result<()> {
-        let output_dir = self
-            .output_dir
-            .as_deref()
-            .or(research_config.output_dir.as_deref())
-            .unwrap_or_else(|| std::path::Path::new("."));
-
-        // Create output directory if it doesn't exist
-        std::fs::create_dir_all(output_dir).with_context(|| {
-            format!(
-                "Failed to create output directory: {}",
-                output_dir.display()
-            )
-        })?;
-
-        let template = self
-            .filename_template
-            .as_deref()
-            .unwrap_or_else(|| research_config.filename_template_or_default());
-
-        for result in results {
-            if result.error.is_some() && result.content.is_empty() {
-                eprintln!(
-                    "[{}] Skipped (error: {})",
-                    result.provider,
-                    result.error.as_deref().unwrap_or("unknown")
-                );
-                continue;
-            }
-
-            let filename = render_filename_template(
-                template,
-                self.topic.as_deref(),
-                &result.provider,
-                result.model.as_deref(),
-            );
-
-            let path = output_dir.join(&filename);
-            std::fs::write(&path, &result.content)
-                .with_context(|| format!("Failed to write to {}", path.display()))?;
-
-            let duration = result
-                .duration_ms
-                .map(|d| format!(" ({:.1}s)", d as f64 / 1000.0))
-                .unwrap_or_default();
-
-            eprintln!("Written: {}{}", path.display(), duration);
-        }
-
-        Ok(())
-    }
-
-    /// Output a single provider result directly to stdout.
-    #[allow(clippy::disallowed_methods)]
-    fn output_single(&self, result: &ProviderResult) -> Result<()> {
-        if let Some(ref err) = result.error {
-            anyhow::bail!("[{}] Error: {}", result.provider, err);
-        }
-        println!("{}", result.content);
-        Ok(())
-    }
-
-    /// Output multiple provider results with headers.
-    #[allow(clippy::disallowed_methods)]
-    fn output_multi(&self, results: &[ProviderResult]) -> Result<()> {
-        for (i, result) in results.iter().enumerate() {
-            if i > 0 {
-                println!();
-            }
-
-            let model_info = result.model.as_deref().unwrap_or("unknown");
-            let duration = result
-                .duration_ms
-                .map(|d| format!("{:.1}s", d as f64 / 1000.0))
-                .unwrap_or_else(|| "?".to_string());
-
-            println!(
-                "[{}] ({}, {})",
-                capitalize(&result.provider),
-                model_info,
-                duration
-            );
-            println!("{}", "\u{2500}".repeat(40));
-
-            if let Some(ref err) = result.error {
-                println!("Error: {}", err);
-            } else {
-                println!("{}", result.content);
-            }
-        }
-        Ok(())
-    }
-
-    /// Output results in JSON format.
-    #[allow(clippy::disallowed_methods)]
-    fn output_json(&self, question: &str, results: &[ProviderResult]) -> Result<()> {
-        let json = serde_json::json!({
-            "question": question,
-            "results": results.iter().map(|r| {
-                serde_json::json!({
-                    "provider": r.provider,
-                    "content": r.content,
-                    "model": r.model,
-                    "duration_ms": r.duration_ms,
-                    "error": r.error,
-                })
-            }).collect::<Vec<_>>()
-        });
-        println!("{}", serde_json::to_string_pretty(&json)?);
-        Ok(())
-    }
-}
-
-/// Capitalize the first letter of a string.
-fn capitalize(s: &str) -> String {
-    let mut chars = s.chars();
-    match chars.next() {
-        None => String::new(),
-        Some(c) => c.to_uppercase().collect::<String>() + chars.as_str(),
+        ask_args.run(config).await
     }
 }
