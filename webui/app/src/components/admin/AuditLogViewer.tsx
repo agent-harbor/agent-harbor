@@ -298,7 +298,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       </div>
 
       {/* Filters */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-4 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-4">
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {/* Tenant Filter */}
           <Show when={!props.tenantId}>
@@ -451,7 +451,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Audit Log Table */}
       <Show when={!loading() && entries().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay shadow-sm">
+        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay">
           <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>

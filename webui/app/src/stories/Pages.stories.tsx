@@ -524,8 +524,8 @@ const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-default px-6">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-subtle bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-subtle px-6">
             <span class="text-lg font-semibold text-heading">Admin</span>
           </div>
           <nav class="mt-6 px-3">
@@ -572,8 +572,8 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-default px-6">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-subtle bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-subtle px-6">
             <span class="text-lg font-semibold text-heading">Portal</span>
           </div>
           <nav class="mt-6 px-3">
@@ -1843,10 +1843,10 @@ export const AdminDashboardPage: Story = {
     <AdminPageLayout activeNav="Dashboard">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-mono font-bold text-heading">Dashboard</h1>
+          <h1 class="text-xl font-medium text-heading">Dashboard</h1>
           <p class="mt-1 text-sm text-secondary">Overview of your Agent Harbor deployment.</p>
         </div>
-        <div class="rounded-xl border border-default/60 bg-surface-overlay p-8 text-center">
+        <div class="rounded-lg border border-subtle bg-surface-overlay p-8 text-center">
           <p class="text-secondary">Dashboard stats will load from the API.</p>
           <p class="text-xs text-muted mt-2">
             In production, this shows tenant counts, session metrics, and quick actions.
@@ -1863,7 +1863,7 @@ export const AdminTenantsPage: Story = {
     <AdminPageLayout activeNav="Tenants">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-mono font-bold text-heading">Tenants</h1>
+          <h1 class="text-xl font-medium text-heading">Tenants</h1>
           <p class="mt-1 text-sm text-secondary">
             Manage tenant organizations and their configurations.
           </p>
@@ -1880,7 +1880,7 @@ export const AdminAuditLogsPage: Story = {
     <AdminPageLayout activeNav="Audit Logs">
       <div class="space-y-6">
         <div>
-          <h1 class="text-2xl font-mono font-bold text-heading">Audit Logs</h1>
+          <h1 class="text-xl font-medium text-heading">Audit Logs</h1>
           <p class="mt-1 text-sm text-secondary">
             Review security events, access decisions, and administrative actions.
           </p>

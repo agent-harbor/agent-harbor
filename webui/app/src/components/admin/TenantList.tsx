@@ -244,7 +244,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay shadow-sm">
+        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay">
           <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>

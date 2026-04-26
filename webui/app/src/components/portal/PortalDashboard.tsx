@@ -66,7 +66,7 @@ function StatCard(props: {
   color: string;
 }) {
   return (
-    <div class="overflow-hidden rounded-lg bg-surface-overlay px-4 py-5 shadow-sm hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200 sm:p-6">
+    <div class="overflow-hidden rounded-lg bg-surface-overlay px-4 py-5 hover:bg-surface-hover/30 transition-all duration-200 sm:p-6">
       <div class="flex items-center">
         <div class={`flex-shrink-0 rounded-md p-3 ${props.color}`}>
           <svg class="h-6 w-6 text-heading" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -96,10 +96,10 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-subtle bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)] transition-all duration-200"
+      class="group relative flex items-center space-x-3 rounded-lg border border-subtle bg-surface-overlay px-6 py-5 hover:border-white/[0.08] hover:bg-surface-hover/30 transition-all duration-200"
     >
       <div class="flex-shrink-0">
-        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/80 text-black group-hover:bg-brand">
+        <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/15 text-brand group-hover:bg-brand/25">
           <svg class="h-6 w-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d={props.icon} />
           </svg>
@@ -172,7 +172,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
     <div class="space-y-6">
       {/* Page Header */}
       <div>
-        <h1 class="text-2xl font-bold text-heading">Dashboard</h1>
+        <h1 class="text-xl font-medium text-heading">Dashboard</h1>
         <p class="mt-1 text-sm text-secondary">Welcome to your Agent Harbor tenant portal.</p>
       </div>
 
@@ -220,33 +220,33 @@ export function PortalDashboard(props: PortalDashboardProps) {
                     value={formatNumber(summary().usage.requests_today)}
                     subtitle="API calls (UTC day)"
                     icon="M13 10V3L4 14h7v7l9-11h-7z"
-                    color="bg-brand"
+                    color="bg-brand/15"
                   />
                   <StatCard
                     title="Storage Used"
                     value={formatBytes(summary().usage.storage_bytes_used)}
                     subtitle="Total data stored"
                     icon="M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4"
-                    color="bg-purple-500"
+                    color="bg-purple-500/15"
                   />
                   <StatCard
                     title="Active Sessions"
                     value={summary().usage.active_sessions}
                     subtitle="Currently running"
                     icon="M12 4.354a4 4 0 110 5.292M15 21H3v-1a6 6 0 0112 0v1zm0 0h6v-1a6 6 0 00-9-5.197M13 7a4 4 0 11-8 0 4 4 0 018 0z"
-                    color="bg-green-500"
+                    color="bg-green-500/15"
                   />
                   <StatCard
                     title="API Keys"
                     value={summary().active_api_keys}
                     subtitle="Active keys"
                     icon="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z"
-                    color="bg-orange-500"
+                    color="bg-orange-500/15"
                   />
                 </div>
 
                 {/* Quota Usage Summary */}
-                <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
+                <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
                   <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
                   <div class="space-y-4">
                     <QuotaProgressBar

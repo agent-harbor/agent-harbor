@@ -293,7 +293,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Quota Form */}
       <Show when={!loading()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-xl border border-subtle bg-surface-overlay p-6 shadow-sm">
+          <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
             <div class="space-y-6">
               {/* Max Requests Per Day */}
               <div class="space-y-2">

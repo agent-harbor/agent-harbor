@@ -125,7 +125,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
     <div class="space-y-6">
       {/* Header */}
       <div>
-        <h1 class="text-2xl font-bold text-heading">Contact Support</h1>
+        <h1 class="text-xl font-medium text-heading">Contact Support</h1>
         <p class="mt-1 text-sm text-muted">
           Submit a support ticket and we'll get back to you as soon as possible.
         </p>
@@ -198,7 +198,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Support Form */}
       <Show when={!success()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
+          <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
             {/* Subject */}
             <div>
               <label for="subject" class="block text-sm font-medium text-primary">
@@ -343,7 +343,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       </Show>
 
       {/* Help Section */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
         <h2 class="text-lg font-medium text-heading">Need Immediate Help?</h2>
         <div class="mt-4 space-y-4">
           <div class="flex items-start space-x-3">

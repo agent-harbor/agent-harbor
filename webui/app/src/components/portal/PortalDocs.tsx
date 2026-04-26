@@ -52,7 +52,7 @@ function DocSection(props: {
           href={props.href}
           target="_blank"
           rel="noopener noreferrer"
-          class="block rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
+          class="block rounded-lg border border-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
         >
           {content}
           <div class="mt-3 flex items-center text-sm text-brand">
@@ -72,7 +72,7 @@ function DocSection(props: {
     return (
       <A
         href={props.href}
-        class="block rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
+        class="block rounded-lg border border-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
       >
         {content}
       </A>
@@ -80,7 +80,7 @@ function DocSection(props: {
   }
 
   return (
-    <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
+    <div class="rounded-lg border border-subtle bg-surface-overlay p-6 transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
       {content}
     </div>
   );
@@ -91,7 +91,7 @@ function DocSection(props: {
  */
 function CodeExample(props: { title: string; language: string; code: string }) {
   return (
-    <div class="rounded-lg border border-subtle bg-surface-overlay shadow-sm">
+    <div class="rounded-lg border border-subtle bg-surface-overlay">
       <div class="flex items-center justify-between border-b border-default px-4 py-2">
         <span class="text-sm font-medium text-primary">{props.title}</span>
         <span class="rounded bg-surface-hover px-2 py-0.5 text-xs text-secondary">
@@ -144,7 +144,7 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* Quick Start Guide */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
         <h2 class="text-lg font-medium text-heading">Quick Start Guide</h2>
         <p class="mt-2 text-sm text-secondary">
           Get started with the Agent Harbor API in just a few steps.
@@ -237,7 +237,7 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* API Endpoints Overview */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
         <h2 class="text-lg font-medium text-heading">API Endpoints Overview</h2>
         <p class="mt-2 text-sm text-secondary">Key endpoints available for your integration.</p>
 
@@ -308,7 +308,7 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* SDKs and Libraries */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
         <h2 class="text-lg font-medium text-heading">SDKs and Libraries</h2>
         <p class="mt-2 text-sm text-secondary">Client libraries to make integration easier.</p>
 

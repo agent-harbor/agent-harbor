@@ -128,7 +128,7 @@ function StatCard(props: {
   };
 
   return (
-    <div class="rounded-xl border border-subtle bg-surface-overlay p-6 shadow-sm">
+    <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
       <div class="flex items-center">
         <div
           class={`flex h-12 w-12 items-center justify-center rounded-lg ${iconColors[props.icon]}`}
@@ -311,7 +311,7 @@ export function UsageChart(props: UsageChartProps) {
             </div>
 
             {/* Quota Progress Bars */}
-            <div class="rounded-xl border border-subtle bg-surface-overlay p-6 shadow-sm">
+            <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
               <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
               <div class="space-y-6">
                 <ProgressBar
@@ -338,7 +338,7 @@ export function UsageChart(props: UsageChartProps) {
             </div>
 
             {/* Historical Chart Placeholder */}
-            <div class="rounded-xl border border-subtle bg-surface-overlay p-6 shadow-sm">
+            <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
               <h3 class="mb-4 text-sm font-medium text-heading">Usage Trend (Last 7 Days)</h3>
               <div class="flex h-48 items-center justify-center rounded-lg bg-surface-hover">
                 <div class="text-center text-secondary">
@@ -364,7 +364,7 @@ export function UsageChart(props: UsageChartProps) {
             </div>
 
             {/* Raw Data Table */}
-            <div class="rounded-xl border border-subtle bg-surface-overlay p-6 shadow-sm">
+            <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
               <h3 class="mb-4 text-sm font-medium text-heading">Raw Statistics</h3>
               <dl class="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div class="rounded-lg bg-surface-hover p-4">

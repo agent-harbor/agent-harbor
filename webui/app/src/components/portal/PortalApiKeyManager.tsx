@@ -479,7 +479,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-subtle bg-surface-overlay shadow-sm">
+        <div class="overflow-hidden rounded-xl border border-subtle bg-surface-overlay">
           <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>

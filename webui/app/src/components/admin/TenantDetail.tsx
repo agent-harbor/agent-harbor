@@ -286,7 +286,7 @@ export function TenantDetail(props: TenantDetailProps) {
         {currentTenant => (
           <div class="space-y-6">
             {/* Header Card */}
-            <div class="rounded-xl border border-subtle bg-surface-overlay p-6 shadow-sm">
+            <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
               <div class="flex items-start justify-between">
                 <div class="flex items-center space-x-4">
                   {/* Avatar */}
@@ -465,7 +465,7 @@ export function TenantDetail(props: TenantDetailProps) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <A
                 href={`/admin/tenants/${props.tenantId}/quotas`}
-                class="group rounded-xl border border-subtle bg-surface-overlay p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-lg border border-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand group-hover:bg-brand/20">
@@ -487,7 +487,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/api-keys`}
-                class="group rounded-xl border border-subtle bg-surface-overlay p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-lg border border-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-green-900/30 text-green-400 group-hover:bg-green-900/50">
@@ -509,7 +509,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/usage`}
-                class="group rounded-xl border border-subtle bg-surface-overlay p-4 shadow-sm hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-lg border border-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-900/30 text-purple-400 group-hover:bg-purple-900/50">
