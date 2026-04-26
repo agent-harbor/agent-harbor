@@ -5472,3 +5472,7 @@ computer-use-linux-substrate:
 # Run the unified E2E test
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}
+
+# Free disk space by cleaning build artifacts
+free-disk-space:
+    cargo clean
