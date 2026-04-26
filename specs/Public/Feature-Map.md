@@ -48,6 +48,10 @@ Each feature is a small Emacs Org-mode file with the following structure:
   - `:estimated_effort:` -- rough effort estimate (optional)
 - A **short description** paragraph after the properties drawer (**max 280 characters** — one concise paragraph summarizing what the feature does and why)
 - `* Acceptance Criteria` section with checklist items (**5-10 items**, each **max 120 characters**)
+- `* Technical Description` section (optional) — free-form technical content with no length limit.
+  This is where detailed architecture decisions, implementation approaches, trade-offs,
+  and diagrams belong. Displayed as a full-screen view in the WebUI when the user dives
+  into a feature. Can contain code blocks, lists, and any org-mode formatting.
 - `* Related Specs` section (optional) with links to detailed specs
 - `* Notes` section (optional) for research findings (**max 500 characters**)
 
@@ -55,14 +59,14 @@ Each feature is a small Emacs Org-mode file with the following structure:
 
 Feature files are intentionally small — they are index entries, not full specifications. Detailed technical designs belong in separate spec documents linked from the `* Related Specs` section.
 
-| Field                | Max Length | Rationale                                       |
-| -------------------- | ---------- | ----------------------------------------------- |
-| Title (name)         | 50 chars   | Must fit in one table column without truncation |
-| Description          | 280 chars  | One concise paragraph; fits in a detail panel   |
-| Acceptance criterion | 120 chars  | One line; must be objectively testable          |
-| Criteria count       | 5-10 items | Enough to verify, not a full test plan          |
-| Notes                | 500 chars  | Brief research context, not a research report   |
-| Total file size      | ~2 KB      | Feature files should load instantly             |
+| Field                 | Max Length | Rationale                                       |
+| --------------------- | ---------- | ----------------------------------------------- |
+| Title (name)          | 50 chars   | Must fit in one table column without truncation |
+| Description           | 280 chars  | One concise paragraph; fits in a detail panel   |
+| Acceptance criterion  | 120 chars  | One line; must be objectively testable          |
+| Criteria count        | 5-10 items | Enough to verify, not a full test plan          |
+| Technical Description | No limit   | Full-screen detail view; architecture & design  |
+| Notes                 | 500 chars  | Brief research context, not a research report   |
 
 ### Example Feature File
 
@@ -96,6 +100,40 @@ without requiring a central authority for merge decisions.
 - [ ] Concurrent edits to the same paragraph produce a deterministic merged result
 - [ ] System handles at least 10 simultaneous editors on a single document without degradation
 - [ ] Edit history attributes each change to the correct user
+
+* Technical Description
+
+The collaboration engine is built on Conflict-free Replicated Data Types (CRDTs),
+specifically using a Yjs-compatible protocol. Each document is represented as a shared
+Y.Doc with the following sub-types:
+
+- =Y.XmlFragment= for the document tree (maps to ProseMirror/TipTap nodes)
+- =Y.Map= for per-user awareness state (cursor position, selection, user metadata)
+
+** Architecture
+
+#+BEGIN_SRC
+  ┌──────────┐    WebSocket     ┌──────────────┐    Redis PubSub    ┌──────────┐
+  │ Client A │ ◄──────────────► │   WS Server  │ ◄────────────────► │ Client B │
+  └──────────┘                  │  (stateless)  │                   └──────────┘
+                                └──────┬───────┘
+                                       │ persist
+                                       ▼
+                                ┌──────────────┐
+                                │  PostgreSQL   │
+                                │ (Y.Doc blobs) │
+                                └──────────────┘
+#+END_SRC
+
+** Trade-offs
+
+- *Yjs vs Automerge*: Yjs chosen for smaller wire format and better ProseMirror
+  integration. Automerge has richer merge semantics but 2-3x larger sync messages
+  for text-heavy documents.
+- *Stateless WS servers*: Easier horizontal scaling but requires Redis PubSub for
+  cross-server awareness broadcast. Adds ~5ms latency vs in-process routing.
+- *Persistence strategy*: Full Y.Doc snapshots stored every 100 updates; incremental
+  updates buffered in Redis. Snapshot compaction runs as a background job.
 
 * Related Specs
 

@@ -260,7 +260,10 @@ impl ResearchArgs {
         let template = ah_lib
             .workflow("feature-discovery.md")
             .context("Failed to load feature-discovery template from ah-lib")?;
-        let prompt = template.replace("{{PROJECT_DESCRIPTION}}", description);
+        let prompt = template.replace("{{PROJECT_DESCRIPTION}}", description).replace(
+            "{{OUTPUT_DIR}}",
+            output_dir.to_str().unwrap_or("specs/features"),
+        );
 
         // Determine selection mode
         let mode = if self.only_agents {

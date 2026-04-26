@@ -33,6 +33,11 @@ These flags are useful for:
 
 ## Relationship to specs/
 
-The authoritative source for each file lives in `specs/Public/`. The
-files in this directory are copies, kept in sync by CI. When editing a
-prompt, edit the spec first, then re-copy here.
+- **review-agents/** and **agents/**: The authoritative source lives in
+  `specs/Public/`. Files here are copies, kept in sync by CI. Edit the
+  spec first, then re-copy here.
+- **workflows/**: Prompt templates authored directly in this directory.
+  They reference specs (e.g., Feature-Map.md) but are not copies of
+  spec files. The specs define _what_ to produce; the prompts define
+  _how_ to instruct the AI to produce it.
+- **skills/**: Authored directly here.
