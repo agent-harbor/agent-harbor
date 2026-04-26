@@ -172,6 +172,9 @@ OPTIONS
   --follow                           Launch TUI/WebUI (according to `ui` config) and focus on monitoring the newly created task
   --voice-input                      Record voice, transcribe+correct, use as task prompt
   --voice-prompt-file <FILE>         Use a pre-recorded audio file as the task prompt
+  --dry-run                          Show execution plan (selected strategy, agent config,
+                                     prompts) as markdown without creating or executing
+                                     the task. Useful for previewing what ah task would do.
 ```
 
 Notes:
@@ -1769,9 +1772,9 @@ ah acp --remote-server https://ah.example.com --daemonize=disabled
 ah acp --remote-server staging --daemonize=disabled
 ```
 
-### 9a) AI Ask & Research (`ah ask`, `ah research`)
+### 9a) AI Ask & Research (`ah ask`, `ah research`, `ah spec`, `ah plan`, `ah implement`)
 
-Top-level commands for querying AI services directly from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented).
+Top-level commands for querying AI services and driving phase-oriented workflows from the CLI. These are user-facing commands (as opposed to `ah agent ask-expert` which is pipeline-oriented). See [Long-Horizon-Task-Execution.md SS Phase-Oriented CLI Commands](Long-Horizon-Task-Execution.md#phase-oriented-cli-commands) for how these commands map to execution phases.
 
 #### ah ask
 
@@ -1817,6 +1820,13 @@ OPTIONS
   --json                     JSON output mode
   --browser-executable <PATH>  Direct Playwright (bypass Electron)
 
+  Research mode:
+  --deep-research            Deep research mode (formerly `ah research` behavior).
+                             Enables deep_research, longer timeout (600s), auto-selects
+                             services that support deep research, and supports batch
+                             file output. Adds all output flags from the old ah research
+                             command: -o, --output-dir, --topic, --filename-template.
+
   Thinking level flags (mutually exclusive):
   --instant                  Fast response, no extended thinking (default)
   --think                    Enable thinking / reasoning mode
@@ -1845,63 +1855,210 @@ ah ask --all --json "What is the meaning of life?"
 
 # Pipe from file
 cat brief.md | ah ask --service chatgpt
+
+# Deep research (replaces old ah research behavior)
+ah ask --deep-research "Latest advances in quantum error correction"
+
+# Deep research with batch output
+ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ```
 
-#### ah research
+#### ah research (feature discovery)
 
 ```text
-ah research [OPTIONS] [QUESTION]
+ah research [OPTIONS] <DESCRIPTION>
 
 SYNOPSIS
-  ah research "Latest advances in quantum error correction"
-  ah research --all --topic "quantum-ec" --output-dir ./research/
-  ah research --prompt-file brief.md -o results.md
+  ah research "Build me a Figma clone"
+  ah research --output-dir specs/features/ "Real-time collaboration app"
 
 DESCRIPTION
-  Deep research using AI. Same interface as `ah ask` but oriented toward
-  producing research documents: deep_research is enabled by default, longer
-  timeout (600s), auto-selects services that support deep research, and
-  supports batch file output with auto-generated filenames.
+  Feature discovery for a project idea. Fans out research queries to multiple
+  AI services, consolidates findings into a feature map (collection of small
+  org-mode files). This command replaces the old deep research behavior, which
+  has moved to `ah ask --deep-research`.
+
+  Produces feature map files following the Feature-Map.md org-mode format,
+  plus a Feature-Index.org with a dependency graph summary.
 
 ARGUMENTS
-  QUESTION              The research question (optional if using --prompt-file or stdin)
+  DESCRIPTION           Project description or idea to research
 
 OPTIONS
-  (All options from `ah ask` plus:)
+  --output-dir <DIR>    Directory for feature map files
+                        (default: specs/Public/<Project>/features/)
+  --service <SERVICE>   Use specific service for research queries
+  --all                 Fan out to all online services (default)
+  --include <SERVICES>  Restrict to named services (comma-separated)
+  --exclude <SERVICES>  Skip named services (comma-separated)
 
-  Output file flags:
-  -o, --output <FILE>           Write response to a markdown file
-  --output-dir <DIR>            Directory for output files (default: current dir)
-  --topic <NAME>                Topic name for auto-generated filenames
-  --filename-template <TMPL>    Custom template: {topic}, {provider}, {model}, {date}, {timestamp}
-                                Default: "{topic}-{provider}.md"
-
-  Thinking level default: --deep-think (instead of --instant)
+OUTPUT FILES
+  specs/Public/<Project>/features/*.org   Individual feature files
+  specs/Public/<Project>/Feature-Index.org  Dependency graph summary
 
 CONFIGURATION
   [research]
   service-preference = ["chatgpt", "gemini", "claude", "grok"]
   timeout = 600
-  stream = true
-  deep-research = true
-  thinking-level = "deep-think"
-  output-dir = "."
-  filename-template = "{topic}-{provider}.md"
+  output-dir = "specs/Public/"
 ```
 
 ```bash
-# Produce deep research docs from all available services
-ah research --all --topic "quantum-error-correction" --output-dir ./research/
-# Creates: ./research/quantum-error-correction-chatgpt.md
-#          ./research/quantum-error-correction-gemini.md
-#          ./research/quantum-error-correction-claude.md
+# Discover features for a project idea
+ah research "Build me a Figma clone"
+# Creates: specs/Public/figma-clone/features/canvas-rendering.org
+#          specs/Public/figma-clone/features/real-time-collaboration.org
+#          specs/Public/figma-clone/Feature-Index.org
 
-# Custom filename template
-ah research --all --topic "rust-async" \
-    --filename-template "{date}-{topic}-{provider}-{model}.md"
+# Custom output location
+ah research --output-dir ./my-features/ "Task management app"
 
-# Single provider to file
-ah research --service gemini -o results.md "Compare RISC-V and ARM"
+# For deep research (old ah research behavior), use:
+ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
+```
+
+#### ah spec (specification generation)
+
+```text
+ah spec [OPTIONS] [DESCRIPTION]
+
+SYNOPSIS
+  ah spec "Build me a Figma clone"
+  ah spec --from-features specs/features/
+  ah spec --deep "New billing module"
+
+DESCRIPTION
+  Generate a complete specification suite for a project. Two modes:
+  --quick (1 iteration, minimal spec) and --deep (3-5 iterations with
+  coherence refinement). Uses feature map from `ah research` as input
+  if available.
+
+ARGUMENTS
+  DESCRIPTION                Project description (optional if --from-features given)
+
+OPTIONS
+  --from-features <DIR>      Use existing feature map as input
+  --quick                    Quick mode: 1 research iteration, minimal spec (default)
+  --deep                     Deep mode: 3-5 iterations with coherence refinement
+  --output-dir <DIR>         Output directory (default: specs/Public/<Project>/)
+
+OUTPUT FILES
+  specs/Public/<Project>/PRD.md            Product Requirements Document
+  specs/Public/<Project>/Architecture.md   Architecture document
+  specs/Public/<Project>/API.md            API contracts
+  specs/Public/<Project>/Spec-Index.md     Index of all produced spec files
+
+CONFIGURATION
+  [spec]
+  mode = "quick"
+  output-dir = "specs/Public/"
+```
+
+```bash
+# Generate specs from scratch
+ah spec "Build me a Figma clone"
+
+# Generate specs from existing feature map
+ah spec --from-features specs/Public/figma-clone/features/
+
+# Deep spec with multiple refinement iterations
+ah spec --deep "New billing and subscription module"
+```
+
+#### ah plan (milestone plan generation)
+
+```text
+ah plan [OPTIONS]
+
+SYNOPSIS
+  ah plan --from-spec specs/Public/figma-clone/ --from-features specs/features/
+  ah plan --milestones 5
+
+DESCRIPTION
+  Generate a .milestones.org file from feature maps and specifications.
+  Uses an AI agent to analyze the feature graph, determine implementation
+  order based on dependencies and priorities, and produce a structured
+  milestone plan.
+
+OPTIONS
+  --from-spec <DIR>          Directory containing spec files
+  --from-features <DIR>      Directory containing feature map files
+  --milestones <N>           Target milestone count (default: auto)
+  --output <FILE>            Output file (default: plan.milestones.org)
+
+OUTPUT FILES
+  plan.milestones.org        Milestone plan with deliverables and verification
+
+CONFIGURATION
+  [plan]
+  default-milestones = 5
+```
+
+```bash
+# Generate plan from specs and features
+ah plan --from-spec specs/Public/figma-clone/ \
+       --from-features specs/Public/figma-clone/features/
+
+# Generate plan with specific milestone count
+ah plan --from-spec specs/Public/my-project/ --milestones 8
+```
+
+#### ah implement (milestone execution)
+
+```text
+ah implement [OPTIONS] [MILESTONE_RANGE]
+
+SYNOPSIS
+  ah implement
+  ah implement M3
+  ah implement M3-M5
+  ah implement --dry-run
+
+DESCRIPTION
+  Run the standard implementation loop for a milestones plan. Orchestrates:
+  implementation -> review -> supervisor loop. Supports implementing the
+  full plan or specific milestones. Runs `ah review` automatically at
+  milestone boundaries.
+
+ARGUMENTS
+  MILESTONE_RANGE       Specific milestone (M3) or range (M3-M5).
+                        Omit to run all pending milestones.
+
+OPTIONS
+  --plan <FILE>         Milestone file to execute (default: *.milestones.org
+                        in current directory)
+  --agent <TYPE>        Agent software to use (default: claude)
+  --parallel            Run independent milestones in parallel
+  --dry-run             Show execution plan without executing
+  --max-retries <N>     Max retries per milestone (default: 3)
+
+OUTPUT FILES
+  Code changes per milestone
+  Review JSON files per milestone boundary
+  Updated milestone status in .milestones.org
+
+CONFIGURATION
+  [implement]
+  agent = "claude"
+  max-retries = 3
+  parallel = false
+```
+
+```bash
+# Execute all pending milestones
+ah implement
+
+# Execute a specific milestone
+ah implement M3
+
+# Execute a range
+ah implement M3-M5
+
+# Preview what would happen
+ah implement --dry-run
+
+# Use a specific agent and plan file
+ah implement --agent codex --plan specs/Public/MVP.milestones.org
 ```
 
 #### Multi-provider output format

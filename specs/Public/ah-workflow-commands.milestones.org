@@ -1,8 +1,8 @@
 #+TITLE: ah Workflow Commands — Phase-Oriented CLI
 #+PROPERTY: next_steps Implement M1 first, then M2-M5 sequentially
 #+PROPERTY: last_updated 2026-04-26
-#+PROPERTY: current_milestone M1
-#+PROPERTY: executive_summary Restructure ah CLI to provide phase-oriented workflow commands
+#+PROPERTY: current_milestone M7
+#+PROPERTY: executive_summary All milestones (M1-M7) complete. Phase-oriented workflow commands (research, spec, plan, implement) implemented and documented. Specs updated with command-to-phase mapping and workflow pipeline.
 
 * Document
 
@@ -20,7 +20,7 @@ files. =ah implement= runs the implementation loop.
 
 ** M1: Refactor existing ah research → ah ask --deep-research
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on:
 :END:
 
@@ -48,7 +48,7 @@ This frees the =ah research= command name for the new feature-discovery workflow
 
 ** M2: New ah research — feature discovery workflow
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on: M1
 :END:
 
@@ -77,7 +77,7 @@ a feature map (collection of small org-mode files).
 
 ** M3: ah spec — specification generation workflow
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on: M2
 :END:
 
@@ -106,7 +106,7 @@ Two modes: =ah spec --quick= (quickspec, 1 iteration) and =ah spec --deep=
 
 ** M4: ah plan — milestone plan generation
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on: M3
 :END:
 
@@ -137,7 +137,7 @@ order based on dependencies and priorities, and produce a structured milestone p
 
 ** M5: ah implement — milestone execution loop
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on: M4
 :END:
 
@@ -169,7 +169,7 @@ Orchestrates: implementation → review → supervisor loop.
 
 ** M6: ah task --dry-run and workspace manager integration
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on: M5
 :END:
 
@@ -195,7 +195,7 @@ manager would use without actually executing.
 
 ** M7: Document phase outputs and update specs
 :PROPERTIES:
-:status: pending
+:status: completed
 :depends_on: M6
 :END:
 

@@ -842,6 +842,47 @@ SPEC_WRITING's research phase uses browser automation to access external AI serv
 
 This enables the research agent to conduct deep research across multiple platforms without repeatedly prompting for credentials.
 
+## Phase-Oriented CLI Commands
+
+The execution phases can be driven manually via CLI commands, each producing
+a well-defined set of output files:
+
+| Phase          | Command              | Input                     | Output Files                                                    |
+| -------------- | -------------------- | ------------------------- | --------------------------------------------------------------- |
+| Research       | `ah research "idea"` | Project description       | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
+| Specification  | `ah spec "idea"`     | Description + feature map | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
+| Planning       | `ah plan`            | Specs + features          | `.milestones.org` with deliverables and verification            |
+| Implementation | `ah implement`       | `.milestones.org`         | Code changes, test results, milestone status updates            |
+| Review         | `ah review`          | Code changes (git diff)   | Review JSON per reviewer type                                   |
+
+### Workflow Pipeline
+
+The commands chain together:
+
+```text
+ah research "Build me a Figma clone"
+    -> specs/features/*.org
+
+ah spec --from-features specs/features/
+    -> specs/figma-clone/PRD.md, Architecture.md, API.md
+
+ah plan --from-spec specs/figma-clone/ --from-features specs/features/
+    -> plan.milestones.org
+
+ah implement
+    -> executes milestones, runs ah review at boundaries
+
+ah implement --dry-run
+    -> shows execution plan without executing
+```
+
+### Deep Research via ah ask
+
+The original deep research capability (long-running AI queries with file output)
+is available via `ah ask --deep-research`. The `ah research` command was
+repurposed for feature discovery. See [CLI.md SS 9a](CLI.md#9a-ai-ask--research-ah-ask-ah-research)
+for full command documentation.
+
 ## Execution Loop
 
 The long-horizon execution loop is driven by a simple state machine that launches agents via the REST API (or `ah acp` command for local execution). All agents run as **ACP servers** (not just external programs) because the loop driver may need to send **follow-up messages** to agents when they fail to deliver on their goals—for example, when the agent claims tests pass but verification shows they don't, or when output doesn't conform to the required schema.
