@@ -294,18 +294,12 @@ impl SpecArgs {
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
 
-        let prompt = match ah_lib.workflow("spec-generation.md") {
-            Ok(template) => template
-                .replace("{{PROJECT_DESCRIPTION}}", description)
-                .replace("{{FEATURE_CONTEXT}}", feature_context),
-            Err(e) => {
-                eprintln!(
-                    "Warning: failed to load spec-generation.md from ah-lib ({}), using inline prompt",
-                    e
-                );
-                build_combined_spec_prompt(description, feature_context)
-            }
-        };
+        let template = ah_lib
+            .workflow("spec-generation.md")
+            .context("Failed to load spec-generation template from ah-lib")?;
+        let prompt = template
+            .replace("{{PROJECT_DESCRIPTION}}", description)
+            .replace("{{FEATURE_CONTEXT}}", feature_context);
         let results = parallel_query::query_parallel(&prompt, providers, query_config).await;
 
         let result = first_successful_result(&results)?;
@@ -347,14 +341,24 @@ impl SpecArgs {
         );
 
         // Phase 1: Generate individual spec documents
-        let spec_docs = [
-            ("PRD.md", build_prd_prompt(description, feature_context)),
-            (
-                "Architecture.md",
-                build_architecture_prompt(description, feature_context),
-            ),
-            ("API.md", build_api_prompt(description, feature_context)),
+        let spec_templates = [
+            ("PRD.md", "spec-prd.md"),
+            ("Architecture.md", "spec-architecture.md"),
+            ("API.md", "spec-api.md"),
         ];
+
+        let spec_docs: Vec<(&str, String)> = spec_templates
+            .iter()
+            .map(|(filename, template_name)| {
+                let template = ah_lib.workflow(template_name).with_context(|| {
+                    format!("Failed to load {} template from ah-lib", template_name)
+                })?;
+                let prompt = template
+                    .replace("{{PROJECT_DESCRIPTION}}", description)
+                    .replace("{{FEATURE_CONTEXT}}", feature_context);
+                Ok((*filename, prompt))
+            })
+            .collect::<Result<Vec<_>>>()?;
 
         let mut generated: Vec<(&str, String)> = Vec::new();
 
@@ -379,31 +383,22 @@ impl SpecArgs {
 
         // Phase 2: Coherence check and refinement
         eprintln!("\nRunning coherence check...");
-        let coherence_prompt = match ah_lib.workflow("coherence-refinement.md") {
-            Ok(template) => {
-                // Build feature context from generated docs for coherence review
-                let mut doc_context = String::new();
-                for (name, content) in &generated {
-                    doc_context.push_str(&format!(
-                        "\n--- {} ---\n\n{}\n",
-                        name,
-                        if content.len() > 15000 {
-                            &content[..15000]
-                        } else {
-                            content
-                        }
-                    ));
+        let coherence_template = ah_lib
+            .workflow("coherence-refinement.md")
+            .context("Failed to load coherence-refinement template from ah-lib")?;
+        let mut doc_context = String::new();
+        for (name, content) in &generated {
+            doc_context.push_str(&format!(
+                "\n--- {} ---\n\n{}\n",
+                name,
+                if content.len() > 15000 {
+                    &content[..15000]
+                } else {
+                    content
                 }
-                template.replace("{{FEATURE_CONTEXT}}", &doc_context)
-            }
-            Err(e) => {
-                eprintln!(
-                    "Warning: failed to load coherence-refinement.md from ah-lib ({}), using inline prompt",
-                    e
-                );
-                build_coherence_prompt(description, &generated)
-            }
-        };
+            ));
+        }
+        let coherence_prompt = coherence_template.replace("{{FEATURE_CONTEXT}}", &doc_context);
         let results =
             parallel_query::query_parallel(&coherence_prompt, providers, query_config).await;
 
@@ -437,177 +432,6 @@ impl SpecArgs {
 
         Ok(())
     }
-}
-
-// =============================================================================
-// Prompt Builders
-// =============================================================================
-
-/// Build a prompt for a single combined spec document (quick mode).
-fn build_combined_spec_prompt(description: &str, feature_context: &str) -> String {
-    let feature_section = if feature_context.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nThe following features have already been identified for this project:\n\n{}\n",
-            feature_context
-        )
-    };
-
-    format!(
-        r#"Given the project: "{description}"
-{feature_section}
-Generate a comprehensive specification document including:
-
-1. **Product Requirements**
-   - User goals and personas
-   - Core features and user stories
-   - Constraints and assumptions
-   - Success metrics
-
-2. **Architecture**
-   - System design overview
-   - Component breakdown
-   - Data model
-   - Key design decisions and trade-offs
-
-3. **API Contracts**
-   - Endpoints (REST or GraphQL)
-   - Request/response types
-   - Authentication approach
-   - Error handling conventions
-
-Output as a well-structured markdown document with clear headings and sections."#
-    )
-}
-
-/// Build a prompt for the PRD document (deep mode).
-fn build_prd_prompt(description: &str, feature_context: &str) -> String {
-    let feature_section = if feature_context.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nThe following features have already been identified:\n\n{}\n",
-            feature_context
-        )
-    };
-
-    format!(
-        r#"Given the project: "{description}"
-{feature_section}
-Generate a Product Requirements Document (PRD) covering:
-
-1. **Overview** -- project vision and goals
-2. **User Personas** -- who will use this and why
-3. **User Stories** -- key user journeys (format: "As a <persona>, I want <goal> so that <benefit>")
-4. **Feature Requirements** -- detailed feature list with priorities (P1=must-have through P5=nice-to-have)
-5. **Non-Functional Requirements** -- performance, security, scalability, accessibility
-6. **Constraints and Assumptions**
-7. **Success Metrics** -- how to measure if the product is successful
-
-Output as a well-structured markdown document."#
-    )
-}
-
-/// Build a prompt for the Architecture document (deep mode).
-fn build_architecture_prompt(description: &str, feature_context: &str) -> String {
-    let feature_section = if feature_context.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nThe following features have already been identified:\n\n{}\n",
-            feature_context
-        )
-    };
-
-    format!(
-        r#"Given the project: "{description}"
-{feature_section}
-Generate an Architecture document covering:
-
-1. **System Overview** -- high-level architecture diagram description
-2. **Component Breakdown** -- each major component, its responsibility, and interfaces
-3. **Data Model** -- core entities, relationships, and storage approach
-4. **Technology Stack** -- recommended languages, frameworks, databases, and infrastructure
-5. **Design Decisions** -- key trade-offs and rationale
-6. **Security Architecture** -- authentication, authorization, data protection
-7. **Deployment Architecture** -- environments, CI/CD, scaling strategy
-8. **Cross-Cutting Concerns** -- logging, monitoring, error handling
-
-Output as a well-structured markdown document."#
-    )
-}
-
-/// Build a prompt for the API document (deep mode).
-fn build_api_prompt(description: &str, feature_context: &str) -> String {
-    let feature_section = if feature_context.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "\n\nThe following features have already been identified:\n\n{}\n",
-            feature_context
-        )
-    };
-
-    format!(
-        r#"Given the project: "{description}"
-{feature_section}
-Generate an API Contracts document covering:
-
-1. **API Overview** -- style (REST/GraphQL/gRPC), versioning strategy, base URL conventions
-2. **Authentication** -- auth mechanism, token format, header conventions
-3. **Endpoints** -- for each endpoint:
-   - HTTP method and path
-   - Description
-   - Request parameters/body (with types)
-   - Response body (with types)
-   - Status codes
-   - Example request and response
-4. **Common Types** -- shared data types and enums
-5. **Error Handling** -- error response format, common error codes
-6. **Rate Limiting** -- approach and limits
-7. **Pagination** -- cursor or offset-based, response format
-
-Output as a well-structured markdown document with code blocks for request/response examples."#
-    )
-}
-
-/// Build a coherence check prompt that reviews all generated specs for contradictions.
-fn build_coherence_prompt(description: &str, docs: &[(&str, String)]) -> String {
-    let mut doc_sections = String::new();
-    for (name, content) in docs {
-        doc_sections.push_str(&format!(
-            "\n\n--- {} ---\n\n{}\n",
-            name,
-            // Truncate very long docs to stay within reasonable token limits
-            if content.len() > 15000 {
-                &content[..15000]
-            } else {
-                content
-            }
-        ));
-    }
-
-    format!(
-        r#"Given the project: "{description}"
-
-The following specification documents have been generated:
-{doc_sections}
-
-Please review these documents for:
-
-1. **Contradictions** -- any places where documents disagree with each other
-2. **Gaps** -- important aspects mentioned in one document but missing from another
-3. **Inconsistencies** -- naming differences, conflicting assumptions, mismatched data models
-4. **Recommendations** -- specific corrections to resolve each issue
-
-For each issue found, specify:
-- Which documents are affected
-- The specific contradiction or gap
-- A recommended resolution
-
-Output as a structured markdown document."#
-    )
 }
 
 // =============================================================================
@@ -802,24 +626,6 @@ mod tests {
             derive_project_name("Create an e-commerce platform with AI recommendations"),
             "e-commerce-platform-ai"
         );
-    }
-
-    #[test]
-    fn test_build_combined_spec_prompt_without_features() {
-        let prompt = build_combined_spec_prompt("A todo app", "");
-        assert!(prompt.contains("A todo app"));
-        assert!(prompt.contains("Product Requirements"));
-        assert!(prompt.contains("Architecture"));
-        assert!(prompt.contains("API Contracts"));
-        assert!(!prompt.contains("features have already been identified"));
-    }
-
-    #[test]
-    fn test_build_combined_spec_prompt_with_features() {
-        let prompt =
-            build_combined_spec_prompt("A todo app", "- **Auth**: User login\n- **Tasks**: CRUD");
-        assert!(prompt.contains("features have already been identified"));
-        assert!(prompt.contains("Auth"));
     }
 
     #[test]

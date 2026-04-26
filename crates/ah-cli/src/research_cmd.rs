@@ -256,17 +256,11 @@ impl ResearchArgs {
             research_config.stream_enabled()
         };
 
-        // Build the feature discovery prompt (prefer ah-lib template, fall back to inline)
-        let prompt = match ah_lib.workflow("feature-discovery.md") {
-            Ok(template) => template.replace("{{PROJECT_DESCRIPTION}}", description),
-            Err(e) => {
-                eprintln!(
-                    "Warning: failed to load feature-discovery.md from ah-lib ({}), using inline prompt",
-                    e
-                );
-                build_feature_discovery_prompt(description)
-            }
-        };
+        // Build the feature discovery prompt from ah-lib template
+        let template = ah_lib
+            .workflow("feature-discovery.md")
+            .context("Failed to load feature-discovery template from ah-lib")?;
+        let prompt = template.replace("{{PROJECT_DESCRIPTION}}", description);
 
         // Determine selection mode
         let mode = if self.only_agents {
@@ -415,57 +409,6 @@ impl ResearchArgs {
 
         Ok(())
     }
-}
-
-// =============================================================================
-// Feature Discovery Prompt
-// =============================================================================
-
-/// Build the prompt that asks the AI to enumerate features as JSON.
-fn build_feature_discovery_prompt(description: &str) -> String {
-    format!(
-        r#"Given the project idea: "{description}"
-
-List ALL features needed to build this product. Be comprehensive — include infrastructure, user-facing features, and developer tooling.
-
-For each feature provide:
-1. Name (short, descriptive, max 50 characters)
-2. Description (1-2 sentences, max 280 characters)
-3. Priority: P1 (must-have for MVP) through P5 (nice-to-have)
-4. Complexity: trivial, low, medium, high, or very_high
-5. Dependencies: which other features (by name) must be built first
-6. Acceptance criteria: 5-8 testable criteria (each max 120 characters)
-
-Output ONLY a JSON array of objects. Each object has these fields:
-- "name": string
-- "description": string
-- "priority": string (P1-P5)
-- "complexity": string
-- "depends_on": array of strings (feature names)
-- "acceptance_criteria": array of strings
-
-Example output format:
-```json
-[
-  {{
-    "name": "User Authentication",
-    "description": "Email/password and OAuth login with session management and secure token storage.",
-    "priority": "P1",
-    "complexity": "medium",
-    "depends_on": [],
-    "acceptance_criteria": [
-      "Users can register with email and password",
-      "Users can log in with Google OAuth",
-      "Sessions persist across browser restarts",
-      "Password reset via email works end-to-end",
-      "Failed login attempts are rate-limited"
-    ]
-  }}
-]
-```
-
-Output ONLY the JSON array, no other text before or after it."#
-    )
 }
 
 // =============================================================================

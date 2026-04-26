@@ -253,28 +253,17 @@ impl PlanArgs {
         );
         eprintln!("Target milestones: {}", self.milestones);
 
-        let prompt = match ah_lib.workflow("milestone-planning.md") {
-            Ok(template) => template
-                .replace(
-                    "{{PROJECT_DESCRIPTION}}",
-                    description.as_deref().unwrap_or(""),
-                )
-                .replace("{{SPEC_CONTEXT}}", &spec_context)
-                .replace("{{FEATURE_CONTEXT}}", &feature_context)
-                .replace("{{MILESTONE_COUNT}}", &self.milestones.to_string()),
-            Err(e) => {
-                eprintln!(
-                    "Warning: failed to load milestone-planning.md from ah-lib ({}), using inline prompt",
-                    e
-                );
-                build_plan_prompt(
-                    description.as_deref().unwrap_or(""),
-                    &spec_context,
-                    &feature_context,
-                    self.milestones,
-                )
-            }
-        };
+        let template = ah_lib
+            .workflow("milestone-planning.md")
+            .context("Failed to load milestone-planning template from ah-lib")?;
+        let prompt = template
+            .replace(
+                "{{PROJECT_DESCRIPTION}}",
+                description.as_deref().unwrap_or(""),
+            )
+            .replace("{{SPEC_CONTEXT}}", &spec_context)
+            .replace("{{FEATURE_CONTEXT}}", &feature_context)
+            .replace("{{MILESTONE_COUNT}}", &self.milestones.to_string());
 
         let results = parallel_query::query_parallel(&prompt, &providers, &query_config).await;
         let result = first_successful_result(&results)?;
@@ -305,121 +294,6 @@ impl PlanArgs {
 
         Ok(())
     }
-}
-
-// =============================================================================
-// Prompt Builder
-// =============================================================================
-
-/// Build the prompt for milestone plan generation.
-fn build_plan_prompt(
-    description: &str,
-    spec_context: &str,
-    feature_context: &str,
-    milestones: usize,
-) -> String {
-    let mut context_sections = String::new();
-
-    if !description.is_empty() {
-        context_sections.push_str(&format!("\n\nProject description: \"{}\"\n", description));
-    }
-
-    if !spec_context.is_empty() {
-        context_sections.push_str(&format!(
-            "\n\nThe following specification documents have been written for this project:\n\n{}\n",
-            spec_context
-        ));
-    }
-
-    if !feature_context.is_empty() {
-        context_sections.push_str(&format!(
-            "\n\nThe following features have been identified for this project:\n\n{}\n",
-            feature_context
-        ));
-    }
-
-    format!(
-        r#"Given this project/feature set:
-{context_sections}
-
-Create a milestone plan with {milestones} milestones in org-mode format.
-
-For each milestone include:
-- Name and description
-- Deliverables as checkbox items
-- Verification criteria (test specifications with pending status)
-- Dependencies on other milestones
-- Status (all start as planned)
-
-Order the milestones by implementation dependency — foundational work first,
-integration and polish last. Each milestone should be a coherent, testable unit
-of work.
-
-Output the milestones file in org-mode format following this EXACT template structure:
-
-```
-#+TITLE: <Project Name> Milestones
-
-* Document
-  :PROPERTIES:
-  :next_steps: Begin M0 implementation
-  :last_updated: 2026-04-25
-  :current_milestone: M0
-  :executive_summary: Initial plan generated — all milestones planned
-  :END:
-
-* Introduction
-  :PROPERTIES:
-  :initiative_goals: <broad goals derived from the project description>
-  :related_specs: <links to related specification files, or "None" if not applicable>
-  :END:
-
-  <Brief context and scope of the initiative — 2-3 sentences.>
-
-* Milestones
-
-** M0: <Milestone Name>
-   :PROPERTIES:
-   :status: planned
-   :depends_on:
-   :END:
-
-*** Deliverables
-    - [ ] Deliverable 1
-    - [ ] Deliverable 2
-
-*** Verification
-    - test_name: <greppable_test_name>
-      description: <what the test verifies>
-      status: pending
-
-** M1: <Next Milestone Name>
-   :PROPERTIES:
-   :status: planned
-   :depends_on: M0
-   :END:
-
-*** Deliverables
-    - [ ] ...
-
-*** Verification
-    - test_name: ...
-      description: ...
-      status: pending
-```
-
-IMPORTANT rules:
-- Use EXACTLY the `:PROPERTIES:` / `:END:` drawer syntax shown above for all properties.
-- Milestone IDs are M0, M1, M2, etc. — sequential starting from M0.
-- `:depends_on:` lists space-separated milestone IDs that must complete first (empty for M0).
-- Every milestone MUST have `*** Deliverables` and `*** Verification` subsections.
-- Deliverables are checkbox items (`- [ ]`).
-- Verification entries have `test_name`, `description`, and `status: pending`.
-- Test names should use descriptive prefixes: `test_` for unit tests, `e2e_` for integration, `smoke_` for smoke tests.
-- Do NOT include `*** Implementation Details`, `*** Key Source Files`, or `*** Outstanding Tasks` — those are populated later during implementation.
-- Do NOT include any sections other than `* Document`, `* Introduction`, and `* Milestones`.
-- Output ONLY the org-mode content, no markdown fences or explanatory text around it."#
-    )
 }
 
 // =============================================================================
@@ -617,37 +491,6 @@ fn format_duration(ms: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_build_plan_prompt_basic() {
-        let prompt = build_plan_prompt("A todo app", "", "", 5);
-        assert!(prompt.contains("A todo app"));
-        assert!(prompt.contains("5 milestones"));
-        assert!(prompt.contains("#+TITLE:"));
-        assert!(prompt.contains("* Document"));
-        assert!(prompt.contains("*** Deliverables"));
-        assert!(prompt.contains("*** Verification"));
-    }
-
-    #[test]
-    fn test_build_plan_prompt_with_features() {
-        let prompt = build_plan_prompt(
-            "A todo app",
-            "",
-            "- **Auth**: User login\n- **Tasks**: CRUD",
-            3,
-        );
-        assert!(prompt.contains("features have been identified"));
-        assert!(prompt.contains("Auth"));
-        assert!(prompt.contains("3 milestones"));
-    }
-
-    #[test]
-    fn test_build_plan_prompt_with_specs() {
-        let prompt = build_plan_prompt("A todo app", "--- Spec.md ---\nSome spec content", "", 5);
-        assert!(prompt.contains("specification documents"));
-        assert!(prompt.contains("Spec.md"));
-    }
 
     #[test]
     fn test_validate_milestones_output_valid() {
