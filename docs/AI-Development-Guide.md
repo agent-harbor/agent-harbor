@@ -70,7 +70,7 @@ TBD
 
 ### Feature Catalog Workflow
 
-When a user requests building a new project (e.g., "Build me a Figma clone"), the system follows a **research-first** workflow:
+When a user requests building a new project (e.g., "Build me a clone of product P with features X, Y, Z"), the system follows a **research-first** workflow:
 
 1. **Research Phase**: The Manager Agent recognizes this as a new project and launches the SPEC_WRITING strategy. Research agents use `ah research` commands to discover all features that a project of the requested type might need. Even novel projects exist within established industries where certain "table stakes" functionalities are expected.
 

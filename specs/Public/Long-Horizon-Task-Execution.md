@@ -141,7 +141,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 
 ### Research & Feature Discovery
 
-When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a Figma clone"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Catalog** before planning implementation milestones.
+When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a clone of product P with features X, Y, Z"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Catalog** before planning implementation milestones.
 
 #### Phase 1: Broad Feature Discovery
 
@@ -860,11 +860,11 @@ a well-defined set of output files:
 The commands chain together:
 
 ```text
-ah research "Build me a Figma clone"
+ah research "Build me a clone of product P with features X, Y, Z"
     -> specs/features/*.org
 
 ah spec --from-features specs/features/
-    -> specs/figma-clone/PRD.md, Architecture.md, API.md
+    -> specs/my-project/PRD.md, Architecture.md, API.md
 
 ah plan --from-spec specs/figma-clone/ --from-features specs/features/
     -> plan.milestones.org

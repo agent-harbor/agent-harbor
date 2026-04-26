@@ -4,7 +4,7 @@
  *
  * Storybook stories for FeatureCatalog — Visual dependency graph of features.
  *
- * Shows realistic feature catalogs for a "Figma clone" project at various
+ * Shows realistic feature catalogs for a "project management tool" at various
  * stages: early research, partially prioritized, implementation in progress.
  */
 
@@ -14,7 +14,7 @@ import { FeatureCatalog } from './FeatureCatalog';
 import type { FeatureEntry } from '~/viewmodel/feature-catalog-vm';
 
 // =============================================================================
-// Mock Data: Figma Clone — Early Research (all proposed)
+// Mock Data: Project Management Tool — Early Research (all proposed)
 // =============================================================================
 
 const earlyResearch: FeatureEntry[] = [

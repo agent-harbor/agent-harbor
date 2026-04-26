@@ -10,7 +10,7 @@ last_updated: 2026-04-24
 
 A Feature Catalog is a navigable wiki of small org-mode files, one per feature, stored in `specs/Public/<Project>/features/`. The dependency graph is derived by parsing `depends_on` links across files. An auto-generated `Feature-Index.org` provides the full overview.
 
-The Feature Catalog is used during the research phase of long-horizon task execution when a user requests a new project (e.g., "Build me a Figma clone"). It captures the complete feature surface of a project, enables user prioritization, and feeds into milestone planning for implementation.
+The Feature Catalog is used during the research phase of long-horizon task execution when a user requests a new project (e.g., "Build me a clone of product P with features X, Y, Z"). It captures the complete feature surface of a project, enables user prioritization, and feeds into milestone planning for implementation.
 
 ## Goals
 

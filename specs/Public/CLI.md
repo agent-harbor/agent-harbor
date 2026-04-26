@@ -1869,7 +1869,7 @@ ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ah research [OPTIONS] <DESCRIPTION>
 
 SYNOPSIS
-  ah research "Build me a Figma clone"
+  ah research "Build me a clone of product P with features X, Y, Z"
   ah research --output-dir specs/features/ "Real-time collaboration app"
 
 DESCRIPTION
@@ -1905,10 +1905,10 @@ CONFIGURATION
 
 ```bash
 # Discover features for a project idea
-ah research "Build me a Figma clone"
-# Creates: specs/Public/figma-clone/features/canvas-rendering.org
-#          specs/Public/figma-clone/features/real-time-collaboration.org
-#          specs/Public/figma-clone/Feature-Index.org
+ah research "Build me a clone of product P with features X, Y, Z"
+# Creates: specs/Public/my-project/features/canvas-rendering.org
+#          specs/Public/my-project/features/real-time-collaboration.org
+#          specs/Public/my-project/Feature-Index.org
 
 # Custom output location
 ah research --output-dir ./my-features/ "Task management app"
@@ -1923,7 +1923,7 @@ ah ask --deep-research --all --topic "quantum-ec" --output-dir ./research/
 ah spec [OPTIONS] [DESCRIPTION]
 
 SYNOPSIS
-  ah spec "Build me a Figma clone"
+  ah spec "Build me a clone of product P with features X, Y, Z"
   ah spec --from-features specs/features/
   ah spec --deep "New billing module"
 
@@ -1956,10 +1956,10 @@ CONFIGURATION
 
 ```bash
 # Generate specs from scratch
-ah spec "Build me a Figma clone"
+ah spec "Build me a clone of product P with features X, Y, Z"
 
 # Generate specs from existing feature catalog
-ah spec --from-features specs/Public/figma-clone/features/
+ah spec --from-features specs/Public/my-project/features/
 
 # Deep spec with multiple refinement iterations
 ah spec --deep "New billing and subscription module"

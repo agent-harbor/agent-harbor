@@ -23,17 +23,17 @@ use tracing::debug;
     about = "Generate a milestone plan from specs and features",
     after_help = r#"EXAMPLES:
     # Generate a plan from a project description
-    ah plan "Build me a Figma clone"
+    ah plan "Build me a clone of product P with features X, Y, Z"
 
     # Generate from existing specs
-    ah plan --from-spec specs/figma-clone/ "Build me a Figma clone"
+    ah plan --from-spec specs/my-project/ "Build me a clone of product P with features X, Y, Z"
 
     # Generate from feature catalog
-    ah plan --from-features specs/features/ "Build me a Figma clone"
+    ah plan --from-features specs/features/ "Build me a clone of product P with features X, Y, Z"
 
     # Both specs and features
-    ah plan --from-spec specs/figma-clone/ --from-features specs/features/ \
-        "Build me a Figma clone"
+    ah plan --from-spec specs/my-project/ --from-features specs/features/ \
+        "Build me a clone of product P with features X, Y, Z"
 
     # Control number of milestones and output path
     ah plan --milestones 8 --output my-project.milestones.org "Build a task app"
@@ -134,8 +134,8 @@ impl PlanArgs {
             anyhow::bail!(
                 "No project description or input sources provided.\n\n\
                  Usage:\n  \
-                 ah plan \"Build me a Figma clone\"\n  \
-                 ah plan --from-spec specs/figma-clone/ \"A task management application\"\n  \
+                 ah plan \"Build me a clone of product P with features X, Y, Z\"\n  \
+                 ah plan --from-spec specs/my-project/ \"A task management application\"\n  \
                  ah plan --from-features specs/features/ --milestones 8 \"My project\""
             );
         }

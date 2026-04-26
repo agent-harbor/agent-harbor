@@ -57,7 +57,7 @@ Fans out research queries to multiple AI services, consolidates findings into
 a feature catalog (collection of small org-mode files).
 
 *** Deliverables
-- [ ] =ah research "Build me a Figma clone"= launches feature discovery
+- [ ] =ah research "Build me a clone of product P with features X, Y, Z"= launches feature discovery
 - [ ] Produces feature catalog files in =specs/Public/<Project>/features/=
 - [ ] Each feature file follows ah-lib/specs/Feature-Catalog.md org-mode format
 - [ ] Auto-generates =Feature-Index.org= with dependency graph summary
@@ -86,7 +86,7 @@ Two modes: =ah spec --quick= (quickspec, 1 iteration) and =ah spec --deep=
 (deepspec, 3-5 iterations with coherence refinement).
 
 *** Deliverables
-- [ ] =ah spec "Build me a Figma clone"= generates specification files
+- [ ] =ah spec "Build me a clone of product P with features X, Y, Z"= generates specification files
 - [ ] =--quick= mode: 1 research iteration, produces minimal spec
 - [ ] =--deep= mode: 3-5 iterations with coherence refinement
 - [ ] Produces: PRD, Architecture doc, API contracts

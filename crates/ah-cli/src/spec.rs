@@ -27,28 +27,28 @@ use tracing::debug;
     about = "Generate a specification suite for a project",
     after_help = r#"EXAMPLES:
     # Quick spec from a project idea (default)
-    ah spec "Build me a Figma clone"
+    ah spec "Build me a clone of product P with features X, Y, Z"
 
     # Deep spec with refinement pass
-    ah spec --deep "Build me a Figma clone"
+    ah spec --deep "Build me a clone of product P with features X, Y, Z"
 
     # Use features from ah research output
-    ah spec --from-features specs/features/ "Build me a Figma clone"
+    ah spec --from-features specs/features/ "Build me a clone of product P with features X, Y, Z"
 
     # Specify output directory and project name
-    ah spec --project-name figma-clone --output-dir ./specs/ \
-        "Build me a Figma clone"
+    ah spec --project-name my-project --output-dir ./specs/ \
+        "Build me a clone of product P with features X, Y, Z"
 
     # Use a specific AI provider
     ah spec --service gemini "Build a task management app"
 
 OUTPUT:
     Quick mode produces a single combined spec:
-      specs/figma-clone/
+      specs/my-project/
       └── Spec.md
 
     Deep mode produces individual documents:
-      specs/figma-clone/
+      specs/my-project/
       ├── Spec-Index.md
       ├── PRD.md
       ├── Architecture.md
@@ -140,7 +140,7 @@ impl SpecArgs {
             anyhow::anyhow!(
                 "No project description provided.\n\n\
                  Usage:\n  \
-                 ah spec \"Build me a Figma clone\"\n  \
+                 ah spec \"Build me a clone of product P with features X, Y, Z\"\n  \
                  ah spec --deep --project-name my-app \"A task management application\""
             )
         })?;
@@ -616,7 +616,10 @@ mod tests {
 
     #[test]
     fn test_derive_project_name() {
-        assert_eq!(derive_project_name("Build me a Figma clone"), "figma-clone");
+        assert_eq!(
+            derive_project_name("Build me a project management tool"),
+            "project-management-tool"
+        );
         assert_eq!(
             derive_project_name("A task management application"),
             "task-management-application"

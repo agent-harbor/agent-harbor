@@ -3,7 +3,7 @@
 
 //! `ah research` — Feature discovery for new projects.
 //!
-//! Given a project description (e.g., "Build me a Figma clone"), this command
+//! Given a project description (e.g., "Build me a clone of product P with features X, Y, Z"), this command
 //! fans out research queries to discover the features needed, then writes each
 //! feature as an org-mode file and generates a `Feature-Index.org`.
 //!
@@ -27,17 +27,17 @@ use tracing::debug;
     about = "Discover features for a new project",
     after_help = r#"EXAMPLES:
     # Discover features for a project idea
-    ah research "Build me a Figma clone"
+    ah research "Build me a clone of product P with features X, Y, Z"
 
     # Specify output directory and project name
-    ah research --project-name figma-clone --output-dir ./specs/features/ \
-        "Build me a Figma clone"
+    ah research --project-name my-project --output-dir ./specs/features/ \
+        "Build me a clone of product P with features X, Y, Z"
 
     # Use a specific AI provider
     ah research --service gemini "Build a task management app"
 
     # Fan out to all providers (default)
-    ah research --all "Build me a Figma clone"
+    ah research --all "Build me a clone of product P with features X, Y, Z"
 
 OUTPUT:
     Creates org-mode feature files in the output directory:
@@ -231,7 +231,7 @@ impl ResearchArgs {
             anyhow::anyhow!(
                 "No project description provided.\n\n\
                  Usage:\n  \
-                 ah research \"Build me a Figma clone\"\n  \
+                 ah research \"Build me a clone of product P with features X, Y, Z\"\n  \
                  ah research --project-name my-app \"A task management application\""
             )
         })?;

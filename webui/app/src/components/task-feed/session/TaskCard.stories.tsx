@@ -44,7 +44,7 @@ type Story = StoryObj<typeof TaskCard>;
 const researchThreads: ResearchThread[] = [
   {
     id: 'r1',
-    query: 'Canvas rendering engines: Fabric.js vs Konva vs raw Canvas2D',
+    query: 'Kanban board libraries: react-beautiful-dnd vs @dnd-kit vs custom',
     status: 'completed',
   },
   { id: 'r2', query: 'CRDT libraries for real-time collaboration', status: 'active' },
@@ -55,40 +55,40 @@ const researchThreads: ResearchThread[] = [
     query: 'Undo/redo architecture patterns for collaborative editors',
     status: 'active',
   },
-  { id: 'r6', query: 'Zoom/pan performance with 10k+ objects', status: 'completed' },
+  { id: 'r6', query: 'Board performance with 10k+ cards', status: 'completed' },
 ];
 
 const featureCatalog: FeatureCatalogSummary = {
   totalFeatures: 24,
   byStatus: { proposed: 10, approved: 6, inProgress: 5, completed: 3 },
   topFeatures: [
-    { name: 'Canvas Rendering Engine', priority: 'P1' },
-    { name: 'Shape Tools (rect, ellipse, line)', priority: 'P1' },
-    { name: 'Layer Management', priority: 'P2' },
-    { name: 'Text Editing', priority: 'P2' },
+    { name: 'Task Board Engine', priority: 'P1' },
+    { name: 'Card Components (tasks, epics, stories)', priority: 'P1' },
+    { name: 'Board Management', priority: 'P2' },
+    { name: 'Rich Text Editor', priority: 'P2' },
     { name: 'Real-Time Collaboration', priority: 'P3' },
-    { name: 'Export (PNG, SVG, PDF)', priority: 'P3' },
+    { name: 'Export (CSV, PDF, JSON)', priority: 'P3' },
     { name: 'Component Library', priority: 'P4' },
     { name: 'Version History', priority: 'P5' },
   ],
 };
 
 const milestones: MilestoneInfo[] = [
-  { name: 'Project Setup & Canvas', status: 'completed' },
-  { name: 'Shape Tools', status: 'completed' },
-  { name: 'Layer System', status: 'in_progress' },
-  { name: 'Text Editing', status: 'pending' },
+  { name: 'Project Setup & Board', status: 'completed' },
+  { name: 'Card Components', status: 'completed' },
+  { name: 'Board System', status: 'in_progress' },
+  { name: 'Rich Text Editor', status: 'pending' },
   { name: 'Selection & Transform', status: 'pending' },
   { name: 'Export Formats', status: 'pending' },
   { name: 'Real-Time Sync', status: 'pending' },
 ];
 
 const implActivity = [
-  { text: 'Implementing layer z-index reordering', type: 'thinking' as const, elapsed: '30s' },
-  { text: 'npm test -- --filter=layers', type: 'tool' as const, elapsed: '2m' },
-  { text: 'src/canvas/layers.ts (+85 -12)', type: 'file_edit' as const, elapsed: '4m' },
-  { text: 'Reading Konva layer docs', type: 'read' as const, elapsed: '6m' },
-  { text: 'src/canvas/renderer.ts (+30 -5)', type: 'file_edit' as const, elapsed: '8m' },
+  { text: 'Implementing card drag-and-drop reordering', type: 'thinking' as const, elapsed: '30s' },
+  { text: 'npm test -- --filter=board', type: 'tool' as const, elapsed: '2m' },
+  { text: 'src/board/columns.ts (+85 -12)', type: 'file_edit' as const, elapsed: '4m' },
+  { text: 'Reading drag-and-drop library docs', type: 'read' as const, elapsed: '6m' },
+  { text: 'src/board/renderer.ts (+30 -5)', type: 'file_edit' as const, elapsed: '8m' },
 ];
 
 // =============================================================================
@@ -147,24 +147,24 @@ export const CompactCompleted: Story = {
 export const HeroResearch: Story = {
   args: {
     taskId: 'hero-research',
-    title: 'Build me a Figma clone — collaborative design tool with real-time editing',
+    title: 'Build a project management tool with task boards and real-time collaboration',
     agentName: 'Claude Opus 4.6',
     cardSize: 'hero',
     phase: 'research',
     elapsed: '12m',
     progress: { completed: 0, total: 0 },
     executiveSummary:
-      'Conducting broad feature discovery across canvas rendering, collaboration, and export',
+      'Conducting broad feature discovery across task boards, collaboration, and export',
     inputState: 'normal',
     status: 'running',
     researchThreads: researchThreads,
     activity: [
       {
-        text: 'Searching: "canvas rendering library comparison 2026"',
+        text: 'Searching: "kanban board library comparison 2026"',
         type: 'tool',
         elapsed: '30s',
       },
-      { text: 'Analyzing Fabric.js API surface', type: 'thinking', elapsed: '2m' },
+      { text: 'Analyzing @dnd-kit API surface', type: 'thinking', elapsed: '2m' },
       { text: 'Searching: "CRDT operational transform comparison"', type: 'tool', elapsed: '4m' },
       { text: 'Reading Yjs documentation', type: 'read', elapsed: '6m' },
     ],
@@ -176,7 +176,7 @@ export const HeroResearch: Story = {
 export const HeroPlanning: Story = {
   args: {
     taskId: 'hero-planning',
-    title: 'Build me a Figma clone — collaborative design tool with real-time editing',
+    title: 'Build a project management tool with task boards and real-time collaboration',
     agentName: 'Claude Opus 4.6',
     cardSize: 'hero',
     phase: 'planning',
@@ -191,7 +191,7 @@ export const HeroPlanning: Story = {
     featureCatalog: featureCatalog,
     activity: [
       { text: 'Generating milestone plan from feature graph', type: 'thinking', elapsed: '1m' },
-      { text: 'specs/features/canvas-rendering.org', type: 'file_edit', elapsed: '3m' },
+      { text: 'specs/features/task-board-engine.org', type: 'file_edit', elapsed: '3m' },
       { text: 'specs/features/Feature-Index.org', type: 'file_edit', elapsed: '5m' },
     ],
     onStop: () => console.log('Stop'),
@@ -202,15 +202,15 @@ export const HeroPlanning: Story = {
 export const HeroImplementation: Story = {
   args: {
     taskId: 'hero-impl',
-    title: 'Build me a Figma clone — collaborative design tool with real-time editing',
+    title: 'Build a project management tool with task boards and real-time collaboration',
     agentName: 'Claude Opus 4.6',
     cardSize: 'hero',
     phase: 'implementation',
     elapsed: '2h 15m',
     progress: { completed: 2, total: 7 },
-    currentMilestone: 'Layer System',
+    currentMilestone: 'Board System',
     executiveSummary:
-      'M3/7 — Layer z-ordering working, drag-reorder next. Canvas perf at 60fps with 500 objects.',
+      'M3/7 — Board column ordering working, drag-reorder next. Board perf at 60fps with 500 cards.',
     inputState: 'normal',
     status: 'running',
     milestones: milestones,
@@ -225,20 +225,20 @@ export const HeroImplementation: Story = {
 
 const heroTask: TaskCardProps = {
   taskId: 'solo',
-  title: 'Build me a Figma clone — collaborative design tool with real-time editing',
+  title: 'Build a project management tool with task boards and real-time collaboration',
   agentName: 'Claude Opus 4.6',
   cardSize: 'hero',
   phase: 'research',
   elapsed: '12m',
   progress: { completed: 0, total: 0 },
   executiveSummary:
-    'Conducting broad feature discovery across canvas rendering, collaboration, and export',
+    'Conducting broad feature discovery across task boards, collaboration, and export',
   inputState: 'normal',
   status: 'running',
   researchThreads: researchThreads,
   activity: [
-    { text: 'Searching: "canvas rendering library comparison 2026"', type: 'tool', elapsed: '30s' },
-    { text: 'Analyzing Fabric.js API surface', type: 'thinking', elapsed: '2m' },
+    { text: 'Searching: "kanban board library comparison 2026"', type: 'tool', elapsed: '30s' },
+    { text: 'Analyzing @dnd-kit API surface', type: 'thinking', elapsed: '2m' },
     { text: 'Searching: "CRDT operational transform comparison"', type: 'tool', elapsed: '4m' },
     { text: 'Reading Yjs documentation', type: 'read', elapsed: '6m' },
     { text: 'Comparing WebSocket libraries', type: 'thinking', elapsed: '8m' },
@@ -248,14 +248,14 @@ const heroTask: TaskCardProps = {
 
 const expandedTask1: TaskCardProps = {
   taskId: 'exp-1',
-  title: 'Build me a Figma clone',
+  title: 'Build a project management tool',
   agentName: 'Claude Opus 4.6',
   cardSize: 'expanded',
   phase: 'implementation',
   elapsed: '2h 15m',
   progress: { completed: 2, total: 7 },
-  currentMilestone: 'Layer System',
-  executiveSummary: 'M3/7 — Layer z-ordering working, drag-reorder next',
+  currentMilestone: 'Board System',
+  executiveSummary: 'M3/7 — Board column ordering working, drag-reorder next',
   inputState: 'normal',
   status: 'running',
   milestones: milestones,
@@ -528,7 +528,7 @@ export const PhaseComparison: Story = {
     <div class="max-w-[1400px] mx-auto grid grid-cols-2 gap-4 items-start">
       <TaskCard
         taskId="phase-research"
-        title="Build me a Figma clone"
+        title="Build a project management tool"
         agentName="Claude Opus 4.6"
         cardSize="expanded"
         phase="research"
@@ -539,14 +539,14 @@ export const PhaseComparison: Story = {
         status="running"
         researchThreads={researchThreads.slice(0, 4)}
         activity={[
-          { text: 'Searching canvas libraries', type: 'tool', elapsed: '2m' },
+          { text: 'Searching board libraries', type: 'tool', elapsed: '2m' },
           { text: 'Comparing CRDT approaches', type: 'thinking', elapsed: '5m' },
         ]}
         onStop={() => {}}
       />
       <TaskCard
         taskId="phase-planning"
-        title="Build me a Figma clone"
+        title="Build a project management tool"
         agentName="Claude Opus 4.6"
         cardSize="expanded"
         phase="planning"
@@ -564,14 +564,14 @@ export const PhaseComparison: Story = {
       />
       <TaskCard
         taskId="phase-impl"
-        title="Build me a Figma clone"
+        title="Build a project management tool"
         agentName="Claude Opus 4.6"
         cardSize="expanded"
         phase="implementation"
         elapsed="2h 15m"
         progress={{ completed: 2, total: 7 }}
-        currentMilestone="Layer System"
-        executiveSummary="M3/7 — Layer z-ordering working"
+        currentMilestone="Board System"
+        executiveSummary="M3/7 — Board column ordering working"
         inputState="normal"
         status="running"
         milestones={milestones.slice(0, 5)}
@@ -580,7 +580,7 @@ export const PhaseComparison: Story = {
       />
       <TaskCard
         taskId="phase-review"
-        title="Build me a Figma clone"
+        title="Build a project management tool"
         agentName="Claude Opus 4.6"
         cardSize="expanded"
         phase="review"
