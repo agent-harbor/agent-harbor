@@ -591,3 +591,120 @@ pub async fn get_session_info(
         Err(ServerError::SessionNotFound(session_id))
     }
 }
+
+/// Export a session's conversation as markdown (or other formats in the future).
+///
+/// GET /api/v1/sessions/:id/conversation?format=markdown
+///
+/// Serializes session events into a human-readable document.
+/// Currently only "markdown" format is supported (and is the default).
+pub async fn export_conversation(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<ConversationExportQuery>,
+) -> ServerResult<Json<ConversationExportResponse>> {
+    let format = query.format.unwrap_or_else(|| "markdown".to_string());
+    if format != "markdown" {
+        return Err(ServerError::BadRequest(format!(
+            "Unsupported export format: '{}'. Currently only 'markdown' is supported.",
+            format
+        )));
+    }
+
+    let internal_session = state
+        .session_store
+        .get_session(&session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
+
+    let session = &internal_session.session;
+    let mut md = String::new();
+
+    // Header with session prompt
+    md.push_str(&format!("# Session: {}\n\n", session.task.prompt));
+    md.push_str(&format!("**Status:** {}\n", session.status));
+    if let Some(ref started) = session.started_at {
+        md.push_str(&format!("**Started:** {}\n", started));
+    }
+    if let Some(ref ended) = session.ended_at {
+        md.push_str(&format!("**Ended:** {}\n", ended));
+    }
+    md.push_str("\n---\n\n");
+
+    // Serialize events into markdown sections
+    if let Ok(events) = state.session_store.get_session_events(&session_id).await {
+        for event in &events {
+            match event {
+                SessionEvent::UserInput(input) => {
+                    let content = String::from_utf8_lossy(&input.content);
+                    md.push_str(&format!("## User\n\n{}\n\n", content));
+                }
+                SessionEvent::Thought(thought) => {
+                    let content = String::from_utf8_lossy(&thought.thought);
+                    md.push_str(&format!("## Agent (thinking)\n\n{}\n\n", content));
+                }
+                SessionEvent::ToolUse(tool) => {
+                    let tool_name = String::from_utf8_lossy(&tool.tool_name);
+                    let tool_args = String::from_utf8_lossy(&tool.tool_args);
+                    md.push_str(&format!(
+                        "## Tool: {}\n\n```\n{}\n```\n\n",
+                        tool_name, tool_args
+                    ));
+                }
+                SessionEvent::ToolResult(result) => {
+                    let tool_name = String::from_utf8_lossy(&result.tool_name);
+                    let output = String::from_utf8_lossy(&result.tool_output);
+                    let status_str = match result.status {
+                        SessionToolStatus::Completed => "completed",
+                        SessionToolStatus::Failed => "failed",
+                        _ => "unknown",
+                    };
+                    md.push_str(&format!(
+                        "### Tool Result: {} ({})\n\n```\n{}\n```\n\n",
+                        tool_name, status_str, output
+                    ));
+                }
+                SessionEvent::FileEdit(edit) => {
+                    let path = String::from_utf8_lossy(&edit.file_path);
+                    md.push_str(&format!(
+                        "## File Edit: {}\n\n+{} -{} lines\n\n",
+                        path, edit.lines_added, edit.lines_removed
+                    ));
+                }
+                SessionEvent::Log(log) => {
+                    let msg = String::from_utf8_lossy(&log.message);
+                    // Include user messages from log events (legacy format)
+                    if let Some(user_msg) = msg.strip_prefix("user: ") {
+                        md.push_str(&format!("## User\n\n{}\n\n", user_msg));
+                    }
+                }
+                SessionEvent::Error(err) => {
+                    let msg = String::from_utf8_lossy(&err.message);
+                    md.push_str(&format!("## Error\n\n{}\n\n", msg));
+                }
+                SessionEvent::Plan(plan) => {
+                    md.push_str("## Plan\n\n");
+                    for entry in &plan.entries {
+                        let desc = String::from_utf8_lossy(&entry.content);
+                        let status = String::from_utf8_lossy(&entry.status);
+                        md.push_str(&format!("- [{}] {}\n", status, desc));
+                    }
+                    md.push('\n');
+                }
+                // Skip events that don't contribute to readable conversation export
+                _ => {}
+            }
+        }
+    }
+
+    if md.ends_with("---\n\n") {
+        // No events were rendered — add a note
+        md.push_str("_No conversation events recorded for this session._\n");
+    }
+
+    Ok(Json(ConversationExportResponse {
+        format,
+        content: md,
+        session_id,
+    }))
+}

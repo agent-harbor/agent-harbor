@@ -1714,6 +1714,27 @@ pub struct SessionLogsResponse {
     pub next_page: Option<String>,
 }
 
+/// Query parameters for conversation export
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ConversationExportQuery {
+    /// Export format (currently only "markdown" is supported)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+/// Response for conversation export
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ConversationExportResponse {
+    /// Export format used
+    pub format: String,
+    /// Rendered content in the requested format
+    pub content: String,
+    /// Session ID
+    pub session_id: String,
+}
+
 /// Agent capability information
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

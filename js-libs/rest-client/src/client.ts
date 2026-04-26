@@ -39,6 +39,7 @@ import type {
   BillingPeriodSummary,
   ChangeRoleRequest,
   CheckoutSessionResponse,
+  ConversationExportResponse,
   CreateOrgRequest,
   CreateTaskRequest,
   CreateWorkspaceRequest,
@@ -461,6 +462,24 @@ export class ApiClient {
   async getSessionLogs(id: string, tail?: number): Promise<LogsResponse> {
     const params = tail ? `?tail=${tail}` : '';
     return this.request(`/sessions/${id}/logs${params}`);
+  }
+
+  /**
+   * Exports a session's conversation in the requested format.
+   *
+   * Serializes session events into a human-readable document (currently
+   * only "markdown" format is supported).
+   *
+   * @param sessionId - Session ID
+   * @param format - Export format (defaults to "markdown")
+   * @returns Exported conversation content
+   */
+  async exportConversation(
+    sessionId: string,
+    format?: string,
+  ): Promise<ConversationExportResponse> {
+    const params = format ? `?format=${encodeURIComponent(format)}` : '';
+    return this.request(`/sessions/${sessionId}/conversation${params}`);
   }
 
   /**

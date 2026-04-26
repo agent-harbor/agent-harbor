@@ -203,6 +203,8 @@ export type {
   FeatureMapResponse,
   // Task diff types
   TaskDiffResponse,
+  // Conversation export types
+  ConversationExportResponse,
   // Manager notification types
   ManagerNotificationType,
   ManagerNotification,

@@ -758,6 +758,37 @@ Query parameters for events endpoint:
 - `page`, `perPage`: Pagination (default: 50, max: 200)
 - `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
 
+#### Conversation Export
+
+Export a session's conversation as a human-readable document.
+
+- `GET /api/v1/sessions/{id}/conversation?format=markdown`
+
+Query parameters:
+
+- `format`: Export format (default: `markdown`). Currently only `markdown` is supported.
+
+Response:
+
+```json
+{
+  "format": "markdown",
+  "content": "# Session: Fix the login bug\n\n**Status:** completed\n...",
+  "session_id": "01HVZ6K9T1..."
+}
+```
+
+The markdown output includes:
+
+- Session header with prompt, status, and timestamps
+- User input sections (`## User`)
+- Agent thinking sections (`## Agent (thinking)`)
+- Tool usage sections (`## Tool: {name}`) with arguments
+- Tool result sections with status and output
+- File edit sections (`## File Edit: {path}`) with line counts
+- Plan sections with entry status
+- Error sections
+
 #### Feedback
 
 Endpoints for managing feedback requests between agents and human supervisors. Agents create feedback requests when they need human input (e.g., approval of a strategy, clarification on requirements). Supervisors respond via the REST API or WebUI.

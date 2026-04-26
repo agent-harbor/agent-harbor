@@ -2979,6 +2979,20 @@ export interface FeatureMapResponse {
 }
 
 /**
+ * Response for conversation export endpoint.
+ *
+ * Returns a session's conversation serialized in the requested format.
+ */
+export interface ConversationExportResponse {
+  /** Export format used (e.g. "markdown") */
+  format: string;
+  /** Rendered content in the requested format */
+  content: string;
+  /** Session ID */
+  session_id: string;
+}
+
+/**
  * Returns the accumulated git diff for a task's workspace.
  */
 export interface TaskDiffResponse {

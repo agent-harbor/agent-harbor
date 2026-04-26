@@ -261,6 +261,10 @@ impl Server {
                 "/sessions/:id/info",
                 get(handlers::sessions::get_session_info),
             )
+            .route(
+                "/sessions/:id/conversation",
+                get(handlers::sessions::export_conversation),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))
