@@ -39,6 +39,7 @@ async fn main() -> Result<()> {
         Commands::Ask(_) => true,
         Commands::Research(_) => true,
         Commands::Spec(_) => true,
+        Commands::Plan(_) => true,
         // browser-profiles reads cookie databases which produces debug output
         Commands::BrowserProfiles(_) => true,
         Commands::Agent { subcommand } => matches!(
@@ -217,6 +218,7 @@ async fn main() -> Result<()> {
         Commands::Ask(args) => args.run(&config_result.config).await,
         Commands::Research(args) => args.run(&config_result.config).await,
         Commands::Spec(args) => args.run(&config_result.config).await,
+        Commands::Plan(args) => args.run(&config_result.config).await,
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
             args.run(

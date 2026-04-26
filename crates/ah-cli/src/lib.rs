@@ -31,6 +31,7 @@ pub mod manager;
 pub mod milestone;
 pub mod onboard;
 pub(crate) mod parallel_query;
+pub mod plan;
 pub(crate) mod provider_discovery;
 pub mod repo;
 pub mod research_cmd;
@@ -164,6 +165,8 @@ pub enum Commands {
     Research(research_cmd::ResearchArgs),
     /// Generate a specification suite for a project
     Spec(spec::SpecArgs),
+    /// Generate a milestone plan from specs and features
+    Plan(plan::PlanArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -363,6 +366,7 @@ impl Cli {
             Commands::Ask(_) => {}
             Commands::Research(_) => {}
             Commands::Spec(_) => {}
+            Commands::Plan(_) => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Onboard(_) => {}
