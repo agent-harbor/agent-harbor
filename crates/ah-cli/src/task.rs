@@ -440,6 +440,10 @@ pub struct TaskCreateArgs {
     /// Allow sharing the desktop session with another agent.
     #[arg(long = "shared-desktop-session")]
     pub allow_desktop_sharing: bool,
+
+    /// Show execution plan without actually creating the task
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Delivery method for task results
@@ -610,6 +614,17 @@ impl TaskCreateArgs {
 
         // Guard cloud-only options and disallow browser-affiliated flags for this release.
         self.guard_cloud_and_browser_paths(&agent_selections, &resolved_config.json)?;
+
+        // Dry-run: print the resolved execution plan and exit before any mutations.
+        if self.dry_run {
+            self.print_dry_run_plan(
+                &repo_path,
+                &orig_branch,
+                &agent_selections,
+                &resolved_config.json,
+            )?;
+            return Ok(());
+        }
 
         // Resolve push preference (apply --yes)
         let push_preference = self.resolve_push_preference()?;
@@ -1759,6 +1774,148 @@ impl TaskCreateArgs {
 
         Ok(selections)
     }
+
+    /// Print the resolved execution plan for `--dry-run` without performing any mutations.
+    #[allow(clippy::disallowed_methods)]
+    fn print_dry_run_plan(
+        &self,
+        repo_path: &Path,
+        current_branch: &str,
+        agent_selections: &[AgentSelection],
+        resolved_config: &serde_json::Value,
+    ) -> Result<()> {
+        println!("# Dry Run — Task Execution Plan\n");
+
+        // --- Task Summary ---
+        println!("## Task Summary\n");
+        if let Some(branch) = &self.branch {
+            println!("- **New branch:** {}", branch);
+        } else {
+            println!("- **Branch:** {} (append to current)", current_branch);
+        }
+        println!("- **Repository:** {}", repo_path.display());
+
+        // Prompt preview
+        let prompt_preview = if let Some(ref p) = self.prompt {
+            Some(p.clone())
+        } else if let Some(ref pf) = self.prompt_file {
+            match std::fs::read_to_string(pf) {
+                Ok(content) => Some(content),
+                Err(e) => Some(format!("(could not read {}: {})", pf.display(), e)),
+            }
+        } else if self.voice_input {
+            Some("(voice input — will be recorded interactively)".to_string())
+        } else {
+            self.voice_prompt_file
+                .as_ref()
+                .map(|vf| format!("(voice file: {})", vf.display()))
+        };
+
+        // --- Agent Configuration ---
+        println!("\n## Agent Configuration\n");
+        if agent_selections.is_empty() {
+            println!("- **Agents:** (default — Codex latest)");
+        } else {
+            for sel in agent_selections {
+                let model_str = sel.model.as_deref().unwrap_or("default");
+                let version_str = sel.version.as_deref().unwrap_or("latest");
+                println!(
+                    "- **{}** @ {} — model: {}, instances: {}",
+                    sel.software, version_str, model_str, sel.instances
+                );
+            }
+        }
+
+        // --- Sandbox Configuration ---
+        println!("\n## Sandbox Configuration\n");
+        if self.sandbox.eq_ignore_ascii_case("none") {
+            println!("- **Sandbox:** none (host execution)");
+        } else {
+            println!("- **Sandbox:** {}", self.sandbox);
+            println!("- **Network access:** {}", self.allow_network);
+            println!("- **Container access:** {}", self.allow_containers);
+            println!("- **KVM access:** {}", self.allow_kvm);
+            println!("- **Seccomp:** {}", self.seccomp);
+            if !self.mount_rw.is_empty() {
+                println!("- **Writable mounts:** {:?}", self.mount_rw);
+            }
+            if !self.overlay.is_empty() {
+                println!("- **Overlays:** {:?}", self.overlay);
+            }
+        }
+
+        // --- Filesystem / Workspace ---
+        println!("\n## Filesystem Isolation\n");
+        if let Some(ref sp) = self.starting_point {
+            println!("- **Starting point:** {:?}", sp);
+        } else if let Some(ref snap) = self.from_snapshot {
+            println!("- **From snapshot:** {}", snap);
+        } else {
+            println!("- **Starting point:** auto (repository branch)");
+        }
+        if let Some(ref dc) = self.devcontainer {
+            println!("- **Devcontainer:** {}", dc);
+        }
+
+        // --- Delivery ---
+        println!("\n## Delivery\n");
+        let delivery = self.resolve_delivery(resolved_config).unwrap_or_else(|_| "pr".to_string());
+        println!("- **Delivery method:** {}", delivery);
+        if let Some(ref tb) = self.target_branch {
+            println!("- **Target branch:** {}", tb);
+        }
+
+        // --- Labels ---
+        if !self.labels.is_empty() {
+            println!("\n## Labels\n");
+            for label in &self.labels {
+                println!("- {}", label);
+            }
+        }
+
+        // --- Options ---
+        println!("\n## Options\n");
+        println!("- **Create task files:** {}", self.create_task_files);
+        println!("- **Metadata commits:** {}", self.create_metadata_commits);
+        println!("- **Notifications:** {}", self.notifications);
+        println!("- **Follow (TUI):** {}", self.follow);
+        if let Some(ref fleet) = self.fleet {
+            println!("- **Fleet:** {}", fleet);
+        }
+        if let Some(ref ds) = self.devshell {
+            println!("- **Dev shell:** {}", ds);
+        }
+        if let Some(ref mcp) = self.mcp_config {
+            println!("- **MCP config:** {}", mcp.display());
+        }
+        if let Some(ref desktop) = self.with_desktop {
+            println!("- **Desktop session:** {}", desktop);
+        }
+
+        // --- Prompt Preview ---
+        if let Some(content) = prompt_preview {
+            println!("\n## Prompt Preview\n");
+            // Truncate very long prompts
+            let max_preview = 2000;
+            if content.len() > max_preview {
+                println!(
+                    "```\n{}...\n(truncated — {} bytes total)\n```",
+                    &content[..max_preview],
+                    content.len()
+                );
+            } else {
+                println!("```\n{}\n```", content);
+            }
+        } else {
+            println!("\n## Prompt Preview\n");
+            println!("_(interactive editor — no prompt provided via flags)_");
+        }
+
+        println!("\n---");
+        println!("Dry run complete. No tasks were created, no branches were modified.");
+
+        Ok(())
+    }
 }
 
 /// Helper function to get the workspace root path
@@ -1869,6 +2026,7 @@ mod tests {
             from_snapshot: None,
             with_desktop: None,
             allow_desktop_sharing: false,
+            dry_run: false,
         }
     }
 
@@ -2649,6 +2807,7 @@ Ensure MFA is enforced
             allow_desktop_sharing: false,
             voice_input: false,
             voice_prompt_file: None,
+            dry_run: false,
         };
 
         // Change to repo directory
@@ -2792,6 +2951,7 @@ Ensure MFA is enforced
             allow_desktop_sharing: false,
             voice_input: false,
             voice_prompt_file: None,
+            dry_run: false,
         };
 
         // Change to repo directory
