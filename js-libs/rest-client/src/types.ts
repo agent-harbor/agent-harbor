@@ -2931,6 +2931,53 @@ export interface ResearchThreadsResponse {
   threads: ResearchThread[];
 }
 
+// =============================================================================
+// Feature Map
+// =============================================================================
+
+/**
+ * A single feature entry in the feature map.
+ */
+export interface FeatureEntry {
+  /** Unique identifier for the feature */
+  id: string;
+  /** Human-readable feature name */
+  name: string;
+  /** Description of the feature */
+  description: string;
+  /** Feature status */
+  status: 'proposed' | 'approved' | 'in_progress' | 'completed' | 'deferred';
+  /** Priority level (P1 through P10) */
+  priority: string;
+  /** Complexity estimate */
+  complexity: string;
+  /** IDs of features this feature depends on */
+  depends_on: string[];
+}
+
+/**
+ * Counts of features grouped by status.
+ */
+export interface FeatureStatusCounts {
+  proposed: number;
+  approved: number;
+  in_progress: number;
+  completed: number;
+  deferred: number;
+}
+
+/**
+ * Response for the feature map endpoint.
+ */
+export interface FeatureMapResponse {
+  /** List of features in the feature map */
+  features: FeatureEntry[];
+  /** Total number of features */
+  total: number;
+  /** Feature counts grouped by status */
+  by_status: FeatureStatusCounts;
+}
+
 /**
  * Returns the accumulated git diff for a task's workspace.
  */

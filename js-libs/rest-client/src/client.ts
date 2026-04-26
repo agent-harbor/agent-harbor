@@ -49,6 +49,7 @@ import type {
   DraftUpdate,
   ExecutorSummaryResponse,
   ExecutorUsageData,
+  FeatureMapResponse,
   FeedbackListResponse,
   FeedbackResponse,
   FleetAvailabilityQuery,
@@ -1499,6 +1500,19 @@ export class ApiClient {
    */
   async listResearchThreads(taskId: string): Promise<ResearchThreadsResponse> {
     return this.request(`/tasks/${taskId}/research-threads`);
+  }
+
+  /**
+   * Returns the feature map for a task.
+   *
+   * Reads the feature map from the task's workspace loop-state directory.
+   * Returns an empty feature list if no feature map has been created yet.
+   *
+   * @param taskId - Task ID
+   * @returns Feature map response with features, total count, and status counts
+   */
+  async getFeatureMap(taskId: string): Promise<FeatureMapResponse> {
+    return this.request(`/tasks/${taskId}/features`);
   }
 
   // ===========================================================================

@@ -1007,6 +1007,49 @@ tree against HEAD. This captures all files written by agents during task executi
   }
   ```
 
+#### Feature Map
+
+- `GET /api/v1/tasks/{id}/features` - Get the feature map for a task.
+
+  Returns features stored in `.ah/loop-state/feature-map.json` within the task's
+  workspace. Each feature has an id, name, description, status, priority, complexity,
+  and optional dependency list. If no feature map file exists, returns an empty list.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "features": [
+      {
+        "id": "feat-auth",
+        "name": "Authentication",
+        "description": "User authentication with OAuth2",
+        "status": "in_progress",
+        "priority": "P1",
+        "complexity": "high",
+        "depends_on": []
+      },
+      {
+        "id": "feat-dashboard",
+        "name": "Dashboard",
+        "description": "Main dashboard view",
+        "status": "proposed",
+        "priority": "P2",
+        "complexity": "medium",
+        "depends_on": ["feat-auth"]
+      }
+    ],
+    "total": 2,
+    "by_status": {
+      "proposed": 1,
+      "approved": 0,
+      "in_progress": 1,
+      "completed": 0,
+      "deferred": 0
+    }
+  }
+  ```
+
   Notes:
   - Returns an empty `threads` array if the task has no sessions.
   - Currently returns ALL sessions for the task. Role-based filtering will be

@@ -1106,6 +1106,82 @@ pub async fn get_research_threads(
 }
 
 // =============================================================================
+// Feature Map
+// =============================================================================
+
+/// Returns the feature map for a task.
+///
+/// Reads `.ah/loop-state/feature-map.json` from the task's workspace and
+/// returns the features with status counts. If the file does not exist,
+/// returns an empty response.
+pub async fn get_features(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::FeatureMapResponse>> {
+    tracing::debug!(task_id = %task_id, "Fetching feature map");
+
+    // Verify the task exists
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_id_typed = ah_local_db::TaskId(task_id.clone());
+    let task = task_store
+        .get(&task_id_typed)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    // Read feature-map.json from the task's workspace
+    let features = if let Some(ref ws_path) = task.workspace_path {
+        read_feature_map(ws_path)
+    } else {
+        Vec::new()
+    };
+
+    // Count features by status
+    let mut by_status = ah_rest_api_contract::FeatureStatusCounts {
+        proposed: 0,
+        approved: 0,
+        in_progress: 0,
+        completed: 0,
+        deferred: 0,
+    };
+    for feature in &features {
+        match feature.status.as_str() {
+            "proposed" => by_status.proposed += 1,
+            "approved" => by_status.approved += 1,
+            "in_progress" => by_status.in_progress += 1,
+            "completed" => by_status.completed += 1,
+            "deferred" => by_status.deferred += 1,
+            _ => {} // ignore unknown statuses
+        }
+    }
+
+    let total = features.len();
+
+    Ok(Json(ah_rest_api_contract::FeatureMapResponse {
+        features,
+        total,
+        by_status,
+    }))
+}
+
+/// Read and parse `.ah/loop-state/feature-map.json` from a workspace path.
+///
+/// Returns an empty Vec if the file does not exist or cannot be parsed.
+fn read_feature_map(workspace_path: &str) -> Vec<ah_rest_api_contract::FeatureEntry> {
+    let feature_map_path = FilePath::new(workspace_path)
+        .join(".ah")
+        .join("loop-state")
+        .join("feature-map.json");
+
+    match std::fs::read_to_string(&feature_map_path) {
+        Ok(content) => serde_json::from_str::<Vec<ah_rest_api_contract::FeatureEntry>>(&content)
+            .unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+// =============================================================================
 // Context Files Merge
 // =============================================================================
 

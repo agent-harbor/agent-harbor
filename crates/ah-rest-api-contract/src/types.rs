@@ -3428,6 +3428,54 @@ pub struct ResearchThread {
     pub status: String,
 }
 
+// =============================================================================
+// Feature Map
+// =============================================================================
+
+/// A single feature entry in the feature map.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeatureEntry {
+    /// Unique identifier for the feature.
+    pub id: String,
+    /// Human-readable feature name.
+    pub name: String,
+    /// Description of the feature.
+    pub description: String,
+    /// Feature status: "proposed", "approved", "in_progress", "completed", "deferred".
+    pub status: String,
+    /// Priority level: "P1" through "P10".
+    pub priority: String,
+    /// Complexity estimate: "trivial", "low", "medium", "high", "very_high".
+    pub complexity: String,
+    /// IDs of features this feature depends on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<String>,
+}
+
+/// Counts of features grouped by status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeatureStatusCounts {
+    pub proposed: usize,
+    pub approved: usize,
+    pub in_progress: usize,
+    pub completed: usize,
+    pub deferred: usize,
+}
+
+/// Response for the feature map endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct FeatureMapResponse {
+    /// List of features in the feature map.
+    pub features: Vec<FeatureEntry>,
+    /// Total number of features.
+    pub total: usize,
+    /// Feature counts grouped by status.
+    pub by_status: FeatureStatusCounts,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

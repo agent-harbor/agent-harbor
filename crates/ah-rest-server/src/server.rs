@@ -213,6 +213,8 @@ impl Server {
                 "/tasks/:id/research-threads",
                 get(handlers::tasks::get_research_threads),
             )
+            // Feature map
+            .route("/tasks/:id/features", get(handlers::tasks::get_features))
             // Task diff (accumulated workspace changes)
             .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
             // Milestone progress (M13)

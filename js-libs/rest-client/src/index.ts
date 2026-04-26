@@ -197,6 +197,10 @@ export type {
   FeedbackResponseItem,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
+  // Feature map types
+  FeatureEntry,
+  FeatureStatusCounts,
+  FeatureMapResponse,
   // Task diff types
   TaskDiffResponse,
   // Manager notification types
