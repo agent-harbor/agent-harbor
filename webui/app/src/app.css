@@ -50,6 +50,16 @@
   --status-error: #ff716c;
   --status-neutral: #6b7280;
 
+  /* Extended surfaces */
+  --surface-elevated: #131b2e;
+  --surface-inset: #080d18;
+
+  /* Extended borders */
+  --border-interactive: #1e2a3f;
+
+  /* Extended text */
+  --text-ghost: rgba(255, 255, 255, 0.3);
+
   /* Scrollbar — aligned to new surface colors */
   --scrollbar-track: #05070d;
   --scrollbar-thumb: #2d3a54;
@@ -95,6 +105,16 @@
   --status-error: #dc2626;
   --status-neutral: #9ca3af;
 
+  /* Extended surfaces */
+  --surface-elevated: #f8fafc;
+  --surface-inset: #f1f5f9;
+
+  /* Extended borders */
+  --border-interactive: #d1d5db;
+
+  /* Extended text */
+  --text-ghost: rgba(0, 0, 0, 0.3);
+
   /* Scrollbar */
   --scrollbar-track: #f3f4f6;
   --scrollbar-thumb: #d1d5db;
@@ -113,16 +133,20 @@
   --color-surface-card: var(--surface-card);
   --color-surface-overlay: var(--surface-overlay);
   --color-surface-hover: var(--surface-hover);
+  --color-surface-elevated: var(--surface-elevated);
+  --color-surface-inset: var(--surface-inset);
 
   --color-text-primary: var(--text-primary);
   --color-text-secondary: var(--text-secondary);
   --color-text-muted: var(--text-muted);
   --color-text-heading: var(--text-heading);
   --color-text-inverse: var(--text-inverse);
+  --color-text-ghost: var(--text-ghost);
 
   --color-border-default: var(--border-default);
   --color-border-subtle: var(--border-subtle);
   --color-border-active: var(--border-active);
+  --color-border-interactive: var(--border-interactive);
 
   --color-brand-primary: var(--brand-primary);
   --color-brand-hover: var(--brand-hover);

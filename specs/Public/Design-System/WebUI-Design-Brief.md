@@ -37,6 +37,20 @@ The Agent Harbor WebUI — a task-centric interface for creating and monitoring 
 5. **Information density** — Compact without being cramped. Every pixel should earn its place. No excessive whitespace, but adequate breathing room between content blocks.
 6. **Professional polish** — This should look like a shipping product from a well-funded company, not a prototype or side project.
 
+## Design Token Usage
+
+Components must use semantic design tokens defined in `app.css` rather than hardcoded Tailwind color classes. This ensures visual consistency and enables sweeping palette changes via token updates.
+
+**Token families:**
+
+- `--surface-*` — background colors: `surface-page`, `surface-card`, `surface-overlay`, `surface-hover`, `surface-elevated` (raised elements), `surface-inset` (recessed areas, code blocks)
+- `--text-*` — text colors: `text-primary`, `text-secondary`, `text-muted`, `text-ghost` (very muted labels, timestamps), `text-heading`, `text-inverse`
+- `--border-*` — border colors: `border-default`, `border-subtle`, `border-active`, `border-interactive` (buttons, inputs)
+- `--brand-*` — accent colors: `brand-primary`, `brand-hover`, `brand-light`, `brand-glow`
+- `--status-*` — semantic status: `status-success`, `status-active`, `status-warning`, `status-error`, `status-neutral`
+
+**What to avoid:** Hardcoded Tailwind colors like `bg-gray-900`, `text-gray-400`, `border-white/10`, `bg-white/[0.05]`. These bypass the design system and break when tokens change. Replace them with their semantic equivalents (e.g., `bg-surface-elevated`, `text-text-ghost`, `border-border-interactive`).
+
 ## How to Report
 
 Under 250 words. Lead with 1-sentence overall impression. List specific issues with exact locations (e.g., "center panel sticky header: border too visible"). End with top 3 priority fixes with specific CSS-level suggestions. Rate 1-10.

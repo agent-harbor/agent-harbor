@@ -84,6 +84,38 @@ Save this as a file in the project (e.g., `tools/visual-review-brief.md`). The s
 
 **Token economics**: The brief is ~300 words. Reading it from a file costs input tokens. Writing it inline in every sub-agent prompt would cost output tokens (3-5x more expensive). Over 20+ iterations, this adds up.
 
+## Per-Review-Task Design Briefs
+
+The reusable brief above provides baseline evaluation criteria. Each review task should also include a **task-specific brief** that narrows the reviewer's focus:
+
+- **What the screenshots show** — describe the specific page or component state being captured (e.g., "Dashboard with 3 active tasks and 1 completed task in compact tier").
+- **Expected UI elements** — list what should be visible: which cards, which status indicators, which panels are open/collapsed. This lets the reviewer flag missing elements.
+- **Relevant spec sections** — link to the specific PRD section or design system rule being implemented (e.g., "See WebUI-PRD.md section 3.2 for TaskCard tier logic").
+- **What changed since last iteration** — state the delta so the reviewer prioritizes evaluating the new work rather than re-reviewing unchanged areas.
+
+Include the task-specific brief inline in the sub-agent prompt (it's short — 50-100 words). The reusable brief stays as a file reference.
+
+## Multi-Screen Consistency Reviews
+
+Per-page reviews catch issues within a single view but miss inconsistencies across pages. Periodically run a cross-page consistency review:
+
+1. **Capture all affected pages** — dashboard, task details, settings, modals, any page touched by recent changes.
+2. **Send ALL screenshots to a single review agent** — one request, all images. The reviewer needs to see everything side by side.
+3. **Focus the prompt on cross-page consistency** — same border weights and colors across pages, same text colors for equivalent hierarchy levels, same spacing patterns (card padding, section gaps, sidebar widths).
+4. **Flag divergences** — the reviewer should call out any place where two pages handle the same pattern differently (e.g., card borders are `--border-default` on the dashboard but hardcoded `border-white/10` on task details).
+
+This catches drift that accumulates when different pages are iterated independently. Run it after completing work on multiple pages, or before a release.
+
+## Design System Token Audit
+
+After visual polish iterations are complete, audit the codebase for hardcoded colors that bypass design tokens:
+
+1. **Search for hardcoded values** — grep for patterns like `bg-white/`, `border-white/`, `text-white/`, `bg-gray-`, `text-gray-`, `border-gray-`, and raw hex colors in component files.
+2. **Replace with semantic tokens** — map each hardcoded value to the appropriate token (e.g., `bg-white/[0.05]` becomes `bg-surface-elevated`, `text-white/30` becomes `text-text-ghost`, `border-white/[0.08]` becomes `border-border-interactive`).
+3. **Verify visually** — re-capture screenshots after token migration to confirm the appearance is unchanged.
+
+This ensures that future sweeping visual changes (new theme, adjusted palette) propagate correctly via token updates rather than requiring find-and-replace across hundreds of files.
+
 ## Screenshot Automation
 
 The screenshot tool should support:
