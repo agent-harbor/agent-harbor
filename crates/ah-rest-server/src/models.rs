@@ -193,6 +193,8 @@ impl SessionStore for InMemorySessionStore {
                     status: SessionStatus::Queued,
                     started_at: None,
                     ended_at: None,
+                    parent_session_ids: request.parent_session_id.iter().cloned().collect(),
+                    continues_from: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -647,6 +649,9 @@ impl DatabaseSessionStore {
                 ended_at: record.ended_at.map(|s| {
                     DateTime::parse_from_rfc3339(&s).unwrap_or_else(|_| Utc::now().into()).into()
                 }),
+                // TODO: Persist and retrieve parent_session_ids/continues_from from database
+                parent_session_ids: vec![],
+                continues_from: None,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -723,6 +728,8 @@ impl SessionStore for DatabaseSessionStore {
                         status: SessionStatus::Queued,
                         started_at: None,
                         ended_at: None,
+                        parent_session_ids: request.parent_session_id.iter().cloned().collect(),
+                        continues_from: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),

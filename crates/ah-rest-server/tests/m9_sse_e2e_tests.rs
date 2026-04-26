@@ -146,6 +146,8 @@ fn create_mock_session(mock_control: &MockControlState, prompt: &str) -> (String
         status: SessionStatus::Queued,
         started_at: None,
         ended_at: None,
+        parent_session_ids: Vec::new(),
+        continues_from: None,
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", session_id),
             events: format!("/api/v1/sessions/{}/events", session_id),

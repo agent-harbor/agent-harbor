@@ -408,6 +408,22 @@ export interface Session {
   delivery?: Delivery;
   /** Custom labels */
   labels?: Record<string, string>;
+  /**
+   * Parent session IDs for DAG topology.
+   *
+   * Sessions form a directed acyclic graph (DAG):
+   * - Empty/absent for root sessions or parallel-start sessions
+   * - Single entry for simple branching (e.g., manager spawns implementation)
+   * - Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)
+   */
+  parentSessionIds?: string[];
+  /**
+   * If this session is a compaction continuation, the session it continues from.
+   *
+   * Distinct from `parentSessionIds`: continuations represent the same logical
+   * session split due to context window limits, not a fork in the DAG.
+   */
+  continuesFrom?: string;
   /** HATEOAS links for related resources */
   links: {
     /** Link to this session */
@@ -479,6 +495,21 @@ export interface CreateSessionRequest {
   taskExecutor?: TaskExecutorRequest;
   /** Labels for session categorization and filtering */
   labels?: Record<string, string>;
+  /**
+   * Parent session IDs for DAG topology.
+   *
+   * Declares which sessions are parents of this one in the session graph.
+   * Unlike `parentSessionId` (used for event fan-out), this field is purely
+   * for graph topology and has no runtime side-effects.
+   */
+  parentSessionIds?: string[];
+  /**
+   * If this session is a compaction continuation, the session it continues from.
+   *
+   * Distinct from `parentSessionIds`: continuations represent the same logical
+   * session split due to context window limits, not a fork in the DAG.
+   */
+  continuesFrom?: string;
 }
 
 /**

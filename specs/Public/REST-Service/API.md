@@ -467,6 +467,8 @@ Response `200 OK` includes array of sessions and pagination metadata. Each sessi
 Each session object includes:
 
 - `id`, `status`, `prompt`, `repo`, `runtime`, `agent`, `delivery`, `createdAt`, `updatedAt`
+- `parentSessionIds`: (optional) Array of parent session IDs for DAG topology. Empty/absent for root sessions, single entry for branches, multiple entries for merge nodes (e.g., supervisor merging impl + reviews).
+- `continuesFrom`: (optional) Session ID this session continues from due to context window compaction. Distinct from `parentSessionIds` — continuations are the same logical session, not a fork.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions

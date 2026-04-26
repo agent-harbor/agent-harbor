@@ -989,6 +989,8 @@ impl ah_core::RestApiClient for MockRestClient {
                         .with_timezone(&chrono::Utc),
                 ),
                 ended_at: None,
+                parent_session_ids: vec![],
+                continues_from: None,
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", task.id),
                     events: format!("/api/v1/sessions/{}/events", task.id),

@@ -673,6 +673,8 @@ mod tests {
             with_desktop: None,
             allow_desktop_sharing: false,
             parent_session_id: None,
+            parent_session_ids: vec![],
+            continues_from: None,
         };
 
         // Verify serialization includes taskExecutor

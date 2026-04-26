@@ -735,6 +735,8 @@ mod tests {
             status: ah_rest_api_contract::SessionStatus::Running,
             started_at: None,
             ended_at: None,
+            parent_session_ids: Vec::new(),
+            continues_from: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),

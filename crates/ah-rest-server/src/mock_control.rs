@@ -555,6 +555,8 @@ mod tests {
             status: ah_rest_api_contract::SessionStatus::Queued,
             started_at: None,
             ended_at: None,
+            parent_session_ids: vec![],
+            continues_from: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),

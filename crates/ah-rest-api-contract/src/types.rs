@@ -790,6 +790,28 @@ pub struct Session {
     pub started_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<DateTime<Utc>>,
+    /// Parent session IDs for DAG topology.
+    ///
+    /// Sessions form a directed acyclic graph (DAG):
+    /// - Empty for root sessions or parallel-start sessions
+    /// - Single entry for simple branching (e.g., manager spawns implementation)
+    /// - Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)
+    #[serde(
+        rename = "parentSessionIds",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub parent_session_ids: Vec<String>,
+    /// If this session is a compaction continuation, the session it continues from.
+    ///
+    /// Distinct from `parent_session_ids`: continuations represent the same logical
+    /// session split due to context window limits, not a fork in the DAG.
+    #[serde(
+        rename = "continuesFrom",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub continues_from: Option<String>,
     pub links: SessionLinks,
 }
 
@@ -2724,6 +2746,33 @@ pub struct CreateSessionRequest {
         default
     )]
     pub parent_session_id: Option<String>,
+
+    /// Parent session IDs for DAG topology.
+    ///
+    /// Declares which sessions are parents of this one in the session graph.
+    /// Unlike `parent_session_id` (used for event fan-out), this field is purely
+    /// for graph topology and has no runtime side-effects.
+    ///
+    /// - Empty or absent for root sessions
+    /// - Single entry for simple branching
+    /// - Multiple entries for merge nodes
+    #[serde(
+        rename = "parentSessionIds",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub parent_session_ids: Vec<String>,
+
+    /// If this session is a compaction continuation, the session it continues from.
+    ///
+    /// Distinct from `parent_session_ids`: continuations represent the same logical
+    /// session split due to context window limits, not a fork in the DAG.
+    #[serde(
+        rename = "continuesFrom",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub continues_from: Option<String>,
 }
 
 /// Response body for session creation.
