@@ -199,3 +199,18 @@ IMPORTANT rules:
 - Do NOT include `*** Implementation Details`, `*** Key Source Files`, or `*** Outstanding Tasks` -- those are populated later during implementation.
 - Do NOT include any sections other than `* Document`, `* Introduction`, and `* Milestones`.
 - Output ONLY the org-mode content, no markdown fences or explanatory text around it.
+
+## Self-Review Checklist
+
+After generating the plan, verify it against these criteria before finalizing:
+
+1. **M0 includes build + CI + test setup** — not just "set up project"
+2. **Every milestone has verification** — no milestone lacks test entries
+3. **Every verification entry is automated** — no "manually verify" steps
+4. **Dependencies are acyclic** — no M3 depending on M5 which depends on M3
+5. **Dependency order is correct** — no milestone uses features from a later one
+6. **Integration tests predominate** — count mocks; each must have a justification
+7. **Milestones are balanced** — 3-7 deliverables each, not 1 or 15
+8. **Feature coverage is complete** — every input feature maps to a milestone
+9. **Test names are greppable** — `test_user_auth_login`, not `test1`
+10. **File passes structural lint** — valid org-mode with required properties

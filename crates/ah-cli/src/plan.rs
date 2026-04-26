@@ -290,6 +290,46 @@ impl PlanArgs {
             .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
         eprintln!("  Created: {}", output_path.display());
+
+        // Validate the generated file with the milestone parser
+        let milestones = crate::milestone::parse_milestones(&result.content);
+        let mut issues: Vec<String> = Vec::new();
+
+        if milestones.is_empty() {
+            issues.push("No milestones could be parsed from the output".to_string());
+        } else {
+            // Check M0 exists
+            if !milestones.iter().any(|m| m.id == "M0") {
+                issues.push("Missing M0 (build/CI/test setup milestone)".to_string());
+            }
+
+            // Check every milestone has verification
+            for m in &milestones {
+                if m.verifications.is_empty() {
+                    issues.push(format!("{}: no verification entries", m.id));
+                }
+                if m.deliverables.is_empty() {
+                    issues.push(format!("{}: no deliverables", m.id));
+                }
+            }
+        }
+
+        if issues.is_empty() {
+            eprintln!(
+                "  Validated: {} milestones, all have deliverables and verification",
+                milestones.len()
+            );
+        } else {
+            eprintln!("  Validation warnings:");
+            for issue in &issues {
+                eprintln!("    - {}", issue);
+            }
+            eprintln!(
+                "  Run `ah milestone check {}` for detailed validation.",
+                output_path.display()
+            );
+        }
+
         eprintln!("\nPlan generation complete.");
 
         Ok(())
