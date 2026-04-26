@@ -1878,7 +1878,7 @@ DESCRIPTION
   org-mode files). This command replaces the old deep research behavior, which
   has moved to `ah ask --deep-research`.
 
-  Produces feature map files following the Feature-Map.md org-mode format,
+  Produces feature map files following the ah-lib/specs/Feature-Map.md org-mode format,
   plus a Feature-Index.org with a dependency graph summary.
 
 ARGUMENTS
@@ -3914,7 +3914,7 @@ ah lint specs/Public/MVP.milestones.org specs/Public/TUI.milestones.org
 
 ### 16) Milestone Files (`ah milestone`)
 
-Commands for creating `.milestones.org` files. Validation is handled by `ah lint`. See [Milestone-Files.md](Milestone-Files.md).
+Commands for creating `.milestones.org` files. Validation is handled by `ah lint`. See [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md).
 
 #### ah milestone create
 

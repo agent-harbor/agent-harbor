@@ -15,7 +15,7 @@
  * not visual presentation values (colors, CSS classes). The View layer maps
  * these to visual properties.
  *
- * **Spec Reference**: specs/Public/Milestone-Files.md
+ * **Spec Reference**: ah-lib/specs/Milestones-Files.md
  *
  * **Usage**:
  * ```typescript

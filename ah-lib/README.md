@@ -11,7 +11,8 @@ ah-lib/
   review-agents/    — Shared harness + reviewer prompts (12 reviewers)
   skills/           — Skill files (e.g. Desktop-Automation.md)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
-  workflows/        — Standard workflow commands
+  workflows/        — Prompt templates for workflow commands
+  specs/            — Format specifications (Feature-Map, Milestones-Files)
 ```
 
 ## Usage
@@ -33,11 +34,13 @@ These flags are useful for:
 
 ## Relationship to specs/
 
-- **review-agents/** and **agents/**: The authoritative source lives in
-  `specs/Public/`. Files here are copies, kept in sync by CI. Edit the
-  spec first, then re-copy here.
-- **workflows/**: Prompt templates authored directly in this directory.
-  They reference specs (e.g., Feature-Map.md) but are not copies of
-  spec files. The specs define _what_ to produce; the prompts define
-  _how_ to instruct the AI to produce it.
-- **skills/**: Authored directly here.
+This directory is the **authoritative source** for all files it contains.
+The `specs/Public/` directory has symlinks pointing here — not copies.
+Edit files here directly; `specs/` follows automatically.
+
+This ensures:
+
+- No duplication — every file exists in exactly one place
+- Files ship with the binary (via `rust-embed`) and are available at runtime
+- Workflow prompts can reference spec files (e.g., `ah-lib/specs/Feature-Map.md`)
+  that are guaranteed to be available on the user's machine

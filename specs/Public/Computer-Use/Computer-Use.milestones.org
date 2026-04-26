@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Deliver cross-platform desktop automation with Appium-based accessibility-first interaction, JS/TS script execution, CLI and MCP surfaces, recording, remote intervention, and screen-reader assertions, while resolving the existing session-creation, remote-view, profile-portability, and permission-management unknowns before feature development.
-  :related_specs: [[file:specs/Public/Computer-Use/Computer-Use.md][Computer-Use.md]], [[file:specs/Public/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]], [[file:specs/Public/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:specs/Public/Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:specs/Public/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:specs/Public/Milestone-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:specs/Public/Computer-Use/Computer-Use.md][Computer-Use.md]], [[file:specs/Public/Computer-Use/Accessibility-Testing.md][Accessibility-Testing.md]], [[file:specs/Public/Browser-Automation/README.md][Browser-Automation/README.md]], [[file:specs/Public/Multi-OS-Testing.md][Multi-OS-Testing.md]], [[file:specs/Public/Executor-Enrollment.md][Executor-Enrollment.md]], [[file:../../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   This plan supersedes the earlier Linux-first-only sequencing by moving the major unknowns to the front of the schedule.
@@ -1294,4 +1294,4 @@
 - [[file:specs/Public/Browser-Automation/README.md][Browser-Automation/README.md]]
 - [[file:specs/Public/Multi-OS-Testing.md][Multi-OS-Testing.md]]
 - [[file:specs/Public/Executor-Enrollment.md][Executor-Enrollment.md]]
-- [[file:specs/Public/Milestone-Files.md][Milestone-Files.md]]
+- [[file:../../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]

@@ -1576,7 +1576,7 @@ Let's think step by step:
 
 ## Output Format
 
-Create a milestone file following the Milestone-Files.md specification.
+Create a milestone file following the Milestones-Files.md specification.
 All milestones should have status: planned.
 All tests should have status: pending.
 
@@ -2014,7 +2014,7 @@ specs/Public/deepspec-20251216-150000/
 
 ## References
 
-- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification
+- [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) - Milestone file format specification
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Supervisor agent orchestration
 - [Scenario-Format.md](Scenario-Format.md) - Test scenario format
 - [Workflows.md](Workflows.md) - Workflow command specification

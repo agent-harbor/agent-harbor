@@ -7,7 +7,7 @@ You are conducting feature discovery for a new software project.
 ## Task
 
 Create a feature map following the Feature-Map specification at
-`specs/Public/Feature-Map.md`. For each feature you identify:
+`ah-lib/specs/Feature-Map.md`. For each feature you identify:
 
 1. Create an org-mode file in `{{OUTPUT_DIR}}/` named `<feature-id>.org`
 2. Follow the exact format from the Feature-Map spec:

@@ -23,7 +23,7 @@ This specification defines the architecture and behaviors for:
 
 ## Goals
 
-- Enable agents to work autonomously on multi-day development tasks defined in [`.milestones.org`](Milestone-Files.md) files.
+- Enable agents to work autonomously on multi-day development tasks defined in [`.milestones.org`](../../ah-lib/specs/Milestones-Files.md) files.
 - Detect and recover from execution halts (deadlocks, interactive prompts, infinite loops, network timeouts).
 - Ensure code quality through multi-perspective automated review before milestone completion.
 - Integrate external research capabilities when implementation agents face difficulties.
@@ -221,7 +221,7 @@ Once the user has reviewed and prioritized the feature map:
 
 5. Acceptance criteria from feature files become verification entries in milestone files.
 
-See [Feature-Map.md](Feature-Map.md) for the complete feature map format specification.
+See [Feature-Map.md](../../ah-lib/specs/Feature-Map.md) for the complete feature map format specification.
 
 #### Research & Feature Discovery Prompts
 
@@ -542,7 +542,7 @@ Features are prioritized as follows (from the Feature Map):
 
 ## Output Format
 
-Produce an Org-mode milestone file following the format in Milestone-Files.md.
+Produce an Org-mode milestone file following the format in Milestones-Files.md.
 Each milestone must reference the features it implements:
 
 ```org
@@ -1803,7 +1803,7 @@ flowchart TD
 
 ### Milestone File Integration
 
-The loop driver orchestrates work through **milestone files** (`.milestones.org`) that track implementation progress. See [Milestone-Files.md](Milestone-Files.md) for the complete specification.
+The loop driver orchestrates work through **milestone files** (`.milestones.org`) that track implementation progress. See [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) for the complete specification.
 
 #### Implementation Agent Responsibility
 
@@ -2400,7 +2400,7 @@ See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestone
 
 ## References
 
-- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification for tracking implementation progress
+- [Milestones-Files.md](../../ah-lib/specs/Milestones-Files.md) - Milestone file format specification for tracking implementation progress
 - [Spec-Writing.md](Spec-Writing.md) - Automated specification writing process for SPEC_WRITING strategy
 - [Implementation-Agent.md](Implementation-Agent.md) - Implementation agent prompt specification
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied by infrastructure

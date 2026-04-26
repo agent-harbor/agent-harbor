@@ -24,9 +24,9 @@ Implementation efforts have now started on the agent-harbor MVP. Implementation 
 
 Milestone and plan files track implementation progress and coordinate work between agents and humans. **All new tracking files MUST use Emacs Org-mode format** (`.milestones.org` or `.plan.org`) for stricter structure and machine-parseability.
 
-When starting a new initiative or milestone tracking effort, create a `.plan.org` file following the template and structure defined in [Milestone-Files.md](Public/Milestone-Files.md). Use `.milestones.org` for documents following the milestone-file spec format.
+When starting a new initiative or milestone tracking effort, create a `.plan.org` file following the template and structure defined in [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md). Use `.milestones.org` for documents following the milestone-file spec format.
 
-**Full specification:** See [Milestone-Files.md](Public/Milestone-Files.md) for the complete milestone file specification, including:
+**Full specification:** See [Milestones-Files.md](../ah-lib/specs/Milestones-Files.md) for the complete milestone file specification, including:
 
 - Document structure and mandatory properties
 - Session update patterns (agents MUST update milestone/plan files at session end)

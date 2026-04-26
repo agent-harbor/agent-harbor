@@ -10,7 +10,7 @@
 * Introduction
   :PROPERTIES:
   :initiative_goals: Execute per-scenario trace/fuzz/fix loops for TUI dashboard reliability using real dashboard sessions plus automated regressions.
-  :related_specs: [[file:TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-UX.plan.org][TUI-Dashboard-UX.plan.org]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:Milestone-Files.md][Milestone-Files.md]]
+  :related_specs: [[file:TUI-Dashboard-Test-Scenarios.md][TUI-Dashboard-Test-Scenarios.md]], [[file:TUI-Dashboard-UX.plan.org][TUI-Dashboard-UX.plan.org]], [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]], [[file:../../ah-lib/specs/Milestones-Files.md][Milestone-Files.md]]
   :END:
 
   This status file tracks long-horizon validation loops for dashboard scenarios.

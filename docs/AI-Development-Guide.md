@@ -113,6 +113,6 @@ When a user requests building a new project (e.g., "Build me a Figma clone"), th
 - Prioritize features that unblock the most other features (graph centrality)
 - Create milestones that can be completed in 1-2 days of agent time
 
-See [Feature-Map.md](../specs/Public/Feature-Map.md) for the complete feature map format specification.
+See [Feature-Map.md](../ah-lib/specs/Feature-Map.md) for the complete feature map format specification.
 See [Long-Horizon-Task-Execution.md](../specs/Public/Long-Horizon-Task-Execution.md) for the execution loop details.
 See [Spec-Writing.md](../specs/Public/Spec-Writing.md) for the automated specification writing process.

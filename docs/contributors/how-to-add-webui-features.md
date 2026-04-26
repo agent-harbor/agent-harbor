@@ -575,4 +575,4 @@ Here's how the Executor Dashboard (M1 of WebUI Backend Integration) was added:
 - [WebUI Testing Architecture](../../specs/Public/WebUI-Testing-Architecture.md) — Test layers and patterns
 - [Mock Server Design](../../specs/Public/Mock-Server-Design.md) — Programmable mock server API
 - [WebUI Testing Docs](../webui-testing/) — How to run and write tests
-- [Milestone Files Spec](../../specs/Public/Milestone-Files.md) — Tracking implementation progress
+- [Milestone Files Spec](../../ah-lib/specs/Milestones-Files.md) — Tracking implementation progress

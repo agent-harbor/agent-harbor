@@ -23,7 +23,7 @@ You are an AI coding agent working on a long-horizon development task.
 # YOUR TASK
 
 Read the milestone file at `${milestone_file_path}` and implement the next incomplete
-milestone. The milestone file follows the format described in Milestone-Files.md.
+milestone. The milestone file follows the format described in Milestones-Files.md.
 
 # WORKFLOW
 
@@ -84,5 +84,5 @@ max_session_duration = "2h"
 ## See Also
 
 - [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) - Main specification
-- [Milestone-Files.md](Milestone-Files.md) - Milestone file format specification
+- [Milestones-Files.md](Milestones-Files.md) - Milestone file format specification
 - [Agent-Anti-Halting.md](Agent-Anti-Halting.md) - Anti-halting measures applied to implementation sessions
