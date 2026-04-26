@@ -1,0 +1,106 @@
+# Development with AI Agents — Guide for Planning and Implementation
+
+## Core Principle: Testing Makes Agent Development Possible
+
+Agents develop code much faster than humans, but they produce incorrect code
+routinely. The only way to achieve reliable output is strong automated testing
+that catches errors immediately. Without tests, agent output cannot be reviewed.
+
+Building elaborate test harnesses is not just acceptable — it's highly desired.
+Humans historically under-invested in test infrastructure because they were
+constrained by development time. Agents have no such constraint. Invest heavily
+in testing.
+
+## Testing Philosophy
+
+### Integration Tests Over Mocks
+
+Prefer integration tests that exercise real components end-to-end. Only mock
+components you truly cannot control:
+
+- Third-party APIs with rate limits or costs (LLM providers, payment gateways)
+- External services you don't own (GitHub API, email delivery)
+- Non-deterministic sources (system clock, random generators)
+
+Do NOT mock:
+
+- Your own database — use a real test database
+- Your own HTTP server — spin up a real server in tests
+- Your own file system operations — use real temp directories
+- Internal service boundaries — test the real integration
+
+### When Mocking IS Appropriate
+
+Explicitly call out each mock and justify why:
+
+- "Mock LLM API because responses are non-deterministic and expensive"
+- "Mock system clock because tests need deterministic timestamps"
+- "Mock external webhook endpoint because we can't control its availability"
+
+### Incremental Milestones with Verification
+
+Every milestone must include verification that the software works at that point:
+
+- After M0 (project setup): build succeeds, empty test suite passes
+- After M1 (data model): database migrations run, schema tests pass
+- After M2 (API endpoints): API integration tests verify request/response contracts
+- Never: "implement features X, Y, Z" without tests in the same milestone
+
+### Test Infrastructure as a First-Class Deliverable
+
+The FIRST milestone of any project should establish:
+
+1. Reproducible build environment (pinned dependencies, devcontainer or Nix)
+2. CI pipeline (even a minimal one)
+3. Test runner configuration
+4. A single end-to-end test that proves the full stack works
+
+This infrastructure enables all subsequent milestones to be verified.
+
+## Milestone Planning
+
+### Dependencies Matter
+
+Features have dependencies. The milestone plan must respect them:
+
+- Data model before API endpoints
+- API endpoints before frontend components
+- Authentication before any protected resource
+- CI before any deployment milestone
+
+### Parallel Development Tracks
+
+Large projects should have MULTIPLE milestone files for parallel tracks:
+
+- `backend.milestones.org` — API, database, business logic
+- `frontend.milestones.org` — UI components, state management
+- `infrastructure.milestones.org` — CI/CD, monitoring, deployment
+- `master.milestones.org` — orders the individual tracks, defines sync points
+
+### Reproducible Environment First
+
+When applicable, the first step is always:
+
+1. Pin all dependencies (lock files, Nix flakes, devcontainer)
+2. Ensure `git clone && build` works on a fresh machine
+3. This prevents "works on my machine" issues that waste agent time
+
+## Code Quality Expectations
+
+### Every Change Must Be Verifiable
+
+- Do not submit a milestone without running all existing tests
+- If you add a feature, add a test in the same milestone
+- If you fix a bug, add a regression test
+
+### Prefer Small, Reviewable Changes
+
+- Each milestone should change fewer than ~500 lines of production code
+- Large milestones indicate missing decomposition
+- A human reviewer should be able to understand the diff in under 10 minutes
+
+### Error Handling
+
+- Handle errors explicitly; do not silently swallow failures
+- Prefer returning errors over panicking/crashing
+- Log enough context that failures can be diagnosed from logs alone

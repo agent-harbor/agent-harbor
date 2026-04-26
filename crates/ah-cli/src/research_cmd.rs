@@ -113,6 +113,11 @@ pub struct ResearchArgs {
     #[arg(long, default_value = "2", value_name = "N")]
     pub iterations: u32,
 
+    /// Stop expansion early when no new features are discovered (default: true).
+    /// Use --no-auto-halt to force all iterations.
+    #[arg(long, default_value = "true", action = clap::ArgAction::Set)]
+    pub auto_halt: bool,
+
     /// JSON output mode.
     #[arg(long)]
     pub json: bool,
@@ -368,6 +373,7 @@ impl ResearchArgs {
 
         // Accumulate all features across passes
         let mut all_features: Vec<Feature> = Vec::new();
+        let auto_halt = self.auto_halt;
 
         for pass in 0..total_passes {
             let pass_label = if pass == 0 {
@@ -488,6 +494,16 @@ impl ResearchArgs {
                 added,
                 all_features.len()
             );
+
+            // Auto-halt: if no new features were added in an expansion pass, stop early
+            if pass > 0 && added == 0 && auto_halt {
+                eprintln!(
+                    "No new features discovered in pass {}. Catalog appears complete ({} features).",
+                    pass + 1,
+                    all_features.len()
+                );
+                break;
+            }
 
             // Write/overwrite feature files
             for feature in &all_features {
