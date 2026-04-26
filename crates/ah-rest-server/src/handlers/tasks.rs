@@ -1039,6 +1039,73 @@ pub async fn get_task_diff(
 }
 
 // =============================================================================
+// Research Threads Endpoint
+// =============================================================================
+
+/// Get research threads for a task.
+///
+/// `GET /api/v1/tasks/{id}/research-threads`
+///
+/// Returns all sessions for the given task represented as research threads.
+/// Each session's prompt is used as the thread query, and session status is
+/// mapped to either "active" or "completed".
+///
+/// Currently returns ALL sessions for the task. Role-based filtering (to
+/// return only sessions with a "research" role) will be added when the loop
+/// driver tags sessions with role metadata.
+pub async fn get_research_threads(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<ah_rest_api_contract::ResearchThreadsResponse>> {
+    tracing::debug!(task_id = %task_id, "Fetching research threads");
+
+    // Verify the task exists
+    let task_store = TaskStore::new(state.db.pool(), &tenant_ctx);
+    let task_id_typed = ah_local_db::TaskId(task_id.clone());
+    let _task = task_store
+        .get(&task_id_typed)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.clone()))?;
+
+    // Get all sessions for this task
+    let sessions = task_store
+        .get_sessions(&task_id_typed)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {e}")))?;
+
+    // Look up prompts and map sessions to research threads
+    let task_launch_params_store =
+        ah_local_db::TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
+
+    let mut threads = Vec::with_capacity(sessions.len());
+    for session in &sessions {
+        // Get the prompt from task launch params
+        let query = match task_launch_params_store.get_by_session(&session.id).await {
+            Ok(Some(params)) => params.prompt,
+            _ => String::new(),
+        };
+
+        // Map session status to thread status
+        let status = match session.status.as_str() {
+            "completed" | "failed" | "cancelled" | "stopped" => "completed",
+            _ => "active",
+        };
+
+        threads.push(ah_rest_api_contract::ResearchThread {
+            id: session.id.clone(),
+            query,
+            status: status.to_string(),
+        });
+    }
+
+    Ok(Json(ah_rest_api_contract::ResearchThreadsResponse {
+        threads,
+    }))
+}
+
+// =============================================================================
 // Context Files Merge
 // =============================================================================
 

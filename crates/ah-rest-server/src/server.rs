@@ -208,6 +208,11 @@ impl Server {
                 "/tasks/:id/feedback/:fid/content/*path",
                 get(handlers::feedback::serve_feedback_content),
             )
+            // Research threads (sessions as research threads)
+            .route(
+                "/tasks/:id/research-threads",
+                get(handlers::tasks::get_research_threads),
+            )
             // Task diff (accumulated workspace changes)
             .route("/tasks/:id/diff", get(handlers::tasks::get_task_diff))
             // Milestone progress (M13)

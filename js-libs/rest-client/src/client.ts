@@ -71,6 +71,7 @@ import type {
   RepositoryItem,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
+  ResearchThreadsResponse,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
   RevenueMetrics,
@@ -1485,6 +1486,19 @@ export class ApiClient {
    */
   async getTaskDiff(taskId: string): Promise<TaskDiffResponse> {
     return this.request(`/tasks/${taskId}/diff`);
+  }
+
+  /**
+   * Lists research threads for a task.
+   *
+   * Returns all sessions associated with the task represented as research
+   * threads. Each session's prompt is used as the thread query.
+   *
+   * @param taskId - Task ID
+   * @returns Research threads response
+   */
+  async listResearchThreads(taskId: string): Promise<ResearchThreadsResponse> {
+    return this.request(`/tasks/${taskId}/research-threads`);
   }
 
   // ===========================================================================

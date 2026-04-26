@@ -982,6 +982,36 @@ Endpoints for tracking task progress through milestones parsed from `.milestones
 Returns the accumulated git diff for a task's workspace, comparing the working
 tree against HEAD. This captures all files written by agents during task execution.
 
+- `GET /api/v1/tasks/{id}/research-threads` - List research threads for a task.
+
+  Returns all sessions associated with the task represented as research threads.
+  Each session's prompt is used as the thread query, and session status is mapped
+  to either `"active"` (running/queued/paused) or `"completed"` (completed/failed/cancelled/stopped).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "threads": [
+      {
+        "id": "sess-abc-123",
+        "query": "Research the authentication flow in the codebase",
+        "status": "active"
+      },
+      {
+        "id": "sess-def-456",
+        "query": "Investigate error handling patterns",
+        "status": "completed"
+      }
+    ]
+  }
+  ```
+
+  Notes:
+  - Returns an empty `threads` array if the task has no sessions.
+  - Currently returns ALL sessions for the task. Role-based filtering will be
+    added when the loop driver tags sessions with role metadata.
+
 - `GET /api/v1/tasks/{id}/diff` - Get accumulated workspace diff.
 
   Response `200 OK`:

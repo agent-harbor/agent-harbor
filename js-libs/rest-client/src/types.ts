@@ -2909,6 +2909,31 @@ export interface SemanticSearchResponse {
  *
  * Returns the accumulated git diff for a task's workspace.
  */
+/**
+ * A single research thread, representing a session within a task.
+ */
+export interface ResearchThread {
+  /** Session ID */
+  id: string;
+  /** The session prompt / research query */
+  query: string;
+  /** Thread status */
+  status: 'active' | 'completed';
+}
+
+/**
+ * Response for the research threads endpoint.
+ *
+ * Returns sessions associated with a task represented as research threads.
+ */
+export interface ResearchThreadsResponse {
+  /** List of research threads for the task */
+  threads: ResearchThread[];
+}
+
+/**
+ * Returns the accumulated git diff for a task's workspace.
+ */
 export interface TaskDiffResponse {
   /** The task ID */
   taskId: string;

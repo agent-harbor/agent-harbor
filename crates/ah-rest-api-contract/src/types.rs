@@ -3400,6 +3400,34 @@ pub struct TaskDiffResponse {
     pub untracked_files: Vec<String>,
 }
 
+// =============================================================================
+// Research Threads API Types
+// =============================================================================
+
+/// Response for the research threads endpoint.
+///
+/// Returns sessions associated with a task, represented as research threads.
+/// Currently returns all sessions; role-based filtering will be added when
+/// the loop driver tags sessions with role metadata.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ResearchThreadsResponse {
+    /// List of research threads (sessions) for the task.
+    pub threads: Vec<ResearchThread>,
+}
+
+/// A single research thread, representing a session within a task.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ResearchThread {
+    /// Session ID.
+    pub id: String,
+    /// The session prompt / research query.
+    pub query: String,
+    /// Thread status: "active" or "completed".
+    pub status: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
