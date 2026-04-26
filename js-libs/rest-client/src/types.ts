@@ -2992,6 +2992,24 @@ export interface ConversationExportResponse {
   session_id: string;
 }
 
+// =============================================================================
+// User Preferences Types
+// =============================================================================
+
+/**
+ * User preferences stored server-side.
+ *
+ * All fields are optional to support partial updates (merge semantics).
+ */
+export interface UserPreferences {
+  /** Auto-show inbox when tasks need input */
+  auto_show_inbox?: boolean;
+  /** Last selected agent configuration (opaque JSON blob) */
+  agent_selection?: unknown;
+  /** Theme preference (e.g. "light", "dark", "system") */
+  theme?: string;
+}
+
 /**
  * Returns the accumulated git diff for a task's workspace.
  */

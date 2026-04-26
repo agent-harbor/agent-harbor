@@ -3497,6 +3497,40 @@ pub struct FeatureMapResponse {
     pub by_status: FeatureStatusCounts,
 }
 
+// =============================================================================
+// User Preferences API Types
+// =============================================================================
+
+/// User preferences for the dashboard and UI behavior.
+///
+/// Each field is optional so that partial updates (merge semantics) are possible:
+/// only the fields present in a PUT request are updated; absent fields retain
+/// their previous values.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UserPreferences {
+    /// Auto-show inbox when tasks need input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_show_inbox: Option<bool>,
+    /// Last selected agent configuration (opaque JSON blob stored by the UI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_selection: Option<serde_json::Value>,
+    /// Theme preference (e.g. "light", "dark", "system").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
+}
+
+/// Request body for `PUT /api/v1/user/preferences`.
+///
+/// The struct is flattened so the JSON body is the same shape as
+/// `UserPreferences` itself (no wrapper key).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct UpdatePreferencesRequest {
+    #[serde(flatten)]
+    pub preferences: UserPreferences,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

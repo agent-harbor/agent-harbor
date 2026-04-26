@@ -365,7 +365,10 @@ impl Server {
             .route(
                 "/manager/channels/:id/test",
                 post(handlers::manager_channels::test_channel),
-            );
+            )
+            // User preferences
+            .route("/user/preferences", get(handlers::user::get_preferences))
+            .route("/user/preferences", put(handlers::user::update_preferences));
 
         // Onboarding routes (separate from /api/v1 namespace)
         let onboard_routes = Router::new()

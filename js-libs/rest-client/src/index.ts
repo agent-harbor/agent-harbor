@@ -268,6 +268,8 @@ export type {
   ModelRating,
   LeaderboardResponse,
   LeaderboardFilters,
+  // User preferences types
+  UserPreferences,
 } from './types.js';
 
 // Re-export type guards for session events

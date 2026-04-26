@@ -1853,6 +1853,7 @@ dependencies = [
  "ci-skip-tracker",
  "clap",
  "dashmap 6.1.0",
+ "dirs 5.0.1",
  "dunce",
  "ethereum_ssz",
  "futures",

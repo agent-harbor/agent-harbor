@@ -1108,6 +1108,50 @@ tree against HEAD. This captures all files written by agents during task executi
   - Untracked files are included via `git add -N` (intent-to-add) so they appear in the diff.
   - `filesChanged`, `linesAdded`, and `linesRemoved` are parsed from `git diff --numstat`.
 
+#### User Preferences
+
+Per-user preferences stored server-side. In local (single-user) mode, preferences
+are persisted to `~/.config/agent-harbor/preferences.json`. PUT requests use
+merge semantics: only the fields present in the request body are updated.
+
+- `GET /api/v1/user/preferences` - Get current user preferences.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "auto_show_inbox": true,
+    "theme": "dark"
+  }
+  ```
+
+  Notes:
+  - Returns an empty object `{}` when no preferences have been saved yet.
+  - Fields that have never been set are omitted from the response.
+
+- `PUT /api/v1/user/preferences` - Update user preferences (merge).
+
+  Request body (only include fields to update):
+
+  ```json
+  {
+    "auto_show_inbox": false
+  }
+  ```
+
+  Response `200 OK` (full merged preferences):
+
+  ```json
+  {
+    "auto_show_inbox": false,
+    "theme": "dark"
+  }
+  ```
+
+  Notes:
+  - Merge semantics: fields absent from the request body are left unchanged.
+  - The preferences directory is created automatically if it does not exist.
+
 #### Executor Fleet
 
 Endpoints for querying registered executor hosts and fleet availability.

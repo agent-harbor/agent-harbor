@@ -77,6 +77,9 @@ clap = { workspace = true }
 # Concurrent hash maps with fine-grained locking
 dashmap = { workspace = true }
 
+# XDG / platform config directories
+dirs = { workspace = true }
+
 # Windows-safe canonicalize (avoids \\?\ prefix)
 dunce = "1.0"
 

@@ -125,6 +125,7 @@ import type {
   ArenaCategory,
   LeaderboardFilters,
   LeaderboardResponse,
+  UserPreferences,
 } from './types.js';
 
 // =============================================================================
@@ -1987,6 +1988,37 @@ export class ApiClient {
 
     const query = searchParams.toString();
     return this.request(`/arena/battles${query ? `?${query}` : ''}`);
+  }
+
+  // ===========================================================================
+  // User Preferences
+  // ===========================================================================
+
+  /**
+   * Gets the current user preferences.
+   *
+   * Returns default (empty) preferences if none have been saved yet.
+   *
+   * @returns Current user preferences
+   */
+  async getUserPreferences(): Promise<UserPreferences> {
+    return this.request('/user/preferences');
+  }
+
+  /**
+   * Updates user preferences with merge semantics.
+   *
+   * Only the fields present in `prefs` are updated; absent fields retain
+   * their previous values.
+   *
+   * @param prefs - Partial preferences to merge
+   * @returns Full merged preferences after the update
+   */
+  async updateUserPreferences(prefs: Partial<UserPreferences>): Promise<UserPreferences> {
+    return this.request('/user/preferences', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    });
   }
 }
 

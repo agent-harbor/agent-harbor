@@ -21,4 +21,5 @@ pub mod semantic_search;
 pub mod sessions;
 pub mod starting_points;
 pub mod tasks;
+pub mod user;
 pub mod workspaces;
