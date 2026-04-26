@@ -531,7 +531,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
     <div
       class={`
         relative flex flex-col h-full
-        bg-surface-page border border-default rounded-lg
+        bg-surface-page border border-bdr rounded-lg
         ${props.class ?? ''}
       `}
       classList={{
@@ -778,7 +778,7 @@ export function ActivityTimelineView(props: ActivityTimelineViewProps): JSX.Elem
             absolute top-2 left-1/2 -translate-x-1/2 z-10
             flex items-center gap-1.5
             px-2.5 py-1 rounded-full
-            bg-surface-hover/90 border border-default
+            bg-surface-hover/90 border border-bdr
             text-secondary text-xs font-medium
             ${prefersReducedMotion() ? '' : 'transition-opacity duration-200'}
             backdrop-blur-sm

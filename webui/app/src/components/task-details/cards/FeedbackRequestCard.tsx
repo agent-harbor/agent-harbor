@@ -152,7 +152,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
         <div
           class={`
             px-4 py-3 rounded-lg mb-3
-            ${isPending() ? 'bg-cyan-950/20 border border-cyan-500/30' : 'bg-surface-hover border border-default'}
+            ${isPending() ? 'bg-cyan-950/20 border border-cyan-500/30' : 'bg-surface-hover border border-bdr'}
           `}
           data-testid="feedback-question"
         >
@@ -162,7 +162,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
         {/* Context block */}
         <Show when={props.context}>
           <div
-            class="px-4 py-2 rounded-lg mb-3 bg-surface-hover border border-default"
+            class="px-4 py-2 rounded-lg mb-3 bg-surface-hover border border-bdr"
             data-testid="feedback-context"
           >
             <p class="text-xs text-muted mb-1 font-medium uppercase tracking-wider">Context</p>
@@ -205,7 +205,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
                         ${
                           selectedChoice() === choice
                             ? 'bg-cyan-500/20 border-cyan-500/50 text-cyan-300'
-                            : 'bg-surface-hover border-default text-secondary hover:border-cyan-500/30 hover:text-primary'
+                            : 'bg-surface-hover border-bdr text-secondary hover:border-cyan-500/30 hover:text-primary'
                         }
                       `}
                       onClick={() =>
@@ -237,7 +237,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
               <textarea
                 class={`
                   w-full px-3 py-2 rounded-lg text-sm
-                  bg-surface-hover border border-default
+                  bg-surface-hover border border-bdr
                   text-primary placeholder-muted
                   focus:border-cyan-500/50 focus:ring-1 focus:ring-cyan-500/30
                   focus:outline-none
@@ -265,7 +265,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
                   ${
                     canSubmit()
                       ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 hover:bg-cyan-500/30 hover:border-cyan-400/60 cursor-pointer'
-                      : 'bg-surface-hover text-muted border border-default cursor-not-allowed'
+                      : 'bg-surface-hover text-muted border border-bdr cursor-not-allowed'
                   }
                 `}
                 disabled={!canSubmit()}
@@ -280,7 +280,7 @@ export function FeedbackRequestCard(props: FeedbackRequestCardProps): JSX.Elemen
 
         {/* Expired state message */}
         <Show when={props.status === 'expired' && !props.response}>
-          <div class="px-4 py-2 rounded-lg bg-surface-hover border border-default">
+          <div class="px-4 py-2 rounded-lg bg-surface-hover border border-bdr">
             <p class="text-xs text-muted italic">
               This feedback request has expired without a response.
             </p>

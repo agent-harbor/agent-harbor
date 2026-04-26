@@ -140,7 +140,7 @@ function TextView(props: { lines: OutputLine[] }): JSX.Element {
                 text-right text-muted
                 select-none
                 border-r
-                ${line.isStderr ? 'bg-red-500/20 border-red-500/30' : 'border-default'}
+                ${line.isStderr ? 'bg-red-500/20 border-red-500/30' : 'border-bdr'}
               `}
             >
               {index() + 1}
@@ -307,7 +307,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
       <div
         class={`
           w-full max-w-4xl mx-4
-          bg-surface-overlay border border-default
+          bg-surface-overlay border border-bdr
           rounded-lg shadow-2xl
           overflow-hidden
         `}
@@ -319,7 +319,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
           class={`
             flex items-center justify-between
             px-4 py-3
-            border-b border-default
+            border-b border-bdr
             bg-surface-overlay
           `}
         >
@@ -443,7 +443,7 @@ export function OutputInspectionModal(props: OutputInspectionModalProps): JSX.El
           class={`
             flex items-center justify-between
             px-4 py-2
-            border-t border-default
+            border-t border-bdr
             bg-surface-overlay/50
             text-xs text-muted
           `}

@@ -86,7 +86,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="mx-auto max-w-4xl p-6 bg-surface-page rounded-xl border border-default">
+      <div class="mx-auto max-w-4xl p-6 bg-surface-page rounded-xl border border-bdr">
         <Story />
       </div>
     ),

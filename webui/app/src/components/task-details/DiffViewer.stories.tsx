@@ -22,7 +22,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="max-w-4xl w-full bg-surface-card rounded-xl border border-default overflow-hidden">
+      <div class="max-w-4xl w-full bg-surface-card rounded-xl border border-bdr overflow-hidden">
         <Story />
       </div>
     ),

@@ -138,9 +138,9 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
 
       {/* Panel */}
       <div class="fixed inset-x-0 top-[15%] z-50 mx-auto w-full max-w-2xl px-4">
-        <div class="overflow-hidden rounded-xl border border-subtle bg-surface-page shadow-2xl">
+        <div class="overflow-hidden rounded-xl border border-bdr-subtle bg-surface-page shadow-2xl">
           {/* Search input */}
-          <div class="flex items-center border-b border-subtle px-4">
+          <div class="flex items-center border-b border-bdr-subtle px-4">
             <svg
               class="mr-3 h-5 w-5 shrink-0 text-muted"
               fill="none"
@@ -170,13 +170,13 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
             <Show when={props.isLoading}>
               <div class="ml-3 h-5 w-5 animate-spin rounded-full border-2 border-muted border-t-brand-primary" />
             </Show>
-            <kbd class="ml-3 shrink-0 rounded border border-subtle bg-surface-hover px-1.5 py-0.5 text-xs text-muted">
+            <kbd class="ml-3 shrink-0 rounded border border-bdr-subtle bg-surface-hover px-1.5 py-0.5 text-xs text-muted">
               ESC
             </kbd>
           </div>
 
           {/* Search controls */}
-          <div class="flex items-center gap-3 px-4 py-2 border-b border-subtle text-[10px]">
+          <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr-subtle text-[10px]">
             <span class="text-muted">Searches:</span>
             <span class="text-secondary">specs</span>
             <span class="text-muted">·</span>
@@ -192,7 +192,7 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
                 class={`px-2 py-0.5 rounded text-[9px] font-bold uppercase tracking-wide transition-colors cursor-pointer ${
                   props.semanticEnabled
                     ? 'bg-brand/10 text-brand border border-brand/30'
-                    : 'text-muted border border-default hover:text-secondary'
+                    : 'text-muted border border-bdr hover:text-secondary'
                 }`}
                 onClick={() => props.onSemanticToggle?.(!props.semanticEnabled)}
                 title="Semantic search uses AI to find conceptually related results (affects specs and task titles)"
@@ -300,17 +300,17 @@ export const GlobalSearchPanel = (props: GlobalSearchPanelProps) => {
 
           {/* Footer with keyboard hints */}
           <Show when={props.results.length > 0}>
-            <div class="flex items-center gap-4 border-t border-subtle px-4 py-2 text-xs text-muted">
+            <div class="flex items-center gap-4 border-t border-bdr-subtle px-4 py-2 text-xs text-muted">
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-subtle bg-surface-hover px-1 py-0.5">↑↓</kbd>
+                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↑↓</kbd>
                 navigate
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-subtle bg-surface-hover px-1 py-0.5">↵</kbd>
+                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">↵</kbd>
                 select
               </span>
               <span class="flex items-center gap-1">
-                <kbd class="rounded border border-subtle bg-surface-hover px-1 py-0.5">esc</kbd>
+                <kbd class="rounded border border-bdr-subtle bg-surface-hover px-1 py-0.5">esc</kbd>
                 close
               </span>
             </div>

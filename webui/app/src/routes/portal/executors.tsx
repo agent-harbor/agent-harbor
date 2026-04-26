@@ -135,7 +135,7 @@ function statusBadgeClasses(color: string): string {
     case 'red':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -285,7 +285,7 @@ export default function ExecutorsRoute() {
             </div>
           </Show>
 
-          <div class="mb-6 flex gap-1 border-b border-default">
+          <div class="mb-6 flex gap-1 border-b border-bdr">
             <button
               type="button"
               class={`px-4 py-2 font-mono text-sm transition-colors ${activeTab() === 'active' ? 'border-b-2 border-brand-primary text-brand-primary' : 'text-secondary hover:text-primary'}`}
@@ -304,12 +304,12 @@ export default function ExecutorsRoute() {
 
           <Show when={activeTab() === 'active'}>
             <div
-              class="rounded-lg border border-default bg-surface-card"
+              class="rounded-lg border border-bdr bg-surface-card"
               data-testid="active-executors-table"
             >
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Name
                     </th>
@@ -339,7 +339,7 @@ export default function ExecutorsRoute() {
                 <tbody>
                   <For each={activeExecutors()}>
                     {executor => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-3 font-mono text-sm text-primary">
                           {executor.name ?? executor.id}
                         </td>
@@ -416,13 +416,10 @@ export default function ExecutorsRoute() {
           </Show>
 
           <Show when={activeTab() === 'history'}>
-            <div
-              class="rounded-lg border border-default bg-surface-card"
-              data-testid="history-table"
-            >
+            <div class="rounded-lg border border-bdr bg-surface-card" data-testid="history-table">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Name
                     </th>
@@ -446,7 +443,7 @@ export default function ExecutorsRoute() {
                 <tbody>
                   <For each={terminatedExecutors()}>
                     {executor => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-3 font-mono text-sm text-primary">
                           {executor.name ?? executor.id}
                         </td>
@@ -486,7 +483,7 @@ export default function ExecutorsRoute() {
 
           <Show when={showProvisionModal()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-lg rounded-lg border border-default bg-surface-card p-6">
+              <div class="w-full max-w-lg rounded-lg border border-bdr bg-surface-card p-6">
                 <h2 class="mb-4 font-mono text-lg font-bold text-primary">Provision Executor</h2>
                 <form onSubmit={handleProvision} class="space-y-4">
                   <Show when={provisionErrors()['_form']}>
@@ -510,7 +507,7 @@ export default function ExecutorsRoute() {
                           setProvisionOs('');
                           setProvisionRegion('');
                         }}
-                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                        class="appearance-none cursor-pointer w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                       >
                         <option value="">Select machine class...</option>
                         <For each={machineClasses()}>
@@ -553,7 +550,7 @@ export default function ExecutorsRoute() {
                         value={provisionOs()}
                         onChange={e => setProvisionOs(e.currentTarget.value)}
                         disabled={!provisionMachineClass()}
-                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
+                        class="appearance-none cursor-pointer w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
                       >
                         <option value="">Select OS...</option>
                         <For each={filteredOs()}>{os => <option value={os}>{os}</option>}</For>
@@ -592,7 +589,7 @@ export default function ExecutorsRoute() {
                         value={provisionRegion()}
                         onChange={e => setProvisionRegion(e.currentTarget.value)}
                         disabled={!provisionMachineClass()}
-                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
+                        class="appearance-none cursor-pointer w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary disabled:opacity-50"
                       >
                         <option value="">Select region...</option>
                         <For each={filteredRegions()}>
@@ -630,11 +627,11 @@ export default function ExecutorsRoute() {
                       value={provisionName()}
                       onInput={e => setProvisionName(e.currentTarget.value)}
                       placeholder="e.g., Dev Build Server"
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                   </div>
                   <Show when={selectedMachineClass()}>
-                    <div class="rounded-md border border-default bg-surface-overlay/50 px-4 py-3">
+                    <div class="rounded-md border border-bdr bg-surface-overlay/50 px-4 py-3">
                       <div class="flex items-center justify-between">
                         <span class="font-mono text-sm text-secondary">Estimated cost</span>
                         <span class="font-mono text-sm font-semibold text-brand-primary">
@@ -650,7 +647,7 @@ export default function ExecutorsRoute() {
                         setShowProvisionModal(false);
                         resetProvisionForm();
                       }}
-                      class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
+                      class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                     >
                       Cancel
                     </button>

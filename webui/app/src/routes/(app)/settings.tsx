@@ -26,7 +26,7 @@ export default function Settings(props: { initialTab?: TabId }) {
         content="Configure Agent Harbor settings including theme, keyboard shortcuts, agents, and IDE integration"
       />
       <div class="flex h-full flex-col">
-        <div class="border-b border-default px-6">
+        <div class="border-b border-bdr px-6">
           <nav class="flex gap-0" aria-label="Settings tabs">
             <For each={TABS}>
               {tab => (
@@ -68,7 +68,7 @@ export default function Settings(props: { initialTab?: TabId }) {
 
 function SettingRow(props: { label: string; description: string; children: JSX.Element }) {
   return (
-    <div class="flex items-center justify-between rounded-xl border border-default bg-surface-overlay p-4">
+    <div class="flex items-center justify-between rounded-xl border border-bdr bg-surface-overlay p-4">
       <div>
         <p class="text-sm font-medium text-heading">{props.label}</p>
         <p class="text-xs text-secondary">{props.description}</p>
@@ -88,7 +88,7 @@ function GeneralSettings() {
       <div class="space-y-4">
         <SettingRow label="Theme" description="Choose your preferred color theme">
           <div class="relative">
-            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
               <option>Dark (Default)</option>
               <option>Light</option>
             </select>
@@ -110,7 +110,7 @@ function GeneralSettings() {
         </SettingRow>
         <SettingRow label="Default IDE" description="IDE to open when launching workspaces">
           <div class="relative">
-            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
               <option>VS Code</option>
               <option>Cursor</option>
               <option>Windsurf</option>
@@ -140,7 +140,7 @@ function GeneralSettings() {
             value="3"
             min="1"
             max="10"
-            class="w-20 rounded-lg border border-default bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+            class="w-20 rounded-lg border border-bdr bg-surface-hover px-3 py-2 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
           />
         </SettingRow>
       </div>
@@ -168,10 +168,10 @@ function KeyboardSettings() {
         <h2 class="text-lg font-bold text-heading">Keyboard Shortcuts</h2>
         <p class="mt-1 text-sm text-secondary">View and customize keyboard shortcuts.</p>
       </div>
-      <div class="overflow-hidden rounded-xl border border-default bg-surface-overlay">
+      <div class="overflow-hidden rounded-xl border border-bdr bg-surface-overlay">
         <table class="w-full text-sm">
           <thead>
-            <tr class="border-b border-default">
+            <tr class="border-b border-bdr">
               <th class="px-4 py-3 text-left text-xs font-medium uppercase text-secondary">
                 Action
               </th>
@@ -186,7 +186,7 @@ function KeyboardSettings() {
                 <tr class="transition-colors hover:bg-surface-hover/50">
                   <td class="px-4 py-3 text-primary">{s.action}</td>
                   <td class="px-4 py-3 text-right">
-                    <kbd class="rounded border border-default bg-surface-hover px-2 py-1 font-mono text-xs text-primary">
+                    <kbd class="rounded border border-bdr bg-surface-hover px-2 py-1 font-mono text-xs text-primary">
                       {s.keys}
                     </kbd>
                   </td>
@@ -210,7 +210,7 @@ function AgentSettings() {
       <div class="space-y-4">
         <SettingRow label="Default Agent" description="Agent used for new tasks when none selected">
           <div class="relative">
-            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
               <option>Claude Code</option>
               <option>Codex</option>
               <option>Copilot</option>
@@ -233,7 +233,7 @@ function AgentSettings() {
         </SettingRow>
         <SettingRow label="Sandbox Mode" description="Default sandbox configuration for new tasks">
           <div class="relative">
-            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
               <option>Docker (Recommended)</option>
               <option>Copy-on-Write</option>
               <option>None</option>
@@ -256,7 +256,7 @@ function AgentSettings() {
         </SettingRow>
         <SettingRow label="Working Copy Mode" description="How agent workspaces are managed">
           <div class="relative">
-            <select class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
+            <select class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-2 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer">
               <option>Isolated Copy</option>
               <option>In-Place</option>
             </select>

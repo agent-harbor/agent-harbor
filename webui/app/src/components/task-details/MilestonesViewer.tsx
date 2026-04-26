@@ -34,11 +34,11 @@ export function MilestonesViewer(props: MilestonesViewerProps): JSX.Element {
         data-testid="milestones-viewer"
       >
         <div
-          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-default rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
+          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-bdr rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between px-4 py-3 border-b border-default flex-shrink-0">
+          <div class="flex items-center justify-between px-4 py-3 border-b border-bdr flex-shrink-0">
             <div>
               <span class="text-xs font-bold uppercase tracking-wider text-muted">Milestones</span>
               <Show when={props.taskName}>

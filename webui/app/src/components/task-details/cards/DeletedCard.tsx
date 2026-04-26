@@ -207,7 +207,7 @@ export function DeletedCard(props: DeletedCardProps): JSX.Element {
         {/* Summary for multiple files */}
         <Show when={props.files.length > 1}>
           <div
-            class="mt-2 pt-2 border-t border-default text-xs text-status-error/70"
+            class="mt-2 pt-2 border-t border-bdr text-xs text-status-error/70"
             data-testid="deleted-summary"
           >
             {props.files.length} files removed

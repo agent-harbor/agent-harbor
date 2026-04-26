@@ -61,7 +61,7 @@ export default function VerifyEmailRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-default bg-surface-card p-8 text-center">
+          <div class="rounded-lg border border-bdr bg-surface-card p-8 text-center">
             <Show when={state() === 'idle' || state() === 'submitting'}>
               <div class="flex flex-col items-center gap-3">
                 <div class="h-8 w-8 animate-spin rounded-full border-2 border-brand-primary border-t-transparent" />

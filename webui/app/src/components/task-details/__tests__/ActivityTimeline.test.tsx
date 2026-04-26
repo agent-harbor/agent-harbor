@@ -493,7 +493,7 @@ describe('M0.6: ActivityTimeline Component Tests', () => {
       // Should have dark theme styling
       expect(container.classList.contains('bg-surface-page')).toBe(true);
       expect(container.classList.contains('border')).toBe(true);
-      expect(container.classList.contains('border-default')).toBe(true);
+      expect(container.classList.contains('border-bdr')).toBe(true);
       expect(container.classList.contains('rounded-lg')).toBe(true);
     });
   });

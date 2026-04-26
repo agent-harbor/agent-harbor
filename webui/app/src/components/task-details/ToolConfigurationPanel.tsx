@@ -135,7 +135,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
         {/* Modal Container */}
         <div class="bg-surface-hover rounded-lg shadow-xl max-w-4xl w-full max-h-[90vh] overflow-hidden flex flex-col">
           {/* Header */}
-          <div class="flex items-center justify-between p-6 border-b border-default">
+          <div class="flex items-center justify-between p-6 border-b border-bdr">
             <div class="flex flex-col">
               <h2 class="text-xl font-semibold text-heading">Tool Configuration</h2>
               <p class="text-sm text-secondary mt-1">
@@ -203,9 +203,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                   return (
                     <div
                       class={`p-4 rounded-lg border-2 ${
-                        isEnabled
-                          ? 'border-blue-500 bg-blue-900/20'
-                          : 'border-default bg-surface-hover'
+                        isEnabled ? 'border-blue-500 bg-blue-900/20' : 'border-bdr bg-surface-hover'
                       }`}
                     >
                       <div class="flex items-start justify-between">
@@ -245,7 +243,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
             </div>
 
             {/* Tool Sets Section */}
-            <div class="border-t border-default pt-6">
+            <div class="border-t border-bdr pt-6">
               <h3 class="text-lg font-semibold text-heading mb-4">Tool Sets</h3>
 
               {/* Save New Set */}
@@ -255,7 +253,7 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
                   value={toolSetName()}
                   onInput={e => setToolSetName((e.target as HTMLInputElement).value)}
                   placeholder="Tool set name"
-                  class="flex-1 px-3 py-2 text-sm border border-default rounded bg-surface-hover text-heading"
+                  class="flex-1 px-3 py-2 text-sm border border-bdr rounded bg-surface-hover text-heading"
                 />
                 <button
                   type="button"
@@ -302,19 +300,19 @@ export function ToolConfigurationPanel(props: ToolConfigurationPanelProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between p-6 border-t border-default bg-surface-overlay">
+          <div class="flex items-center justify-between p-6 border-t border-bdr bg-surface-overlay">
             <div class="flex items-center gap-2">
               <button
                 type="button"
                 onClick={handleResetToDefaults}
-                class="px-4 py-2 text-sm font-medium text-primary bg-surface-hover border border-default hover:bg-surface-hover rounded"
+                class="px-4 py-2 text-sm font-medium text-primary bg-surface-hover border border-bdr hover:bg-surface-hover rounded"
               >
                 Reset to Defaults
               </button>
               <button
                 type="button"
                 onClick={handleClearAll}
-                class="px-4 py-2 text-sm font-medium text-primary bg-surface-hover border border-default hover:bg-surface-hover rounded"
+                class="px-4 py-2 text-sm font-medium text-primary bg-surface-hover border border-bdr hover:bg-surface-hover rounded"
               >
                 Clear All
               </button>

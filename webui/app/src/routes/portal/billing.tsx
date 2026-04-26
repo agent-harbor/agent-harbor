@@ -111,7 +111,7 @@ function statusBadgeClasses(color: string): string {
     case 'red':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -212,7 +212,7 @@ export default function BillingRoute() {
 
           {/* Current Period Summary Section */}
           <div
-            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="current-period-section"
           >
             <div class="mb-4 flex items-center justify-between">
@@ -242,7 +242,7 @@ export default function BillingRoute() {
                 <span class="mb-2 block font-mono text-sm text-secondary">Executor Charges</span>
                 <table class="w-full">
                   <thead>
-                    <tr class="border-b border-subtle">
+                    <tr class="border-b border-bdr-subtle">
                       <th class="pb-2 text-left font-mono text-xs font-semibold uppercase text-muted">
                         Machine Class
                       </th>
@@ -260,7 +260,7 @@ export default function BillingRoute() {
                   <tbody>
                     <For each={billingSummary().executorCharges}>
                       {charge => (
-                        <tr class="border-b border-subtle last:border-0">
+                        <tr class="border-b border-bdr-subtle last:border-0">
                           <td class="py-2 font-mono text-xs text-primary">{charge.machineClass}</td>
                           <td class="py-2 text-right font-mono text-xs text-secondary">
                             {formatHours(charge.hours)}
@@ -280,7 +280,7 @@ export default function BillingRoute() {
             </Show>
 
             {/* Total */}
-            <div class="border-t border-default pt-3">
+            <div class="border-t border-bdr pt-3">
               <div class="flex items-center justify-between">
                 <span class="font-mono text-sm font-semibold text-primary">Estimated Total</span>
                 <span class="font-mono text-lg font-bold text-brand-primary">
@@ -292,7 +292,7 @@ export default function BillingRoute() {
 
           {/* Payment Methods Section */}
           <div
-            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="payment-methods-section"
           >
             <div class="mb-4 flex items-center justify-between">
@@ -301,7 +301,7 @@ export default function BillingRoute() {
                 <button
                   type="button"
                   onClick={handleAddPaymentMethod}
-                  class="rounded-md border border-default px-3 py-1.5 font-mono text-xs text-primary transition-colors hover:text-heading"
+                  class="rounded-md border border-bdr px-3 py-1.5 font-mono text-xs text-primary transition-colors hover:text-heading"
                 >
                   Add Payment Method
                 </button>
@@ -321,7 +321,7 @@ export default function BillingRoute() {
               <div class="space-y-3">
                 <For each={paymentMethods()}>
                   {pm => (
-                    <div class="flex items-center justify-between rounded-md border border-default bg-surface-overlay/50 px-4 py-3">
+                    <div class="flex items-center justify-between rounded-md border border-bdr bg-surface-overlay/50 px-4 py-3">
                       <div class="flex items-center gap-3">
                         <span class="font-mono text-sm text-primary">
                           {formatCardDisplay(pm.cardBrand, pm.cardLast4)}
@@ -364,14 +364,14 @@ export default function BillingRoute() {
 
           {/* Invoice History Section */}
           <div
-            class="rounded-lg border border-default bg-surface-card p-6"
+            class="rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="invoice-history-section"
           >
             <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Invoice History</h2>
             <div class="overflow-x-auto">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Invoice #
                     </th>
@@ -392,7 +392,7 @@ export default function BillingRoute() {
                 <tbody>
                   <For each={invoices()}>
                     {invoice => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-3 font-mono text-sm text-primary">
                           {invoice.number ?? '—'}
                         </td>
@@ -441,7 +441,7 @@ export default function BillingRoute() {
                 type="button"
                 disabled={loadingMore()}
                 onClick={handleLoadMore}
-                class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary disabled:opacity-50"
+                class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary disabled:opacity-50"
               >
                 {loadingMore() ? 'Loading...' : 'Load More'}
               </button>

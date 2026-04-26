@@ -369,7 +369,7 @@ export default function TaskDetailsPage() {
     >
       <div class="min-h-screen bg-surface-page" data-testid="task-details">
         {/* Task detail header with feedback badge and semantic search */}
-        <div class="flex items-center gap-3 px-4 py-2 border-b border-default bg-surface-card">
+        <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr bg-surface-card">
           <Show when={pendingFeedbackCount() > 0}>
             <FeedbackBadge
               pendingCount={pendingFeedbackCount()}
@@ -423,10 +423,10 @@ export default function TaskDetailsPage() {
           indexStatus={semanticIndexStatus()}
         />
         <div class="flex h-[calc(100vh-80px)]">
-          <div class="flex w-3/10 flex-col border-r border-default bg-surface-card">
+          <div class="flex w-3/10 flex-col border-r border-bdr bg-surface-card">
             {/* Inline feedback response panel */}
             <Show when={showFeedbackPanel() && pendingFeedbackItems().length > 0}>
-              <div class="border-b border-default px-3 py-3 space-y-3 max-h-[40vh] overflow-y-auto">
+              <div class="border-b border-bdr px-3 py-3 space-y-3 max-h-[40vh] overflow-y-auto">
                 <div class="flex items-center justify-between">
                   <h3 class="text-xs font-semibold text-amber-300 uppercase tracking-wider">
                     Pending Feedback
@@ -470,7 +470,7 @@ export default function TaskDetailsPage() {
               </div>
             </Show>
             <ActivityTimeline sessionId={taskId() ?? ''} class="flex-1 min-h-0" />
-            <div class="border-t border-default">
+            <div class="border-t border-bdr">
               <InstructionsCard
                 onSubmit={text => {
                   console.log('[TaskDetails] Submit instructions:', text);

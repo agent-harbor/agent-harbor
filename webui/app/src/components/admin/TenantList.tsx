@@ -153,7 +153,7 @@ export function TenantList(props: TenantListProps) {
               placeholder="Search tenants by name or slug..."
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
-              class="w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted py-2 pl-10 pr-4 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted py-2 pl-10 pr-4 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               aria-label="Search tenants"
             />
             <svg
@@ -177,7 +177,7 @@ export function TenantList(props: TenantListProps) {
             <select
               value={statusFilter()}
               onChange={e => setStatusFilter(e.currentTarget.value as TenantStatus | '')}
-              class="appearance-none cursor-pointer rounded-lg border border-default bg-surface-hover text-primary px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               aria-label="Filter by status"
             >
               <option value="">All Statuses</option>
@@ -244,8 +244,8 @@ export function TenantList(props: TenantListProps) {
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay">
-          <table class="min-w-full divide-y divide-border-subtle">
+        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+          <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th
@@ -277,7 +277,7 @@ export function TenantList(props: TenantListProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
+            <tbody class="divide-y divide-bdr-subtle bg-surface-overlay">
               <For each={filteredTenants()}>
                 {tenant => (
                   <tr
@@ -330,7 +330,7 @@ export function TenantList(props: TenantListProps) {
 
       {/* Empty State */}
       <Show when={!loading() && filteredTenants().length === 0}>
-        <div class="rounded-lg border-2 border-dashed border-default/60 p-12 text-center">
+        <div class="rounded-lg border-2 border-dashed border-bdr/60 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-secondary"
             fill="none"
@@ -373,19 +373,19 @@ export function TenantList(props: TenantListProps) {
 
       {/* Pagination Controls */}
       <Show when={!loading() && (currentCursor() || nextCursor())}>
-        <div class="flex items-center justify-between border-t border-default bg-surface-overlay px-4 py-3 sm:px-6">
+        <div class="flex items-center justify-between border-t border-bdr bg-surface-overlay px-4 py-3 sm:px-6">
           <div class="flex flex-1 justify-between sm:hidden">
             <button
               onClick={loadFirstPage}
               disabled={!currentCursor()}
-              class="relative inline-flex items-center rounded-lg border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative inline-flex items-center rounded-lg border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               First
             </button>
             <button
               onClick={loadNextPage}
               disabled={!nextCursor()}
-              class="relative ml-3 inline-flex items-center rounded-md border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative ml-3 inline-flex items-center rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               Next
             </button>
@@ -405,14 +405,14 @@ export function TenantList(props: TenantListProps) {
                 <button
                   onClick={loadFirstPage}
                   disabled={!currentCursor()}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   First
                 </button>
                 <button
                   onClick={loadNextPage}
                   disabled={!nextCursor()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Next
                 </button>

@@ -151,7 +151,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                         ? 'w-4 h-4 bg-cyan-400 shadow-lg shadow-cyan-400/30'
                         : moment.isBranchPoint
                           ? 'w-3 h-3 bg-cyan-500/70 hover:bg-cyan-400 hover:scale-125'
-                          : 'w-2.5 h-2.5 bg-surface-card border border-default hover:bg-cyan-400/50 hover:scale-125'
+                          : 'w-2.5 h-2.5 bg-surface-card border border-bdr hover:bg-cyan-400/50 hover:scale-125'
                     }
                   `}
                   aria-label={`${moment.label} at ${formatMomentTime(moment.timestamp, startTime())}`}
@@ -180,7 +180,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                     class={`
                       absolute bottom-full mb-2 left-1/2 -translate-x-1/2
                       px-3 py-2 rounded-lg
-                      bg-surface-overlay/95 border border-default
+                      bg-surface-overlay/95 border border-bdr
                       backdrop-blur-sm shadow-xl shadow-black/30
                       whitespace-nowrap
                       transition-opacity duration-200
@@ -197,7 +197,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                     </Show>
                     {/* Tooltip arrow */}
                     <div
-                      class="absolute top-full left-1/2 -translate-x-1/2 w-2 h-2 rotate-45 bg-surface-overlay/95 border-r border-b border-default -mt-1"
+                      class="absolute top-full left-1/2 -translate-x-1/2 w-2 h-2 rotate-45 bg-surface-overlay/95 border-r border-b border-bdr -mt-1"
                       aria-hidden="true"
                     />
                   </div>
@@ -209,7 +209,7 @@ export function SessionTimelineScrubber(props: SessionTimelineScrubberProps): JS
                     class={`
                       absolute top-full mt-2 left-1/2 -translate-x-1/2
                       px-3 py-2 rounded-lg
-                      bg-surface-overlay/95 border border-default
+                      bg-surface-overlay/95 border border-bdr
                       backdrop-blur-sm shadow-xl shadow-black/30
                       z-30
                     `}

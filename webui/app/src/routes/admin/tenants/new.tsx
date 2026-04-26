@@ -196,7 +196,7 @@ export default function CreateTenantPage() {
         </Show>
 
         {/* Create Form */}
-        <div class="rounded-lg border border-default bg-surface-overlay p-6 shadow-sm">
+        <div class="rounded-lg border border-bdr bg-surface-overlay p-6 shadow-sm">
           <form onSubmit={handleSubmit} class="space-y-6">
             {/* Name Field */}
             <div>
@@ -211,7 +211,7 @@ export default function CreateTenantPage() {
                 placeholder="e.g., Acme Corporation"
                 maxLength={255}
                 required
-                class="mt-1 block w-full rounded-md border border-default bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               />
               <p class="mt-1 text-xs text-secondary">
                 The display name for this tenant organization.
@@ -232,7 +232,7 @@ export default function CreateTenantPage() {
                 maxLength={64}
                 pattern="^[a-z]([a-z0-9-]*[a-z0-9])?$"
                 required
-                class="mt-1 block w-full rounded-md border border-default bg-surface-hover text-primary px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                class="mt-1 block w-full rounded-md border border-bdr bg-surface-hover text-primary px-3 py-2 font-mono shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               />
               <p class="mt-1 text-xs text-secondary">
                 A unique, URL-safe identifier. Use lowercase letters, numbers, and hyphens only.
@@ -240,10 +240,10 @@ export default function CreateTenantPage() {
             </div>
 
             {/* Form Actions */}
-            <div class="flex justify-end space-x-3 border-t border-default pt-6">
+            <div class="flex justify-end space-x-3 border-t border-bdr pt-6">
               <A
                 href="/admin/tenants"
-                class="rounded-md border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
+                class="rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
               >
                 Cancel
               </A>

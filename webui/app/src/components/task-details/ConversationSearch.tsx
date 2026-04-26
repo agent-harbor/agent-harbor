@@ -325,7 +325,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
       <div
         class={`
           w-full max-w-2xl
-          bg-surface-overlay border border-default
+          bg-surface-overlay border border-bdr
           rounded-lg shadow-2xl
           overflow-hidden
         `}
@@ -338,7 +338,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           class={`
             flex items-center gap-3
             px-4 py-3
-            border-b border-default
+            border-b border-bdr
           `}
         >
           {/* Search icon */}
@@ -555,7 +555,7 @@ export function ConversationSearch(props: ConversationSearchProps): JSX.Element 
           class={`
             flex items-center justify-center gap-4
             px-4 py-2
-            border-t border-default
+            border-t border-bdr
             text-[10px] text-secondary
           `}
           aria-hidden="true"

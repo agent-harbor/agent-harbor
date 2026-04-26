@@ -187,7 +187,7 @@ export function TimelineSearchOverlay(props: TimelineSearchOverlayProps): JSX.El
       class={`
         flex items-center gap-2
         px-4 py-2
-        bg-surface-overlay border-t border-default
+        bg-surface-overlay border-t border-bdr
         shadow-lg
       `}
       data-testid="timeline-search-overlay"

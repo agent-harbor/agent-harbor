@@ -220,11 +220,11 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
       {/* Modal */}
       <div class="fixed inset-0 z-50 flex items-center justify-center p-4">
         <div
-          class="w-full max-w-lg overflow-hidden rounded-xl border border-subtle bg-surface-page shadow-2xl"
+          class="w-full max-w-lg overflow-hidden rounded-xl border border-bdr-subtle bg-surface-page shadow-2xl"
           onClick={(e: MouseEvent) => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between border-b border-subtle px-5 py-4">
+          <div class="flex items-center justify-between border-b border-bdr-subtle px-5 py-4">
             <div class="flex items-center gap-3">
               <h2 class="font-mono text-sm font-semibold text-heading">Connect Channel</h2>
               <span class="rounded-full bg-surface-hover px-2 py-0.5 text-xs text-muted">
@@ -260,7 +260,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
                   {channel => (
                     <button
                       type="button"
-                      class="group flex flex-col items-center gap-2 rounded-lg border border-subtle bg-surface-card p-4 text-center transition-all duration-150 hover:border-brand-primary hover:bg-surface-hover"
+                      class="group flex flex-col items-center gap-2 rounded-lg border border-bdr-subtle bg-surface-card p-4 text-center transition-all duration-150 hover:border-brand-primary hover:bg-surface-hover"
                       onClick={() => handleSelectType(channel.id)}
                     >
                       <svg
@@ -312,7 +312,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
                   <label class="mb-1 block text-xs font-medium text-secondary">Channel Name</label>
                   <input
                     type="text"
-                    class="w-full rounded-lg border border-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     placeholder="e.g. Production Alerts"
                     value={displayName()}
                     onInput={e => setDisplayName(e.currentTarget.value)}
@@ -333,7 +333,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
                             fallback={
                               <input
                                 type={field.type === 'number' ? 'number' : 'text'}
-                                class="w-full rounded-lg border border-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                                class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                                 placeholder={field.placeholder}
                                 value={config()[field.key] ?? ''}
                                 onInput={e => updateField(field.key, e.currentTarget.value)}
@@ -341,7 +341,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
                             }
                           >
                             <select
-                              class="w-full rounded-lg border border-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                              class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-2 font-mono text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                               value={config()[field.key] ?? field.options?.[0] ?? ''}
                               onChange={e => updateField(field.key, e.currentTarget.value)}
                             >
@@ -378,7 +378,7 @@ export const ChannelOnboardingWizard = (props: ChannelOnboardingWizardProps) => 
               <div class="mt-5 flex items-center justify-between">
                 <button
                   type="button"
-                  class="rounded-lg border border-subtle px-3 py-1.5 text-sm text-secondary transition-colors hover:bg-surface-hover hover:text-heading disabled:opacity-40 disabled:cursor-not-allowed"
+                  class="rounded-lg border border-bdr-subtle px-3 py-1.5 text-sm text-secondary transition-colors hover:bg-surface-hover hover:text-heading disabled:opacity-40 disabled:cursor-not-allowed"
                   onClick={handleTestConnection}
                   disabled={isTesting()}
                 >

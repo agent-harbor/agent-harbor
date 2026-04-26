@@ -104,7 +104,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
                   ? 'border-brand-primary bg-brand-primary'
                   : node.snapshot.isBranchPoint
                     ? 'border-amber-400 bg-amber-400/20'
-                    : 'border-subtle bg-surface-card'
+                    : 'border-bdr-subtle bg-surface-card'
               }`}
             />
             <Show when={node.children.length > 0}>
@@ -117,7 +117,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
             class={`flex-1 rounded-lg border p-3 mb-2 ${
               isCurrent
                 ? 'border-brand-primary/40 bg-brand-primary/5'
-                : 'border-subtle bg-surface-card'
+                : 'border-bdr-subtle bg-surface-card'
             }`}
           >
             <div class="flex items-center justify-between">
@@ -167,7 +167,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
   return (
     <div class="space-y-4">
       {/* Provider Status Bar */}
-      <div class="flex items-center justify-between rounded-lg border border-subtle bg-surface-card p-3">
+      <div class="flex items-center justify-between rounded-lg border border-bdr-subtle bg-surface-card p-3">
         <div class="flex items-center gap-3">
           <svg
             class="h-5 w-5 text-muted shrink-0"
@@ -221,7 +221,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           <Show
             when={props.snapshots.length > 0}
             fallback={
-              <div class="rounded-lg border border-subtle bg-surface-card px-4 py-12 text-center">
+              <div class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center">
                 <svg
                   class="mx-auto mb-3 h-10 w-10 text-muted opacity-30"
                   fill="none"
@@ -250,7 +250,7 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
           <div class="w-64 shrink-0">
             <button
               type="button"
-              class="flex w-full items-center justify-between rounded-t-lg border border-subtle bg-surface-card/50 px-3 py-2 text-xs font-medium uppercase tracking-wider text-muted hover:bg-surface-hover/30 transition-colors"
+              class="flex w-full items-center justify-between rounded-t-lg border border-bdr-subtle bg-surface-card/50 px-3 py-2 text-xs font-medium uppercase tracking-wider text-muted hover:bg-surface-hover/30 transition-colors"
               onClick={() => setShowBranches(!showBranches())}
             >
               <span>Branches ({props.branches.length})</span>
@@ -266,10 +266,10 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
             </button>
 
             <Show when={showBranches()}>
-              <div class="rounded-b-lg border border-t-0 border-subtle overflow-hidden">
+              <div class="rounded-b-lg border border-t-0 border-bdr-subtle overflow-hidden">
                 <For each={props.branches}>
                   {branch => (
-                    <div class="border-b border-subtle last:border-b-0 bg-surface-card p-3 hover:bg-surface-hover/30 transition-colors">
+                    <div class="border-b border-bdr-subtle last:border-b-0 bg-surface-card p-3 hover:bg-surface-hover/30 transition-colors">
                       <div class="flex items-center gap-2 mb-1">
                         <svg
                           class="h-3.5 w-3.5 text-muted shrink-0"
@@ -304,13 +304,13 @@ export const SnapshotBrowser = (props: SnapshotBrowserProps) => {
       {/* Create Branch Dialog */}
       <Show when={branchDialogSnapshotId()}>
         <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/50">
-          <div class="rounded-xl border border-subtle bg-surface-page p-6 shadow-xl w-96">
+          <div class="rounded-xl border border-bdr-subtle bg-surface-page p-6 shadow-xl w-96">
             <h4 class="text-sm font-semibold text-heading mb-4">Create Branch</h4>
             <div>
               <label class="mb-1 block text-xs font-medium text-muted">Branch Name</label>
               <input
                 type="text"
-                class="w-full rounded-lg border border-subtle bg-surface-card px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="w-full rounded-lg border border-bdr-subtle bg-surface-card px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 placeholder="e.g., experiment/alt-auth"
                 value={newBranchName()}
                 onInput={e => setNewBranchName(e.currentTarget.value)}

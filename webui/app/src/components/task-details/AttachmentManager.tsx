@@ -278,7 +278,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
         {/* Drop Zone */}
         <div
           class={`relative border-2 border-dashed rounded-lg p-6 text-center transition-colors ${
-            dragActive() ? 'border-cyan-500 bg-cyan-500/10' : 'border-default hover:border-default'
+            dragActive() ? 'border-cyan-500 bg-cyan-500/10' : 'border-bdr hover:border-bdr'
           }`}
           onDragEnter={handleDragEnter}
           onDragLeave={handleDragLeave}
@@ -383,7 +383,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                   class={`relative group rounded-lg overflow-hidden border transition-colors ${
                     attachment.selected
                       ? 'border-cyan-500 bg-cyan-500/10'
-                      : 'border-default bg-surface-hover hover:border-default'
+                      : 'border-bdr bg-surface-hover hover:border-bdr'
                   }`}
                   onClick={() => batchMode() && handleToggleSelection(attachment.id)}
                 >
@@ -394,7 +394,7 @@ export function AttachmentManager(props: AttachmentManagerProps) {
                         type="checkbox"
                         checked={attachment.selected}
                         onChange={() => handleToggleSelection(attachment.id)}
-                        class="h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
+                        class="h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
                         onClick={e => e.stopPropagation()}
                       />
                     </div>

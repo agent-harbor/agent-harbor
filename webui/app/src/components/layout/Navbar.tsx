@@ -46,7 +46,7 @@ export const Navbar = (props: NavbarProps) => {
   const current = () => props.currentWorkspace ?? defaultWorkspace;
 
   return (
-    <header class="border-b border-subtle bg-surface-page/80 px-6 py-4 backdrop-blur-md">
+    <header class="border-b border-bdr-subtle bg-surface-page/80 px-6 py-4 backdrop-blur-md">
       <div class="flex items-center">
         <div class="flex items-center space-x-3">
           <img

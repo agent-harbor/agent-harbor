@@ -52,7 +52,7 @@ function FilterDropdown(props: {
   return (
     <div class="relative">
       <button
-        class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-mono text-[10px] text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer border border-transparent hover:border-default"
+        class="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 font-mono text-[10px] text-secondary hover:bg-surface-hover/50 hover:text-heading transition-colors cursor-pointer border border-transparent hover:border-bdr"
         onClick={() => setIsOpen(v => !v)}
       >
         {props.renderTrigger(isOpen())}
@@ -73,7 +73,7 @@ function FilterDropdown(props: {
       <Show when={isOpen()}>
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} />
         <div
-          class={`absolute top-full left-0 mt-1 z-50 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 py-1 ${props.width ?? 'w-48'}`}
+          class={`absolute top-full left-0 mt-1 z-50 rounded-lg border border-bdr bg-surface-page shadow-lg shadow-black/30 py-1 ${props.width ?? 'w-48'}`}
         >
           <For each={props.options}>
             {option => (

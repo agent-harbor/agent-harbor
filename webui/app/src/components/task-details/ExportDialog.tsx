@@ -235,7 +235,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
       <div
         class={`
           w-full max-w-lg
-          bg-surface-overlay border border-default
+          bg-surface-overlay border border-bdr
           rounded-lg shadow-2xl
           overflow-hidden
         `}
@@ -247,7 +247,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-6 py-4
-            border-b border-default
+            border-b border-bdr
           `}
         >
           <div>
@@ -301,7 +301,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                       ${
                         selectedFormat() === option.value
                           ? 'bg-cyan-500/10 border-cyan-500/50 text-cyan-400'
-                          : 'bg-surface-hover/50 border-default text-secondary hover:border-default hover:text-primary'
+                          : 'bg-surface-hover/50 border-bdr text-secondary hover:border-bdr hover:text-primary'
                       }
                       disabled:opacity-50 disabled:cursor-not-allowed
                     `}
@@ -334,7 +334,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeTimestamps()}
                   onChange={e => setIncludeTimestamps(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
+                  class="w-4 h-4 rounded border-bdr text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-timestamps"
                 />
                 <div>
@@ -357,7 +357,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeMetadata()}
                   onChange={e => setIncludeMetadata(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
+                  class="w-4 h-4 rounded border-bdr text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-metadata"
                 />
                 <div>
@@ -380,7 +380,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeToolExecutions()}
                   onChange={e => setIncludeToolExecutions(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
+                  class="w-4 h-4 rounded border-bdr text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-tools"
                 />
                 <div>
@@ -403,7 +403,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeThoughts()}
                   onChange={e => setIncludeThoughts(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
+                  class="w-4 h-4 rounded border-bdr text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-thoughts"
                 />
                 <div>
@@ -426,7 +426,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
                   checked={includeSystemMessages()}
                   onChange={e => setIncludeSystemMessages(e.currentTarget.checked)}
                   disabled={exportState() === 'exporting'}
-                  class="w-4 h-4 rounded border-default text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
+                  class="w-4 h-4 rounded border-bdr text-cyan-500 focus:ring-cyan-500 focus:ring-offset-surface-overlay"
                   data-testid="option-system"
                 />
                 <div>
@@ -443,7 +443,7 @@ export function ExportDialog(props: ExportDialogProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-6 py-4
-            border-t border-default
+            border-t border-bdr
             bg-surface-overlay/50
           `}
         >

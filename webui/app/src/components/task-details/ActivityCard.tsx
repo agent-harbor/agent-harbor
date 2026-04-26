@@ -21,7 +21,7 @@
  * - Borders: #1f2937 (gray-800)
  * - Text Primary: #ffffff
  * - Text Secondary: #d1d5db (gray-300)
- * - Cards: bg-surface-overlay, border border-default, rounded-lg
+ * - Cards: bg-surface-overlay, border border-bdr, rounded-lg
  * - Typography: Manrope for UI, JetBrains Mono for code
  * - Animations: 0.2s for interactions
  */

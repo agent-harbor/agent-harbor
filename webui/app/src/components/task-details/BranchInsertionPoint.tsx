@@ -139,7 +139,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
               ${showIndicator() ? 'opacity-100 translate-y-0' : 'opacity-0 translate-y-1'}
               ${
                 props.disabled
-                  ? 'bg-surface-hover/80 border-default'
+                  ? 'bg-surface-hover/80 border-bdr'
                   : 'bg-surface-overlay/90 border-cyan-500/30 hover:border-cyan-400/50 hover:bg-surface-hover/90'
               }
               border

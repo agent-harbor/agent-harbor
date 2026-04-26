@@ -27,7 +27,7 @@ function ArenaPickerStoryView(props: ArenaPickerStoryProps) {
 
   return (
     <StorybookProviders>
-      <div class="w-80 rounded-lg border border-default bg-surface shadow-lg">
+      <div class="w-80 rounded-lg border border-bdr bg-surface shadow-lg">
         {/* Arena mode picker section */}
         <ArenaModePicker
           selectedMode={selectedMode()}
@@ -49,7 +49,7 @@ function ArenaPickerStoryView(props: ArenaPickerStoryProps) {
 
         {/* Show badge when mode selected */}
         {selectedMode() && (
-          <div class="border-t border-default px-3 py-3">
+          <div class="border-t border-bdr px-3 py-3">
             <p class="mb-2 text-xs text-muted">Selected badge:</p>
             <ArenaModeBadge mode={selectedMode()!} onClear={() => setSelectedMode(null)} />
           </div>

@@ -39,7 +39,7 @@ const AppPageLayout = (props: { children: any }) => {
         <main id="main" class="flex-1 overflow-hidden">
           {props.children}
         </main>
-        <footer class="flex items-center justify-between border-t border-default bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
+        <footer class="flex items-center justify-between border-t border-bdr bg-surface-card px-4 py-2 font-mono text-[9px] text-muted">
           <span>
             <span class="text-secondary font-bold">Ctrl+N</span> New task
           </span>

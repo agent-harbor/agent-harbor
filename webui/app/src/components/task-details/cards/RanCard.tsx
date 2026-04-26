@@ -291,7 +291,7 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
 
   return (
     <div class="mt-2" data-testid="output-display">
-      <div class="bg-surface-page rounded-md border border-default overflow-hidden">
+      <div class="bg-surface-page rounded-md border border-bdr overflow-hidden">
         {/* Output lines */}
         <div class={`overflow-x-auto ${!isExpanded() && hasMore() ? 'max-h-60' : ''}`}>
           <pre class="text-xs">
@@ -311,7 +311,7 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
                       class={`
                         w-10 flex-shrink-0 text-right pr-2 py-0.5
                         text-muted select-none border-r
-                        ${isError ? 'border-red-500/50 bg-red-950/30' : 'border-default'}
+                        ${isError ? 'border-red-500/50 bg-red-950/30' : 'border-bdr'}
                       `}
                     >
                       {index() + 1}
@@ -350,7 +350,7 @@ function OutputDisplay(props: { output: string; onInspect?: () => void }): JSX.E
               w-full py-1.5
               text-xs text-muted
               hover:text-primary hover:bg-surface-overlay/50
-              border-t border-default
+              border-t border-bdr
               transition-colors duration-200
             `}
             data-testid="output-expand-button"
@@ -417,7 +417,7 @@ function OutputSizeIndicator(props: {
             inline-flex items-center gap-1
             px-2 py-0.5 rounded
             text-xs text-secondary
-            bg-surface-hover border border-default
+            bg-surface-hover border border-bdr
             hover:bg-surface-hover hover:text-primary
             transition-colors duration-200
           `}

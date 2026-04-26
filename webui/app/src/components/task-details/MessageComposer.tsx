@@ -227,7 +227,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
             <div class="relative flex-1">
               <textarea
                 ref={textareaRef}
-                class="flex-1 resize-none rounded-l border border-default bg-surface-card px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
+                class="flex-1 resize-none rounded-l border border-bdr bg-surface-card px-3 py-2 text-sm focus:border-transparent focus:outline-none focus:ring-2 focus:ring-blue-500"
                 placeholder="Type your message... (Enter to send, Shift+Enter for new line)"
                 rows="2"
                 value={content()}
@@ -237,7 +237,7 @@ export const MessageComposer = (props: MessageComposerProps) => {
 
               {/* Autocomplete dropdown (basic implementation) */}
               <Show when={autocompleteState().isVisible}>
-                <div class="absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-auto rounded border border-default bg-surface-card shadow-lg">
+                <div class="absolute bottom-full left-0 mb-1 max-h-48 w-full overflow-auto rounded border border-bdr bg-surface-card shadow-lg">
                   <For each={autocompleteState().suggestions}>
                     {(suggestion, index) => (
                       <div

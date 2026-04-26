@@ -66,7 +66,7 @@ export default function RevenueDashboardRoute() {
             class="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4"
             data-testid="revenue-metrics"
           >
-            <div class="rounded-lg border border-default bg-surface-card p-5">
+            <div class="rounded-lg border border-bdr bg-surface-card p-5">
               <span class="block font-mono text-xs text-muted">Monthly Recurring Revenue</span>
               <div class="mt-1 flex items-baseline gap-2">
                 <span class="font-mono text-2xl font-bold text-brand-primary">
@@ -79,19 +79,19 @@ export default function RevenueDashboardRoute() {
                 </span>
               </div>
             </div>
-            <div class="rounded-lg border border-default bg-surface-card p-5">
+            <div class="rounded-lg border border-bdr bg-surface-card p-5">
               <span class="block font-mono text-xs text-muted">Total Customers</span>
               <span class="mt-1 block font-mono text-2xl font-bold text-primary">
                 {metrics().totalCustomers}
               </span>
             </div>
-            <div class="rounded-lg border border-default bg-surface-card p-5">
+            <div class="rounded-lg border border-bdr bg-surface-card p-5">
               <span class="block font-mono text-xs text-muted">Paid Customers</span>
               <span class="mt-1 block font-mono text-2xl font-bold text-primary">
                 {metrics().paidCustomers}
               </span>
             </div>
-            <div class="rounded-lg border border-default bg-surface-card p-5">
+            <div class="rounded-lg border border-bdr bg-surface-card p-5">
               <span class="block font-mono text-xs text-muted">Active Executors</span>
               <span class="mt-1 block font-mono text-2xl font-bold text-primary">
                 {metrics().activeExecutors}
@@ -100,7 +100,7 @@ export default function RevenueDashboardRoute() {
           </div>
 
           <div
-            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="revenue-split"
           >
             <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Revenue Split</h2>
@@ -143,13 +143,13 @@ export default function RevenueDashboardRoute() {
           </div>
 
           <div
-            class="rounded-lg border border-default bg-surface-card p-6"
+            class="rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="plan-breakdown"
           >
             <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Revenue by Plan Tier</h2>
             <table class="w-full">
               <thead>
-                <tr class="border-b border-default">
+                <tr class="border-b border-bdr">
                   <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                     Plan
                   </th>
@@ -163,7 +163,7 @@ export default function RevenueDashboardRoute() {
               </thead>
               <tbody>
                 {MOCK_PLAN_BREAKDOWN.map(row => (
-                  <tr class="border-b border-subtle last:border-0">
+                  <tr class="border-b border-bdr-subtle last:border-0">
                     <td class="px-4 py-3 font-mono text-sm text-primary">{row.plan}</td>
                     <td class="px-4 py-3 font-mono text-sm text-primary">{row.customers}</td>
                     <td class="px-4 py-3 font-mono text-sm text-primary">

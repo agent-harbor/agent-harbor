@@ -134,7 +134,7 @@ export default function SubscriptionRoute() {
 
           {/* Current Plan Section */}
           <div
-            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="current-plan-section"
           >
             <div class="mb-4 flex items-center justify-between">
@@ -195,7 +195,7 @@ export default function SubscriptionRoute() {
                       class={`rounded-lg border p-6 ${
                         plan.highlighted
                           ? 'border-cyan-700 bg-cyan-900/10'
-                          : 'border-default bg-surface-card'
+                          : 'border-bdr bg-surface-card'
                       }`}
                       data-testid={`plan-card-${tier}`}
                     >
@@ -231,7 +231,7 @@ export default function SubscriptionRoute() {
                         <button
                           type="button"
                           onClick={handleContactSales}
-                          class="w-full rounded-md border border-default px-4 py-2 font-mono text-sm font-semibold text-primary transition-colors hover:text-heading"
+                          class="w-full rounded-md border border-bdr px-4 py-2 font-mono text-sm font-semibold text-primary transition-colors hover:text-heading"
                         >
                           Contact Sales
                         </button>
@@ -239,7 +239,7 @@ export default function SubscriptionRoute() {
                         <button
                           type="button"
                           onClick={() => handleUpgrade(tier)}
-                          class="w-full rounded-md border border-default px-4 py-2 font-mono text-sm font-semibold text-primary transition-colors hover:text-heading"
+                          class="w-full rounded-md border border-bdr px-4 py-2 font-mono text-sm font-semibold text-primary transition-colors hover:text-heading"
                         >
                           Downgrade
                         </button>
@@ -253,7 +253,7 @@ export default function SubscriptionRoute() {
 
           {/* Payment Methods Section */}
           <div
-            class="rounded-lg border border-default bg-surface-card p-6"
+            class="rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="payment-methods-section"
           >
             <div class="mb-4 flex items-center justify-between">
@@ -273,7 +273,7 @@ export default function SubscriptionRoute() {
               <div class="space-y-3">
                 <For each={paymentMethods()}>
                   {pm => (
-                    <div class="flex items-center justify-between rounded-md border border-default bg-surface-overlay/50 px-4 py-3">
+                    <div class="flex items-center justify-between rounded-md border border-bdr bg-surface-overlay/50 px-4 py-3">
                       <div class="flex items-center gap-3">
                         <span class="font-mono text-sm text-primary">
                           {formatCardDisplay(pm.cardBrand, pm.cardLast4)}
@@ -297,7 +297,7 @@ export default function SubscriptionRoute() {
           {/* Cancel Confirmation Modal */}
           <Show when={showCancelConfirm()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-md rounded-lg border border-default bg-surface-card p-6">
+              <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6">
                 <h2 class="mb-2 font-mono text-lg font-bold text-primary">Cancel Subscription?</h2>
                 <p class="mb-4 font-mono text-sm text-secondary">
                   Your subscription will remain active until the end of the current billing period.
@@ -307,7 +307,7 @@ export default function SubscriptionRoute() {
                   <button
                     type="button"
                     onClick={() => setShowCancelConfirm(false)}
-                    class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
+                    class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                   >
                     Keep Subscription
                   </button>

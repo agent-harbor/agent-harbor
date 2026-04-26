@@ -197,7 +197,7 @@ export function InstructionsCard(props: InstructionsCardProps): JSX.Element {
       return 'bg-red-500/20 border-red-500/50 text-red-400 hover:bg-red-500/30';
     }
     if (!canSubmit()) {
-      return 'bg-surface-hover border-default text-muted cursor-not-allowed';
+      return 'bg-surface-hover border-bdr text-muted cursor-not-allowed';
     }
     return 'bg-green-900/10 border-green-900/50 text-green-400 hover:bg-green-900/20';
   };

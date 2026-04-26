@@ -183,7 +183,7 @@ export default {
 
   decorators: [
     (Story: () => any) => (
-      <div class="h-[600px] w-full bg-surface-page rounded-xl border border-default overflow-hidden">
+      <div class="h-[600px] w-full bg-surface-page rounded-xl border border-bdr overflow-hidden">
         <Story />
       </div>
     ),

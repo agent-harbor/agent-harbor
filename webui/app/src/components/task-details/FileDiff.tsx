@@ -28,7 +28,7 @@ export const FileDiff = (props: FileDiffProps) => {
     <div
       id={anchorId()}
       class={`
-        border-b border-default
+        border-b border-bdr
         last:border-b-0
       `}
     >

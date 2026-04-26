@@ -75,9 +75,9 @@ function statusBgClass(semanticColor: string): string {
     case 'warning':
       return 'bg-amber-400/10 border-amber-400/20';
     case 'muted':
-      return 'bg-surface-hover border-default';
+      return 'bg-surface-hover border-bdr';
     default:
-      return 'bg-surface-hover border-default';
+      return 'bg-surface-hover border-bdr';
   }
 }
 
@@ -205,7 +205,7 @@ function FindingRow(props: { finding: CodeReviewFinding }): JSX.Element {
   const severityColor = () => getFindingSeverityColor(props.finding.severity);
 
   return (
-    <div class="py-2 px-3 border-b border-default/50 last:border-b-0" data-testid="finding-row">
+    <div class="py-2 px-3 border-b border-bdr/50 last:border-b-0" data-testid="finding-row">
       <div class="flex items-start gap-2">
         <SeverityIcon severity={props.finding.severity} />
         <div class="flex-1 min-w-0">
@@ -396,7 +396,7 @@ export function CodeReviewPanel(props: CodeReviewPanelProps): JSX.Element {
                 {/* Expanded findings */}
                 <Show when={isExpanded()}>
                   <div
-                    class="border-t border-default/50 bg-black/10"
+                    class="border-t border-bdr/50 bg-black/10"
                     data-testid={`findings-list-${review.reviewerType}`}
                   >
                     <For each={sorted()}>{finding => <FindingRow finding={finding} />}</For>

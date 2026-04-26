@@ -97,7 +97,7 @@ function speakerBgClass(speaker: VoiceSpeaker): string {
     case 'agent':
       return 'bg-purple-400/5 border-purple-400/20';
     default:
-      return 'bg-surface-hover border-default';
+      return 'bg-surface-hover border-bdr';
   }
 }
 
@@ -194,7 +194,7 @@ export function VoicePanel(props: VoicePanelProps): JSX.Element {
   return (
     <div class="w-full" data-testid="voice-panel">
       {/* Status bar */}
-      <div class="flex items-center gap-3 p-3 rounded-lg border border-default bg-surface-hover mb-3">
+      <div class="flex items-center gap-3 p-3 rounded-lg border border-bdr bg-surface-hover mb-3">
         <MicrophoneIcon status={props.status} />
 
         <div class="flex-1 min-w-0">

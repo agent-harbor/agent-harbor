@@ -101,7 +101,7 @@ export function getStatusBadge(status: string): StatusBadge {
       return {
         bg: 'bg-surface-hover',
         text: 'text-secondary',
-        border: 'border-default',
+        border: 'border-bdr',
         icon: '?',
         label: 'Unknown',
       };

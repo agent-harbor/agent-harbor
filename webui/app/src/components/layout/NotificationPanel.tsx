@@ -83,12 +83,12 @@ export const NotificationPanel = (props: NotificationPanelProps) => {
 
       {/* Drawer */}
       <div
-        class={`fixed right-0 top-0 z-50 flex h-full w-96 flex-col border-l border-subtle bg-surface-page shadow-2xl transition-transform duration-300 ${
+        class={`fixed right-0 top-0 z-50 flex h-full w-96 flex-col border-l border-bdr-subtle bg-surface-page shadow-2xl transition-transform duration-300 ${
           props.isOpen ? 'translate-x-0' : 'translate-x-full'
         }`}
       >
         {/* Header */}
-        <div class="flex items-center justify-between border-b border-subtle px-4 py-3">
+        <div class="flex items-center justify-between border-b border-bdr-subtle px-4 py-3">
           <div class="flex items-center gap-2">
             <h2 class="font-mono text-sm font-semibold text-heading">Notifications</h2>
             <Show when={unreadCount() > 0}>

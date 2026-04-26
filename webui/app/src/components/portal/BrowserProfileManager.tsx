@@ -46,7 +46,7 @@ const STATUS_COLOR_CLASSES: Record<string, { dot: string; badge: string }> = {
   green: { dot: 'bg-green-400', badge: 'bg-green-500/10 text-green-400 border-green-500/20' },
   amber: { dot: 'bg-amber-400', badge: 'bg-amber-500/10 text-amber-400 border-amber-500/20' },
   red: { dot: 'bg-red-400', badge: 'bg-red-500/10 text-red-400 border-red-500/20' },
-  gray: { dot: 'bg-muted', badge: 'bg-surface-hover/50 text-secondary border-default' },
+  gray: { dot: 'bg-muted', badge: 'bg-surface-hover/50 text-secondary border-bdr' },
 };
 
 const ICON_PATHS: Record<string, string> = {
@@ -125,7 +125,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
       {/* Add profile form */}
       <Show when={showAddForm()}>
         <form
-          class="rounded-lg border border-subtle bg-surface-card p-4 space-y-3"
+          class="rounded-lg border border-bdr-subtle bg-surface-card p-4 space-y-3"
           onSubmit={handleAdd}
         >
           <div class="grid grid-cols-2 gap-3">
@@ -133,7 +133,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Agent</label>
               <div class="relative">
                 <select
-                  class="appearance-none cursor-pointer w-full rounded-lg border border-subtle bg-surface-page px-3 py-1.5 pr-8 text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                  class="appearance-none cursor-pointer w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 pr-8 text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   value={newAgent()}
                   onChange={e => setNewAgent(e.currentTarget.value as BrowserProfileAgent)}
                 >
@@ -161,7 +161,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Profile Name</label>
               <input
                 type="text"
-                class="w-full rounded-lg border border-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 placeholder="e.g., Work Account"
                 value={newName()}
                 onInput={e => setNewName(e.currentTarget.value)}
@@ -174,7 +174,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
             </label>
             <input
               type="url"
-              class="w-full rounded-lg border border-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
               placeholder="https://..."
               value={newLoginUrl()}
               onInput={e => setNewLoginUrl(e.currentTarget.value)}
@@ -202,7 +202,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
       <Show
         when={props.profiles.length > 0}
         fallback={
-          <div class="rounded-lg border border-subtle bg-surface-card px-4 py-12 text-center">
+          <div class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center">
             <svg
               class="mx-auto mb-3 h-10 w-10 text-muted opacity-30"
               fill="none"
@@ -248,10 +248,10 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                 </div>
 
                 {/* Profiles table for this agent */}
-                <div class="overflow-hidden rounded-lg border border-subtle">
+                <div class="overflow-hidden rounded-lg border border-bdr-subtle">
                   <table class="w-full text-sm">
                     <thead>
-                      <tr class="border-b border-subtle bg-surface-card/50">
+                      <tr class="border-b border-bdr-subtle bg-surface-card/50">
                         <th class="px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-muted">
                           Profile
                         </th>
@@ -277,7 +277,7 @@ export const BrowserProfileManager = (props: BrowserProfileManagerProps) => {
                             STATUS_COLOR_CLASSES[statusColor] ?? STATUS_COLOR_CLASSES['gray'];
 
                           return (
-                            <tr class="border-b border-subtle last:border-b-0 bg-surface-card hover:bg-surface-hover/30 transition-colors">
+                            <tr class="border-b border-bdr-subtle last:border-b-0 bg-surface-card hover:bg-surface-hover/30 transition-colors">
                               {/* Profile name */}
                               <td class="px-4 py-3">
                                 <span class="font-medium text-heading">{profile.name}</span>

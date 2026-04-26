@@ -93,7 +93,7 @@ function badgeClasses(color: string): string {
     case 'yellow':
       return 'bg-yellow-900/40 text-yellow-400 border-yellow-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -210,7 +210,7 @@ export default function TeamRoute() {
           </Show>
 
           {/* Tabs */}
-          <div class="mb-6 flex gap-1 border-b border-default">
+          <div class="mb-6 flex gap-1 border-b border-bdr">
             <button
               type="button"
               class={`px-4 py-2 font-mono text-sm transition-colors ${
@@ -237,10 +237,10 @@ export default function TeamRoute() {
 
           {/* Members Tab */}
           <Show when={activeTab() === 'members'}>
-            <div class="rounded-lg border border-default bg-surface-card">
+            <div class="rounded-lg border border-bdr bg-surface-card">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Name
                     </th>
@@ -261,7 +261,7 @@ export default function TeamRoute() {
                 <tbody>
                   <For each={members()}>
                     {member => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-3 font-mono text-sm text-primary">{member.name}</td>
                         <td class="px-4 py-3 font-mono text-sm text-secondary">{member.email}</td>
                         <td class="px-4 py-3">
@@ -291,7 +291,7 @@ export default function TeamRoute() {
                                       e.currentTarget.value as MemberRole,
                                     )
                                   }
-                                  class="appearance-none cursor-pointer rounded border border-default bg-surface-overlay px-2 py-1 pr-6 font-mono text-xs text-primary focus:border-brand-primary focus:outline-none"
+                                  class="appearance-none cursor-pointer rounded border border-bdr bg-surface-overlay px-2 py-1 pr-6 font-mono text-xs text-primary focus:border-brand-primary focus:outline-none"
                                 >
                                   <option value="admin">Admin</option>
                                   <option value="operator">Operator</option>
@@ -360,10 +360,10 @@ export default function TeamRoute() {
               </div>
             </div>
 
-            <div class="rounded-lg border border-default bg-surface-card">
+            <div class="rounded-lg border border-bdr bg-surface-card">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Email
                     </th>
@@ -381,7 +381,7 @@ export default function TeamRoute() {
                 <tbody>
                   <For each={invitations()}>
                     {invitation => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-3 font-mono text-sm text-primary">{invitation.email}</td>
                         <td class="px-4 py-3">
                           <span
@@ -422,7 +422,7 @@ export default function TeamRoute() {
           {/* Invite Modal */}
           <Show when={showInviteModal()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-md rounded-lg border border-default bg-surface-card p-6">
+              <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6">
                 <h2 class="mb-4 font-mono text-lg font-bold text-primary">Invite Member</h2>
 
                 <form onSubmit={handleSendInvitation} class="space-y-4">
@@ -442,7 +442,7 @@ export default function TeamRoute() {
                       value={inviteEmail()}
                       onInput={e => setInviteEmail(e.currentTarget.value)}
                       placeholder="colleague@example.com"
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                   </div>
 
@@ -455,7 +455,7 @@ export default function TeamRoute() {
                         id="invite-role"
                         value={inviteRole()}
                         onChange={e => setInviteRole(e.currentTarget.value as MemberRole)}
-                        class="appearance-none cursor-pointer w-full rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                        class="appearance-none cursor-pointer w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                       >
                         <option value="admin">Admin</option>
                         <option value="operator">Operator</option>
@@ -485,7 +485,7 @@ export default function TeamRoute() {
                         setShowInviteModal(false);
                         setInviteError('');
                       }}
-                      class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
+                      class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                     >
                       Cancel
                     </button>

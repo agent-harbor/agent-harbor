@@ -69,7 +69,7 @@ export function ArenaModePicker(props: ArenaPickerProps) {
   };
 
   return (
-    <div data-testid={props.testId} class="border-b border-default pb-2 mb-2">
+    <div data-testid={props.testId} class="border-b border-bdr pb-2 mb-2">
       <div class="px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted">
         Arena Modes
       </div>

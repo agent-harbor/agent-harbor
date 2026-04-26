@@ -51,11 +51,11 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
         onClick={() => props.onClose()}
       >
         <div
-          class="w-full max-w-2xl rounded-xl border border-default bg-surface-overlay shadow-2xl"
+          class="w-full max-w-2xl rounded-xl border border-bdr bg-surface-overlay shadow-2xl"
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between border-b border-default px-6 py-4">
+          <div class="flex items-center justify-between border-b border-bdr px-6 py-4">
             <h2 class="text-lg font-bold text-heading">Advanced Launch Options</h2>
             <button
               onClick={() => props.onClose()}
@@ -114,7 +114,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                       value={options().withDesktopName}
                       onInput={e => updateOption('withDesktopName', e.currentTarget.value)}
                       placeholder="auto"
-                      class="w-36 rounded-lg border border-default bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                      class="w-36 rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 text-sm text-primary placeholder-muted focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                     />
                   </div>
                   <ToggleOption
@@ -151,16 +151,16 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                   ]}
                 >
                   {shortcut => (
-                    <div class="flex items-center justify-between rounded-lg border border-default bg-surface-hover/50 px-3 py-2">
+                    <div class="flex items-center justify-between rounded-lg border border-bdr bg-surface-hover/50 px-3 py-2">
                       <span class="text-sm text-primary">{shortcut.label}</span>
-                      <kbd class="rounded border border-default bg-surface-hover px-2 py-0.5 font-mono text-xs text-secondary">
+                      <kbd class="rounded border border-bdr bg-surface-hover px-2 py-0.5 font-mono text-xs text-secondary">
                         {shortcut.key}
                       </kbd>
                     </div>
                   )}
                 </For>
               </div>
-              <div class="mt-4 border-t border-default pt-4">
+              <div class="mt-4 border-t border-bdr pt-4">
                 <h4 class="text-xs font-bold text-muted uppercase mb-2">Focus variants</h4>
                 <div class="space-y-2">
                   <For
@@ -172,9 +172,9 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
                     ]}
                   >
                     {shortcut => (
-                      <div class="flex items-center justify-between rounded-lg border border-default bg-surface-hover/50 px-3 py-2">
+                      <div class="flex items-center justify-between rounded-lg border border-bdr bg-surface-hover/50 px-3 py-2">
                         <span class="text-sm text-primary">{shortcut.label}</span>
-                        <kbd class="rounded border border-default bg-surface-hover px-2 py-0.5 font-mono text-xs text-secondary">
+                        <kbd class="rounded border border-bdr bg-surface-hover px-2 py-0.5 font-mono text-xs text-secondary">
                           {shortcut.key}
                         </kbd>
                       </div>
@@ -186,7 +186,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between border-t border-default px-6 py-4">
+          <div class="flex items-center justify-between border-t border-bdr px-6 py-4">
             <div class="text-xs text-muted">
               <kbd class="text-secondary font-bold">Enter</kbd> Apply
               <span class="mx-2">•</span>
@@ -197,7 +197,7 @@ export function LaunchOptionsModal(props: LaunchOptionsModalProps) {
             <div class="flex gap-2">
               <button
                 onClick={() => props.onClose()}
-                class="rounded-lg border border-default bg-surface-hover px-4 py-2 text-sm text-primary hover:bg-surface-overlay transition-colors"
+                class="rounded-lg border border-bdr bg-surface-hover px-4 py-2 text-sm text-primary hover:bg-surface-overlay transition-colors"
               >
                 Cancel
               </button>
@@ -241,7 +241,7 @@ function SelectOption(props: {
         <select
           value={props.value}
           onChange={e => props.onChange(e.currentTarget.value)}
-          class="appearance-none rounded-lg border border-default bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
+          class="appearance-none rounded-lg border border-bdr bg-surface-hover px-3 py-1.5 pr-8 text-sm text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none cursor-pointer"
         >
           <For each={props.options}>
             {(opt, i) => <option value={opt}>{props.labels[i()]}</option>}

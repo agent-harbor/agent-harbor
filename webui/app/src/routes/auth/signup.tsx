@@ -94,7 +94,7 @@ export default function SignUpRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-default bg-surface-card p-8">
+          <div class="rounded-lg border border-bdr bg-surface-card p-8">
             <Show when={formState() === 'success'}>
               <div class="rounded-md border border-green-800 bg-green-900/20 px-4 py-3 text-sm text-status-success">
                 {successMessage()}
@@ -112,21 +112,21 @@ export default function SignUpRoute() {
                 <button
                   type="button"
                   disabled
-                  class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
+                  class="flex w-full items-center justify-center gap-2 rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
                 >
                   Continue with GitHub
                 </button>
                 <button
                   type="button"
                   disabled
-                  class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
+                  class="flex w-full items-center justify-center gap-2 rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
                 >
                   Continue with Google
                 </button>
                 <button
                   type="button"
                   disabled
-                  class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
+                  class="flex w-full items-center justify-center gap-2 rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
                 >
                   Continue with GitLab
                 </button>
@@ -134,7 +134,7 @@ export default function SignUpRoute() {
 
               <div class="relative mb-6">
                 <div class="absolute inset-0 flex items-center">
-                  <div class="w-full border-t border-default" />
+                  <div class="w-full border-t border-bdr" />
                 </div>
                 <div class="relative flex justify-center text-xs">
                   <span class="bg-surface-card px-2 text-muted">or</span>
@@ -159,7 +159,7 @@ export default function SignUpRoute() {
                     value={name()}
                     onInput={e => setName(e.currentTarget.value)}
                     placeholder="Your name"
-                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['name']}>
                     <p class="mt-1 text-xs text-status-error">{errors()['name']}</p>
@@ -176,7 +176,7 @@ export default function SignUpRoute() {
                     value={email()}
                     onInput={e => setEmail(e.currentTarget.value)}
                     placeholder="you@example.com"
-                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['email']}>
                     <p class="mt-1 text-xs text-status-error">{errors()['email']}</p>
@@ -193,7 +193,7 @@ export default function SignUpRoute() {
                     value={password()}
                     onInput={e => setPassword(e.currentTarget.value)}
                     placeholder="Min. 8 characters"
-                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={password()}>
                     <div class="mt-2">
@@ -222,7 +222,7 @@ export default function SignUpRoute() {
                     value={confirmPassword()}
                     onInput={e => setConfirmPassword(e.currentTarget.value)}
                     placeholder="Re-enter password"
-                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['confirmPassword']}>
                     <p class="mt-1 text-xs text-status-error">{errors()['confirmPassword']}</p>
@@ -235,7 +235,7 @@ export default function SignUpRoute() {
                     type="checkbox"
                     checked={acceptTerms()}
                     onChange={e => setAcceptTerms(e.currentTarget.checked)}
-                    class="mt-1 h-4 w-4 rounded border-default bg-surface-overlay text-brand-primary focus:ring-brand-primary"
+                    class="mt-1 h-4 w-4 rounded border-bdr bg-surface-overlay text-brand-primary focus:ring-brand-primary"
                   />
                   <label for="acceptTerms" class="font-mono text-xs text-secondary">
                     I agree to the Terms of Service and Privacy Policy

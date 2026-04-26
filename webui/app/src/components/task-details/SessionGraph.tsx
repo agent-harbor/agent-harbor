@@ -321,12 +321,12 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
 
   return (
     <div
-      class="relative bg-surface-page border border-default rounded-lg overflow-auto"
+      class="relative bg-surface-page border border-bdr rounded-lg overflow-auto"
       style={{ 'max-height': '80vh' }}
       data-testid="session-graph"
     >
       {/* Header */}
-      <div class="sticky top-0 z-10 flex items-center justify-between px-3 py-1.5 bg-surface-page border-b border-default">
+      <div class="sticky top-0 z-10 flex items-center justify-between px-3 py-1.5 bg-surface-page border-b border-bdr">
         <span class="text-[10px] font-bold uppercase tracking-wider text-muted">Session Graph</span>
         <div class="flex items-center gap-2">
           <span class="text-[10px] text-muted font-mono">{props.sessions.length}</span>
@@ -355,10 +355,10 @@ export function SessionGraph(props: SessionGraphProps): JSX.Element {
         />
 
         {/* Side-by-side branches */}
-        <div class="flex border-t border-default">
+        <div class="flex border-t border-bdr">
           <For each={parallel()!.branches}>
             {(branch, idx) => (
-              <div class={`flex-1 min-w-0 ${idx() > 0 ? 'border-l border-default' : ''}`}>
+              <div class={`flex-1 min-w-0 ${idx() > 0 ? 'border-l border-bdr' : ''}`}>
                 {/* Branch header */}
                 <div class="px-2 py-1 border-b border-white/[0.04]">
                   <span class="text-[9px] font-bold text-muted uppercase tracking-wider">

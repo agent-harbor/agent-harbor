@@ -48,7 +48,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
     <StorybookProviders>
       <div class="flex h-[700px] flex-col bg-surface">
         {/* Header */}
-        <div class="border-b border-default px-6">
+        <div class="border-b border-bdr px-6">
           <h1 class="py-4 text-xl font-semibold text-primary">Arena</h1>
           <nav class="flex gap-0">
             {(['chat', 'research', 'deep-thinking'] as ArenaCategory[]).map(cat => (
@@ -71,7 +71,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
             {/* Prompt */}
             <textarea
               value={props.prompt}
-              class="w-full rounded-lg border border-default bg-surface p-4 text-primary placeholder:text-muted"
+              class="w-full rounded-lg border border-bdr bg-surface p-4 text-primary placeholder:text-muted"
               rows={3}
               readOnly
               placeholder="Enter your question..."
@@ -79,7 +79,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
 
             {/* Controls */}
             <div class="flex flex-wrap items-center gap-4">
-              <div class="flex rounded-lg border border-default">
+              <div class="flex rounded-lg border border-bdr">
                 {(['instant', 'think', 'xthink', 'deep-think'] as ThinkingLevel[]).map(level => (
                   <span
                     class={`px-3 py-1.5 text-xs font-medium ${
@@ -92,7 +92,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
                   </span>
                 ))}
               </div>
-              <span class="rounded-lg border border-default px-3 py-1.5 text-xs font-medium text-primary">
+              <span class="rounded-lg border border-bdr px-3 py-1.5 text-xs font-medium text-primary">
                 Arena: {getArenaModeLabel(props.mode)}
               </span>
               <button
@@ -107,7 +107,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
             <Show when={props.phase !== 'idle'}>
               <div class="grid grid-cols-2 gap-4 mt-6">
                 {/* Model A */}
-                <div class="rounded-lg border border-default bg-surface p-4">
+                <div class="rounded-lg border border-bdr bg-surface p-4">
                   <div class="mb-3 flex items-center gap-2">
                     <span class="text-sm font-semibold text-primary">Model A</span>
                     <Show when={props.phase === 'revealed' && props.revealedModelA}>
@@ -137,7 +137,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
                 </div>
 
                 {/* Model B */}
-                <div class="rounded-lg border border-default bg-surface p-4">
+                <div class="rounded-lg border border-bdr bg-surface p-4">
                   <div class="mb-3 flex items-center gap-2">
                     <span class="text-sm font-semibold text-primary">Model B</span>
                     <Show when={props.phase === 'revealed' && props.revealedModelB}>
@@ -176,10 +176,10 @@ function ArenaStoryView(props: ArenaStoryProps) {
                   <button class="rounded-lg bg-brand px-4 py-2 text-sm font-medium text-on-brand">
                     B is better
                   </button>
-                  <button class="rounded-lg border border-default bg-surface-elevated px-4 py-2 text-sm font-medium text-primary">
+                  <button class="rounded-lg border border-bdr bg-surface-elevated px-4 py-2 text-sm font-medium text-primary">
                     Tie
                   </button>
-                  <button class="rounded-lg border border-default bg-surface-elevated px-4 py-2 text-sm font-medium text-secondary">
+                  <button class="rounded-lg border border-bdr bg-surface-elevated px-4 py-2 text-sm font-medium text-secondary">
                     Both bad
                   </button>
                 </div>
@@ -191,7 +191,7 @@ function ArenaStoryView(props: ArenaStoryProps) {
                   <span class="text-sm font-medium text-primary">
                     Result: {getResultLabel(props.result!)}
                   </span>
-                  <button class="rounded-lg border border-default bg-surface px-4 py-2 text-sm font-medium text-primary">
+                  <button class="rounded-lg border border-bdr bg-surface px-4 py-2 text-sm font-medium text-primary">
                     New Battle
                   </button>
                 </div>

@@ -96,7 +96,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-subtle bg-surface-overlay px-6 py-5 hover:border-white/[0.08] hover:bg-surface-hover/30 transition-all duration-200"
+      class="group relative flex items-center space-x-3 rounded-lg border border-bdr-subtle bg-surface-overlay px-6 py-5 hover:border-white/[0.08] hover:bg-surface-hover/30 transition-all duration-200"
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/15 text-brand group-hover:bg-brand/25">
@@ -246,7 +246,7 @@ export function PortalDashboard(props: PortalDashboardProps) {
                 </div>
 
                 {/* Quota Usage Summary */}
-                <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
+                <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
                   <h3 class="mb-4 text-sm font-medium text-heading">Quota Usage</h3>
                   <div class="space-y-4">
                     <QuotaProgressBar

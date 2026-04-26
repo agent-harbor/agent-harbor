@@ -116,23 +116,23 @@ export default function TenantUsagePage() {
         </nav>
 
         {/* Navigation Tabs */}
-        <div class="border-b border-default">
+        <div class="border-b border-bdr">
           <nav class="-mb-px flex space-x-8" aria-label="Tabs">
             <A
               href={`/admin/tenants/${params.id}`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
             >
               Overview
             </A>
             <A
               href={`/admin/tenants/${params.id}/quotas`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
             >
               Quotas
             </A>
             <A
               href={`/admin/tenants/${params.id}/api-keys`}
-              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
+              class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
             >
               API Keys
             </A>

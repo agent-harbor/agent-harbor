@@ -183,7 +183,7 @@ function PlanEntryItem(props: { entry: PlanEntry; index: number }): JSX.Element 
       class={`
         flex items-start gap-2
         px-3 py-2 rounded-md
-        border border-default
+        border border-bdr
         ${priorityBg()}
         transition-all duration-300
         ${props.entry.status === 'in_progress' ? 'bg-cyan-950/20 border-cyan-700/30' : 'bg-surface-page/30'}

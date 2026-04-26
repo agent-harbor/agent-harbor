@@ -198,7 +198,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
 
   return (
     <div
-      class={`rounded-md overflow-hidden bg-surface-card border border-default ${props.class ?? ''}`}
+      class={`rounded-md overflow-hidden bg-surface-card border border-bdr ${props.class ?? ''}`}
       data-testid="code-block"
     >
       {/* Code header with language/title and copy button */}
@@ -207,7 +207,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
           class={`
             flex items-center justify-between
             px-3 py-1.5
-            bg-surface-overlay border-b border-default
+            bg-surface-overlay border-b border-bdr
           `}
           data-testid="code-block-header"
         >
@@ -303,7 +303,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
                             select-none
                             w-8 pr-3
                             text-right text-muted
-                            border-r border-default mr-3
+                            border-r border-bdr mr-3
                           `}
                           aria-hidden="true"
                         >
@@ -328,7 +328,7 @@ export function CodeBlock(props: CodeBlockProps): JSX.Element {
 
       {/* Expand/collapse button for long code */}
       <Show when={isCollapsible()}>
-        <div class="border-t border-default">
+        <div class="border-t border-bdr">
           <button
             onClick={toggleExpanded}
             class={`

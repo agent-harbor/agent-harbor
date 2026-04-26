@@ -293,7 +293,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
       {/* Quota Form */}
       <Show when={!loading()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
+          <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
             <div class="space-y-6">
               {/* Max Requests Per Day */}
               <div class="space-y-2">
@@ -304,7 +304,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedRequests()}
                       onChange={e => setUnlimitedRequests(e.currentTarget.checked)}
-                      class="rounded border-default text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -316,7 +316,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedRequests()}
                   min="0"
                   placeholder="e.g., 10000"
-                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
                 <p class="text-xs text-secondary">
                   Maximum number of API requests allowed per day (UTC).
@@ -332,7 +332,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedStorage()}
                       onChange={e => setUnlimitedStorage(e.currentTarget.checked)}
-                      class="rounded border-default text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -343,7 +343,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   onInput={e => setMaxStorageBytes(e.currentTarget.value)}
                   disabled={unlimitedStorage()}
                   placeholder="e.g., 10GB, 500MB"
-                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
                 <p class="text-xs text-secondary">
                   Maximum storage quota. Use units like KB, MB, GB, or TB.
@@ -361,7 +361,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedSessions()}
                       onChange={e => setUnlimitedSessions(e.currentTarget.checked)}
-                      class="rounded border-default text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -373,7 +373,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedSessions()}
                   min="0"
                   placeholder="e.g., 5"
-                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
                 <p class="text-xs text-secondary">
                   Maximum number of sessions that can run simultaneously.
@@ -389,7 +389,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                       type="checkbox"
                       checked={unlimitedExecutors()}
                       onChange={e => setUnlimitedExecutors(e.currentTarget.checked)}
-                      class="rounded border-default text-brand focus:ring-brand"
+                      class="rounded border-bdr text-brand focus:ring-brand"
                     />
                     <span>Unlimited</span>
                   </label>
@@ -401,7 +401,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
                   disabled={unlimitedExecutors()}
                   min="0"
                   placeholder="e.g., 10"
-                  class="block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
+                  class="block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:bg-surface-hover/50 disabled:text-muted"
                 />
                 <p class="text-xs text-secondary">Maximum number of executor instances.</p>
               </div>
@@ -413,7 +413,7 @@ export function QuotaEditor(props: QuotaEditorProps) {
             <button
               type="button"
               onClick={handleReset}
-              class="rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
+              class="rounded-md border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover focus:outline-none focus:ring-2 focus:ring-brand focus:ring-offset-2"
             >
               Reset
             </button>

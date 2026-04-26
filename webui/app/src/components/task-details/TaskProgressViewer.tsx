@@ -51,11 +51,11 @@ export function TaskProgressViewer(props: TaskProgressViewerProps): JSX.Element 
         data-testid="task-progress-viewer"
       >
         <div
-          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-default rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
+          class="w-full max-w-lg max-h-[80vh] bg-surface-page border border-bdr rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden"
           onClick={e => e.stopPropagation()}
         >
           {/* Header with toggle */}
-          <div class="flex items-center justify-between px-4 py-2.5 border-b border-default flex-shrink-0">
+          <div class="flex items-center justify-between px-4 py-2.5 border-b border-bdr flex-shrink-0">
             <div class="flex items-center gap-3">
               {/* View toggle */}
               <div class="flex rounded-md border border-white/[0.08] overflow-hidden">

@@ -109,9 +109,9 @@ export function InputRequiredModal(props: InputRequiredModalProps): JSX.Element 
         class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm"
         data-testid="input-required-modal"
       >
-        <div class="w-full max-w-2xl max-h-[90vh] sm:max-h-[85vh] bg-surface-page border border-default rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden">
+        <div class="w-full max-w-2xl max-h-[90vh] sm:max-h-[85vh] bg-surface-page border border-bdr rounded-xl shadow-2xl shadow-black/50 flex flex-col overflow-hidden">
           {/* Header — two rows on mobile, one on desktop */}
-          <div class="px-4 sm:px-5 py-2.5 border-b border-default">
+          <div class="px-4 sm:px-5 py-2.5 border-b border-bdr">
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-2 min-w-0">
                 <span

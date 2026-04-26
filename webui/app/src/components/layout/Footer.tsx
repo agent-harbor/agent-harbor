@@ -138,7 +138,7 @@ export const Footer = () => {
   return (
     <footer
       class={`
-        flex items-center justify-between border-t border-default/60 bg-surface-card
+        flex items-center justify-between border-t border-bdr/60 bg-surface-card
         px-4 py-2 font-mono text-[9px] text-muted
       `}
       role="contentinfo"

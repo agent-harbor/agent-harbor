@@ -54,7 +54,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         'ring-2 ring-cyan-400/50 border-cyan-400/50 bg-cyan-500/5 shadow-[0_0_20px_rgba(0,255,247,0.15)]':
           props.isSelected,
         'border-brand/40 shadow-[0_0_15px_rgba(0,255,247,0.1)]': !props.isSelected && isPaused(),
-        'border-default': !props.isSelected && !isPaused(),
+        'border-bdr': !props.isSelected && !isPaused(),
       }}
       tabindex={props.isSelected ? '0' : '-1'}
       onClick={props.onSelect}
@@ -184,7 +184,7 @@ export const SessionCardView = (props: SessionCardViewProps) => {
                 }}
                 class={`
                   px-2.5 py-1 rounded text-[9px]
-                  bg-surface-hover text-secondary border border-default
+                  bg-surface-hover text-secondary border border-bdr
                   hover:bg-surface-overlay hover:text-primary transition-colors
                   focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
                   cursor-pointer

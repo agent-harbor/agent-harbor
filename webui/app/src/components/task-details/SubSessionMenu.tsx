@@ -245,7 +245,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         class={`
           fixed z-50
           min-w-[280px] max-w-[400px] max-h-[400px]
-          bg-surface-overlay border border-default rounded-lg
+          bg-surface-overlay border border-bdr rounded-lg
           shadow-lg shadow-black/50
           overflow-y-auto overflow-x-hidden
           backdrop-blur-sm
@@ -259,7 +259,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         data-testid="sub-session-menu"
       >
         {/* Header */}
-        <div class="px-3 py-2 border-b border-default">
+        <div class="px-3 py-2 border-b border-bdr">
           <h3 class="text-xs font-medium text-secondary uppercase tracking-wider">
             Session Branches
           </h3>
@@ -356,7 +356,7 @@ export function SubSessionMenu(props: SubSessionMenuProps): JSX.Element {
         </Show>
 
         {/* Footer hint */}
-        <div class="px-3 py-2 border-t border-default">
+        <div class="px-3 py-2 border-t border-bdr">
           <p class="text-[10px] text-muted">
             <kbd class="px-1 py-0.5 bg-surface-hover rounded text-secondary">↑↓</kbd>
             {' Navigate '}

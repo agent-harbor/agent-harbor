@@ -138,7 +138,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
           `}
           classList={{
             'text-brand border-brand/50 bg-brand/10': arenaMode(),
-            'text-muted border-default hover:text-secondary hover:border-default': !arenaMode(),
+            'text-muted border-bdr hover:text-secondary hover:border-bdr': !arenaMode(),
           }}
           aria-label="Toggle arena mode"
           title="Arena mode: run two agents side-by-side"
@@ -149,8 +149,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Repository badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-muted border-r border-default">
+          <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-muted border-r border-bdr">
               <Icon variant="folder" size="xs" />
             </span>
             <TomSelectComponent<DraftRepository>
@@ -173,8 +173,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Branch badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
-            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-default">
+          <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
+            <span class="px-1.5 py-1 flex items-center gap-1 text-brand border-r border-bdr">
               <Icon variant="book" size="xs" />
             </span>
             <TomSelectComponent
@@ -194,9 +194,9 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
 
         {/* Model badge-style selector */}
         <div class="flex items-center">
-          <div class="bg-surface-hover/80 rounded-md border border-default flex items-center h-7">
+          <div class="bg-surface-hover/80 rounded-md border border-bdr flex items-center h-7">
             <span
-              class="px-1.5 py-1 flex items-center gap-1 border-r border-default"
+              class="px-1.5 py-1 flex items-center gap-1 border-r border-bdr"
               classList={{
                 'text-brand': arenaMode(),
                 'text-purple-400': !arenaMode(),
@@ -238,8 +238,8 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               text-[11px] flex items-center justify-center
               h-7 w-7
               border rounded-md
-              text-muted border-default
-              hover:text-primary hover:border-default
+              text-muted border-bdr
+              hover:text-primary hover:border-bdr
               transition-colors duration-150 cursor-pointer
               focus-visible:ring-2 focus-visible:ring-cyan-400
               focus-visible:ring-offset-1 focus-visible:ring-offset-surface-card
@@ -268,7 +268,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
               'text-green-400 border-green-900/50 bg-green-900/10 hover:bg-green-900/20': Boolean(
                 props.canSubmit && !props.isSubmitting,
               ),
-              'text-muted border-default bg-transparent cursor-not-allowed': Boolean(
+              'text-muted border-bdr bg-transparent cursor-not-allowed': Boolean(
                 !props.canSubmit || props.isSubmitting,
               ),
             }}

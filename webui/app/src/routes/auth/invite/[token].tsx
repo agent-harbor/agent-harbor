@@ -64,7 +64,7 @@ export default function AcceptInviteRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-default bg-surface-card p-8">
+          <div class="rounded-lg border border-bdr bg-surface-card p-8">
             {/* Loading state */}
             <Show when={state() === 'submitting'}>
               <div class="flex flex-col items-center gap-3">
@@ -116,7 +116,7 @@ export default function AcceptInviteRoute() {
                 </A>
                 <A
                   href={`/auth/signup?invite=${params['token']}${invitation()?.email ? `&email=${encodeURIComponent(invitation()!.email!)}` : ''}`}
-                  class="flex w-full items-center justify-center rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-primary transition-colors hover:bg-surface-hover"
+                  class="flex w-full items-center justify-center rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-primary transition-colors hover:bg-surface-hover"
                 >
                   Create a new account
                 </A>

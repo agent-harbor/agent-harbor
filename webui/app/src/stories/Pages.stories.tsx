@@ -465,7 +465,7 @@ const AppPageLayout = (props: {
                   </kbd>
                 </div>
                 <Show when={searchQuery().length > 0}>
-                  <div class="absolute top-full right-0 mt-1 w-80 rounded-lg border border-default bg-surface-page shadow-lg shadow-black/30 z-50 max-h-64 overflow-y-auto">
+                  <div class="absolute top-full right-0 mt-1 w-80 rounded-lg border border-bdr bg-surface-page shadow-lg shadow-black/30 z-50 max-h-64 overflow-y-auto">
                     <div class="p-3 text-xs text-muted text-center">
                       Type to search across specs, tasks, and sessions...
                     </div>
@@ -524,8 +524,8 @@ const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-subtle bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-subtle px-6">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr-subtle bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-bdr-subtle px-6">
             <span class="text-lg font-semibold text-heading">Admin</span>
           </div>
           <nav class="mt-6 px-3">
@@ -572,8 +572,8 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-subtle bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-subtle px-6">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr-subtle bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-bdr-subtle px-6">
             <span class="text-lg font-semibold text-heading">Portal</span>
           </div>
           <nav class="mt-6 px-3">
@@ -1053,11 +1053,11 @@ const TaskDetailsContent = (props: {
                 <div
                   class={`
                     ${isFileListPinned() ? '' : 'absolute left-0 right-0 z-30 shadow-lg shadow-black/30'}
-                    mt-2 rounded-lg border border-default bg-surface-overlay
+                    mt-2 rounded-lg border border-bdr bg-surface-overlay
                   `}
                 >
                   {/* Pin toggle */}
-                  <div class="flex items-center justify-between px-3 py-2 border-b border-default">
+                  <div class="flex items-center justify-between px-3 py-2 border-b border-bdr">
                     <span class="text-[10px] text-muted uppercase tracking-wide font-bold">
                       Changed files
                     </span>
@@ -1755,7 +1755,7 @@ export const NewTaskPage: Story = {
       >
         <div class="flex h-full bg-surface-page" data-testid="new-task-page">
           {/* LEFT: Task list with New Task button */}
-          <div class="w-72 flex-shrink-0 flex flex-col border-r border-default bg-surface-overlay">
+          <div class="w-72 flex-shrink-0 flex flex-col border-r border-bdr bg-surface-overlay">
             <div class="p-2">
               <button class="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-brand/10 border border-brand/30 text-brand text-xs font-bold hover:bg-brand/20 transition-colors cursor-pointer">
                 <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1846,7 +1846,7 @@ export const AdminDashboardPage: Story = {
           <h1 class="text-xl font-medium text-heading">Dashboard</h1>
           <p class="mt-1 text-sm text-secondary">Overview of your Agent Harbor deployment.</p>
         </div>
-        <div class="rounded-lg border border-subtle bg-surface-overlay p-8 text-center">
+        <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-8 text-center">
           <p class="text-secondary">Dashboard stats will load from the API.</p>
           <p class="text-xs text-muted mt-2">
             In production, this shows tenant counts, session metrics, and quick actions.

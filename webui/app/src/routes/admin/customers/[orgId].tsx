@@ -118,7 +118,7 @@ function statusBadgeClasses(color: string): string {
     case 'red':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -129,7 +129,7 @@ function roleBadgeClasses(role: string): string {
     case 'operator':
       return 'bg-yellow-900/40 text-yellow-400 border-yellow-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -143,7 +143,7 @@ function invoiceStatusClasses(status: string): string {
     case 'uncollectible':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -185,7 +185,7 @@ export default function CustomerDetailsRoute() {
           </Show>
 
           <div
-            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="org-info-card"
           >
             <div class="flex items-start justify-between">
@@ -231,7 +231,7 @@ export default function CustomerDetailsRoute() {
           </div>
 
           <div
-            class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+            class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="members-section"
           >
             <h2 class="mb-4 font-mono text-lg font-semibold text-primary">
@@ -239,7 +239,7 @@ export default function CustomerDetailsRoute() {
             </h2>
             <table class="w-full">
               <thead>
-                <tr class="border-b border-default">
+                <tr class="border-b border-bdr">
                   <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                     Name
                   </th>
@@ -257,7 +257,7 @@ export default function CustomerDetailsRoute() {
               <tbody>
                 <For each={detail().members}>
                   {member => (
-                    <tr class="border-b border-subtle last:border-0">
+                    <tr class="border-b border-bdr-subtle last:border-0">
                       <td class="px-4 py-2 font-mono text-sm text-primary">{member.name}</td>
                       <td class="px-4 py-2 font-mono text-sm text-secondary">{member.email}</td>
                       <td class="px-4 py-2">
@@ -280,7 +280,7 @@ export default function CustomerDetailsRoute() {
           <Show when={detail().subscriptionInfo}>
             {subInfo => (
               <div
-                class="mb-8 rounded-lg border border-default bg-surface-card p-6"
+                class="mb-8 rounded-lg border border-bdr bg-surface-card p-6"
                 data-testid="subscription-section"
               >
                 <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Subscription</h2>
@@ -316,7 +316,7 @@ export default function CustomerDetailsRoute() {
           </Show>
 
           <div
-            class="rounded-lg border border-default bg-surface-card p-6"
+            class="rounded-lg border border-bdr bg-surface-card p-6"
             data-testid="invoices-section"
           >
             <h2 class="mb-4 font-mono text-lg font-semibold text-primary">Recent Invoices</h2>
@@ -326,7 +326,7 @@ export default function CustomerDetailsRoute() {
             >
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-2 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Invoice #
                     </th>
@@ -347,7 +347,7 @@ export default function CustomerDetailsRoute() {
                 <tbody>
                   <For each={detail().recentInvoices}>
                     {invoice => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-2 font-mono text-sm text-primary">
                           {invoice.number ?? '\u2014'}
                         </td>

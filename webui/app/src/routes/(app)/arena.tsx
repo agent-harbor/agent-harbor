@@ -56,11 +56,11 @@ const THINKING_LEVELS: ThinkingLevel[] = ['instant', 'think', 'xthink', 'deep-th
 const VOTE_OPTIONS: { result: ArenaBattleResult; label: string; style: string }[] = [
   { result: 'model_a', label: 'A is better', style: 'bg-brand text-on-brand' },
   { result: 'model_b', label: 'B is better', style: 'bg-brand text-on-brand' },
-  { result: 'tie', label: 'Tie', style: 'bg-surface-elevated text-primary border border-default' },
+  { result: 'tie', label: 'Tie', style: 'bg-surface-elevated text-primary border border-bdr' },
   {
     result: 'both_bad',
     label: 'Both bad',
-    style: 'bg-surface-elevated text-secondary border border-default',
+    style: 'bg-surface-elevated text-secondary border border-bdr',
   },
 ];
 
@@ -121,7 +121,7 @@ export default function ArenaPage() {
 
       <div class="flex h-full flex-col">
         {/* Header with category tabs */}
-        <div class="border-b border-default px-6">
+        <div class="border-b border-bdr px-6">
           <div class="flex items-center justify-between">
             <h1 class="py-4 text-xl font-semibold text-primary">Arena</h1>
           </div>
@@ -158,7 +158,7 @@ export default function ArenaPage() {
                   ? 'Enter your research brief...'
                   : 'Enter your question...'
               }
-              class="w-full rounded-lg border border-default bg-surface p-4 text-primary placeholder:text-muted focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+              class="w-full rounded-lg border border-bdr bg-surface p-4 text-primary placeholder:text-muted focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
               rows={4}
               disabled={battle().phase !== 'idle'}
             />
@@ -167,7 +167,7 @@ export default function ArenaPage() {
             <div class="flex flex-wrap items-center gap-4">
               {/* Thinking level pills */}
               <div
-                class="flex rounded-lg border border-default"
+                class="flex rounded-lg border border-bdr"
                 role="radiogroup"
                 aria-label="Thinking level"
               >
@@ -195,7 +195,7 @@ export default function ArenaPage() {
                 <select
                   value={mode()}
                   onChange={e => setMode(e.currentTarget.value as ArenaMode)}
-                  class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                  class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                   aria-label="Arena mode"
                 >
                   <For each={ARENA_MODES}>
@@ -232,7 +232,7 @@ export default function ArenaPage() {
             <Show when={battle().phase !== 'idle'}>
               <div class="grid grid-cols-2 gap-4 mt-6">
                 {/* Model A pane */}
-                <div class="rounded-lg border border-default bg-surface p-4">
+                <div class="rounded-lg border border-bdr bg-surface p-4">
                   <div class="mb-3 flex items-center gap-2">
                     <span class="text-sm font-semibold text-primary">Model A</span>
                     <Show when={battle().phase === 'revealed' && battle().revealedModelA}>
@@ -270,7 +270,7 @@ export default function ArenaPage() {
                 </div>
 
                 {/* Model B pane */}
-                <div class="rounded-lg border border-default bg-surface p-4">
+                <div class="rounded-lg border border-bdr bg-surface p-4">
                   <div class="mb-3 flex items-center gap-2">
                     <span class="text-sm font-semibold text-primary">Model B</span>
                     <Show when={battle().phase === 'revealed' && battle().revealedModelB}>
@@ -333,7 +333,7 @@ export default function ArenaPage() {
                   </span>
                   <button
                     onClick={handleNewBattle}
-                    class="rounded-lg border border-default bg-surface px-4 py-2 text-sm font-medium text-primary transition-colors hover:bg-surface-elevated"
+                    class="rounded-lg border border-bdr bg-surface px-4 py-2 text-sm font-medium text-primary transition-colors hover:bg-surface-elevated"
                   >
                     New Battle
                   </button>

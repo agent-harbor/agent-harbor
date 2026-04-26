@@ -274,7 +274,7 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
     <StorybookProviders>
       <div class="flex h-[600px] flex-col bg-surface">
         {/* Header */}
-        <div class="border-b border-default px-6">
+        <div class="border-b border-bdr px-6">
           <h1 class="py-4 text-xl font-semibold text-primary">Leaderboard</h1>
           <nav class="flex gap-0">
             <For each={LEADERBOARD_CATEGORIES}>
@@ -294,11 +294,11 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
         </div>
 
         {/* Filters */}
-        <div class="flex items-center gap-4 border-b border-default px-6 py-3">
+        <div class="flex items-center gap-4 border-b border-bdr px-6 py-3">
           <Show when={props.category === 'coding'}>
             <div class="relative">
               <select
-                class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                 value={props.selectedLanguage ?? 'all'}
               >
                 <For each={[...CODING_LANGUAGES]}>
@@ -330,7 +330,7 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
             </div>
           </Show>
           <div class="relative">
-            <select class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
+            <select class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none">
               <option>All Time</option>
               <option>Last 30 Days</option>
               <option>Last 7 Days</option>
@@ -365,7 +365,7 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
           >
             <table class="w-full text-left text-sm">
               <thead>
-                <tr class="border-b border-default text-xs font-medium uppercase tracking-wider text-muted">
+                <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-muted">
                   <th class="px-3 py-3 w-16">Rank</th>
                   <th class="px-3 py-3">Model</th>
                   <th class="px-3 py-3">Provider</th>
@@ -378,7 +378,7 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
               <tbody>
                 <For each={props.ratings}>
                   {(rating, index) => (
-                    <tr class="border-b border-default last:border-0 hover:bg-surface-elevated transition-colors">
+                    <tr class="border-b border-bdr last:border-0 hover:bg-surface-elevated transition-colors">
                       <td class="px-3 py-3 text-center font-medium">{getRankBadge(index() + 1)}</td>
                       <td class="px-3 py-3 font-medium text-primary">{rating.modelName}</td>
                       <td class="px-3 py-3">
@@ -414,7 +414,7 @@ function LeaderboardStoryView(props: LeaderboardStoryProps) {
 
         {/* Footer */}
         <Show when={props.ratings.length > 0}>
-          <div class="flex items-center justify-between border-t border-default px-6 py-3 text-xs text-muted">
+          <div class="flex items-center justify-between border-t border-bdr px-6 py-3 text-xs text-muted">
             <span>{props.totalBattles} total battles</span>
             <span>Last updated: {props.lastUpdated}</span>
           </div>

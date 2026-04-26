@@ -63,27 +63,27 @@ export default function LoginRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-default bg-surface-card p-8">
+          <div class="rounded-lg border border-bdr bg-surface-card p-8">
             {/* OAuth placeholder buttons */}
             <div class="mb-6 space-y-3">
               <button
                 type="button"
                 disabled
-                class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
+                class="flex w-full items-center justify-center gap-2 rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
               >
                 Continue with GitHub
               </button>
               <button
                 type="button"
                 disabled
-                class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
+                class="flex w-full items-center justify-center gap-2 rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
               >
                 Continue with Google
               </button>
               <button
                 type="button"
                 disabled
-                class="flex w-full items-center justify-center gap-2 rounded-md border border-default bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
+                class="flex w-full items-center justify-center gap-2 rounded-md border border-bdr bg-surface-overlay px-4 py-2.5 font-mono text-sm text-secondary opacity-60"
               >
                 Continue with GitLab
               </button>
@@ -91,7 +91,7 @@ export default function LoginRoute() {
 
             <div class="relative mb-6">
               <div class="absolute inset-0 flex items-center">
-                <div class="w-full border-t border-default" />
+                <div class="w-full border-t border-bdr" />
               </div>
               <div class="relative flex justify-center text-xs">
                 <span class="bg-surface-card px-2 text-muted">or</span>
@@ -116,7 +116,7 @@ export default function LoginRoute() {
                   value={email()}
                   onInput={e => setEmail(e.currentTarget.value)}
                   placeholder="you@example.com"
-                  class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                  class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 />
                 <Show when={errors()['email']}>
                   <p class="mt-1 text-xs text-status-error">{errors()['email']}</p>
@@ -141,7 +141,7 @@ export default function LoginRoute() {
                   value={password()}
                   onInput={e => setPassword(e.currentTarget.value)}
                   placeholder="********"
-                  class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                  class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 />
                 <Show when={errors()['password']}>
                   <p class="mt-1 text-xs text-status-error">{errors()['password']}</p>

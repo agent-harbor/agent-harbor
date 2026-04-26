@@ -69,8 +69,8 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
   return (
     <StorybookProviders>
       <div class="flex h-screen bg-surface-page">
-        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-overlay md:block">
-          <div class="flex h-16 items-center border-b border-default px-6">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-overlay md:block">
+          <div class="flex h-16 items-center border-b border-bdr px-6">
             <span class="text-lg font-semibold text-heading">Portal</span>
           </div>
           <nav class="mt-6 px-3">

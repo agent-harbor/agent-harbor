@@ -84,9 +84,9 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
   return (
     <div class="flex h-full min-h-0">
       {/* Sidebar */}
-      <div class="flex w-72 shrink-0 flex-col border-r border-subtle bg-surface-page">
+      <div class="flex w-72 shrink-0 flex-col border-r border-bdr-subtle bg-surface-page">
         {/* Search input */}
-        <div class="border-b border-subtle p-3">
+        <div class="border-b border-bdr-subtle p-3">
           <div class="relative">
             <svg
               class="absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted"
@@ -105,7 +105,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
             <input
               type="text"
               placeholder="Search memory files..."
-              class="w-full rounded-lg border border-subtle bg-surface-card py-1.5 pl-8 pr-3 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="w-full rounded-lg border border-bdr-subtle bg-surface-card py-1.5 pl-8 pr-3 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
               value={searchQuery()}
               onInput={e => setSearchQuery(e.currentTarget.value)}
             />
@@ -113,7 +113,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
         </div>
 
         {/* Type filter badges */}
-        <div class="flex flex-wrap gap-1.5 border-b border-subtle p-3">
+        <div class="flex flex-wrap gap-1.5 border-b border-bdr-subtle p-3">
           <For each={ALL_TYPES}>
             {type => {
               const color = getMemoryTypeColor(type);
@@ -223,7 +223,7 @@ export const MemoryBrowser = (props: MemoryBrowserProps) => {
             return (
               <>
                 {/* File header */}
-                <div class="flex items-center gap-3 border-b border-subtle px-4 py-3">
+                <div class="flex items-center gap-3 border-b border-bdr-subtle px-4 py-3">
                   <span
                     class={`inline-flex items-center rounded-full border px-2 py-0.5 text-xs font-medium ${colorClasses}`}
                   >

@@ -104,7 +104,7 @@ function QuickAction(props: { title: string; description: string; href: string; 
   return (
     <A
       href={props.href}
-      class="group relative flex items-center space-x-3 rounded-lg border border-default bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40"
+      class="group relative flex items-center space-x-3 rounded-lg border border-bdr bg-surface-overlay px-6 py-5 shadow-sm hover:border-brand/40"
     >
       <div class="flex-shrink-0">
         <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand text-black group-hover:bg-brand-hover">
@@ -224,7 +224,7 @@ export default function AdminDashboard() {
                         View all
                       </A>
                     </div>
-                    <div class="mt-4 overflow-hidden rounded-lg border border-default bg-surface-overlay shadow-sm">
+                    <div class="mt-4 overflow-hidden rounded-lg border border-bdr bg-surface-overlay shadow-sm">
                       <Show
                         when={dashboardData().recentTenants.length > 0}
                         fallback={

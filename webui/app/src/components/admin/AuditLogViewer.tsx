@@ -276,12 +276,12 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
         <button
           onClick={() => void exportToCsv()}
           disabled={exporting() || entries().length === 0}
-          class="inline-flex items-center rounded-lg border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:opacity-50"
+          class="inline-flex items-center rounded-lg border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:opacity-50"
         >
           <Show
             when={!exporting()}
             fallback={
-              <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-default border-t-transparent" />
+              <div class="mr-2 h-4 w-4 animate-spin rounded-full border-2 border-bdr border-t-transparent" />
             }
           >
             <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -298,7 +298,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       </div>
 
       {/* Filters */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-4">
+      <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-4">
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {/* Tenant Filter */}
           <Show when={!props.tenantId}>
@@ -309,7 +309,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 value={tenantFilter()}
                 onInput={e => setTenantFilter(e.currentTarget.value)}
                 placeholder="Filter by tenant..."
-                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
             </div>
           </Show>
@@ -322,7 +322,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               value={sessionFilter()}
               onInput={e => setSessionFilter(e.currentTarget.value)}
               placeholder="Filter by session..."
-              class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -333,7 +333,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               <select
                 value={eventTypeFilter()}
                 onChange={e => setEventTypeFilter(e.currentTarget.value)}
-                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               >
                 <option value="">All Types</option>
                 <option value="fs_access_decision">FS Access Decision</option>
@@ -367,7 +367,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               value={pathFilter()}
               onInput={e => setPathFilter(e.currentTarget.value)}
               placeholder="Filter by path..."
-              class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -378,7 +378,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               type="datetime-local"
               value={startDate()}
               onInput={e => setStartDate(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -389,7 +389,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
               type="datetime-local"
               value={endDate()}
               onInput={e => setEndDate(e.currentTarget.value)}
-              class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 text-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
             />
           </div>
 
@@ -400,7 +400,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 type="checkbox"
                 checked={deniedOnly()}
                 onChange={e => setDeniedOnly(e.currentTarget.checked)}
-                class="rounded border-default text-brand focus:ring-brand"
+                class="rounded border-bdr text-brand focus:ring-brand"
               />
               <span class="text-sm text-primary">Denied only</span>
             </label>
@@ -416,7 +416,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
             </button>
             <button
               onClick={clearFilters}
-              class="rounded-lg border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
+              class="rounded-lg border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover"
             >
               Clear
             </button>
@@ -451,8 +451,8 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Audit Log Table */}
       <Show when={!loading() && entries().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay">
-          <table class="min-w-full divide-y divide-border-subtle">
+        <div class="overflow-hidden rounded-lg border border-bdr-subtle bg-surface-overlay">
+          <table class="min-w-full divide-y divide-bdr-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th
@@ -490,7 +490,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
+            <tbody class="divide-y divide-bdr-subtle bg-surface-overlay">
               <For each={entries()}>
                 {entry => (
                   <>
@@ -592,7 +592,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Empty State */}
       <Show when={!loading() && entries().length === 0}>
-        <div class="rounded-lg border-2 border-dashed border-default/60 p-12 text-center">
+        <div class="rounded-lg border-2 border-dashed border-bdr/60 p-12 text-center">
           <svg
             class="mx-auto h-12 w-12 text-secondary"
             fill="none"
@@ -615,19 +615,19 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Pagination */}
       <Show when={!loading() && total() > limit()}>
-        <div class="flex items-center justify-between border-t border-default bg-surface-overlay px-4 py-3 sm:px-6">
+        <div class="flex items-center justify-between border-t border-bdr bg-surface-overlay px-4 py-3 sm:px-6">
           <div class="flex flex-1 justify-between sm:hidden">
             <button
               onClick={prevPage}
               disabled={offset() === 0}
-              class="relative inline-flex items-center rounded-lg border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative inline-flex items-center rounded-lg border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               Previous
             </button>
             <button
               onClick={nextPage}
               disabled={offset() + limit() >= total()}
-              class="relative ml-3 inline-flex items-center rounded-md border border-default bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+              class="relative ml-3 inline-flex items-center rounded-md border border-bdr bg-surface-overlay px-4 py-2 text-sm font-medium text-primary hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
             >
               Next
             </button>
@@ -647,14 +647,14 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 <button
                   onClick={prevPage}
                   disabled={offset() === 0}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Previous
                 </button>
                 <button
                   onClick={nextPage}
                   disabled={offset() + limit() >= total()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-bdr hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Next
                 </button>

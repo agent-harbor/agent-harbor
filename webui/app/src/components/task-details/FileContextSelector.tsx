@@ -123,7 +123,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between p-4 border-b border-default">
+          <div class="flex items-center justify-between p-4 border-b border-bdr">
             <h2 class="text-lg font-semibold text-heading">Select Files for Context</h2>
             <button
               onClick={handleClose}
@@ -142,13 +142,13 @@ export function FileContextSelector(props: FileContextSelectorProps) {
           </div>
 
           {/* Search Bar */}
-          <div class="p-4 border-b border-default">
+          <div class="p-4 border-b border-bdr">
             <input
               type="text"
               value={searchQuery()}
               onInput={handleSearchInput}
               placeholder="Search files (fuzzy matching)..."
-              class="w-full px-3 py-2 border border-default rounded-md
+              class="w-full px-3 py-2 border border-bdr rounded-md
                      bg-surface-hover text-heading
                      placeholder-muted dark:placeholder-muted
                      focus:outline-none focus:ring-2 focus:ring-blue-500"
@@ -156,7 +156,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
           </div>
 
           {/* Token Count Display */}
-          <div class="px-4 py-2 bg-surface-overlay border-b border-default">
+          <div class="px-4 py-2 bg-surface-overlay border-b border-bdr">
             <div class="flex items-center justify-between text-sm">
               <span class="text-primary">Selected: {viewModel.selectedFiles.length} file(s)</span>
               <span class="font-medium text-brand-primary">
@@ -178,7 +178,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
               <div class="space-y-2">
                 <For each={viewModel.filteredFiles}>
                   {file => (
-                    <div class="border border-default rounded-md overflow-hidden">
+                    <div class="border border-bdr rounded-md overflow-hidden">
                       {/* File Header */}
                       <div class="flex items-center p-3 bg-surface-overlay">
                         <input
@@ -223,7 +223,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
 
                       {/* File Preview (expanded) */}
                       <Show when={viewModel.isPreviewExpanded(file.path)}>
-                        <div class="p-3 bg-surface-hover border-t border-default">
+                        <div class="p-3 bg-surface-hover border-t border-bdr">
                           <div class="text-xs text-secondary mb-2">
                             Preview (actual file content would be loaded here)
                           </div>
@@ -235,7 +235,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
 
                       {/* Inclusion Mode Selector (if file is selected) */}
                       <Show when={viewModel.isFileSelected(file.path)}>
-                        <div class="p-3 bg-surface-hover border-t border-default">
+                        <div class="p-3 bg-surface-hover border-t border-bdr">
                           <label class="text-xs font-medium text-primary mb-2 block">
                             Inclusion Mode:
                           </label>
@@ -281,7 +281,7 @@ export function FileContextSelector(props: FileContextSelectorProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between p-4 border-t border-default">
+          <div class="flex items-center justify-between p-4 border-t border-bdr">
             <button
               onClick={handleClearSelection}
               class="px-4 py-2 text-sm text-primary

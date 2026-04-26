@@ -54,7 +54,7 @@ export interface ConfigurationPanelProps {
 function sourceBadgeClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'muted':
-      return 'bg-surface-hover/50 text-secondary border-default';
+      return 'bg-surface-hover/50 text-secondary border-bdr';
     case 'error':
       return 'bg-red-400/10 text-red-400 border-red-400/20';
     case 'info':
@@ -64,7 +64,7 @@ function sourceBadgeClass(semanticColor: string): string {
     case 'warning':
       return 'bg-amber-400/10 text-amber-400 border-amber-400/20';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -135,7 +135,7 @@ function ConfigRow(props: {
 
   return (
     <div
-      class="flex items-center gap-3 py-2 px-3 border-b border-default/50 last:border-b-0 group hover:bg-white/[0.02]"
+      class="flex items-center gap-3 py-2 px-3 border-b border-bdr/50 last:border-b-0 group hover:bg-white/[0.02]"
       data-testid={`config-row-${props.entry.key}`}
     >
       {/* Key */}
@@ -178,7 +178,7 @@ function ConfigRow(props: {
                   disabled={!props.entry.editable}
                   value={props.entry.value}
                   onChange={e => props.onUpdate?.(props.entry.key, e.currentTarget.value)}
-                  class={`appearance-none text-sm font-mono bg-transparent border border-default/50 rounded px-1 py-0.5 pr-6 ${
+                  class={`appearance-none text-sm font-mono bg-transparent border border-bdr/50 rounded px-1 py-0.5 pr-6 ${
                     props.entry.editable
                       ? 'text-primary cursor-pointer'
                       : 'text-muted cursor-not-allowed'
@@ -308,7 +308,7 @@ export function ConfigurationPanel(props: ConfigurationPanelProps): JSX.Element 
             placeholder="Search configuration..."
             value={searchQuery()}
             onInput={e => setSearchQuery(e.currentTarget.value)}
-            class="w-full pl-9 pr-3 py-2 text-sm bg-surface-hover border border-default rounded-lg text-primary placeholder:text-muted focus:outline-none focus:border-cyan-400/50"
+            class="w-full pl-9 pr-3 py-2 text-sm bg-surface-hover border border-bdr rounded-lg text-primary placeholder:text-muted focus:outline-none focus:border-cyan-400/50"
             data-testid="config-search"
           />
         </div>
@@ -321,11 +321,11 @@ export function ConfigurationPanel(props: ConfigurationPanelProps): JSX.Element 
             const entries = () => groupedEntries().get(section) || [];
             return (
               <div
-                class="rounded-lg border border-default overflow-hidden"
+                class="rounded-lg border border-bdr overflow-hidden"
                 data-testid={`config-section-${section}`}
               >
                 {/* Section header */}
-                <div class="px-3 py-2 bg-surface-hover/50 border-b border-default">
+                <div class="px-3 py-2 bg-surface-hover/50 border-b border-bdr">
                   <span class="text-xs font-medium text-secondary capitalize">{section}</span>
                   <span class="text-[10px] text-muted ml-2">{entries().length} entries</span>
                 </div>

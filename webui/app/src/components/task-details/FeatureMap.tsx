@@ -218,7 +218,7 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
 
   return (
     <div
-      class="relative bg-surface-page border border-default rounded-lg overflow-hidden flex flex-col"
+      class="relative bg-surface-page border border-bdr rounded-lg overflow-hidden flex flex-col"
       style={{ 'max-height': '85vh', 'min-height': '200px' }}
       data-testid="feature-map"
       onPointerMove={onGlobalPointerMove}

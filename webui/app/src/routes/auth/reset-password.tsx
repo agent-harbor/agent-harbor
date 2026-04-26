@@ -104,7 +104,7 @@ export default function ResetPasswordRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-default bg-surface-card p-8">
+          <div class="rounded-lg border border-bdr bg-surface-card p-8">
             <Show when={serverError()}>
               <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                 {serverError()}
@@ -142,7 +142,7 @@ export default function ResetPasswordRoute() {
                       value={email()}
                       onInput={e => setEmail(e.currentTarget.value)}
                       placeholder="you@example.com"
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                     <Show when={emailError()}>
                       <p class="mt-1 text-xs text-status-error">{emailError()}</p>
@@ -195,7 +195,7 @@ export default function ResetPasswordRoute() {
                       value={newPassword()}
                       onInput={e => setNewPassword(e.currentTarget.value)}
                       placeholder="Min. 8 characters"
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                     <Show when={passwordError()}>
                       <p class="mt-1 text-xs text-status-error">{passwordError()}</p>
@@ -214,7 +214,7 @@ export default function ResetPasswordRoute() {
                       value={confirmPassword()}
                       onInput={e => setConfirmPassword(e.currentTarget.value)}
                       placeholder="Re-enter password"
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                     <Show when={confirmError()}>
                       <p class="mt-1 text-xs text-status-error">{confirmError()}</p>

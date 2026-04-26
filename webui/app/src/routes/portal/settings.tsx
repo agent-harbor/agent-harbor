@@ -44,7 +44,7 @@ function planBadgeClasses(plan: string): string {
     case 'team':
       return 'bg-cyan-900/40 text-cyan-400 border-cyan-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -137,7 +137,7 @@ export default function SettingsRoute() {
             </div>
           </Show>
 
-          <div class="mb-8 rounded-lg border border-default bg-surface-card p-6">
+          <div class="mb-8 rounded-lg border border-bdr bg-surface-card p-6">
             <h2 class="mb-4 font-mono text-lg font-semibold text-primary">
               Organization Information
             </h2>
@@ -157,7 +157,7 @@ export default function SettingsRoute() {
                       setNameError('');
                       setSaveSuccess(false);
                     }}
-                    class="flex-1 rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="flex-1 rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <button
                     type="submit"
@@ -179,7 +179,7 @@ export default function SettingsRoute() {
 
               <div>
                 <label class="mb-1.5 block font-mono text-sm text-primary">Slug</label>
-                <div class="rounded-md border border-default bg-surface-overlay/50 px-3 py-2 font-mono text-sm text-secondary">
+                <div class="rounded-md border border-bdr bg-surface-overlay/50 px-3 py-2 font-mono text-sm text-secondary">
                   {orgSettings().slug}
                 </div>
               </div>
@@ -222,7 +222,7 @@ export default function SettingsRoute() {
 
           <Show when={showDeleteModal()}>
             <div class="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-              <div class="w-full max-w-md rounded-lg border border-default bg-surface-card p-6">
+              <div class="w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6">
                 <h2 class="mb-2 font-mono text-lg font-bold text-status-error">
                   Delete Organization
                 </h2>
@@ -243,7 +243,7 @@ export default function SettingsRoute() {
                     value={deleteSlugInput()}
                     onInput={e => setDeleteSlugInput(e.currentTarget.value)}
                     placeholder="Type the organization slug to confirm"
-                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-red-400 focus:outline-none focus:ring-1 focus:ring-red-400"
+                    class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-red-400 focus:outline-none focus:ring-1 focus:ring-red-400"
                   />
                 </div>
 
@@ -251,7 +251,7 @@ export default function SettingsRoute() {
                   <button
                     type="button"
                     onClick={() => setShowDeleteModal(false)}
-                    class="rounded-md border border-default px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
+                    class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-secondary transition-colors hover:text-primary"
                   >
                     Cancel
                   </button>

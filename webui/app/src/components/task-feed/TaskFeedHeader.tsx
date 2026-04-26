@@ -62,7 +62,7 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
   };
 
   return (
-    <div class="flex items-center gap-4 border-b border-default/60 px-4 py-2 text-xs">
+    <div class="flex items-center gap-4 border-b border-bdr/60 px-4 py-2 text-xs">
       <span class="font-bold text-secondary uppercase tracking-wide">Existing tasks</span>
 
       <div class="flex items-center gap-3 text-muted" role="group" aria-label="Task filters">
@@ -70,7 +70,7 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
           <span class="text-muted">Repo</span>
           <select
             data-testid="repo-filter"
-            class="cursor-pointer appearance-none rounded-md border border-default bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            class="cursor-pointer appearance-none rounded-md border border-bdr bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
             style={{
               'background-image': `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")`,
               'background-repeat': 'no-repeat',
@@ -96,7 +96,7 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
           <select
             id="status-filter"
             data-testid="status-filter"
-            class="cursor-pointer appearance-none rounded-md border border-default bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
+            class="cursor-pointer appearance-none rounded-md border border-bdr bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
             style={{
               'background-image': `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")`,
               'background-repeat': 'no-repeat',

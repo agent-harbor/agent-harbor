@@ -106,7 +106,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       {/* Add credential form */}
       <Show when={showAddForm()}>
         <form
-          class="rounded-lg border border-subtle bg-surface-card p-4 space-y-3"
+          class="rounded-lg border border-bdr-subtle bg-surface-card p-4 space-y-3"
           onSubmit={handleAdd}
         >
           <div class="grid grid-cols-2 gap-3">
@@ -114,7 +114,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Agent Type</label>
               <div class="relative">
                 <select
-                  class="appearance-none cursor-pointer w-full rounded-lg border border-subtle bg-surface-page px-3 py-1.5 pr-8 text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                  class="appearance-none cursor-pointer w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 pr-8 text-sm text-heading focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   value={newAgentType()}
                   onChange={e => setNewAgentType(e.currentTarget.value)}
                 >
@@ -140,7 +140,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
               <label class="mb-1 block text-xs font-medium text-muted">Account Label</label>
               <input
                 type="text"
-                class="w-full rounded-lg border border-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                 placeholder="e.g., work@company.com"
                 value={newAccountLabel()}
                 onInput={e => setNewAccountLabel(e.currentTarget.value)}
@@ -153,7 +153,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
             </label>
             <input
               type="password"
-              class="w-full rounded-lg border border-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+              class="w-full rounded-lg border border-bdr-subtle bg-surface-page px-3 py-1.5 text-sm text-heading placeholder:text-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
               placeholder="sk-..."
               value={newCredentialData()}
               onInput={e => setNewCredentialData(e.currentTarget.value)}
@@ -181,7 +181,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
       <Show
         when={props.credentials.length > 0}
         fallback={
-          <div class="rounded-lg border border-subtle bg-surface-card px-4 py-12 text-center">
+          <div class="rounded-lg border border-bdr-subtle bg-surface-card px-4 py-12 text-center">
             <svg
               class="mx-auto mb-3 h-10 w-10 text-muted opacity-30"
               fill="none"
@@ -202,10 +202,10 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
           </div>
         }
       >
-        <div class="overflow-hidden rounded-lg border border-subtle">
+        <div class="overflow-hidden rounded-lg border border-bdr-subtle">
           <table class="w-full text-sm">
             <thead>
-              <tr class="border-b border-subtle bg-surface-card/50">
+              <tr class="border-b border-bdr-subtle bg-surface-card/50">
                 <th class="px-4 py-2.5 text-left text-xs font-medium uppercase tracking-wider text-muted">
                   Agent
                 </th>
@@ -236,7 +236,7 @@ export const CredentialsManager = (props: CredentialsManagerProps) => {
                   const iconPath = ICON_PATHS[iconName] ?? ICON_PATHS['key'];
 
                   return (
-                    <tr class="border-b border-subtle last:border-b-0 bg-surface-card hover:bg-surface-hover/30 transition-colors">
+                    <tr class="border-b border-bdr-subtle last:border-b-0 bg-surface-card hover:bg-surface-hover/30 transition-colors">
                       {/* Agent type */}
                       <td class="px-4 py-3">
                         <div class="flex items-center gap-2.5">

@@ -222,7 +222,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           onClick={e => e.stopPropagation()}
         >
           {/* Header */}
-          <div class="flex items-center justify-between p-4 border-b border-default">
+          <div class="flex items-center justify-between p-4 border-b border-bdr">
             <h2 class="text-lg font-semibold text-heading font-[Manrope]">
               Select Files for Context
             </h2>
@@ -243,14 +243,14 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           </div>
 
           {/* Search Bar */}
-          <div class="p-4 border-b border-default">
+          <div class="p-4 border-b border-bdr">
             <div class="relative">
               <input
                 type="text"
                 value={searchQuery()}
                 onInput={handleSearchInput}
                 placeholder="Search files (fuzzy matching)..."
-                class="w-full px-4 py-2 pl-10 border border-default rounded-lg
+                class="w-full px-4 py-2 pl-10 border border-bdr rounded-lg
                        bg-surface-hover text-heading
                        placeholder-muted
                        focus:outline-none focus:ring-2 focus:ring-cyan-500 focus:border-transparent"
@@ -281,7 +281,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                     setLineRangeModeEnabled(enabled);
                     viewModel.setLineRangeSelectionEnabled(enabled);
                   }}
-                  class="h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
+                  class="h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
                 />
                 Line Range Selection
               </label>
@@ -294,7 +294,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                     setMarkdownSectionModeEnabled(enabled);
                     viewModel.setMarkdownSectionModeEnabled(enabled);
                   }}
-                  class="h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
+                  class="h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
                 />
                 Markdown Sections
               </label>
@@ -302,7 +302,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           </div>
 
           {/* Token Count Display */}
-          <div class="px-4 py-2 bg-surface-page border-b border-default">
+          <div class="px-4 py-2 bg-surface-page border-b border-bdr">
             <div class="flex items-center justify-between text-sm">
               <span class="text-secondary">
                 Selected: {selectedCount()} file{selectedCount() !== 1 ? 's' : ''}
@@ -354,7 +354,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                         class={`border rounded-lg overflow-hidden transition-colors ${
                           isSelected
                             ? 'border-cyan-500 bg-cyan-500/5'
-                            : 'border-default hover:border-default'
+                            : 'border-bdr hover:border-bdr'
                         }`}
                         onMouseEnter={() => handleMouseEnter(file.path)}
                         onMouseLeave={handleMouseLeave}
@@ -365,7 +365,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                             type="checkbox"
                             checked={isSelected}
                             onChange={() => handleFileToggle(file.path)}
-                            class="mr-3 h-4 w-4 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
+                            class="mr-3 h-4 w-4 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
                           />
                           <div class="flex-1 min-w-0">
                             <div class="flex items-center justify-between">
@@ -414,7 +414,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
                         {/* File Preview (expanded) */}
                         <Show when={viewModel.isPreviewExpanded(file.path)}>
-                          <div class="p-3 bg-surface-page border-t border-default">
+                          <div class="p-3 bg-surface-page border-t border-bdr">
                             <Show
                               when={preview && !preview.loading}
                               fallback={
@@ -450,7 +450,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
 
                         {/* Inclusion Mode Selector (if file is selected) */}
                         <Show when={isSelected}>
-                          <div class="p-3 bg-surface-overlay border-t border-default">
+                          <div class="p-3 bg-surface-overlay border-t border-bdr">
                             <label class="text-xs font-medium text-secondary mb-2 block">
                               Inclusion Mode:
                             </label>
@@ -538,7 +538,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                                         onChange={() =>
                                           handleToggleSection(file.path, section.heading)
                                         }
-                                        class="h-3 w-3 text-cyan-500 rounded border-default bg-surface-hover focus:ring-cyan-500"
+                                        class="h-3 w-3 text-cyan-500 rounded border-bdr bg-surface-hover focus:ring-cyan-500"
                                       />
                                       <span
                                         style={{ 'margin-left': `${(section.level - 1) * 12}px` }}
@@ -564,7 +564,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
           </div>
 
           {/* Footer */}
-          <div class="flex items-center justify-between p-4 border-t border-default bg-surface-page">
+          <div class="flex items-center justify-between p-4 border-t border-bdr bg-surface-page">
             <button
               onClick={handleClearSelection}
               class="px-4 py-2 text-sm text-secondary
@@ -601,7 +601,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                   onInput={e =>
                     setLineRangeStart(parseInt((e.target as HTMLInputElement).value) || 1)
                   }
-                  class="w-full px-3 py-2 border border-default rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  class="w-full px-3 py-2 border border-bdr rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
               </div>
               <div>
@@ -615,7 +615,7 @@ export function FileContextSelectorPanel(props: FileContextSelectorPanelProps) {
                       parseInt((e.target as HTMLInputElement).value) || lineRangeStart(),
                     )
                   }
-                  class="w-full px-3 py-2 border border-default rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
+                  class="w-full px-3 py-2 border border-bdr rounded-lg bg-surface-hover text-heading focus:outline-none focus:ring-2 focus:ring-cyan-500"
                 />
               </div>
             </div>

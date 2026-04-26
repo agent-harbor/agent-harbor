@@ -330,7 +330,7 @@ function HunkExpander(): JSX.Element {
       class="flex items-center gap-2 px-3 py-1 text-[10px] text-muted hover:text-brand-primary hover:bg-cyan-400/5 cursor-pointer transition-colors group"
       title="Expand to show more context lines"
     >
-      <div class="flex-1 border-t border-dashed border-default group-hover:border-cyan-400/30" />
+      <div class="flex-1 border-t border-dashed border-bdr group-hover:border-cyan-400/30" />
       <span class="flex items-center gap-1 font-mono">
         <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
           <path
@@ -342,7 +342,7 @@ function HunkExpander(): JSX.Element {
         </svg>
         Show more context
       </span>
-      <div class="flex-1 border-t border-dashed border-default group-hover:border-cyan-400/30" />
+      <div class="flex-1 border-t border-dashed border-bdr group-hover:border-cyan-400/30" />
     </div>
   );
 }
@@ -487,7 +487,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
       <Show when={shouldLazyLoad() && hasMore()}>
         <div
           ref={setSentinelRef}
-          class="flex items-center justify-center p-4 bg-surface-overlay border-t border-default"
+          class="flex items-center justify-center p-4 bg-surface-overlay border-t border-bdr"
         >
           <button
             onClick={loadMore}
@@ -501,7 +501,7 @@ export const DiffViewer = (props: DiffViewerProps) => {
 
       <Show when={shouldLazyLoad() && !hasMore()}>
         <div
-          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-overlay border-t border-default"
+          class="flex items-center justify-center p-2 text-sm text-muted bg-surface-overlay border-t border-bdr"
           role="status"
         >
           All {totalLineCount()} lines loaded

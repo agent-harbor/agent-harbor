@@ -143,6 +143,13 @@
   --color-text-inverse: var(--text-inverse);
   --color-text-ghost: var(--text-ghost);
 
+  /* Border colors: use 'bdr-*' prefix to avoid Tailwind 4 collision with 'border-default' */
+  --color-bdr: var(--border-default);
+  --color-bdr-subtle: var(--border-subtle);
+  --color-bdr-active: var(--border-active);
+  --color-bdr-interactive: var(--border-interactive);
+
+  /* Keep old names for backward compat (used in CSS, not as Tailwind classes) */
   --color-border-default: var(--border-default);
   --color-border-subtle: var(--border-subtle);
   --color-border-active: var(--border-active);

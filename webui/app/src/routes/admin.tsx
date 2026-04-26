@@ -47,9 +47,9 @@ export default function AdminLayout(props: RouteSectionProps) {
 
       <div class="flex h-screen bg-surface-page">
         {/* Sidebar */}
-        <aside class="hidden w-64 flex-shrink-0 border-r border-default bg-surface-card md:block">
+        <aside class="hidden w-64 flex-shrink-0 border-r border-bdr bg-surface-card md:block">
           {/* Logo/Header */}
-          <div class="flex h-16 items-center border-b border-default px-6">
+          <div class="flex h-16 items-center border-b border-bdr px-6">
             <A href="/" class="flex items-center">
               <svg class="h-8 w-8 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -114,7 +114,7 @@ export default function AdminLayout(props: RouteSectionProps) {
           </nav>
 
           {/* Back to main app */}
-          <div class="absolute bottom-0 left-0 right-0 border-t border-default p-4">
+          <div class="absolute bottom-0 left-0 right-0 border-t border-bdr p-4">
             <A href="/" class="flex items-center text-sm text-muted hover:text-brand">
               <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path
@@ -132,7 +132,7 @@ export default function AdminLayout(props: RouteSectionProps) {
         {/* Main Content */}
         <div class="flex flex-1 flex-col overflow-hidden">
           {/* Top Header (Mobile) */}
-          <header class="flex h-16 items-center justify-between border-b border-default bg-surface-overlay px-4 md:hidden">
+          <header class="flex h-16 items-center justify-between border-b border-bdr bg-surface-overlay px-4 md:hidden">
             <A href="/" class="flex items-center">
               <svg class="h-8 w-8 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path

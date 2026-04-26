@@ -99,7 +99,7 @@ function statusBadgeClasses(color: string): string {
     case 'red':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -156,7 +156,7 @@ export default function CustomersIndexRoute() {
               placeholder="Search by name..."
               value={search()}
               onInput={e => setSearch(e.currentTarget.value)}
-              class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary sm:w-64"
+              class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary sm:w-64"
             />
             <div class="relative">
               <select
@@ -165,7 +165,7 @@ export default function CustomersIndexRoute() {
                   const val = e.currentTarget.value;
                   setPlanFilter(val === 'All' ? null : val);
                 }}
-                class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                class="appearance-none cursor-pointer rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
               >
                 <For each={[...PLAN_OPTIONS]}>
                   {option => (
@@ -194,14 +194,11 @@ export default function CustomersIndexRoute() {
             </div>
           </div>
 
-          <div
-            class="rounded-lg border border-default bg-surface-card"
-            data-testid="customer-table"
-          >
+          <div class="rounded-lg border border-bdr bg-surface-card" data-testid="customer-table">
             <div class="overflow-x-auto">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th
                       class="cursor-pointer px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary hover:text-primary"
                       onClick={() => handleSort('name')}
@@ -239,7 +236,7 @@ export default function CustomersIndexRoute() {
                     {customer => {
                       const badge = getCustomerStatusBadge(customer.status);
                       return (
-                        <tr class="border-b border-subtle last:border-0 transition-colors hover:bg-surface-hover/30">
+                        <tr class="border-b border-bdr-subtle last:border-0 transition-colors hover:bg-surface-hover/30">
                           <td class="px-4 py-3">
                             <A
                               href={`/admin/customers/${customer.orgId}`}
@@ -249,7 +246,7 @@ export default function CustomersIndexRoute() {
                             </A>
                           </td>
                           <td class="px-4 py-3">
-                            <span class="inline-block rounded border border-default bg-surface-hover px-2 py-0.5 font-mono text-xs text-primary">
+                            <span class="inline-block rounded border border-bdr bg-surface-hover px-2 py-0.5 font-mono text-xs text-primary">
                               {customer.plan}
                             </span>
                           </td>

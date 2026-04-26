@@ -276,7 +276,7 @@ function FileEntry(props: { file: EditedFileEntry; index: number }): JSX.Element
 
       {/* Diff preview (collapsible) */}
       <Show when={isExpanded() && props.file.diffPreview}>
-        <div class="border-t border-default">
+        <div class="border-t border-bdr">
           <DiffPreview content={props.file.diffPreview!} />
         </div>
       </Show>

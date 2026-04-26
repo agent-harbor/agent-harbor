@@ -198,7 +198,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       {/* Support Form */}
       <Show when={!success()}>
         <form onSubmit={handleSubmit} class="space-y-6">
-          <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
+          <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
             {/* Subject */}
             <div>
               <label for="subject" class="block text-sm font-medium text-primary">
@@ -212,7 +212,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 placeholder="Brief summary of your issue"
                 maxLength={200}
                 required
-                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
             </div>
 
@@ -228,7 +228,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                     id="category"
                     value={category()}
                     onChange={e => setCategory(e.currentTarget.value as SupportTicketCategory)}
-                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                   >
                     <For each={CATEGORY_OPTIONS}>
                       {option => <option value={option.value}>{option.label}</option>}
@@ -261,7 +261,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                     id="priority"
                     value={priority()}
                     onChange={e => setPriority(e.currentTarget.value as SupportTicketPriority)}
-                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                    class="appearance-none cursor-pointer mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 pr-8 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                   >
                     <For each={PRIORITY_OPTIONS}>
                       {option => (
@@ -302,7 +302,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 rows={6}
                 required
                 maxLength={10000}
-                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
               <p class="mt-1 text-xs text-muted">
                 Include error messages, steps to reproduce, and any other relevant information.
@@ -320,7 +320,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
                 value={contactEmail()}
                 onInput={e => setContactEmail(e.currentTarget.value)}
                 placeholder="your@email.com"
-                class="mt-1 block w-full rounded-lg border border-default bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="mt-1 block w-full rounded-lg border border-bdr bg-surface-hover text-primary placeholder-muted px-3 py-2 shadow-sm focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               />
               <p class="mt-1 text-xs text-muted">Leave empty to use your account email address.</p>
             </div>
@@ -343,7 +343,7 @@ export function SupportTicketForm(props: SupportTicketFormProps) {
       </Show>
 
       {/* Help Section */}
-      <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
+      <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
         <h2 class="text-lg font-medium text-heading">Need Immediate Help?</h2>
         <div class="mt-4 space-y-4">
           <div class="flex items-start space-x-3">

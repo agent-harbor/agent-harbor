@@ -153,7 +153,7 @@ export default function OnboardingRoute() {
                     class={`flex h-8 w-8 items-center justify-center rounded-full font-mono text-sm font-semibold ${
                       i() <= stepIndex()
                         ? 'bg-brand-primary text-inverse'
-                        : 'border border-default text-muted'
+                        : 'border border-bdr text-muted'
                     }`}
                   >
                     {i() + 1}
@@ -166,7 +166,7 @@ export default function OnboardingRoute() {
                     {STEP_LABELS[step]}
                   </span>
                   <Show when={i() < STEPS.length - 1}>
-                    <div class="mx-1 h-px w-6 bg-border-default" />
+                    <div class="mx-1 h-px w-6 bg-border-bdr" />
                   </Show>
                 </div>
               )}
@@ -174,7 +174,7 @@ export default function OnboardingRoute() {
           </div>
 
           {/* Card */}
-          <div class="rounded-lg border border-default bg-surface-card p-8">
+          <div class="rounded-lg border border-bdr bg-surface-card p-8">
             <Show when={serverError()}>
               <div class="mb-4 rounded-md border border-red-800 bg-red-900/20 px-4 py-3 text-sm text-status-error">
                 {serverError()}
@@ -197,7 +197,7 @@ export default function OnboardingRoute() {
                     value={orgName()}
                     onInput={e => handleOrgNameInput(e.currentTarget.value)}
                     placeholder="Acme Corp"
-                    class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                    class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                   />
                   <Show when={errors()['name']}>
                     <p class="mt-1 text-xs text-status-error">{errors()['name']}</p>
@@ -216,7 +216,7 @@ export default function OnboardingRoute() {
                       value={orgSlug()}
                       onInput={e => handleSlugInput(e.currentTarget.value)}
                       placeholder="acme-corp"
-                      class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                      class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                     />
                   </div>
                   <Show when={errors()['slug']}>
@@ -240,7 +240,7 @@ export default function OnboardingRoute() {
                         class={`w-full rounded-md border p-4 text-left transition-colors ${
                           selectedPlan() === plan
                             ? 'border-brand-primary bg-brand-light'
-                            : 'border-default bg-surface-overlay hover:border-subtle'
+                            : 'border-bdr bg-surface-overlay hover:border-bdr-subtle'
                         }`}
                       >
                         <div class="flex items-center justify-between">
@@ -279,14 +279,14 @@ export default function OnboardingRoute() {
                           value={invite.email}
                           onInput={e => updateInvite(i(), 'email', e.currentTarget.value)}
                           placeholder="colleague@example.com"
-                          class="w-full rounded-md border border-default bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                          class="w-full rounded-md border border-bdr bg-surface-overlay px-3 py-2 font-mono text-sm text-primary placeholder-muted focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                         />
                       </div>
                       <div class="relative">
                         <select
                           value={invite.role}
                           onChange={e => updateInvite(i(), 'role', e.currentTarget.value)}
-                          class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-2 py-2 pr-7 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
+                          class="appearance-none cursor-pointer rounded-md border border-bdr bg-surface-overlay px-2 py-2 pr-7 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none focus:ring-1 focus:ring-brand-primary"
                         >
                           <option value="admin">Admin</option>
                           <option value="operator">Operator</option>
@@ -338,7 +338,7 @@ export default function OnboardingRoute() {
                 <button
                   type="button"
                   onClick={goBack}
-                  class="rounded-md border border-default px-4 py-2 font-mono text-sm text-primary hover:text-heading"
+                  class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-primary hover:text-heading"
                 >
                   Back
                 </button>
@@ -350,7 +350,7 @@ export default function OnboardingRoute() {
                     type="button"
                     onClick={handleFinish}
                     disabled={submitting()}
-                    class="rounded-md border border-default px-4 py-2 font-mono text-sm text-primary hover:text-heading disabled:opacity-50"
+                    class="rounded-md border border-bdr px-4 py-2 font-mono text-sm text-primary hover:text-heading disabled:opacity-50"
                   >
                     Skip
                   </button>

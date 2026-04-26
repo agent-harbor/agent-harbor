@@ -336,11 +336,11 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
       {/* Dropdown — positioned dynamically above or below */}
       <Show when={isOpen()}>
         <ul
-          class={`absolute left-0 right-0 z-50 list-none rounded-lg border border-default bg-surface-overlay p-0 shadow-lg shadow-black/30 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
+          class={`absolute left-0 right-0 z-50 list-none rounded-lg border border-bdr bg-surface-overlay p-0 shadow-lg shadow-black/30 max-h-[320px] overflow-y-auto ${dropdownPosition() === 'above' ? 'bottom-full mb-1' : 'top-full mt-1'}`}
           role="listbox"
         >
           {/* Filter input */}
-          <li class="sticky top-0 z-10 p-2 bg-surface-overlay border-b border-default">
+          <li class="sticky top-0 z-10 p-2 bg-surface-overlay border-b border-bdr">
             <input
               ref={filterInputRef}
               type="text"
@@ -350,7 +350,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                 setHighlightedIndex(0);
               }}
               placeholder="Type to filter..."
-              class="w-full bg-surface-card border border-default rounded px-2 py-1 text-[12px] text-primary placeholder-muted outline-none focus:border-brand/50"
+              class="w-full bg-surface-card border border-bdr rounded px-2 py-1 text-[12px] text-primary placeholder-muted outline-none focus:border-brand/50"
             />
           </li>
 
@@ -374,7 +374,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                   <div class="flex items-center gap-0.5 flex-shrink-0 mr-3">
                     <button
                       type="button"
-                      class="flex h-5 w-5 items-center justify-center rounded border border-default bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      class="flex h-5 w-5 items-center justify-center rounded border border-bdr bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
                       onClick={e => {
                         e.stopPropagation();
                         decrementModelCount(model);
@@ -387,7 +387,7 @@ export const ModelsDropdown = (props: ModelsDropdownProps) => {
                     </span>
                     <button
                       type="button"
-                      class="flex h-5 w-5 items-center justify-center rounded border border-default bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
+                      class="flex h-5 w-5 items-center justify-center rounded border border-bdr bg-surface-hover text-xs font-bold text-secondary hover:border-brand/50 hover:text-primary transition-colors cursor-pointer"
                       onClick={e => {
                         e.stopPropagation();
                         incrementModelCount(model);

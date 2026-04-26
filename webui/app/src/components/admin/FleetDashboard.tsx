@@ -65,13 +65,13 @@ function hostStatusDotClass(semanticColor: string): string {
 function syncStateBannerClass(syncState: string): string {
   switch (syncState) {
     case 'idle':
-      return 'bg-surface-hover/50 border-default text-muted';
+      return 'bg-surface-hover/50 border-bdr text-muted';
     case 'syncing':
       return 'bg-amber-400/10 border-amber-400/20 text-amber-400';
     case 'fenced':
       return 'bg-cyan-400/10 border-cyan-400/20 text-cyan-400';
     default:
-      return 'bg-surface-hover/50 border-default text-muted';
+      return 'bg-surface-hover/50 border-bdr text-muted';
   }
 }
 
@@ -124,7 +124,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
       onClick={() => props.onClick?.(props.host.id)}
       class={`
         w-full p-3 rounded-lg border transition-all duration-200
-        bg-surface-card/80 border-default
+        bg-surface-card/80 border-bdr
         hover:bg-surface-hover/80 hover:border-cyan-500/20
         text-left cursor-pointer
         focus:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400
@@ -144,7 +144,7 @@ function HostCard(props: { host: FleetHost; onClick?: (hostId: string) => void }
               class={`text-xs px-1.5 py-0.5 rounded-full flex-shrink-0 ${
                 props.host.role === 'leader'
                   ? 'bg-cyan-400/10 text-cyan-400 border border-cyan-400/20'
-                  : 'bg-surface-hover text-muted border border-default'
+                  : 'bg-surface-hover text-muted border border-bdr'
               }`}
             >
               {getRoleLabel(props.host.role)}

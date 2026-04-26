@@ -76,7 +76,7 @@ function statusBgClass(semanticColor: string): string {
     case 'muted':
       return 'bg-gray-500/10 border-gray-500/20';
     default:
-      return 'bg-surface-hover border-default';
+      return 'bg-surface-hover border-bdr';
   }
 }
 
@@ -166,7 +166,7 @@ function ProgressBar(props: { progress: number }): JSX.Element {
         <span class="text-xs font-medium text-secondary">Overall Progress</span>
         <span class="text-xs font-mono text-cyan-400">{props.progress}%</span>
       </div>
-      <div class="w-full h-2 bg-surface-hover rounded-full overflow-hidden border border-default/50">
+      <div class="w-full h-2 bg-surface-hover rounded-full overflow-hidden border border-bdr/50">
         <div
           class="h-full bg-gradient-to-r from-cyan-500 to-cyan-400 rounded-full transition-all duration-500"
           style={{ width: `${props.progress}%` }}

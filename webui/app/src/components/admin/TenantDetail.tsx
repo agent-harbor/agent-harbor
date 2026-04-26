@@ -286,7 +286,7 @@ export function TenantDetail(props: TenantDetailProps) {
         {currentTenant => (
           <div class="space-y-6">
             {/* Header Card */}
-            <div class="rounded-lg border border-subtle bg-surface-overlay p-6">
+            <div class="rounded-lg border border-bdr-subtle bg-surface-overlay p-6">
               <div class="flex items-start justify-between">
                 <div class="flex items-center space-x-4">
                   {/* Avatar */}
@@ -304,7 +304,7 @@ export function TenantDetail(props: TenantDetailProps) {
                             type="text"
                             value={editName()}
                             onInput={e => setEditName(e.currentTarget.value)}
-                            class="rounded-lg border border-default bg-surface-hover text-primary px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
+                            class="rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1 text-xl font-bold focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
                             onKeyDown={e => {
                               if (e.key === 'Enter') void saveEdit();
                               if (e.key === 'Escape') cancelEdit();
@@ -379,7 +379,7 @@ export function TenantDetail(props: TenantDetailProps) {
                           e.currentTarget.value = '';
                         }
                       }}
-                      class="appearance-none cursor-pointer rounded-lg border border-default bg-surface-hover text-primary px-3 py-1.5 pr-8 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
+                      class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface-hover text-primary px-3 py-1.5 pr-8 text-sm focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand disabled:opacity-50"
                       aria-label="Change tenant status"
                     >
                       <option value="">Change Status...</option>
@@ -406,7 +406,7 @@ export function TenantDetail(props: TenantDetailProps) {
               </div>
 
               {/* Metadata */}
-              <div class="mt-6 grid grid-cols-1 gap-4 border-t border-default pt-6 sm:grid-cols-3">
+              <div class="mt-6 grid grid-cols-1 gap-4 border-t border-bdr pt-6 sm:grid-cols-3">
                 <div>
                   <dt class="text-sm font-medium text-secondary">Created</dt>
                   <dd class="mt-1 text-sm text-heading">
@@ -431,7 +431,7 @@ export function TenantDetail(props: TenantDetailProps) {
             </div>
 
             {/* Navigation Tabs */}
-            <div class="border-b border-default">
+            <div class="border-b border-bdr">
               <nav class="-mb-px flex space-x-8" aria-label="Tabs">
                 <A
                   href={`/admin/tenants/${props.tenantId}`}
@@ -442,19 +442,19 @@ export function TenantDetail(props: TenantDetailProps) {
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/quotas`}
-                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
+                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
                 >
                   Quotas
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/api-keys`}
-                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
+                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
                 >
                   API Keys
                 </A>
                 <A
                   href={`/admin/tenants/${props.tenantId}/usage`}
-                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-default hover:text-primary"
+                  class="whitespace-nowrap border-b-2 border-transparent px-1 py-4 text-sm font-medium text-secondary hover:border-bdr hover:text-primary"
                 >
                   Usage
                 </A>
@@ -465,7 +465,7 @@ export function TenantDetail(props: TenantDetailProps) {
             <div class="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <A
                 href={`/admin/tenants/${props.tenantId}/quotas`}
-                class="group rounded-lg border border-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-brand/10 text-brand group-hover:bg-brand/20">
@@ -487,7 +487,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/api-keys`}
-                class="group rounded-lg border border-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-green-900/30 text-green-400 group-hover:bg-green-900/50">
@@ -509,7 +509,7 @@ export function TenantDetail(props: TenantDetailProps) {
 
               <A
                 href={`/admin/tenants/${props.tenantId}/usage`}
-                class="group rounded-lg border border-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
+                class="group rounded-lg border border-bdr-subtle bg-surface-overlay p-4 hover:border-brand/40 hover:shadow-[0_0_15px_rgba(0,255,247,0.06)] transition-all duration-200"
               >
                 <div class="flex items-center">
                   <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-purple-900/30 text-purple-400 group-hover:bg-purple-900/50">

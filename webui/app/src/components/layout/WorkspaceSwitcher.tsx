@@ -104,7 +104,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
         <div class="fixed inset-0 z-40" onClick={() => setIsOpen(false)} aria-hidden="true" />
 
         <div
-          class="absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden rounded-lg border border-subtle bg-surface-page shadow-lg"
+          class="absolute left-0 top-full z-50 mt-1 w-64 overflow-hidden rounded-lg border border-bdr-subtle bg-surface-page shadow-lg"
           role="listbox"
           aria-label="Select workspace"
         >
@@ -171,7 +171,7 @@ export const WorkspaceSwitcher = (props: WorkspaceSwitcherProps) => {
 
           {/* Create workspace option */}
           <Show when={props.onCreate}>
-            <div class="border-t border-subtle">
+            <div class="border-t border-bdr-subtle">
               <button
                 type="button"
                 class="flex w-full items-center gap-2 px-3 py-2 text-left text-sm text-secondary transition-colors duration-150 hover:bg-surface-hover/50 hover:text-heading"

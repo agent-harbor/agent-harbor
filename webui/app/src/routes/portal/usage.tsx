@@ -125,7 +125,7 @@ export default function PortalUsagePage() {
           <button
             data-testid="export-csv-btn"
             onClick={handleExportCsv}
-            class="inline-flex items-center rounded-md border border-default bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-overlay transition-colors"
+            class="inline-flex items-center rounded-md border border-bdr bg-surface-hover px-4 py-2 text-sm font-medium text-primary hover:bg-surface-overlay transition-colors"
           >
             <svg class="mr-2 h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
@@ -140,7 +140,7 @@ export default function PortalUsagePage() {
         </div>
 
         {/* Tabs */}
-        <div class="border-b border-default">
+        <div class="border-b border-bdr">
           <nav class="-mb-px flex space-x-8" aria-label="Usage tabs">
             <button
               data-testid="tab-control-plane"
@@ -148,7 +148,7 @@ export default function PortalUsagePage() {
               class={`whitespace-nowrap border-b-2 px-1 py-3 text-sm font-medium transition-colors ${
                 activeTab() === 'control-plane'
                   ? 'border-brand text-brand'
-                  : 'border-transparent text-secondary hover:border-default hover:text-primary'
+                  : 'border-transparent text-secondary hover:border-bdr hover:text-primary'
               }`}
             >
               Control Plane
@@ -159,7 +159,7 @@ export default function PortalUsagePage() {
               class={`whitespace-nowrap border-b-2 px-1 py-3 text-sm font-medium transition-colors ${
                 activeTab() === 'executors'
                   ? 'border-brand text-brand'
-                  : 'border-transparent text-secondary hover:border-default hover:text-primary'
+                  : 'border-transparent text-secondary hover:border-bdr hover:text-primary'
               }`}
             >
               Executors
@@ -210,7 +210,7 @@ export default function PortalUsagePage() {
             </div>
 
             {/* Seat usage table (simple bar representation) */}
-            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+            <div class="rounded-xl border border-bdr bg-surface-overlay p-6 shadow-sm">
               <h3 class="mb-4 text-sm font-medium text-heading">
                 Active Seats Over Time ({dateRange()})
               </h3>
@@ -257,11 +257,11 @@ export default function PortalUsagePage() {
             </div>
 
             {/* Machine class breakdown table */}
-            <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+            <div class="rounded-xl border border-bdr bg-surface-overlay p-6 shadow-sm">
               <h3 class="mb-4 text-sm font-medium text-heading">Hours by Machine Class</h3>
               <table class="w-full text-sm" data-testid="machine-class-table">
                 <thead>
-                  <tr class="border-b border-default text-left text-muted">
+                  <tr class="border-b border-bdr text-left text-muted">
                     <th class="pb-3 font-medium">Machine Class</th>
                     <th class="pb-3 font-medium text-right">Hours</th>
                     <th class="pb-3 font-medium text-right">Cost</th>
@@ -270,7 +270,7 @@ export default function PortalUsagePage() {
                 <tbody>
                   <For each={Object.entries(MOCK_EXECUTOR_DATA.byMachineClass)}>
                     {([className, data]) => (
-                      <tr class="border-b border-subtle">
+                      <tr class="border-b border-bdr-subtle">
                         <td class="py-3 text-primary">{className}</td>
                         <td class="py-3 text-right text-secondary">
                           {formatUsageValue(data.hours, 'hours')}
@@ -295,7 +295,7 @@ export default function PortalUsagePage() {
 
 function StatCard(props: { title: string; value: string; subtitle?: string }) {
   return (
-    <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm transition-all duration-200">
+    <div class="rounded-xl border border-bdr bg-surface-overlay p-6 shadow-sm transition-all duration-200">
       <p class="text-sm font-medium text-muted">{props.title}</p>
       <p class="mt-1 text-2xl font-semibold text-heading">{props.value}</p>
       <Show when={props.subtitle}>

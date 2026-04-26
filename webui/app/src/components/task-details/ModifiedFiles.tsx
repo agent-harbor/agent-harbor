@@ -24,14 +24,14 @@ const filters = [
 ];
 
 export const ModifiedFiles = (props: ModifiedFilesProps) => (
-  <div class="h-auto max-h-[40%] border-b border-default p-4">
+  <div class="h-auto max-h-[40%] border-b border-bdr p-4">
     <h3 class="mb-3 text-sm font-semibold text-heading">Modified Files</h3>
     <div class="mb-3 space-y-2">
       <input
         type="text"
         placeholder="Search files..."
         class={`
-          w-full rounded-md border border-default px-3 py-1 text-sm
+          w-full rounded-md border border-bdr px-3 py-1 text-sm
           focus:ring-1 focus:ring-brand/30 focus:border-brand/50
           focus:outline-none
         `}

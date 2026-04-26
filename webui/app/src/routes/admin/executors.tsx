@@ -76,11 +76,11 @@ function statusBadgeClasses(status: string): string {
     case 'provisioning':
       return 'bg-yellow-900/40 text-yellow-400 border-yellow-700';
     case 'stopped':
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
     case 'terminated':
       return 'bg-red-900/40 text-red-400 border-red-700';
     default:
-      return 'bg-surface-hover text-secondary border-default';
+      return 'bg-surface-hover text-secondary border-bdr';
   }
 }
 
@@ -133,17 +133,17 @@ export default function ExecutorFleetRoute() {
           </div>
 
           <div class="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3" data-testid="fleet-summary">
-            <div class="rounded-lg border border-default bg-surface-card p-4">
+            <div class="rounded-lg border border-bdr bg-surface-card p-4">
               <span class="block font-mono text-xs text-muted">Total Active</span>
               <span class="font-mono text-2xl font-bold text-status-success">
                 {summaryStats().totalActive}
               </span>
             </div>
-            <div class="rounded-lg border border-default bg-surface-card p-4">
+            <div class="rounded-lg border border-bdr bg-surface-card p-4">
               <span class="block font-mono text-xs text-muted">Total Executors</span>
               <span class="font-mono text-2xl font-bold text-primary">{fleet().length}</span>
             </div>
-            <div class="rounded-lg border border-default bg-surface-card p-4">
+            <div class="rounded-lg border border-bdr bg-surface-card p-4">
               <span class="block font-mono text-xs text-muted">By Machine Class</span>
               <div class="mt-1 space-y-0.5">
                 <For each={Object.entries(summaryStats().byClass)}>
@@ -168,7 +168,7 @@ export default function ExecutorFleetRoute() {
                   const val = e.currentTarget.value;
                   setStatusFilter(val === 'All' ? null : val);
                 }}
-                class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
+                class="appearance-none cursor-pointer rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
               >
                 <For each={statusOptions()}>
                   {option => (
@@ -202,7 +202,7 @@ export default function ExecutorFleetRoute() {
                   const val = e.currentTarget.value;
                   setClassFilter(val === 'All' ? null : val);
                 }}
-                class="appearance-none cursor-pointer rounded-md border border-default bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
+                class="appearance-none cursor-pointer rounded-md border border-bdr bg-surface-overlay px-3 py-2 pr-8 font-mono text-sm text-primary focus:border-brand-primary focus:outline-none"
               >
                 <For each={classOptions()}>
                   {option => (
@@ -227,11 +227,11 @@ export default function ExecutorFleetRoute() {
             </div>
           </div>
 
-          <div class="rounded-lg border border-default bg-surface-card" data-testid="fleet-table">
+          <div class="rounded-lg border border-bdr bg-surface-card" data-testid="fleet-table">
             <div class="overflow-x-auto">
               <table class="w-full">
                 <thead>
-                  <tr class="border-b border-default">
+                  <tr class="border-b border-bdr">
                     <th class="px-4 py-3 text-left font-mono text-xs font-semibold uppercase text-secondary">
                       Executor ID
                     </th>
@@ -258,7 +258,7 @@ export default function ExecutorFleetRoute() {
                 <tbody>
                   <For each={filtered()}>
                     {executor => (
-                      <tr class="border-b border-subtle last:border-0">
+                      <tr class="border-b border-bdr-subtle last:border-0">
                         <td class="px-4 py-3 font-mono text-sm text-primary">
                           <code class="rounded bg-surface-hover px-1.5 py-0.5">
                             {executor.executorId}

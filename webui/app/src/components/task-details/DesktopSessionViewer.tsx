@@ -190,7 +190,7 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
         </div>
         {/* Platform label */}
         <span
-          class="text-xs px-2 py-0.5 rounded-full bg-surface-hover border border-default text-secondary"
+          class="text-xs px-2 py-0.5 rounded-full bg-surface-hover border border-bdr text-secondary"
           data-testid="platform-label"
         >
           {props.session.platform}
@@ -212,14 +212,14 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
             when={props.session.screenshotUrl}
             fallback={
               <div
-                class="flex items-center justify-center h-48 rounded-lg border border-default bg-surface-hover text-muted text-sm"
+                class="flex items-center justify-center h-48 rounded-lg border border-bdr bg-surface-hover text-muted text-sm"
                 data-testid="no-screenshot"
               >
                 No screenshot available
               </div>
             }
           >
-            <div class="relative rounded-lg overflow-hidden border border-default">
+            <div class="relative rounded-lg overflow-hidden border border-bdr">
               <img
                 src={props.session.screenshotUrl}
                 alt={`Desktop session screenshot - ${props.session.currentApp || 'desktop'}`}
@@ -262,8 +262,8 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
         </div>
 
         {/* Right: Accessibility tree */}
-        <div class="flex-1 min-w-0 max-h-[400px] overflow-y-auto rounded-lg border border-default bg-surface-hover">
-          <div class="p-2 border-b border-default/50">
+        <div class="flex-1 min-w-0 max-h-[400px] overflow-y-auto rounded-lg border border-bdr bg-surface-hover">
+          <div class="p-2 border-b border-bdr/50">
             <span class="text-xs font-medium text-secondary">Accessibility Tree</span>
           </div>
           <Show

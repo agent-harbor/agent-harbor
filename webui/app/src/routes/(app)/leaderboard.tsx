@@ -51,7 +51,7 @@ export default function LeaderboardPage() {
 
       <div class="flex h-full flex-col">
         {/* Header with category tabs */}
-        <div class="border-b border-default px-6">
+        <div class="border-b border-bdr px-6">
           <div class="flex items-center justify-between">
             <h1 class="py-4 text-xl font-semibold text-primary">Leaderboard</h1>
           </div>
@@ -79,13 +79,13 @@ export default function LeaderboardPage() {
         </div>
 
         {/* Filters row */}
-        <div class="flex items-center gap-4 border-b border-default px-6 py-3">
+        <div class="flex items-center gap-4 border-b border-bdr px-6 py-3">
           <Show when={showLanguageFilter()}>
             <div class="relative">
               <select
                 value={language()}
                 onChange={e => setLanguage(e.currentTarget.value)}
-                class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+                class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
                 aria-label="Programming language filter"
               >
                 <For each={[...CODING_LANGUAGES]}>
@@ -121,7 +121,7 @@ export default function LeaderboardPage() {
             <select
               value={timeRange()}
               onChange={e => setTimeRange(e.currentTarget.value as TimeRange)}
-              class="appearance-none cursor-pointer rounded-lg border border-default bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
+              class="appearance-none cursor-pointer rounded-lg border border-bdr bg-surface px-3 py-1.5 pr-8 text-xs font-medium text-primary focus:border-brand/50 focus:ring-1 focus:ring-brand/30 focus:outline-none"
               aria-label="Time range filter"
             >
               <option value="all">All Time</option>
@@ -158,7 +158,7 @@ export default function LeaderboardPage() {
           >
             <table class="w-full text-left text-sm">
               <thead>
-                <tr class="border-b border-default text-xs font-medium uppercase tracking-wider text-muted">
+                <tr class="border-b border-bdr text-xs font-medium uppercase tracking-wider text-muted">
                   <th class="px-3 py-3 w-16">Rank</th>
                   <th class="px-3 py-3">Model</th>
                   <th class="px-3 py-3">Provider</th>
@@ -171,7 +171,7 @@ export default function LeaderboardPage() {
               <tbody>
                 <For each={ratings()}>
                   {(rating, index) => (
-                    <tr class="border-b border-default last:border-0 hover:bg-surface-elevated transition-colors">
+                    <tr class="border-b border-bdr last:border-0 hover:bg-surface-elevated transition-colors">
                       <td class="px-3 py-3 text-center font-medium">{getRankBadge(index() + 1)}</td>
                       <td class="px-3 py-3 font-medium text-primary">{rating.modelName}</td>
                       <td class="px-3 py-3">
@@ -207,7 +207,7 @@ export default function LeaderboardPage() {
 
         {/* Footer */}
         <Show when={ratings().length > 0}>
-          <div class="flex items-center justify-between border-t border-default px-6 py-3 text-xs text-muted">
+          <div class="flex items-center justify-between border-t border-bdr px-6 py-3 text-xs text-muted">
             <span>{totalBattles()} total battles</span>
             <Show when={lastUpdated()}>
               <span>Last updated: {lastUpdated()}</span>

@@ -4,7 +4,7 @@
  */
 
 export const ChatBox = () => (
-  <div class="h-1/5 border-t border-default p-3">
+  <div class="h-1/5 border-t border-bdr p-3">
     <div class="flex h-full flex-col">
       <div class="flex flex-1 flex-col">
         <div class="relative flex-1">
@@ -87,7 +87,7 @@ export const ChatBox = () => (
           <div class="flex">
             <textarea
               class={`
-                flex-1 resize-none rounded-l border border-default px-3 py-2
+                flex-1 resize-none rounded-l border border-bdr px-3 py-2
                 text-sm
                 focus:border-transparent focus:ring-2 focus:ring-blue-500
                 focus:outline-none
