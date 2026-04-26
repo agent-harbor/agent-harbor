@@ -141,7 +141,7 @@ The loop driver assigns roles to sessions it creates. These roles are conceptual
 
 ### Research & Feature Discovery
 
-When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a Figma clone"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Map** before planning implementation milestones.
+When the Manager Agent recognizes a task as a request to build a new project (e.g., "Build me a Figma clone"), it selects the SPEC_WRITING strategy and initiates a structured research-first workflow. The goal is to discover all features the project needs and organize them into a navigable **Feature Catalog** before planning implementation milestones.
 
 #### Phase 1: Broad Feature Discovery
 
@@ -184,15 +184,15 @@ Research agents work independently and produce potentially contradictory or over
    - Flag unrealistic complexity estimates
    - Identify features that should be merged or split
 
-3. Corrections are applied and the process repeats until the feature map is coherent. For `/deepspec` projects, this may take 3-5 refinement iterations.
+3. Corrections are applied and the process repeats until the feature catalog is coherent. For `/deepspec` projects, this may take 3-5 refinement iterations.
 
 4. The `Feature-Index.org` file is regenerated after each iteration, providing a snapshot of the full dependency graph.
 
 #### Phase 4: User Review & Prioritization
 
-The refined feature map is presented to the user via the Agent Harbor WebUI:
+The refined feature catalog is presented to the user via the Agent Harbor WebUI:
 
-1. The **Feature Map View** shows an interactive dependency graph where each node represents a feature.
+1. The **Feature Catalog View** shows an interactive dependency graph where each node represents a feature.
 2. Users can:
    - Browse the graph visually, seeing how features depend on each other
    - Click features to see full descriptions and acceptance criteria
@@ -200,9 +200,9 @@ The refined feature map is presented to the user via the Agent Harbor WebUI:
    - Provide feedback on individual features (modify descriptions, add criteria, split/merge)
 3. Priority changes and feedback are persisted to the feature files and propagated through the feedback mechanism.
 
-#### Phase 5: Feature Map → Milestone Planning
+#### Phase 5: Feature Catalog → Milestone Planning
 
-Once the user has reviewed and prioritized the feature map:
+Once the user has reviewed and prioritized the feature catalog:
 
 1. Features are grouped into milestones based on:
    - Dependency ordering (features that unblock others come first)
@@ -215,13 +215,13 @@ Once the user has reviewed and prioritized the feature map:
    - These stories naturally evolve into production code (View components)
    - User feedback on mockups is collected via the feedback mechanism
 
-3. The mapping is performed by `ah ask --deep-think` with the full feature map as context, or by `ah feature-map to-milestones`.
+3. The mapping is performed by `ah ask --deep-think` with the full feature catalog as context, or by `ah feature-catalog to-milestones`.
 
 4. Generated milestone files reference their source features via a `:features:` property.
 
 5. Acceptance criteria from feature files become verification entries in milestone files.
 
-See [Feature-Map.md](../../ah-lib/specs/Feature-Map.md) for the complete feature map format specification.
+See [Feature-Catalog.md](../../ah-lib/specs/Feature-Catalog.md) for the complete feature catalog format specification.
 
 #### Research & Feature Discovery Prompts
 
@@ -388,20 +388,20 @@ missing_dependencies:
 
 ##### Coherence Refinement Prompt (Phase 3)
 
-Used with `ah ask --deep-think` or `ah ask --xthink`. The full feature map is bundled via repomix and provided as context.
+Used with `ah ask --deep-think` or `ah ask --xthink`. The full feature catalog is bundled via repomix and provided as context.
 
 ```text
-You are a senior systems architect reviewing a Feature Map for consistency
-and completeness. The Feature Map is a collection of feature files for a
+You are a senior systems architect reviewing a Feature Catalog for consistency
+and completeness. The Feature Catalog is a collection of feature files for a
 software project. Your job is to find and report problems.
 
-## Feature Map Contents
+## Feature Catalog Contents
 
 ${repomix_bundle}
 
 ## Review Checklist
 
-Analyze the feature map and produce a structured report covering:
+Analyze the feature catalog and produce a structured report covering:
 
 ### 1. Contradictions
 Find cases where two features describe conflicting approaches, incompatible
@@ -491,13 +491,13 @@ merge_split:
 
 ##### Milestone Planning Prompt (Phase 5)
 
-Used with `ah ask --deep-think` after the feature map is finalized and prioritized.
+Used with `ah ask --deep-think` after the feature catalog is finalized and prioritized.
 
 ```text
 You are a senior engineering manager creating a milestone-based development
-plan from a prioritized Feature Map.
+plan from a prioritized Feature Catalog.
 
-## Feature Map
+## Feature Catalog
 
 ${repomix_bundle}
 
@@ -533,7 +533,7 @@ Milestones must follow the Agent Harbor .milestones.org format. Key rules:
 
 ## User Priorities
 
-Features are prioritized as follows (from the Feature Map):
+Features are prioritized as follows (from the Feature Catalog):
 - Critical (must-have for MVP): ${critical_features}
 - High (important for first release): ${high_features}
 - Medium (expected, can defer): ${medium_features}
@@ -569,7 +569,7 @@ Reference feature IDs in the `:features:` property.
 
 **Variables:**
 
-- `${repomix_bundle}`: Full feature map contents
+- `${repomix_bundle}`: Full feature catalog contents
 - `${critical_features}`, `${high_features}`, etc.: Comma-separated feature names grouped by priority
 
 ### Task Lifecycle
@@ -847,13 +847,13 @@ This enables the research agent to conduct deep research across multiple platfor
 The execution phases can be driven manually via CLI commands, each producing
 a well-defined set of output files:
 
-| Phase          | Command              | Input                     | Output Files                                                    |
-| -------------- | -------------------- | ------------------------- | --------------------------------------------------------------- |
-| Research       | `ah research "idea"` | Project description       | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
-| Specification  | `ah spec "idea"`     | Description + feature map | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
-| Planning       | `ah plan`            | Specs + features          | `.milestones.org` with deliverables and verification            |
-| Implementation | `ah implement`       | `.milestones.org`         | Code changes, test results, milestone status updates            |
-| Review         | `ah review`          | Code changes (git diff)   | Review JSON per reviewer type                                   |
+| Phase          | Command              | Input                         | Output Files                                                    |
+| -------------- | -------------------- | ----------------------------- | --------------------------------------------------------------- |
+| Research       | `ah research "idea"` | Project description           | Feature map files (`specs/features/*.org`), `Feature-Index.org` |
+| Specification  | `ah spec "idea"`     | Description + feature catalog | PRD.md, Architecture.md, API.md, Spec-Index.md                  |
+| Planning       | `ah plan`            | Specs + features              | `.milestones.org` with deliverables and verification            |
+| Implementation | `ah implement`       | `.milestones.org`             | Code changes, test results, milestone status updates            |
+| Review         | `ah review`          | Code changes (git diff)       | Review JSON per reviewer type                                   |
 
 ### Workflow Pipeline
 

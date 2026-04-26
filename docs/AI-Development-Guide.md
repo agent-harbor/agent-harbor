@@ -68,20 +68,20 @@ TBD
 
 2. Submit tasks with `ah task`.
 
-### Feature Map Workflow
+### Feature Catalog Workflow
 
 When a user requests building a new project (e.g., "Build me a Figma clone"), the system follows a **research-first** workflow:
 
 1. **Research Phase**: The Manager Agent recognizes this as a new project and launches the SPEC_WRITING strategy. Research agents use `ah research` commands to discover all features that a project of the requested type might need. Even novel projects exist within established industries where certain "table stakes" functionalities are expected.
 
-2. **Feature Map Construction**: Research results are organized into a **Feature Map** — a wiki-like collection of small org-mode files, one per feature, stored in `specs/Public/<Project>/features/`. Each feature file captures the feature's description, dependencies on other features, acceptance criteria, and complexity estimate. The dependency graph between features emerges naturally from the `depends_on` links in each file.
+2. **Feature Catalog Construction**: Research results are organized into a **Feature Catalog** — a wiki-like collection of small org-mode files, one per feature, stored in `specs/Public/<Project>/features/`. Each feature file captures the feature's description, dependencies on other features, acceptance criteria, and complexity estimate. The dependency graph between features emerges naturally from the `depends_on` links in each file.
 
 3. **Coherence Refinement**: The research phase is inherently messy — agents working independently produce potentially contradictory documents. To address this:
    - Bundle all feature files and research outputs into repomix packages (using targets like `just repomix-specs`)
    - Feed repomix bundles to `ah ask --deep-think` or `ah ask --xthink` to identify contradictions, gaps, and inconsistencies
    - Iterate: fix contradictions → re-bundle → re-check until coherent
 
-4. **User Review**: The feature map is presented in the Agent Harbor WebUI as an interactive dependency graph. Users can:
+4. **User Review**: The feature catalog is presented in the Agent Harbor WebUI as an interactive dependency graph. Users can:
    - Browse features and their dependencies visually
    - Assign priorities (Critical / High / Medium / Low / Deferred) to features
    - Review and approve acceptance criteria
@@ -96,13 +96,13 @@ When a user requests building a new project (e.g., "Build me a Figma clone"), th
 
 6. **Implementation**: Long-horizon task execution proceeds with the implementation → coordinator → reviews → supervisor loop, guided by milestone files. The plan is adjusted on the fly by user feedback.
 
-### Key Principles for Feature Maps
+### Key Principles for Feature Catalogs
 
 - **Feature files are small and focused** — one feature per file, like a wiki page
 - **Dependencies are explicit** — listed in the `:depends_on:` property, referencing other feature filenames
 - **Incremental milestones** — each milestone delivers testable, verifiable progress
 - **Early UI mockups** — for UI-heavy projects, create Storybook stories early; they become production scaffolding
-- **Continuous refinement** — the feature map evolves as research deepens and user feedback arrives
+- **Continuous refinement** — the feature catalog evolves as research deepens and user feedback arrives
 
 ### Tips for Effective AI-Assisted Planning
 
@@ -113,6 +113,6 @@ When a user requests building a new project (e.g., "Build me a Figma clone"), th
 - Prioritize features that unblock the most other features (graph centrality)
 - Create milestones that can be completed in 1-2 days of agent time
 
-See [Feature-Map.md](../ah-lib/specs/Feature-Map.md) for the complete feature map format specification.
+See [Feature-Catalog.md](../ah-lib/specs/Feature-Catalog.md) for the complete feature catalog format specification.
 See [Long-Horizon-Task-Execution.md](../specs/Public/Long-Horizon-Task-Execution.md) for the execution loop details.
 See [Spec-Writing.md](../specs/Public/Spec-Writing.md) for the automated specification writing process.

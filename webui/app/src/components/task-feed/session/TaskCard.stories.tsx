@@ -14,7 +14,7 @@ import {
   TaskCard,
   type TaskCardProps,
   type ResearchThread,
-  type FeatureMapSummary,
+  type FeatureCatalogSummary,
   type MilestoneInfo,
 } from './TaskCard';
 
@@ -58,7 +58,7 @@ const researchThreads: ResearchThread[] = [
   { id: 'r6', query: 'Zoom/pan performance with 10k+ objects', status: 'completed' },
 ];
 
-const featureMap: FeatureMapSummary = {
+const featureCatalog: FeatureCatalogSummary = {
   totalFeatures: 24,
   byStatus: { proposed: 10, approved: 6, inProgress: 5, completed: 3 },
   topFeatures: [
@@ -172,7 +172,7 @@ export const HeroResearch: Story = {
   },
 };
 
-/** Hero card: planning phase with feature map building up. */
+/** Hero card: planning phase with feature catalog building up. */
 export const HeroPlanning: Story = {
   args: {
     taskId: 'hero-planning',
@@ -184,11 +184,11 @@ export const HeroPlanning: Story = {
     progress: { completed: 0, total: 7 },
     currentMilestone: 'Creating milestone plan',
     executiveSummary:
-      'Feature map complete (24 features). Building milestone plan from P1-P3 features.',
+      'Feature catalog complete (24 features). Building milestone plan from P1-P3 features.',
     inputState: 'feedback',
     feedbackPreview: 'Review feature priorities before planning?',
     status: 'running',
-    featureMap: featureMap,
+    featureCatalog: featureCatalog,
     activity: [
       { text: 'Generating milestone plan from feature graph', type: 'thinking', elapsed: '1m' },
       { text: 'specs/features/canvas-rendering.org', type: 'file_edit', elapsed: '3m' },
@@ -292,10 +292,10 @@ const expandedTask3: TaskCardProps = {
   elapsed: '10m',
   progress: { completed: 0, total: 4 },
   currentMilestone: 'Planning',
-  executiveSummary: 'Building feature map for CI pipeline components',
+  executiveSummary: 'Building feature catalog for CI pipeline components',
   inputState: 'normal',
   status: 'running',
-  featureMap: {
+  featureCatalog: {
     totalFeatures: 8,
     byStatus: { proposed: 3, approved: 3, inProgress: 2, completed: 0 },
     topFeatures: [
@@ -555,7 +555,7 @@ export const PhaseComparison: Story = {
         executiveSummary="24 features discovered, building milestone plan"
         inputState="normal"
         status="running"
-        featureMap={featureMap}
+        featureCatalog={featureCatalog}
         activity={[
           { text: 'Generating milestone plan', type: 'thinking', elapsed: '1m' },
           { text: 'Feature-Index.org updated', type: 'file_edit', elapsed: '3m' },

@@ -12,7 +12,7 @@ commands map to the execution phases described in Long-Horizon-Task-Execution.md
 each producing a well-defined set of output files.
 
 The existing =ah research= command is folded into =ah ask --deep-research=.
-The new =ah research= produces feature discovery output (feature map files).
+The new =ah research= produces feature discovery output (feature catalog files).
 =ah spec= produces a complete specification suite. =ah plan= produces milestone
 files. =ah implement= runs the implementation loop.
 
@@ -54,12 +54,12 @@ This frees the =ah research= command name for the new feature-discovery workflow
 
 New =ah research= command that performs feature discovery for a project idea.
 Fans out research queries to multiple AI services, consolidates findings into
-a feature map (collection of small org-mode files).
+a feature catalog (collection of small org-mode files).
 
 *** Deliverables
 - [ ] =ah research "Build me a Figma clone"= launches feature discovery
-- [ ] Produces feature map files in =specs/Public/<Project>/features/=
-- [ ] Each feature file follows ah-lib/specs/Feature-Map.md org-mode format
+- [ ] Produces feature catalog files in =specs/Public/<Project>/features/=
+- [ ] Each feature file follows ah-lib/specs/Feature-Catalog.md org-mode format
 - [ ] Auto-generates =Feature-Index.org= with dependency graph summary
 - [ ] Supports =--output-dir= to override output location
 - [ ] Uses =ah ask --deep-research --all= internally for broad discovery
@@ -73,7 +73,7 @@ a feature map (collection of small org-mode files).
 
 *** Key Source Files
 - =crates/ah-cli/src/research_cmd.rs= (rewritten for feature discovery)
-- =ah-lib/specs/Feature-Map.md= (format spec)
+- =ah-lib/specs/Feature-Catalog.md= (format spec)
 
 ** M3: ah spec — specification generation workflow
 :PROPERTIES:
@@ -90,7 +90,7 @@ Two modes: =ah spec --quick= (quickspec, 1 iteration) and =ah spec --deep=
 - [ ] =--quick= mode: 1 research iteration, produces minimal spec
 - [ ] =--deep= mode: 3-5 iterations with coherence refinement
 - [ ] Produces: PRD, Architecture doc, API contracts
-- [ ] Uses feature map from =ah research= as input if available
+- [ ] Uses feature catalog from =ah research= as input if available
 - [ ] Generates =Spec-Index.md= listing all produced spec files
 - [ ] Output directory: =specs/Public/<Project>/=
 
@@ -110,12 +110,12 @@ Two modes: =ah spec --quick= (quickspec, 1 iteration) and =ah spec --deep=
 :depends_on: M3
 :END:
 
-New =ah plan= command that generates a =.milestones.org= file from feature maps
+New =ah plan= command that generates a =.milestones.org= file from feature catalogs
 and specs. Uses an AI agent to analyze the feature graph, determine implementation
 order based on dependencies and priorities, and produce a structured milestone plan.
 
 *** Deliverables
-- [ ] =ah plan= generates =.milestones.org= from feature map + specs
+- [ ] =ah plan= generates =.milestones.org= from feature catalog + specs
 - [ ] Respects feature priorities (P1 features → early milestones)
 - [ ] Respects feature dependencies (dependency ordering)
 - [ ] Each milestone has deliverables and verification criteria
@@ -128,7 +128,7 @@ order based on dependencies and priorities, and produce a structured milestone p
 - [ ] Generated milestones file passes =ah milestone check=
 - [ ] Milestone ordering respects feature dependencies
 - [ ] Deliverables reference specific feature acceptance criteria
-- [ ] Integration test with sample feature map
+- [ ] Integration test with sample feature catalog
 
 *** Key Source Files
 - =crates/ah-cli/src/plan.rs= (new module)
@@ -205,7 +205,7 @@ the commands chain together.
 *** Deliverables
 - [ ] Long-Horizon-Task-Execution.md updated with command-to-phase mapping
 - [ ] CLI.md updated with new command documentation
-- [ ] ah-lib/specs/Feature-Map.md updated with =ah research= integration
+- [ ] ah-lib/specs/Feature-Catalog.md updated with =ah research= integration
 - [ ] Each command's =--help= text is accurate and complete
 - [ ] Add a workflow guide: research → spec → plan → implement
 

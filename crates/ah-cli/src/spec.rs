@@ -3,7 +3,7 @@
 
 //! `ah spec` -- Specification generation for new projects.
 //!
-//! Given a project description (and optionally a feature map from `ah research`),
+//! Given a project description (and optionally a feature catalog from `ah research`),
 //! this command generates a suite of specification documents:
 //! PRD, Architecture, and API contracts.
 //!
@@ -124,7 +124,7 @@ pub struct SpecArgs {
     #[arg(long, value_name = "PATH")]
     pub browser_executable: Option<std::path::PathBuf>,
 
-    /// Input feature map directory (uses `ah research` output for context).
+    /// Input feature catalog directory (uses `ah research` output for context).
     #[arg(long, value_name = "DIR")]
     pub from_features: Option<PathBuf>,
 }

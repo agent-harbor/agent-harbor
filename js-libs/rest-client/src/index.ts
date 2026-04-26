@@ -197,10 +197,10 @@ export type {
   FeedbackResponseItem,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
-  // Feature map types
+  // Feature catalog types
   FeatureEntry,
   FeatureStatusCounts,
-  FeatureMapResponse,
+  FeatureCatalogResponse,
   // Task diff types
   TaskDiffResponse,
   // Conversation export types

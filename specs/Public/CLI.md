@@ -1874,18 +1874,18 @@ SYNOPSIS
 
 DESCRIPTION
   Feature discovery for a project idea. Fans out research queries to multiple
-  AI services, consolidates findings into a feature map (collection of small
+  AI services, consolidates findings into a feature catalog (collection of small
   org-mode files). This command replaces the old deep research behavior, which
   has moved to `ah ask --deep-research`.
 
-  Produces feature map files following the ah-lib/specs/Feature-Map.md org-mode format,
+  Produces feature catalog files following the ah-lib/specs/Feature-Catalog.md org-mode format,
   plus a Feature-Index.org with a dependency graph summary.
 
 ARGUMENTS
   DESCRIPTION           Project description or idea to research
 
 OPTIONS
-  --output-dir <DIR>    Directory for feature map files
+  --output-dir <DIR>    Directory for feature catalog files
                         (default: specs/Public/<Project>/features/)
   --service <SERVICE>   Use specific service for research queries
   --all                 Fan out to all online services (default)
@@ -1930,14 +1930,14 @@ SYNOPSIS
 DESCRIPTION
   Generate a complete specification suite for a project. Two modes:
   --quick (1 iteration, minimal spec) and --deep (3-5 iterations with
-  coherence refinement). Uses feature map from `ah research` as input
+  coherence refinement). Uses feature catalog from `ah research` as input
   if available.
 
 ARGUMENTS
   DESCRIPTION                Project description (optional if --from-features given)
 
 OPTIONS
-  --from-features <DIR>      Use existing feature map as input
+  --from-features <DIR>      Use existing feature catalog as input
   --quick                    Quick mode: 1 research iteration, minimal spec (default)
   --deep                     Deep mode: 3-5 iterations with coherence refinement
   --output-dir <DIR>         Output directory (default: specs/Public/<Project>/)
@@ -1958,7 +1958,7 @@ CONFIGURATION
 # Generate specs from scratch
 ah spec "Build me a Figma clone"
 
-# Generate specs from existing feature map
+# Generate specs from existing feature catalog
 ah spec --from-features specs/Public/figma-clone/features/
 
 # Deep spec with multiple refinement iterations
@@ -1975,14 +1975,14 @@ SYNOPSIS
   ah plan --milestones 5
 
 DESCRIPTION
-  Generate a .milestones.org file from feature maps and specifications.
+  Generate a .milestones.org file from feature catalogs and specifications.
   Uses an AI agent to analyze the feature graph, determine implementation
   order based on dependencies and priorities, and produce a structured
   milestone plan.
 
 OPTIONS
   --from-spec <DIR>          Directory containing spec files
-  --from-features <DIR>      Directory containing feature map files
+  --from-features <DIR>      Directory containing feature catalog files
   --milestones <N>           Target milestone count (default: auto)
   --output <FILE>            Output file (default: plan.milestones.org)
 

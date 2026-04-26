@@ -1038,13 +1038,13 @@ tree against HEAD. This captures all files written by agents during task executi
   }
   ```
 
-#### Feature Map
+#### Feature Catalog
 
-- `GET /api/v1/tasks/{id}/features` - Get the feature map for a task.
+- `GET /api/v1/tasks/{id}/features` - Get the feature catalog for a task.
 
-  Returns features stored in `.ah/loop-state/feature-map.json` within the task's
+  Returns features stored in `.ah/loop-state/feature-catalog.json` within the task's
   workspace. Each feature has an id, name, description, status, priority, complexity,
-  and optional dependency list. If no feature map file exists, returns an empty list.
+  and optional dependency list. If no feature catalog file exists, returns an empty list.
 
   Response `200 OK`:
 

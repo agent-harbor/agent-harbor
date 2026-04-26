@@ -9,7 +9,7 @@
  *   expanded (2-3)     — medium cards with extra detail over compact
  *   compact  (4+)      — dense cards, current default
  *
- * Phase-aware content shows research threads, feature maps, milestone
+ * Phase-aware content shows research threads, feature catalogs, milestone
  * timelines, or review status depending on the current execution phase.
  */
 
@@ -35,7 +35,7 @@ export interface ResearchThread {
   status: 'active' | 'completed';
 }
 
-export interface FeatureMapSummary {
+export interface FeatureCatalogSummary {
   totalFeatures: number;
   byStatus: { proposed: number; approved: number; inProgress: number; completed: number };
   topFeatures: Array<{ name: string; priority: string }>;
@@ -66,8 +66,8 @@ export interface TaskCardProps {
   phase?: TaskPhase;
   /** Research threads (visible in research phase) */
   researchThreads?: ResearchThread[];
-  /** Feature map summary (visible in planning/research phase) */
-  featureMap?: FeatureMapSummary;
+  /** Feature catalog summary (visible in planning/research phase) */
+  featureCatalog?: FeatureCatalogSummary;
   /** All milestones (visible in expanded/hero during implementation) */
   milestones?: MilestoneInfo[];
   /** Elapsed time since task started */
@@ -152,14 +152,17 @@ function ResearchPanel(props: { threads: ResearchThread[]; size: CardSize }): JS
   );
 }
 
-function FeatureMapPanel(props: { featureMap: FeatureMapSummary; size: CardSize }): JSX.Element {
-  const fm = () => props.featureMap;
+function FeatureCatalogPanel(props: {
+  featureCatalog: FeatureCatalogSummary;
+  size: CardSize;
+}): JSX.Element {
+  const fm = () => props.featureCatalog;
   const maxFeatures = () => (props.size === 'hero' ? 8 : props.size === 'expanded' ? 4 : 0);
 
   return (
     <div class="mt-2 pl-4">
       <div class="flex items-center gap-2 mb-1.5">
-        <span class="text-[10px] text-amber-400 font-medium">Feature Map</span>
+        <span class="text-[10px] text-amber-400 font-medium">Feature Catalog</span>
         <span class="text-[10px] text-gray-500 font-mono">{fm().totalFeatures} features</span>
       </div>
 
@@ -406,9 +409,9 @@ export function TaskCard(props: TaskCardProps): JSX.Element {
           <ResearchPanel threads={props.researchThreads!} size={size()} />
         </Show>
 
-        {/* Feature map */}
-        <Show when={props.featureMap}>
-          <FeatureMapPanel featureMap={props.featureMap!} size={size()} />
+        {/* Feature catalog */}
+        <Show when={props.featureCatalog}>
+          <FeatureCatalogPanel featureCatalog={props.featureCatalog!} size={size()} />
         </Show>
 
         {/* Milestone timeline (implementation/review phase, expanded+) */}

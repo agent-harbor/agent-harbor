@@ -12,7 +12,7 @@ ah-lib/
   skills/           — Skill files (e.g. Desktop-Automation.md)
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
   workflows/        — Prompt templates for workflow commands
-  specs/            — Format specifications (Feature-Map, Milestones-Files)
+  specs/            — Format specifications (Feature-Catalog, Milestones-Files)
 ```
 
 ## Usage
@@ -42,5 +42,5 @@ This ensures:
 
 - No duplication — every file exists in exactly one place
 - Files ship with the binary (via `rust-embed`) and are available at runtime
-- Workflow prompts can reference spec files (e.g., `ah-lib/specs/Feature-Map.md`)
+- Workflow prompts can reference spec files (e.g., `ah-lib/specs/Feature-Catalog.md`)
   that are guaranteed to be available on the user's machine

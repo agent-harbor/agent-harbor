@@ -11,7 +11,7 @@ The Agent Harbor WebUI — a task-centric interface for creating and monitoring 
 ### Dashboard
 
 - **InstructionsCard**: Draft task input with agent selector, compact action bar
-- **Adaptive TaskCards**: Scale across hero/expanded/compact tiers based on task count. Phase-aware content (research threads, feature maps, milestone timelines)
+- **Adaptive TaskCards**: Scale across hero/expanded/compact tiers based on task count. Phase-aware content (research threads, feature catalogs, milestone timelines)
 - **Filter bar**: Repo and status dropdowns + "Auto-show Inbox" toggle docked right
 - **Footer**: Context-sensitive keyboard shortcuts, micro text (9px)
 

@@ -1,7 +1,7 @@
 You are a senior engineering manager creating a milestone-based development
-plan from a prioritized Feature Map.
+plan from a prioritized Feature Catalog.
 
-## Feature Map
+## Feature Catalog
 
 {{FEATURE_CONTEXT}}
 

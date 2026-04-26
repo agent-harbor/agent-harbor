@@ -2,7 +2,7 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * FeatureMap — Scalable feature dependency visualization.
+ * FeatureCatalog — Scalable feature dependency visualization.
  *
  * - Topologically sorted list with inline priority scrubbing
  * - Click-drag priority badges (like Figma numeric value scrub)
@@ -13,20 +13,20 @@
 import { createSignal, For, Show, type JSX } from 'solid-js';
 import {
   buildDSM,
-  computeFeatureMapStats,
+  computeFeatureCatalogStats,
   COARSE_PRIORITIES,
   FINE_PRIORITIES,
   type FeatureEntry,
   type FeaturePriority,
   type FeatureStatus,
   type FeatureComplexity,
-} from '~/viewmodel/feature-map-vm';
+} from '~/viewmodel/feature-catalog-vm';
 
 // =============================================================================
 // Props
 // =============================================================================
 
-export interface FeatureMapProps {
+export interface FeatureCatalogProps {
   features: FeatureEntry[];
   onPriorityChange?: (featureId: string, priority: FeaturePriority) => void;
   onFeatureClick?: (featureId: string) => void;
@@ -121,7 +121,7 @@ function usePriorityScrub(
 // Component
 // =============================================================================
 
-export function FeatureMap(props: FeatureMapProps): JSX.Element {
+export function FeatureCatalog(props: FeatureCatalogProps): JSX.Element {
   const [selectedId, setSelectedId] = createSignal<string | null>(null);
   const [filter, setFilter] = createSignal('');
   const [finePriority, setFinePriority] = createSignal(false);
@@ -133,7 +133,7 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
   );
   const [needsSort, setNeedsSort] = createSignal(false);
 
-  const stats = () => computeFeatureMapStats(props.features);
+  const stats = () => computeFeatureCatalogStats(props.features);
   const priorityScrub = usePriorityScrub((id, p) => {
     props.onPriorityChange?.(id, p);
     setNeedsSort(true);
@@ -193,7 +193,7 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
   }
   function onDividerPointerMove(e: PointerEvent) {
     if (!isDraggingDivider()) return;
-    const container = (e.target as HTMLElement).closest('[data-testid="feature-map"]');
+    const container = (e.target as HTMLElement).closest('[data-testid="feature-catalog"]');
     if (!container) return;
     const rect = container.getBoundingClientRect();
     const newWidth = Math.max(
@@ -220,14 +220,16 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
     <div
       class="relative bg-surface-page border border-bdr rounded-lg overflow-hidden flex flex-col"
       style={{ 'max-height': '85vh', 'min-height': '200px' }}
-      data-testid="feature-map"
+      data-testid="feature-catalog"
       onPointerMove={onGlobalPointerMove}
       onPointerUp={onGlobalPointerUp}
     >
       {/* Header */}
       <div class="flex items-center justify-between px-3 py-1.5 border-b border-white/[0.06] flex-shrink-0">
         <div class="flex items-center gap-3">
-          <span class="text-[10px] font-bold uppercase tracking-wider text-muted">Feature Map</span>
+          <span class="text-[10px] font-bold uppercase tracking-wider text-muted">
+            Feature Catalog
+          </span>
           <span class="text-[10px] text-muted font-mono">
             {stats().total} features · {stats().dependencyCount} deps · {stats().completionPercent}%
           </span>
@@ -502,4 +504,4 @@ export function FeatureMap(props: FeatureMapProps): JSX.Element {
   );
 }
 
-export default FeatureMap;
+export default FeatureCatalog;

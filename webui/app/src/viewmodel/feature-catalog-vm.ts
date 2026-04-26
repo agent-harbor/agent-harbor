@@ -2,9 +2,9 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Feature Map ViewModel — Design Structure Matrix (DSM) approach
+ * Feature Catalog ViewModel — Design Structure Matrix (DSM) approach
  *
- * Instead of a node-edge graph (which gets cluttered), the feature map
+ * Instead of a node-edge graph (which gets cluttered), the feature catalog
  * is visualized as a DSM (adjacency matrix) — a compact, Tufte-inspired
  * representation where:
  *
@@ -110,7 +110,7 @@ export function buildDSM(features: FeatureEntry[]): DSMLayout {
 // =============================================================================
 
 function topologicalSort(features: FeatureEntry[]): FeatureEntry[] {
-  const featureMap = new Map(features.map(f => [f.id, f]));
+  const featureLookup = new Map(features.map(f => [f.id, f]));
   const visited = new Set<string>();
   const sorted: FeatureEntry[] = [];
   const visiting = new Set<string>();
@@ -119,7 +119,7 @@ function topologicalSort(features: FeatureEntry[]): FeatureEntry[] {
     if (visited.has(id) || visiting.has(id)) return;
     visiting.add(id);
 
-    const feature = featureMap.get(id);
+    const feature = featureLookup.get(id);
     if (!feature) return;
 
     for (const depId of feature.dependsOn) {
@@ -154,7 +154,7 @@ function topologicalSort(features: FeatureEntry[]): FeatureEntry[] {
 // Statistics
 // =============================================================================
 
-export interface FeatureMapStats {
+export interface FeatureCatalogStats {
   total: number;
   byStatus: Record<FeatureStatus, number>;
   /** Count of features at P1-P3 (high priority) */
@@ -163,7 +163,7 @@ export interface FeatureMapStats {
   dependencyCount: number;
 }
 
-export function computeFeatureMapStats(features: FeatureEntry[]): FeatureMapStats {
+export function computeFeatureCatalogStats(features: FeatureEntry[]): FeatureCatalogStats {
   const byStatus: Record<FeatureStatus, number> = {
     proposed: 0,
     approved: 0,

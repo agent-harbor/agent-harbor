@@ -2932,11 +2932,11 @@ export interface ResearchThreadsResponse {
 }
 
 // =============================================================================
-// Feature Map
+// Feature Catalog
 // =============================================================================
 
 /**
- * A single feature entry in the feature map.
+ * A single feature entry in the feature catalog.
  */
 export interface FeatureEntry {
   /** Unique identifier for the feature */
@@ -2967,10 +2967,10 @@ export interface FeatureStatusCounts {
 }
 
 /**
- * Response for the feature map endpoint.
+ * Response for the feature catalog endpoint.
  */
-export interface FeatureMapResponse {
-  /** List of features in the feature map */
+export interface FeatureCatalogResponse {
+  /** List of features in the feature catalog */
   features: FeatureEntry[];
   /** Total number of features */
   total: number;

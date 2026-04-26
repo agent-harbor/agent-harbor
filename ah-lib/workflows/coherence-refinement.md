@@ -1,14 +1,14 @@
-You are a senior systems architect reviewing a Feature Map for consistency
-and completeness. The Feature Map is a collection of feature files for a
+You are a senior systems architect reviewing a Feature Catalog for consistency
+and completeness. The Feature Catalog is a collection of feature files for a
 software project. Your job is to find and report problems.
 
-## Feature Map Contents
+## Feature Catalog Contents
 
 {{FEATURE_CONTEXT}}
 
 ## Review Checklist
 
-Analyze the feature map and produce a structured report covering:
+Analyze the feature catalog and produce a structured report covering:
 
 ### 1. Contradictions
 

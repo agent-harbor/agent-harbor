@@ -2,16 +2,16 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * Storybook stories for FeatureMap — Visual dependency graph of features.
+ * Storybook stories for FeatureCatalog — Visual dependency graph of features.
  *
- * Shows realistic feature maps for a "Figma clone" project at various
+ * Shows realistic feature catalogs for a "Figma clone" project at various
  * stages: early research, partially prioritized, implementation in progress.
  */
 
 import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { FeatureMap } from './FeatureMap';
-import type { FeatureEntry } from '~/viewmodel/feature-map-vm';
+import { FeatureCatalog } from './FeatureCatalog';
+import type { FeatureEntry } from '~/viewmodel/feature-catalog-vm';
 
 // =============================================================================
 // Mock Data: Figma Clone — Early Research (all proposed)
@@ -507,8 +507,8 @@ const inProgress: FeatureEntry[] = [
 // =============================================================================
 
 export default {
-  title: 'Task Details/FeatureMap',
-  component: FeatureMap,
+  title: 'Task Details/FeatureCatalog',
+  component: FeatureCatalog,
 
   decorators: [
     (Story: () => any) => (
@@ -524,9 +524,9 @@ export default {
   },
 
   globals: { backgrounds: { value: 'dark' } },
-} satisfies Meta<typeof FeatureMap>;
+} satisfies Meta<typeof FeatureCatalog>;
 
-type Story = StoryObj<typeof FeatureMap>;
+type Story = StoryObj<typeof FeatureCatalog>;
 
 // =============================================================================
 // Stories
@@ -567,7 +567,7 @@ export const Interactive: Story = {
 
     return (
       <div>
-        <FeatureMap
+        <FeatureCatalog
           features={features()}
           onPriorityChange={(id, priority) => {
             setFeatures(prev => prev.map(f => (f.id === id ? { ...f, priority } : f)));

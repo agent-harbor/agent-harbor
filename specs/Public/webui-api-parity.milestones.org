@@ -59,14 +59,14 @@ in both Rust and TypeScript. Enables SessionGraph DAG visualization.
 New =GET /api/v1/tasks/:id/research-threads= endpoint. Returns sessions
 mapped to research threads with id, query, and status fields.
 
-** M6: Add feature maps API endpoints
+** M6: Add feature catalogs API endpoints
 :PROPERTIES:
 :status: completed
 :depends_on: M5
 :END:
 
-New =GET /api/v1/tasks/:id/features= endpoint. Returns feature map from
-=.ah/loop-state/feature-map.json= with status breakdown counts.
+New =GET /api/v1/tasks/:id/features= endpoint. Returns feature catalog from
+=.ah/loop-state/feature-catalog.json= with status breakdown counts.
 
 ** M7: Add conversation export API endpoint
 :PROPERTIES:

@@ -1,10 +1,10 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah plan` -- Milestone plan generation from specs and feature maps.
+//! `ah plan` -- Milestone plan generation from specs and feature catalogs.
 //!
 //! Given a project description (and optionally specs from `ah spec` and/or a
-//! feature map from `ah research`), this command generates a `.milestones.org`
+//! feature catalog from `ah research`), this command generates a `.milestones.org`
 //! file that follows the Milestone Files Specification.
 
 use crate::cloud_coding::ProviderResult;
@@ -28,7 +28,7 @@ use tracing::debug;
     # Generate from existing specs
     ah plan --from-spec specs/figma-clone/ "Build me a Figma clone"
 
-    # Generate from feature map
+    # Generate from feature catalog
     ah plan --from-features specs/features/ "Build me a Figma clone"
 
     # Both specs and features
@@ -55,7 +55,7 @@ pub struct PlanArgs {
     #[arg(long, value_name = "DIR")]
     pub from_spec: Option<PathBuf>,
 
-    /// Input feature map directory (e.g. output of `ah research`).
+    /// Input feature catalog directory (e.g. output of `ah research`).
     #[arg(long, value_name = "DIR")]
     pub from_features: Option<PathBuf>,
 

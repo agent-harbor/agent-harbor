@@ -50,7 +50,7 @@ import type {
   DraftUpdate,
   ExecutorSummaryResponse,
   ExecutorUsageData,
-  FeatureMapResponse,
+  FeatureCatalogResponse,
   FeedbackListResponse,
   FeedbackResponse,
   FleetAvailabilityQuery,
@@ -1523,15 +1523,15 @@ export class ApiClient {
   }
 
   /**
-   * Returns the feature map for a task.
+   * Returns the feature catalog for a task.
    *
-   * Reads the feature map from the task's workspace loop-state directory.
-   * Returns an empty feature list if no feature map has been created yet.
+   * Reads the feature catalog from the task's workspace loop-state directory.
+   * Returns an empty feature list if no feature catalog has been created yet.
    *
    * @param taskId - Task ID
-   * @returns Feature map response with features, total count, and status counts
+   * @returns Feature catalog response with features, total count, and status counts
    */
-  async getFeatureMap(taskId: string): Promise<FeatureMapResponse> {
+  async getFeatureCatalog(taskId: string): Promise<FeatureCatalogResponse> {
     return this.request(`/tasks/${taskId}/features`);
   }
 

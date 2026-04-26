@@ -3450,10 +3450,10 @@ pub struct ResearchThread {
 }
 
 // =============================================================================
-// Feature Map
+// Feature Catalog
 // =============================================================================
 
-/// A single feature entry in the feature map.
+/// A single feature entry in the feature catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct FeatureEntry {
@@ -3485,11 +3485,11 @@ pub struct FeatureStatusCounts {
     pub deferred: usize,
 }
 
-/// Response for the feature map endpoint.
+/// Response for the feature catalog endpoint.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
-pub struct FeatureMapResponse {
-    /// List of features in the feature map.
+pub struct FeatureCatalogResponse {
+    /// List of features in the feature catalog.
     pub features: Vec<FeatureEntry>,
     /// Total number of features.
     pub total: usize,
