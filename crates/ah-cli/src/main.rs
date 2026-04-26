@@ -134,6 +134,9 @@ async fn main() -> Result<()> {
         }
     }
 
+    // Construct the AhLib loader once, before the match moves cli.command.
+    let ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
+
     match cli.command {
         Commands::Acp(args) => match args.command {
             ah_cli::acp::AcpSubcommands::Server(server_args) => {
@@ -172,7 +175,7 @@ async fn main() -> Result<()> {
                     args.output_format = ah_domain_types::OutputFormat::Json;
                 }
                 // Apply ah-lib loader from global flags, falling back to config
-                args.ah_lib = cli.ah_lib_with_config(config_result.config.ah_lib_config.as_ref());
+                args.ah_lib = ah_lib.clone();
                 args.run().await
             }
             AgentCommands::Models(ref args) => {
@@ -217,9 +220,9 @@ async fn main() -> Result<()> {
             AgentCommands::Status(ref args) => args.clone().run().await,
         },
         Commands::Ask(args) => args.run(&config_result.config).await,
-        Commands::Research(args) => args.run(&config_result.config).await,
-        Commands::Spec(args) => args.run(&config_result.config).await,
-        Commands::Plan(args) => args.run(&config_result.config).await,
+        Commands::Research(args) => args.run(&config_result.config, &ah_lib).await,
+        Commands::Spec(args) => args.run(&config_result.config, &ah_lib).await,
+        Commands::Plan(args) => args.run(&config_result.config, &ah_lib).await,
         Commands::ShowSandboxExecution(args) => args.run().await,
         Commands::Tui(args) => {
             args.run(

@@ -15,6 +15,7 @@ use crate::cloud_coding::ChatService;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
@@ -176,12 +177,12 @@ impl ResearchArgs {
     /// When legacy flags are detected, delegates to `ah ask --deep-research`.
     /// Otherwise, runs the feature discovery pipeline.
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, config: &Config) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         if self.is_legacy_mode() {
             return self.run_legacy(config).await;
         }
 
-        self.run_feature_discovery(config).await
+        self.run_feature_discovery(config, ah_lib).await
     }
 
     /// Legacy mode: delegate to `ah ask --deep-research` with deprecation notice.
@@ -225,7 +226,7 @@ impl ResearchArgs {
 
     /// Feature discovery mode: query AI for features, parse, and write org files.
     #[allow(clippy::disallowed_methods)]
-    async fn run_feature_discovery(self, config: &Config) -> Result<()> {
+    async fn run_feature_discovery(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let description = self.question.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
                 "No project description provided.\n\n\
@@ -255,8 +256,17 @@ impl ResearchArgs {
             research_config.stream_enabled()
         };
 
-        // Build the feature discovery prompt
-        let prompt = build_feature_discovery_prompt(description);
+        // Build the feature discovery prompt (prefer ah-lib template, fall back to inline)
+        let prompt = match ah_lib.workflow("feature-discovery.md") {
+            Ok(template) => template.replace("{{PROJECT_DESCRIPTION}}", description),
+            Err(e) => {
+                eprintln!(
+                    "Warning: failed to load feature-discovery.md from ah-lib ({}), using inline prompt",
+                    e
+                );
+                build_feature_discovery_prompt(description)
+            }
+        };
 
         // Determine selection mode
         let mode = if self.only_agents {

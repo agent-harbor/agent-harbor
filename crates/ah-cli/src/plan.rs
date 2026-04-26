@@ -11,6 +11,7 @@ use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
@@ -121,7 +122,7 @@ impl PlanArgs {
 
     /// Execute the `ah plan` command.
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, config: &Config) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let description = if self.description.is_empty() {
             None
         } else {
@@ -252,12 +253,28 @@ impl PlanArgs {
         );
         eprintln!("Target milestones: {}", self.milestones);
 
-        let prompt = build_plan_prompt(
-            description.as_deref().unwrap_or(""),
-            &spec_context,
-            &feature_context,
-            self.milestones,
-        );
+        let prompt = match ah_lib.workflow("milestone-planning.md") {
+            Ok(template) => template
+                .replace(
+                    "{{PROJECT_DESCRIPTION}}",
+                    description.as_deref().unwrap_or(""),
+                )
+                .replace("{{SPEC_CONTEXT}}", &spec_context)
+                .replace("{{FEATURE_CONTEXT}}", &feature_context)
+                .replace("{{MILESTONE_COUNT}}", &self.milestones.to_string()),
+            Err(e) => {
+                eprintln!(
+                    "Warning: failed to load milestone-planning.md from ah-lib ({}), using inline prompt",
+                    e
+                );
+                build_plan_prompt(
+                    description.as_deref().unwrap_or(""),
+                    &spec_context,
+                    &feature_context,
+                    self.milestones,
+                )
+            }
+        };
 
         let results = parallel_query::query_parallel(&prompt, &providers, &query_config).await;
         let result = first_successful_result(&results)?;

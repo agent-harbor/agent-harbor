@@ -15,6 +15,7 @@ use crate::cloud_coding::ProviderResult;
 use crate::config::Config;
 use crate::parallel_query::{self, QueryConfig};
 use crate::provider_discovery::{self, SelectionMode};
+use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
@@ -134,7 +135,7 @@ impl SpecArgs {
 
     /// Execute the `ah spec` command.
     #[allow(clippy::disallowed_methods)]
-    pub async fn run(self, config: &Config) -> Result<()> {
+    pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
         let description = self.description.as_deref().ok_or_else(|| {
             anyhow::anyhow!(
                 "No project description provided.\n\n\
@@ -260,6 +261,7 @@ impl SpecArgs {
                 &project_dir,
                 &providers,
                 &query_config,
+                ah_lib,
             )
             .await
         } else {
@@ -269,6 +271,7 @@ impl SpecArgs {
                 &project_dir,
                 &providers,
                 &query_config,
+                ah_lib,
             )
             .await
         }
@@ -283,6 +286,7 @@ impl SpecArgs {
         project_dir: &std::path::Path,
         providers: &[provider_discovery::Provider],
         query_config: &QueryConfig,
+        ah_lib: &AhLib,
     ) -> Result<()> {
         eprintln!("Generating quick spec for: {}", description);
         eprintln!(
@@ -290,7 +294,18 @@ impl SpecArgs {
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
 
-        let prompt = build_combined_spec_prompt(description, feature_context);
+        let prompt = match ah_lib.workflow("spec-generation.md") {
+            Ok(template) => template
+                .replace("{{PROJECT_DESCRIPTION}}", description)
+                .replace("{{FEATURE_CONTEXT}}", feature_context),
+            Err(e) => {
+                eprintln!(
+                    "Warning: failed to load spec-generation.md from ah-lib ({}), using inline prompt",
+                    e
+                );
+                build_combined_spec_prompt(description, feature_context)
+            }
+        };
         let results = parallel_query::query_parallel(&prompt, providers, query_config).await;
 
         let result = first_successful_result(&results)?;
@@ -323,6 +338,7 @@ impl SpecArgs {
         project_dir: &std::path::Path,
         providers: &[provider_discovery::Provider],
         query_config: &QueryConfig,
+        ah_lib: &AhLib,
     ) -> Result<()> {
         eprintln!("Generating deep spec for: {}", description);
         eprintln!(
@@ -363,7 +379,31 @@ impl SpecArgs {
 
         // Phase 2: Coherence check and refinement
         eprintln!("\nRunning coherence check...");
-        let coherence_prompt = build_coherence_prompt(description, &generated);
+        let coherence_prompt = match ah_lib.workflow("coherence-refinement.md") {
+            Ok(template) => {
+                // Build feature context from generated docs for coherence review
+                let mut doc_context = String::new();
+                for (name, content) in &generated {
+                    doc_context.push_str(&format!(
+                        "\n--- {} ---\n\n{}\n",
+                        name,
+                        if content.len() > 15000 {
+                            &content[..15000]
+                        } else {
+                            content
+                        }
+                    ));
+                }
+                template.replace("{{FEATURE_CONTEXT}}", &doc_context)
+            }
+            Err(e) => {
+                eprintln!(
+                    "Warning: failed to load coherence-refinement.md from ah-lib ({}), using inline prompt",
+                    e
+                );
+                build_coherence_prompt(description, &generated)
+            }
+        };
         let results =
             parallel_query::query_parallel(&coherence_prompt, providers, query_config).await;
 
@@ -760,7 +800,7 @@ mod tests {
         assert_eq!(derive_project_name(""), "project");
         assert_eq!(
             derive_project_name("Create an e-commerce platform with AI recommendations"),
-            "e-commerce-platform"
+            "e-commerce-platform-ai"
         );
     }
 
