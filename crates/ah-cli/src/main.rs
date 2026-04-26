@@ -67,7 +67,8 @@ async fn main() -> Result<()> {
         | Commands::Cursor(_)
         | Commands::OpencodeAgent(_)
         | Commands::QwenAgent(_)
-        | Commands::Code(_) => true,
+        | Commands::Code(_)
+        | Commands::Implement(_) => true,
         _ => false,
     };
 
@@ -374,5 +375,12 @@ async fn main() -> Result<()> {
         // Workflow commands
         Commands::Code(args) => args.run().await,
         Commands::Review(args) => args.run().await,
+        Commands::Implement(ref args) => {
+            let repo_root =
+                cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().expect("cannot determine current directory")
+                });
+            args.clone().run(&repo_root).await
+        }
     }
 }

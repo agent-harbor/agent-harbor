@@ -321,7 +321,7 @@ fn show_status(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<()> {
 // Milestone file discovery and parsing
 // ---------------------------------------------------------------------------
 
-fn resolve_milestone_file(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<PathBuf> {
+pub fn resolve_milestone_file(file: Option<&Path>, repo_root: &Path) -> anyhow::Result<PathBuf> {
     if let Some(f) = file {
         if f.exists() {
             return Ok(f.to_path_buf());
@@ -378,25 +378,25 @@ fn discover_milestone_files(dir: &Path, found: &mut Vec<PathBuf>, max_depth: usi
 // Lightweight .milestones.org parser
 // ---------------------------------------------------------------------------
 
-struct Milestone {
-    id: String,
-    title: String,
-    status: String,
-    deliverables: Vec<Deliverable>,
-    verifications: Vec<Verification>,
+pub struct Milestone {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub deliverables: Vec<Deliverable>,
+    pub verifications: Vec<Verification>,
 }
 
-struct Deliverable {
-    text: String,
-    checked: bool,
+pub struct Deliverable {
+    pub text: String,
+    pub checked: bool,
 }
 
-struct Verification {
-    test_name: String,
-    status: String,
+pub struct Verification {
+    pub test_name: String,
+    pub status: String,
 }
 
-fn parse_milestones(content: &str) -> Vec<Milestone> {
+pub fn parse_milestones(content: &str) -> Vec<Milestone> {
     let mut milestones = Vec::new();
     let mut current: Option<Milestone> = None;
     let mut in_deliverables = false;

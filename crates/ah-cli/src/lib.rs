@@ -26,6 +26,7 @@ pub(crate) mod display_session;
 pub mod executor;
 pub mod gc;
 pub mod health;
+pub mod implement;
 pub mod lint;
 pub mod manager;
 pub mod milestone;
@@ -252,6 +253,8 @@ pub enum Commands {
     Code(code::CodeArgs),
     /// Review code changes using automated review agents
     Review(review::ReviewArgs),
+    /// Implement milestones from a plan file
+    Implement(implement::ImplementArgs),
 }
 
 #[derive(Subcommand)]
@@ -399,6 +402,7 @@ impl Cli {
             Commands::QwenAgent(_) => {}
             Commands::Code(_) => {}
             Commands::Review(_) => {}
+            Commands::Implement(_) => {}
         }
     }
 
