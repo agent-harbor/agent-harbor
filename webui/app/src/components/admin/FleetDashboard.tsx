@@ -56,9 +56,9 @@ function hostStatusDotClass(semanticColor: string): string {
     case 'warning':
       return 'bg-amber-400 animate-pulse';
     case 'muted':
-      return 'bg-gray-500';
+      return 'bg-muted';
     default:
-      return 'bg-gray-500';
+      return 'bg-muted';
   }
 }
 
@@ -234,7 +234,7 @@ export function FleetDashboard(props: FleetDashboardProps): JSX.Element {
           </Show>
           <Show when={healthSummary().offline > 0}>
             <div class="flex items-center gap-1">
-              <div class="w-2 h-2 rounded-full bg-gray-500" />
+              <div class="w-2 h-2 rounded-full bg-muted" />
               <span class="text-muted">{healthSummary().offline} offline</span>
             </div>
           </Show>

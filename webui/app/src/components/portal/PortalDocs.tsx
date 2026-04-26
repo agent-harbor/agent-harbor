@@ -39,7 +39,7 @@ function DocSection(props: {
       </div>
       <div class="flex-1">
         <h3 class="text-sm font-medium text-heading">{props.title}</h3>
-        <p class="mt-1 text-sm text-muted">{props.description}</p>
+        <p class="mt-1 text-sm text-secondary">{props.description}</p>
         {props.children}
       </div>
     </div>
@@ -52,7 +52,7 @@ function DocSection(props: {
           href={props.href}
           target="_blank"
           rel="noopener noreferrer"
-          class="block rounded-xl border border-default bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
+          class="block rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
         >
           {content}
           <div class="mt-3 flex items-center text-sm text-brand">
@@ -72,7 +72,7 @@ function DocSection(props: {
     return (
       <A
         href={props.href}
-        class="block rounded-xl border border-default bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
+        class="block rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]"
       >
         {content}
       </A>
@@ -80,7 +80,7 @@ function DocSection(props: {
   }
 
   return (
-    <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
+    <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm transition-all duration-200 hover:border-brand/30 hover:shadow-[0_0_20px_rgba(0,255,247,0.08)]">
       {content}
     </div>
   );
@@ -91,12 +91,14 @@ function DocSection(props: {
  */
 function CodeExample(props: { title: string; language: string; code: string }) {
   return (
-    <div class="rounded-xl border border-default bg-surface-overlay shadow-sm">
+    <div class="rounded-lg border border-subtle bg-surface-overlay shadow-sm">
       <div class="flex items-center justify-between border-b border-default px-4 py-2">
         <span class="text-sm font-medium text-primary">{props.title}</span>
-        <span class="rounded bg-gray-700 px-2 py-0.5 text-xs text-secondary">{props.language}</span>
+        <span class="rounded bg-surface-hover px-2 py-0.5 text-xs text-secondary">
+          {props.language}
+        </span>
       </div>
-      <pre class="overflow-x-auto bg-surface-overlay p-4 text-sm text-gray-100">
+      <pre class="overflow-x-auto bg-surface-overlay p-4 text-sm text-primary">
         <code>{props.code}</code>
       </pre>
     </div>
@@ -112,7 +114,7 @@ export function PortalDocs(props: PortalDocsProps) {
       {/* Header */}
       <div>
         <h1 class="text-2xl font-bold text-heading">API Documentation</h1>
-        <p class="mt-1 text-sm text-muted">
+        <p class="mt-1 text-sm text-secondary">
           Learn how to integrate with Agent Harbor using our APIs.
         </p>
       </div>
@@ -142,9 +144,9 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* Quick Start Guide */}
-      <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
         <h2 class="text-lg font-medium text-heading">Quick Start Guide</h2>
-        <p class="mt-2 text-sm text-muted">
+        <p class="mt-2 text-sm text-secondary">
           Get started with the Agent Harbor API in just a few steps.
         </p>
 
@@ -156,7 +158,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
             <div class="flex-1">
               <h3 class="text-sm font-medium text-heading">Create an API Key</h3>
-              <p class="mt-1 text-sm text-muted">
+              <p class="mt-1 text-sm text-secondary">
                 Go to the{' '}
                 <A href="/portal/api-keys" class="text-brand hover:underline">
                   API Keys page
@@ -173,7 +175,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
             <div class="flex-1">
               <h3 class="text-sm font-medium text-heading">Authenticate Your Requests</h3>
-              <p class="mt-1 text-sm text-muted">
+              <p class="mt-1 text-sm text-secondary">
                 Include your API key in the Authorization header of all requests.
               </p>
               <div class="mt-3">
@@ -193,7 +195,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
             <div class="flex-1">
               <h3 class="text-sm font-medium text-heading">Make Your First Request</h3>
-              <p class="mt-1 text-sm text-muted">
+              <p class="mt-1 text-sm text-secondary">
                 Create a new agent session to start working with agents.
               </p>
               <div class="mt-3">
@@ -216,7 +218,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
             <div class="flex-1">
               <h3 class="text-sm font-medium text-heading">Send Commands to the Agent</h3>
-              <p class="mt-1 text-sm text-muted">
+              <p class="mt-1 text-sm text-secondary">
                 Use the session to send commands and receive responses.
               </p>
               <div class="mt-3">
@@ -235,12 +237,12 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* API Endpoints Overview */}
-      <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
         <h2 class="text-lg font-medium text-heading">API Endpoints Overview</h2>
-        <p class="mt-2 text-sm text-muted">Key endpoints available for your integration.</p>
+        <p class="mt-2 text-sm text-secondary">Key endpoints available for your integration.</p>
 
-        <div class="mt-4 overflow-hidden rounded-xl border border-default">
-          <table class="min-w-full divide-y divide-gray-800">
+        <div class="mt-4 overflow-hidden rounded-lg border border-default">
+          <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th class="px-4 py-3 text-left text-xs font-medium uppercase tracking-wider text-muted">
@@ -254,7 +256,7 @@ export function PortalDocs(props: PortalDocsProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-800 bg-surface-overlay">
+            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
               <tr>
                 <td class="whitespace-nowrap px-4 py-3">
                   <span class="rounded bg-green-900/30 px-2 py-1 text-xs font-medium text-green-400">
@@ -306,12 +308,12 @@ export function PortalDocs(props: PortalDocsProps) {
       </div>
 
       {/* SDKs and Libraries */}
-      <div class="rounded-xl border border-default bg-surface-overlay p-6 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-6 shadow-sm">
         <h2 class="text-lg font-medium text-heading">SDKs and Libraries</h2>
-        <p class="mt-2 text-sm text-muted">Client libraries to make integration easier.</p>
+        <p class="mt-2 text-sm text-secondary">Client libraries to make integration easier.</p>
 
         <div class="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          <div class="rounded-xl border border-default p-4 transition-all duration-200 hover:border-brand/20">
+          <div class="rounded-lg border border-default p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-yellow-900/30">
                 <span class="text-lg font-bold text-yellow-400">JS</span>
@@ -323,7 +325,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
           </div>
 
-          <div class="rounded-xl border border-default p-4 transition-all duration-200 hover:border-brand/20">
+          <div class="rounded-lg border border-default p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-cyan-900/30">
                 <span class="text-lg font-bold text-cyan-400">Py</span>
@@ -335,7 +337,7 @@ export function PortalDocs(props: PortalDocsProps) {
             </div>
           </div>
 
-          <div class="rounded-xl border border-default p-4 transition-all duration-200 hover:border-brand/20">
+          <div class="rounded-lg border border-default p-4 transition-all duration-200 hover:border-brand/20">
             <div class="flex items-center space-x-3">
               <div class="flex h-10 w-10 items-center justify-center rounded-lg bg-orange-900/30">
                 <span class="text-lg font-bold text-orange-400">Rs</span>

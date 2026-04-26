@@ -54,7 +54,7 @@ export interface ConfigurationPanelProps {
 function sourceBadgeClass(semanticColor: string): string {
   switch (semanticColor) {
     case 'muted':
-      return 'bg-gray-500/10 text-gray-400 border-gray-500/20';
+      return 'bg-surface-hover/50 text-secondary border-default';
     case 'error':
       return 'bg-red-400/10 text-red-400 border-red-400/20';
     case 'info':

@@ -46,7 +46,7 @@ const STATUS_COLOR_CLASSES: Record<string, { dot: string; badge: string }> = {
   green: { dot: 'bg-green-400', badge: 'bg-green-500/10 text-green-400 border-green-500/20' },
   amber: { dot: 'bg-amber-400', badge: 'bg-amber-500/10 text-amber-400 border-amber-500/20' },
   red: { dot: 'bg-red-400', badge: 'bg-red-500/10 text-red-400 border-red-500/20' },
-  gray: { dot: 'bg-gray-400', badge: 'bg-gray-500/10 text-gray-400 border-gray-500/20' },
+  gray: { dot: 'bg-muted', badge: 'bg-surface-hover/50 text-secondary border-default' },
 };
 
 const ICON_PATHS: Record<string, string> = {

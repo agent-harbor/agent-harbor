@@ -46,7 +46,7 @@ export interface ChannelSettingsProps {
 
 const STATUS_COLOR_CLASSES: Record<string, { dot: string; text: string }> = {
   green: { dot: 'bg-green-400', text: 'text-green-400' },
-  gray: { dot: 'bg-gray-500', text: 'text-gray-400' },
+  gray: { dot: 'bg-muted', text: 'text-secondary' },
   red: { dot: 'bg-red-400', text: 'text-red-400' },
 };
 
@@ -248,7 +248,7 @@ export const ChannelSettings = (props: ChannelSettingsProps) => {
                         <button
                           type="button"
                           class={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
-                            channel.enabled ? 'bg-brand-primary' : 'bg-gray-600'
+                            channel.enabled ? 'bg-brand-primary' : 'bg-surface-hover'
                           }`}
                           onClick={() => props.onToggleChannel?.(channel, !channel.enabled)}
                           role="switch"

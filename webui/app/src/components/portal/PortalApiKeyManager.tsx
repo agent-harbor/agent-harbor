@@ -203,7 +203,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
       <div class="flex items-center justify-between">
         <div>
           <h2 class="text-lg font-medium text-heading">Your API Keys</h2>
-          <p class="mt-1 text-sm text-muted">
+          <p class="mt-1 text-sm text-secondary">
             Create and manage API keys for programmatic access. Store keys securely - they are only
             shown once.
           </p>
@@ -319,7 +319,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               </div>
               <div class="ml-4 flex-1">
                 <h3 class="text-lg font-medium text-heading">API Key Created</h3>
-                <p class="mt-1 text-sm text-muted">
+                <p class="mt-1 text-sm text-secondary">
                   Copy this key now. You won't be able to see it again!
                 </p>
               </div>
@@ -440,7 +440,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
               </div>
               <div class="ml-4">
                 <h3 class="text-lg font-medium text-heading">Revoke API Key</h3>
-                <p class="mt-1 text-sm text-muted">
+                <p class="mt-1 text-sm text-secondary">
                   Are you sure you want to revoke this API key? Any applications using this key will
                   immediately lose access.
                 </p>
@@ -479,8 +479,8 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-default bg-surface-overlay shadow-sm">
-          <table class="min-w-full divide-y divide-gray-800">
+        <div class="overflow-hidden rounded-xl border border-subtle bg-surface-overlay shadow-sm">
+          <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th
@@ -518,7 +518,7 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-800 bg-surface-overlay">
+            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
               <For each={keys()}>
                 {key => (
                   <tr class={!key.is_active ? 'bg-surface-hover/50' : ''}>
@@ -594,7 +594,9 @@ export function PortalApiKeyManager(props: PortalApiKeyManagerProps) {
             />
           </svg>
           <h3 class="mt-2 text-sm font-medium text-heading">No API keys</h3>
-          <p class="mt-1 text-sm text-muted">Create an API key to enable programmatic access.</p>
+          <p class="mt-1 text-sm text-secondary">
+            Create an API key to enable programmatic access.
+          </p>
           <div class="mt-6">
             <button
               onClick={() => setShowCreateForm(true)}

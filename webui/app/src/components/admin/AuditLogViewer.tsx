@@ -298,7 +298,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
       </div>
 
       {/* Filters */}
-      <div class="rounded-lg border border-default bg-surface-overlay p-4 shadow-sm">
+      <div class="rounded-lg border border-subtle bg-surface-overlay p-4 shadow-sm">
         <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           {/* Tenant Filter */}
           <Show when={!props.tenantId}>
@@ -451,8 +451,8 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
 
       {/* Audit Log Table */}
       <Show when={!loading() && entries().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-default bg-surface-overlay shadow-sm">
-          <table class="min-w-full divide-y divide-gray-800">
+        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay shadow-sm">
+          <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th
@@ -490,7 +490,7 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-800 bg-surface-overlay">
+            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
               <For each={entries()}>
                 {entry => (
                   <>
@@ -647,14 +647,14 @@ export function AuditLogViewer(props: AuditLogViewerProps) {
                 <button
                   onClick={prevPage}
                   disabled={offset() === 0}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-gray-700 hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Previous
                 </button>
                 <button
                   onClick={nextPage}
                   disabled={offset() + limit() >= total()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-gray-700 hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Next
                 </button>

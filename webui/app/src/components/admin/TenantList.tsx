@@ -244,8 +244,8 @@ export function TenantList(props: TenantListProps) {
 
       {/* Tenant Table */}
       <Show when={!loading() && filteredTenants().length > 0}>
-        <div class="overflow-hidden rounded-lg border border-default bg-surface-overlay shadow-sm">
-          <table class="min-w-full divide-y divide-gray-800">
+        <div class="overflow-hidden rounded-lg border border-subtle bg-surface-overlay shadow-sm">
+          <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th
@@ -277,7 +277,7 @@ export function TenantList(props: TenantListProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-800 bg-surface-overlay">
+            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
               <For each={filteredTenants()}>
                 {tenant => (
                   <tr
@@ -405,14 +405,14 @@ export function TenantList(props: TenantListProps) {
                 <button
                   onClick={loadFirstPage}
                   disabled={!currentCursor()}
-                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-gray-700 hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-l-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   First
                 </button>
                 <button
                   onClick={loadNextPage}
                   disabled={!nextCursor()}
-                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-gray-700 hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
+                  class="relative inline-flex items-center rounded-r-md px-3 py-2 text-sm font-semibold text-primary ring-1 ring-inset ring-border-default hover:bg-surface-hover disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Next
                 </button>

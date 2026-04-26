@@ -475,8 +475,8 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
 
       {/* Keys List */}
       <Show when={!loading() && keys().length > 0}>
-        <div class="overflow-hidden rounded-xl border border-default bg-surface-overlay shadow-sm">
-          <table class="min-w-full divide-y divide-gray-800">
+        <div class="overflow-hidden rounded-xl border border-subtle bg-surface-overlay shadow-sm">
+          <table class="min-w-full divide-y divide-border-subtle">
             <thead class="bg-surface-hover">
               <tr>
                 <th
@@ -514,7 +514,7 @@ export function ApiKeyManager(props: ApiKeyManagerProps) {
                 </th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-gray-800 bg-surface-overlay">
+            <tbody class="divide-y divide-border-subtle bg-surface-overlay">
               <For each={keys()}>
                 {key => (
                   <tr class={!key.is_active ? 'bg-surface-hover/50' : ''}>

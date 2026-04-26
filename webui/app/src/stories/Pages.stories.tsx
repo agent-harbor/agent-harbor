@@ -537,7 +537,7 @@ const AdminPageLayout = (props: { children: any; activeNav?: string }) => {
                     class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
                       item.name === (props.activeNav ?? 'Dashboard')
                         ? 'bg-brand/10 text-brand'
-                        : 'text-secondary hover:bg-gray-800 hover:text-heading'
+                        : 'text-secondary hover:bg-surface-hover hover:text-heading'
                     }`}
                   >
                     {item.name}
@@ -585,7 +585,7 @@ const PortalPageLayout = (props: { children: any; activeNav?: string }) => {
                     class={`group flex items-center rounded-lg px-3 py-2 text-sm font-medium ${
                       item.name === (props.activeNav ?? 'Dashboard')
                         ? 'bg-brand/10 text-brand'
-                        : 'text-secondary hover:bg-gray-800 hover:text-heading'
+                        : 'text-secondary hover:bg-surface-hover hover:text-heading'
                     }`}
                   >
                     {item.name}
