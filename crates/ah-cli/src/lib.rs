@@ -38,6 +38,7 @@ pub mod review;
 pub mod sandbox;
 pub mod search;
 pub mod show_execution;
+pub mod spec;
 pub mod starting_points;
 pub mod system;
 pub mod table_utils;
@@ -161,6 +162,8 @@ pub enum Commands {
     Ask(ask::AskArgs),
     /// Discover features for a new project (or legacy deep research)
     Research(research_cmd::ResearchArgs),
+    /// Generate a specification suite for a project
+    Spec(spec::SpecArgs),
     ShowSandboxExecution(show_execution::ShowExecArgs),
     Config {
         #[command(subcommand)]
@@ -359,6 +362,7 @@ impl Cli {
             Commands::Agent { .. } => {}
             Commands::Ask(_) => {}
             Commands::Research(_) => {}
+            Commands::Spec(_) => {}
             Commands::ShowSandboxExecution(_) => {}
             Commands::Config { .. } => {}
             Commands::Onboard(_) => {}
