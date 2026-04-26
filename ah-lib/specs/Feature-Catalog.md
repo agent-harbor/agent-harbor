@@ -100,17 +100,12 @@ Y.Doc with the following sub-types:
 
 ** Architecture
 
-#+BEGIN_SRC
-  ┌──────────┐    WebSocket     ┌──────────────┐    Redis PubSub    ┌──────────┐
-  │ Client A │ ◄──────────────► │   WS Server  │ ◄────────────────► │ Client B │
-  └──────────┘                  │  (stateless)  │                   └──────────┘
-                                └──────┬───────┘
-                                       │ persist
-                                       ▼
-                                ┌──────────────┐
-                                │  PostgreSQL   │
-                                │ (Y.Doc blobs) │
-                                └──────────────┘
+#+BEGIN_SRC mermaid
+graph LR
+    A[Client A] <-->|WebSocket| WS[WS Server\nstateless]
+    B[Client B] <-->|WebSocket| WS
+    WS <-->|Redis PubSub| WS
+    WS -->|persist| DB[(PostgreSQL\nY.Doc blobs)]
 #+END_SRC
 
 ** Trade-offs
