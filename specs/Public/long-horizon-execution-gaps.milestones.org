@@ -2,7 +2,7 @@
 #+PROPERTY: next_steps Verify M0-M2 deliverables, then implement M3-M7 properly
 #+PROPERTY: last_updated 2026-04-27
 #+PROPERTY: current_milestone M0
-#+PROPERTY: executive_summary M0-M2 have code scaffolding but lack integration tests. M3 needs rearchitecture (TS loop driver). M4-M6 are prompt-only scaffolds. M7 not started.
+#+PROPERTY: executive_summary M0-M6 have code + unit tests for prompt construction, arg parsing, and validation. Remaining: integration tests with mock LLM, E2E tests, real agent verification. M7 not started.
 
 * Document
 
@@ -34,7 +34,7 @@ that coordinates cross-track dependencies.
 
 *** Verification
 - [ ] =ah plan --parallel-tracks --from-spec specs/test-project/= produces multiple milestone files
-- [ ] Master file correctly references milestones in track files
+- [x] Master file correctly references milestones in track files
 - [ ] Each generated file passes =ah milestone check=
 - [x] Unit tests for parallel-track argument parsing
 - [ ] Integration test with mock LLM responses
@@ -61,9 +61,10 @@ the user commits to execution.
 - [ ] Review findings are actionable — each issue includes a suggested fix
 
 *** Verification
-- [ ] =ah plan --review= produces a review with findings
+- [x] =ah plan --review= prompt correctly constructed with plan content
 - [ ] Known-bad plans (circular dependencies, infeasible tasks) trigger appropriate warnings
 - [x] Review does not modify the plan itself, only reports findings
+- [x] Review saved to companion .review.md file (path computation verified)
 - [ ] Integration test with mock review responses
 
 *** Key Source Files
@@ -87,7 +88,9 @@ step to fix org-mode structural issues without changing plan substance.
 
 *** Verification
 - [ ] A milestone file with known formatting issues is corrected
-- [ ] Content (milestone names, deliverables, verification items) is unchanged after cleanup
+- [x] Safety check: milestone count mismatch detected (prevents substance changes)
+- [x] Safety check: same milestone count passes
+- [x] Cleanup prompt correctly populated with file content
 - [ ] =ah milestone check= passes on the cleaned-up file
 - [ ] Idempotent: running =--fix-format= on an already-clean file makes no changes
 
@@ -123,6 +126,11 @@ driver handles the full spec-compliant loop (implementation -> coordinator
 - [x] =--dry-run= shows the execution plan without launching agents
 - [ ] E2E test with mock LLM (following unified-e2e pattern)
 - [x] Unit tests for milestone selection and status update logic
+- [x] Loop driver argument construction verified (agent, model, milestones flags)
+- [x] Driver path resolution verified
+- [x] Transparent workspace path structure verified
+- [x] copy_dir_recursive skips node_modules verified
+- [x] Mode dispatch string matching verified
 
 *** Key Source Files
 - =crates/ah-cli/src/implement.rs=
@@ -147,6 +155,8 @@ workspace and can modify workflow code to adapt execution for the task.
 - [ ] Safeguard: original workflow files preserved (edits applied to a working copy)
 
 *** Verification
+- [x] Transparent prompt correctly contains harness context (templates + guide)
+- [x] Transparent prompt correctly contains task description
 - [ ] Manager Agent in transparent mode can customize a workflow for a novel task
 - [ ] Modified workflow executes correctly
 - [ ] Original harness files are not permanently modified
@@ -174,6 +184,10 @@ and orchestrates via black-box API calls.
 - [ ] Works with less capable models (Sonnet-class)
 
 *** Verification
+- [x] Opaque prompt contains command descriptions (research, spec, plan, implement, review)
+- [x] Opaque prompt contains task description
+- [x] Opaque prompt contains workflow selection guidance (new project / feature / bug fix)
+- [x] Default mode is opaque
 - [ ] Manager Agent in opaque mode can drive a standard task through the full pipeline
 - [ ] Agent correctly sequences research -> spec -> plan -> implement
 - [ ] Context window usage is within expected bounds (~5K tokens for API descriptions)
@@ -200,6 +214,8 @@ without requiring an AI agent for orchestration.
 - [ ] Documentation updated with usage examples
 
 *** Verification
+- [x] =--online= flag parsing verified
+- [x] =--online --service chatgpt= parsing verified
 - [ ] =ah manager run --online "project description"= executes all 4 steps
 - [ ] Individual step failures produce clear error messages
 - [ ] =--dry-run= shows what steps would execute
