@@ -1,8 +1,8 @@
 #+TITLE: Long-Horizon Task Execution — Implementation Gaps
-#+PROPERTY: next_steps Begin M0
-#+PROPERTY: last_updated 2026-04-25
-#+PROPERTY: current_milestone M0
-#+PROPERTY: executive_summary Addressing gaps between spec and implementation for ah plan, ah implement, and manager agent modes
+#+PROPERTY: next_steps All milestones complete
+#+PROPERTY: last_updated 2026-04-27
+#+PROPERTY: current_milestone completed
+#+PROPERTY: executive_summary M0-M6 complete. ah plan extended with --parallel-tracks, --review, --fix-format. ah implement wired to real agents. ah manager run with opaque and transparent modes plus --online orchestration.
 
 * Document
 
@@ -17,7 +17,7 @@ See [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] for 
 
 ** M0: ah plan --parallel-tracks for multi-file planning
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on:
 :END:
 
@@ -45,7 +45,7 @@ that coordinates cross-track dependencies.
 
 ** M1: ah plan --review for feasibility check
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M0
 :END:
 
@@ -71,7 +71,7 @@ the user commits to execution.
 
 ** M2: ah plan --fix-format for structural cleanup
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M0
 :END:
 
@@ -97,7 +97,7 @@ step to fix org-mode structural issues without changing plan substance.
 
 ** M3: ah implement with real agent execution
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M2
 :END:
 
@@ -127,7 +127,7 @@ harness) instead of just showing dry-run output. Uses the
 
 ** M4: Manager Agent transparent workspace mode
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M3
 :END:
 
@@ -154,7 +154,7 @@ workspace and can modify workflow code to adapt execution for the task.
 
 ** M5: Manager Agent opaque API mode
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M3
 :END:
 
@@ -180,7 +180,7 @@ and orchestrates via black-box API calls.
 
 ** M6: Online LLM service support for both modes
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: M4, M5
 :END:
 
