@@ -43,8 +43,8 @@ table-stakes features the user expects but didn't mention.
 ### ITERATIVE LOOP — Repeat until done (Ralph Loop pattern)
 
 **Recognize:** Repetitive tasks where the same action runs until a
-completion condition is met. "fix all warnings", "migrate every file",
-"keep going until tests pass". Each iteration starts fresh, reads
+completion condition is met. "iterate on", "fix all warnings",
+"migrate every file", "keep going until tests pass". Each iteration starts fresh, reads
 current state from disk, does one unit of work, exits. Loop controller
 checks objective criteria (not agent self-assessment) to decide if done.
 

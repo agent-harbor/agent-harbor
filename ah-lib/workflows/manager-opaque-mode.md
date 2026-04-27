@@ -90,10 +90,10 @@ iteration starts fresh (clean context), reads the current state from
 disk, does work, and exits. An external check verifies whether the task
 is complete.
 
-**Cues:** "fix all lint warnings", "keep going until all tests pass",
-"migrate every file in src/", "refactor until coverage reaches 90%",
-any task where the scope is large but each unit of work is the same
-pattern applied to different targets.
+**Cues:** "iterate on", "fix all lint warnings", "keep going until all
+tests pass", "migrate every file in src/", "refactor until coverage
+reaches 90%", any task where the scope is large but each unit of work
+is the same pattern applied to different targets.
 
 **Why this works:** AI agents have limited context windows. A single
 session can't hold the entire codebase. But each iteration scans the
