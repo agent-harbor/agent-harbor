@@ -1,8 +1,8 @@
 #+TITLE: Long-Horizon Task Execution — Implementation Gaps
-#+PROPERTY: next_steps All milestones complete
+#+PROPERTY: next_steps M7: ensure ah implement auto-starts local server when needed
 #+PROPERTY: last_updated 2026-04-27
-#+PROPERTY: current_milestone completed
-#+PROPERTY: executive_summary M0-M6 complete. ah plan extended with --parallel-tracks, --review, --fix-format. ah implement wired to real agents. ah manager run with opaque and transparent modes plus --online orchestration.
+#+PROPERTY: current_milestone M7
+#+PROPERTY: executive_summary M0-M6 complete. M7 planned: loop driver always uses REST API; local mode auto-starts server.
 
 * Document
 
@@ -199,3 +199,33 @@ layer, not just local ACP agents.
 - [ ] End-to-end test: opaque mode drives a task via an online Claude session
 - [ ] Graceful degradation when a service has insufficient context window for transparent mode
 - [ ] Rate limiting is respected
+
+** M7: Auto-start local server for workflow commands
+:PROPERTIES:
+:status: planned
+:depends_on: M3
+:END:
+
+The TypeScript loop driver always communicates via REST API. In local mode
+(no =--remote-server= specified), workflow commands should auto-start a
+local Agent Harbor server (similar to how =ah acp= auto-starts a daemon)
+and pass its URL to the loop driver.
+
+*** Deliverables
+- [ ] =ah implement= auto-starts =ah server= on a random port when no server is configured
+- [ ] Server auto-started with =--daemonize=auto= (reuses existing instance if running)
+- [ ] Loop driver receives the auto-started server's URL via =--api-url=
+- [ ] =--remote-server URL= skips auto-start and uses the provided server
+- [ ] Server is shut down after the command completes (if auto-started)
+- [ ] Same pattern applied to =ah manager run=
+
+*** Verification
+- [ ] =ah implement= works on a machine with no server running
+- [ ] =ah implement --remote-server http://remote:8080= connects to remote
+- [ ] Auto-started server is cleaned up after command completes
+- [ ] Two concurrent =ah implement= invocations share the same auto-started server
+
+*** Key Source Files
+- =crates/ah-cli/src/implement.rs=
+- =crates/ah-cli/src/server.rs= (auto-start logic)
+- =packages/loop-driver/= — TypeScript loop driver (always REST)
