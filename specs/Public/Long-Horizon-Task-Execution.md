@@ -883,6 +883,71 @@ is available via `ah ask --deep-research`. The `ah research` command was
 repurposed for feature discovery. See [CLI.md SS 9a](CLI.md#9a-ai-ask--research-ah-ask-ah-research)
 for full command documentation.
 
+## Manager Agent Execution Modes
+
+The Manager Agent can operate in two modes, selectable via configuration:
+
+### Transparent Workspace Mode
+
+The Manager Agent receives the full TypeScript workspace containing the
+harness implementations (`packages/cloud-harness/`, `packages/manager-harness/`,
+`packages/loop-driver/`). It can read and modify workflow code to adapt
+execution for the specific task. The agent also receives the
+[AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md)
+for planning and implementation best practices.
+
+**Advantages:**
+
+- Maximum flexibility — agent can customize any aspect of the loop
+- Agent can add task-specific verification logic
+- Can adapt review criteria based on project domain
+
+**Trade-offs:**
+
+- Large context window usage (~30K tokens for harness code)
+- Risk of breaking working code through edits
+- Requires capable model (Opus-class)
+
+**When to use:** Novel tasks that don't fit standard workflows, tasks
+requiring domain-specific verification, exploratory projects.
+
+### Opaque API Mode
+
+The Manager Agent receives descriptions of high-level CLI commands
+(`ah research`, `ah spec`, `ah plan`, `ah implement`, `ah review`)
+and harness APIs. It orchestrates by calling these as black boxes.
+
+**Advantages:**
+
+- Smaller context window (~5K tokens for API descriptions)
+- Cannot accidentally break workflow implementations
+- Works with less capable models
+- Faster iteration (less context = faster responses)
+
+**Trade-offs:**
+
+- Cannot customize workflows beyond what the API exposes
+- Limited to predefined execution strategies
+
+**When to use:** Standard tasks, well-understood project types,
+cost-sensitive deployments.
+
+### Execution via Local Agents or Online Services
+
+Both modes work with:
+
+- **Local agents** (Claude Code, OpenCode, Codex, Goose) via ACP protocol
+- **Online LLM services** (Claude, ChatGPT, Gemini) via the cloud harness
+  adaptation layer that translates harness API calls to web-based interactions
+
+### Sub-Agent Milestone Execution
+
+An alternative to the full loop driver is the
+[sub-agent milestone execution](../../ah-lib/workflows/subagent-milestone-execution.md)
+pattern, where a supervising agent executes milestones using sub-agents in an
+implement-review-fix cycle. This is lighter-weight than the full harness and
+works well with local agents that support sub-agent spawning.
+
 ## Execution Loop
 
 The long-horizon execution loop is driven by a simple state machine that launches agents via the REST API (or `ah acp` command for local execution). All agents run as **ACP servers** (not just external programs) because the loop driver may need to send **follow-up messages** to agents when they fail to deliver on their goals—for example, when the agent claims tests pass but verification shows they don't, or when output doesn't conform to the required schema.
@@ -2408,4 +2473,7 @@ See [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestone
 - [Agent-Browsers/Agent-Browser-Profiles.md](Agent-Browsers/Agent-Browser-Profiles.md) - Browser profile convention for authenticated research
 - [Browser-Automation/](Browser-Automation/) - Playwright automation for external AI services
 - [Long-Horizon-Loop-Driver.milestones.org](Long-Horizon-Loop-Driver.milestones.org) - Implementation status tracking
+- [long-horizon-execution-gaps.milestones.org](long-horizon-execution-gaps.milestones.org) - Implementation gaps milestones
 - [REST-Service/API.md](REST-Service/API.md) - REST API specification for session management
+- [AI Development Guide](../../ah-lib/guides/AI-Development-Guide.md) - Planning and implementation best practices for agents
+- [Sub-Agent Milestone Execution](../../ah-lib/workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern

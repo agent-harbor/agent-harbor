@@ -1,0 +1,201 @@
+#+TITLE: Long-Horizon Task Execution — Implementation Gaps
+#+PROPERTY: next_steps Begin M0
+#+PROPERTY: last_updated 2026-04-25
+#+PROPERTY: current_milestone M0
+#+PROPERTY: executive_summary Addressing gaps between spec and implementation for ah plan, ah implement, and manager agent modes
+
+* Document
+
+Milestones to close gaps between the documented long-horizon task execution
+architecture and the current CLI implementation. Covers =ah plan= extensions,
+=ah implement= agent execution, and the two manager agent execution modes
+(transparent workspace and opaque API).
+
+See [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] for the full specification.
+
+* Milestones
+
+** M0: ah plan --parallel-tracks for multi-file planning
+:PROPERTIES:
+:status: planned
+:depends_on:
+:END:
+
+=ah plan= should support generating multiple milestone files for parallel
+development tracks (backend, frontend, infrastructure) with a master file
+that coordinates cross-track dependencies.
+
+*** Deliverables
+- [ ] =ah plan --parallel-tracks= flag accepted and documented
+- [ ] Generates separate =.milestones.org= files per track (e.g. =backend.milestones.org=, =frontend.milestones.org=)
+- [ ] Generates a master =plan.milestones.org= with cross-track dependency references
+- [ ] Each track file follows [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] format
+- [ ] Workflow prompt updated to handle multi-track generation
+
+*** Verification
+- [ ] =ah plan --parallel-tracks --from-spec specs/test-project/= produces multiple milestone files
+- [ ] Master file correctly references milestones in track files
+- [ ] Each generated file passes =ah milestone check=
+- [ ] Unit tests for parallel-track argument parsing
+- [ ] Integration test with mock LLM responses
+
+*** Key Source Files
+- =crates/ah-cli/src/plan.rs=
+- =ah-lib/workflows/milestone-planning.md=
+
+** M1: ah plan --review for feasibility check
+:PROPERTIES:
+:status: planned
+:depends_on: M0
+:END:
+
+Send the generated plan to a Pro model with web search to check for
+feasibility issues, contradictions, and best practice violations before
+the user commits to execution.
+
+*** Deliverables
+- [ ] =ah plan --review= flag triggers a feasibility review after plan generation
+- [ ] Review uses a capable model (Pro/Opus-class) with web search enabled
+- [ ] Review checks for: infeasible milestones, contradictory deliverables, missing dependencies, best practice violations
+- [ ] Review output appended to the milestone file as a =* Review= section or saved as a companion file
+- [ ] Review findings are actionable — each issue includes a suggested fix
+
+*** Verification
+- [ ] =ah plan --review= produces a review with findings
+- [ ] Known-bad plans (circular dependencies, infeasible tasks) trigger appropriate warnings
+- [ ] Review does not modify the plan itself, only reports findings
+- [ ] Integration test with mock review responses
+
+*** Key Source Files
+- =crates/ah-cli/src/plan.rs=
+
+** M2: ah plan --fix-format for structural cleanup
+:PROPERTIES:
+:status: planned
+:depends_on: M0
+:END:
+
+Run the format cleanup prompt ([[file:../../ah-lib/workflows/milestone-format-cleanup.md][milestone-format-cleanup.md]]) as a follow-up
+step to fix org-mode structural issues without changing plan substance.
+
+*** Deliverables
+- [ ] =ah plan --fix-format <file>= flag triggers format cleanup on an existing milestone file
+- [ ] Uses the =milestone-format-cleanup.md= workflow prompt
+- [ ] Fixes structural issues: missing PROPERTIES drawers, incorrect heading levels, malformed checklists
+- [ ] Does not change plan content, milestone ordering, or deliverable descriptions
+- [ ] Reports what was fixed
+
+*** Verification
+- [ ] A milestone file with known formatting issues is corrected
+- [ ] Content (milestone names, deliverables, verification items) is unchanged after cleanup
+- [ ] =ah milestone check= passes on the cleaned-up file
+- [ ] Idempotent: running =--fix-format= on an already-clean file makes no changes
+
+*** Key Source Files
+- =crates/ah-cli/src/plan.rs=
+- =ah-lib/workflows/milestone-format-cleanup.md=
+
+** M3: ah implement with real agent execution
+:PROPERTIES:
+:status: planned
+:depends_on: M2
+:END:
+
+Wire =ah implement= to actually launch coding agents (via ACP or cloud
+harness) instead of just showing dry-run output. Uses the
+[[file:../../ah-lib/workflows/subagent-milestone-execution.md][sub-agent execution pattern]] for the implement-review-fix cycle.
+
+*** Deliverables
+- [ ] =ah implement= launches an implementation agent for each milestone
+- [ ] Agent receives milestone context (deliverables, verification criteria, key source files)
+- [ ] After implementation, a review agent verifies tests pass and checks for regressions
+- [ ] Failed reviews trigger follow-up fix agents
+- [ ] Milestone status updated in the =.milestones.org= file on completion
+- [ ] =ah implement --dry-run= continues to work (shows plan without executing)
+- [ ] Supports =--agent= flag to select the coding agent (claude, codex, etc.)
+
+*** Verification
+- [ ] =ah implement= on a simple milestone file produces code changes and commits
+- [ ] Review agent catches intentionally broken tests
+- [ ] Milestone status transitions from =planned= to =completed= in the file
+- [ ] =--dry-run= shows the execution plan without launching agents
+- [ ] Integration test with mock agent responses
+
+*** Key Source Files
+- =crates/ah-cli/src/implement.rs=
+- =ah-lib/workflows/subagent-milestone-execution.md=
+
+** M4: Manager Agent transparent workspace mode
+:PROPERTIES:
+:status: planned
+:depends_on: M3
+:END:
+
+Implement the mode where the Manager Agent receives the full harness
+workspace and can modify workflow code to adapt execution for the task.
+
+*** Deliverables
+- [ ] =ah manager --mode transparent= (or config setting) enables this mode
+- [ ] Manager Agent prompt includes the TypeScript harness workspace contents
+- [ ] Agent can read and edit workflow files (=packages/cloud-harness/=, =packages/manager-harness/=, =packages/loop-driver/=)
+- [ ] [[file:../../ah-lib/guides/AI-Development-Guide.md][AI Development Guide]] included in agent context
+- [ ] Modified workflows are used for subsequent execution steps
+- [ ] Safeguard: original workflow files preserved (edits applied to a working copy)
+
+*** Verification
+- [ ] Manager Agent in transparent mode can customize a workflow for a novel task
+- [ ] Modified workflow executes correctly
+- [ ] Original harness files are not permanently modified
+- [ ] Context window usage is within expected bounds (~30K tokens for harness)
+
+*** Key Source Files
+- =crates/ah-cli/src/manager.rs= (or equivalent)
+- =ah-lib/agents/Manager-Agent.md=
+
+** M5: Manager Agent opaque API mode
+:PROPERTIES:
+:status: planned
+:depends_on: M3
+:END:
+
+Implement the mode where the Manager Agent receives CLI command descriptions
+and orchestrates via black-box API calls.
+
+*** Deliverables
+- [ ] =ah manager --mode opaque= (or config setting) enables this mode (default)
+- [ ] Manager Agent prompt includes API descriptions for =ah research=, =ah spec=, =ah plan=, =ah implement=, =ah review=
+- [ ] Agent orchestrates by invoking CLI commands without seeing their implementation
+- [ ] API description document created and maintained in ah-lib
+- [ ] Works with less capable models (Sonnet-class)
+
+*** Verification
+- [ ] Manager Agent in opaque mode can drive a standard task through the full pipeline
+- [ ] Agent correctly sequences research -> spec -> plan -> implement
+- [ ] Context window usage is within expected bounds (~5K tokens for API descriptions)
+- [ ] Works with a Sonnet-class model
+
+*** Key Source Files
+- =crates/ah-cli/src/manager.rs= (or equivalent)
+- =ah-lib/agents/Manager-Agent.md=
+
+** M6: Online LLM service support for both modes
+:PROPERTIES:
+:status: planned
+:depends_on: M4, M5
+:END:
+
+Verify both manager modes work with cloud LLM services via the adaptation
+layer, not just local ACP agents.
+
+*** Deliverables
+- [ ] Transparent mode works with online LLM services (Claude, ChatGPT, Gemini) via cloud harness
+- [ ] Opaque mode works with online LLM services via cloud harness
+- [ ] Adaptation layer translates harness API calls to web-based interactions
+- [ ] Documentation updated with service-specific configuration examples
+- [ ] Error handling for service-specific limitations (context window sizes, rate limits)
+
+*** Verification
+- [ ] End-to-end test: transparent mode drives a task via an online Claude session
+- [ ] End-to-end test: opaque mode drives a task via an online Claude session
+- [ ] Graceful degradation when a service has insufficient context window for transparent mode
+- [ ] Rate limiting is respected

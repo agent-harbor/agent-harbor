@@ -13,6 +13,7 @@ ah-lib/
   agents/           — System prompts (Implementation-Agent, Manager-Agent)
   workflows/        — Prompt templates for workflow commands
   specs/            — Format specifications (Feature-Catalog, Milestones-Files)
+  guides/           — Development guides (AI development, testing, visual design)
 ```
 
 ## Usage

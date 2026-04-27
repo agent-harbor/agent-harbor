@@ -3942,7 +3942,7 @@ ah milestone create --dir specs/Public/AgentFS --milestones 5 Branch-Support
 
 ### 17) Manager Agent (`ah manager`)
 
-Commands for managing the workspace's [Manager Agent](Manager-Agent.md) and its communication channels. See [Communication-Channels.md](Communication-Channels.md).
+Commands for managing the workspace's [Manager Agent](Manager-Agent.md) and its communication channels. See [Communication-Channels.md](Communication-Channels.md). The Manager Agent supports two execution modes — **transparent workspace** and **opaque API** — described in [Long-Horizon-Task-Execution.md § Manager Agent Execution Modes](Long-Horizon-Task-Execution.md#manager-agent-execution-modes).
 
 #### ah manager join
 

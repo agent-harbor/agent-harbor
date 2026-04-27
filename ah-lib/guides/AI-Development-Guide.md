@@ -104,3 +104,9 @@ When applicable, the first step is always:
 - Handle errors explicitly; do not silently swallow failures
 - Prefer returning errors over panicking/crashing
 - Log enough context that failures can be diagnosed from logs alone
+
+## References
+
+- [Milestones-Files.md](../specs/Milestones-Files.md) - Format specification for `.milestones.org` files
+- [Long-Horizon Task Execution](../../specs/Public/Long-Horizon-Task-Execution.md) - Full specification for autonomous multi-milestone execution
+- [Sub-Agent Milestone Execution](../workflows/subagent-milestone-execution.md) - Lightweight sub-agent execution pattern
