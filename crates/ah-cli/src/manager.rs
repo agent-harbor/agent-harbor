@@ -14,6 +14,7 @@ use clap::{Args, Subcommand};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tracing::{info, warn};
 
 #[derive(Args)]
 pub struct ManagerArgs {
@@ -114,6 +115,19 @@ pub struct ManagerRunArgs {
     /// Non-interactive mode (agent exits after single turn)
     #[arg(long)]
     pub non_interactive: bool,
+
+    /// Use online LLM services via browser automation instead of a local agent.
+    ///
+    /// When set, the manager executes the standard workflow mechanically
+    /// (research -> spec -> plan -> implement) without AI-driven orchestration.
+    /// For complex tasks requiring AI judgment between steps, use a local agent instead.
+    #[arg(long)]
+    pub online: bool,
+
+    /// Chat service to use with --online (e.g. claude, chatgpt, gemini).
+    /// If omitted, the default provider discovery is used.
+    #[arg(long)]
+    pub service: Option<String>,
 }
 
 impl ManagerRunArgs {
@@ -124,6 +138,10 @@ impl ManagerRunArgs {
         }
 
         let work_dir = self.workspace.clone().unwrap_or_else(|| workspace_root.to_path_buf());
+
+        if self.online {
+            return self.run_online_orchestration(&description, &work_dir).await;
+        }
 
         match self.mode.as_str() {
             "opaque" => self.run_opaque(&description, &work_dir, ah_lib).await,
@@ -245,6 +263,104 @@ impl ManagerRunArgs {
                 status.code().unwrap_or(-1)
             );
         }
+        Ok(())
+    }
+
+    /// Run the standard workflow mechanically using online LLM services.
+    ///
+    /// This executes research -> spec -> plan -> implement as sequential CLI
+    /// invocations.  Each step uses the online provider discovery (browser
+    /// automation) rather than a local agent.  No AI judgment is applied
+    /// between steps -- it is a simple pipeline.
+    async fn run_online_orchestration(
+        &self,
+        description: &str,
+        work_dir: &Path,
+    ) -> anyhow::Result<()> {
+        info!("Online orchestration: executing standard workflow mechanically");
+        info!("For complex tasks requiring AI judgment, use a local agent (omit --online)");
+
+        if self.dry_run {
+            println!("=== Manager Agent — Online Orchestration (dry-run) ===");
+            if let Some(ref svc) = self.service {
+                println!("Service:   {svc}");
+            }
+            println!("Workspace: {}", work_dir.display());
+            println!("Task:      {description}");
+            println!();
+            println!("Steps that would be executed:");
+            println!("  1. ah research <description>");
+            println!("  2. ah spec --from-features specs/features/ <description>");
+            println!("  3. ah plan --from-features specs/features/ <description>");
+            println!("  4. ah implement");
+            return Ok(());
+        }
+
+        // Helper to build a command with optional --service flag.
+        let build_cmd = |args: &[&str]| -> std::process::Command {
+            let mut cmd = std::process::Command::new("ah");
+            for arg in args {
+                cmd.arg(arg);
+            }
+            if let Some(ref svc) = self.service {
+                cmd.arg("--service").arg(svc);
+            }
+            cmd.current_dir(work_dir);
+            cmd
+        };
+
+        // Step 1: Research
+        info!("Step 1/4: Feature discovery...");
+        let status = build_cmd(&["research", description])
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch 'ah research': {e}"))?;
+        if !status.success() {
+            warn!(
+                "Research step exited with status {}, continuing...",
+                status.code().unwrap_or(-1)
+            );
+        }
+
+        // Step 2: Spec
+        info!("Step 2/4: Specification generation...");
+        let status = build_cmd(&["spec", "--from-features", "specs/features/", description])
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch 'ah spec': {e}"))?;
+        if !status.success() {
+            warn!(
+                "Spec step exited with status {}, continuing...",
+                status.code().unwrap_or(-1)
+            );
+        }
+
+        // Step 3: Plan
+        info!("Step 3/4: Milestone planning...");
+        let status = build_cmd(&["plan", "--from-features", "specs/features/", description])
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch 'ah plan': {e}"))?;
+        if !status.success() {
+            warn!(
+                "Plan step exited with status {}, continuing...",
+                status.code().unwrap_or(-1)
+            );
+        }
+
+        // Step 4: Implement (no --service flag — it uses a local agent)
+        info!("Step 4/4: Implementation...");
+        let mut impl_cmd = std::process::Command::new("ah");
+        impl_cmd.arg("implement");
+        impl_cmd.current_dir(work_dir);
+        let status = impl_cmd
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch 'ah implement': {e}"))?;
+        if !status.success() {
+            anyhow::bail!(
+                "Implementation step exited with status: {}",
+                status.code().unwrap_or(-1)
+            );
+        }
+
+        info!("Online orchestration complete.");
         Ok(())
     }
 }
