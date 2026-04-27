@@ -1,8 +1,8 @@
 #+TITLE: Long-Horizon Task Execution — Implementation Gaps
-#+PROPERTY: next_steps M7: ensure ah implement auto-starts local server when needed
+#+PROPERTY: next_steps Verify M0-M2 deliverables, then implement M3-M7 properly
 #+PROPERTY: last_updated 2026-04-27
-#+PROPERTY: current_milestone M7
-#+PROPERTY: executive_summary M0-M6 complete. M7 planned: loop driver always uses REST API; local mode auto-starts server.
+#+PROPERTY: current_milestone M0
+#+PROPERTY: executive_summary M0-M2 have code scaffolding but lack integration tests. M3 needs rearchitecture (TS loop driver). M4-M6 are prompt-only scaffolds. M7 not started.
 
 * Document
 
@@ -17,7 +17,7 @@ See [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] for 
 
 ** M0: ah plan --parallel-tracks for multi-file planning
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on:
 :END:
 
@@ -26,17 +26,17 @@ development tracks (backend, frontend, infrastructure) with a master file
 that coordinates cross-track dependencies.
 
 *** Deliverables
-- [ ] =ah plan --parallel-tracks= flag accepted and documented
+- [x] =ah plan --parallel-tracks= flag accepted and documented
 - [ ] Generates separate =.milestones.org= files per track (e.g. =backend.milestones.org=, =frontend.milestones.org=)
-- [ ] Generates a master =plan.milestones.org= with cross-track dependency references
+- [x] Generates a master =plan.milestones.org= with cross-track dependency references
 - [ ] Each track file follows [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] format
-- [ ] Workflow prompt updated to handle multi-track generation
+- [x] Workflow prompt updated to handle multi-track generation
 
 *** Verification
 - [ ] =ah plan --parallel-tracks --from-spec specs/test-project/= produces multiple milestone files
 - [ ] Master file correctly references milestones in track files
 - [ ] Each generated file passes =ah milestone check=
-- [ ] Unit tests for parallel-track argument parsing
+- [x] Unit tests for parallel-track argument parsing
 - [ ] Integration test with mock LLM responses
 
 *** Key Source Files
@@ -45,7 +45,7 @@ that coordinates cross-track dependencies.
 
 ** M1: ah plan --review for feasibility check
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: M0
 :END:
 
@@ -54,16 +54,16 @@ feasibility issues, contradictions, and best practice violations before
 the user commits to execution.
 
 *** Deliverables
-- [ ] =ah plan --review= flag triggers a feasibility review after plan generation
+- [x] =ah plan --review= flag triggers a feasibility review after plan generation
 - [ ] Review uses a capable model (Pro/Opus-class) with web search enabled
-- [ ] Review checks for: infeasible milestones, contradictory deliverables, missing dependencies, best practice violations
-- [ ] Review output appended to the milestone file as a =* Review= section or saved as a companion file
+- [x] Review checks for: infeasible milestones, contradictory deliverables, missing dependencies, best practice violations
+- [x] Review output appended to the milestone file as a =* Review= section or saved as a companion file
 - [ ] Review findings are actionable — each issue includes a suggested fix
 
 *** Verification
 - [ ] =ah plan --review= produces a review with findings
 - [ ] Known-bad plans (circular dependencies, infeasible tasks) trigger appropriate warnings
-- [ ] Review does not modify the plan itself, only reports findings
+- [x] Review does not modify the plan itself, only reports findings
 - [ ] Integration test with mock review responses
 
 *** Key Source Files
@@ -71,7 +71,7 @@ the user commits to execution.
 
 ** M2: ah plan --fix-format for structural cleanup
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: M0
 :END:
 
@@ -79,10 +79,10 @@ Run the format cleanup prompt ([[file:../../ah-lib/workflows/milestone-format-cl
 step to fix org-mode structural issues without changing plan substance.
 
 *** Deliverables
-- [ ] =ah plan --fix-format <file>= flag triggers format cleanup on an existing milestone file
-- [ ] Uses the =milestone-format-cleanup.md= workflow prompt
+- [x] =ah plan --fix-format <file>= flag triggers format cleanup on an existing milestone file
+- [x] Uses the =milestone-format-cleanup.md= workflow prompt
 - [ ] Fixes structural issues: missing PROPERTIES drawers, incorrect heading levels, malformed checklists
-- [ ] Does not change plan content, milestone ordering, or deliverable descriptions
+- [x] Does not change plan content, milestone ordering, or deliverable descriptions
 - [ ] Reports what was fixed
 
 *** Verification
@@ -95,39 +95,43 @@ step to fix org-mode structural issues without changing plan substance.
 - =crates/ah-cli/src/plan.rs=
 - =ah-lib/workflows/milestone-format-cleanup.md=
 
-** M3: ah implement with real agent execution
+** M3: ah implement delegates to TypeScript loop driver
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: M2
 :END:
 
-Wire =ah implement= to actually launch coding agents (via ACP or cloud
-harness) instead of just showing dry-run output. Uses the
-[[file:../../ah-lib/workflows/subagent-milestone-execution.md][sub-agent execution pattern]] for the implement-review-fix cycle.
+=ah implement= is a thin Rust wrapper that delegates execution to the
+TypeScript loop driver (=packages/loop-driver/=) via its CLI. The loop
+driver handles the full spec-compliant loop (implementation -> coordinator
+-> reviews -> supervisor -> retry/fix).
 
 *** Deliverables
-- [ ] =ah implement= launches an implementation agent for each milestone
-- [ ] Agent receives milestone context (deliverables, verification criteria, key source files)
-- [ ] After implementation, a review agent verifies tests pass and checks for regressions
-- [ ] Failed reviews trigger follow-up fix agents
-- [ ] Milestone status updated in the =.milestones.org= file on completion
-- [ ] =ah implement --dry-run= continues to work (shows plan without executing)
-- [ ] Supports =--agent= flag to select the coding agent (claude, codex, etc.)
+- [x] =ah implement= invokes the TypeScript loop driver CLI (=packages/loop-driver/dist/cli.js=)
+- [x] Passes milestones file, agent, model flags to the loop driver
+- [x] =--mode opaque= invokes driver from installed location
+- [x] =--mode transparent= copies driver to =.ah/workspace-driver/{task-id}/= for per-task editing
+- [x] =ah implement --dry-run= shows plan without executing (stays in Rust)
+- [ ] Loop driver receives correct =--api-url= for the running server
+- [ ] Milestone status updated in =.milestones.org= on completion
+- [ ] Failed milestones trigger retry/fix cycle via the loop driver
 
 *** Verification
-- [ ] =ah implement= on a simple milestone file produces code changes and commits
-- [ ] Review agent catches intentionally broken tests
-- [ ] Milestone status transitions from =planned= to =completed= in the file
-- [ ] =--dry-run= shows the execution plan without launching agents
-- [ ] Integration test with mock agent responses
+- [ ] =ah implement= on a simple milestone file produces code changes
+- [ ] Loop driver creates implementation, coordinator, review, supervisor sessions
+- [ ] Milestone status transitions tracked correctly
+- [x] =--dry-run= shows the execution plan without launching agents
+- [ ] E2E test with mock LLM (following unified-e2e pattern)
+- [x] Unit tests for milestone selection and status update logic
 
 *** Key Source Files
 - =crates/ah-cli/src/implement.rs=
+- =packages/loop-driver/= — TypeScript loop driver
 - =ah-lib/workflows/subagent-milestone-execution.md=
 
 ** M4: Manager Agent transparent workspace mode
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: M3
 :END:
 
@@ -135,10 +139,10 @@ Implement the mode where the Manager Agent receives the full harness
 workspace and can modify workflow code to adapt execution for the task.
 
 *** Deliverables
-- [ ] =ah manager --mode transparent= (or config setting) enables this mode
-- [ ] Manager Agent prompt includes the TypeScript harness workspace contents
-- [ ] Agent can read and edit workflow files (=packages/cloud-harness/=, =packages/manager-harness/=, =packages/loop-driver/=)
-- [ ] [[file:../../ah-lib/guides/AI-Development-Guide.md][AI Development Guide]] included in agent context
+- [x] =ah manager run --mode transparent= command exists
+- [x] Manager Agent prompt includes workflow template contents via =ah-lib=
+- [ ] Agent can read and edit workflow files in the copied workspace
+- [x] [[file:../../ah-lib/guides/AI-Development-Guide.md][AI Development Guide]] included in agent context
 - [ ] Modified workflows are used for subsequent execution steps
 - [ ] Safeguard: original workflow files preserved (edits applied to a working copy)
 
@@ -149,12 +153,13 @@ workspace and can modify workflow code to adapt execution for the task.
 - [ ] Context window usage is within expected bounds (~30K tokens for harness)
 
 *** Key Source Files
-- =crates/ah-cli/src/manager.rs= (or equivalent)
+- =crates/ah-cli/src/manager.rs=
 - =ah-lib/agents/Manager-Agent.md=
+- =ah-lib/workflows/manager-transparent-mode.md=
 
 ** M5: Manager Agent opaque API mode
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: M3
 :END:
 
@@ -162,10 +167,10 @@ Implement the mode where the Manager Agent receives CLI command descriptions
 and orchestrates via black-box API calls.
 
 *** Deliverables
-- [ ] =ah manager --mode opaque= (or config setting) enables this mode (default)
-- [ ] Manager Agent prompt includes API descriptions for =ah research=, =ah spec=, =ah plan=, =ah implement=, =ah review=
+- [x] =ah manager run --mode opaque= command exists (default mode)
+- [x] Manager Agent prompt includes API descriptions for =ah research=, =ah spec=, =ah plan=, =ah implement=, =ah review=
 - [ ] Agent orchestrates by invoking CLI commands without seeing their implementation
-- [ ] API description document created and maintained in ah-lib
+- [x] API description document created in ah-lib (=manager-opaque-mode.md=)
 - [ ] Works with less capable models (Sonnet-class)
 
 *** Verification
@@ -175,30 +180,32 @@ and orchestrates via black-box API calls.
 - [ ] Works with a Sonnet-class model
 
 *** Key Source Files
-- =crates/ah-cli/src/manager.rs= (or equivalent)
-- =ah-lib/agents/Manager-Agent.md=
+- =crates/ah-cli/src/manager.rs=
+- =ah-lib/workflows/manager-opaque-mode.md=
 
-** M6: Online LLM service support for both modes
+** M6: Online orchestration via --online flag
 :PROPERTIES:
-:status: completed
+:status: in_progress
 :depends_on: M4, M5
 :END:
 
-Verify both manager modes work with cloud LLM services via the adaptation
-layer, not just local ACP agents.
+Mechanical workflow execution that chains CLI commands sequentially
+without requiring an AI agent for orchestration.
 
 *** Deliverables
-- [ ] Transparent mode works with online LLM services (Claude, ChatGPT, Gemini) via cloud harness
-- [ ] Opaque mode works with online LLM services via cloud harness
-- [ ] Adaptation layer translates harness API calls to web-based interactions
-- [ ] Documentation updated with service-specific configuration examples
-- [ ] Error handling for service-specific limitations (context window sizes, rate limits)
+- [x] =ah manager run --online= flag exists
+- [x] Executes research -> spec -> plan -> implement pipeline mechanically
+- [ ] Passes =--service= to steps that use online LLM services
+- [ ] Step failures handled gracefully (warn and continue or bail)
+- [ ] Documentation updated with usage examples
 
 *** Verification
-- [ ] End-to-end test: transparent mode drives a task via an online Claude session
-- [ ] End-to-end test: opaque mode drives a task via an online Claude session
-- [ ] Graceful degradation when a service has insufficient context window for transparent mode
-- [ ] Rate limiting is respected
+- [ ] =ah manager run --online "project description"= executes all 4 steps
+- [ ] Individual step failures produce clear error messages
+- [ ] =--dry-run= shows what steps would execute
+
+*** Key Source Files
+- =crates/ah-cli/src/manager.rs=
 
 ** M7: Auto-start local server for workflow commands
 :PROPERTIES:
