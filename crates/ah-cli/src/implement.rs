@@ -884,4 +884,263 @@ mod tests {
             );
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Integration tests: dry-run end-to-end and status update roundtrip
+    // -----------------------------------------------------------------------
+
+    const INTEGRATION_ORG: &str = r#"#+TITLE: Integration Test Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: Integration test plan
+  :END:
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize repository
+    - [ ] Configure CI pipeline
+    - [ ] Add linting rules
+
+*** Verification
+    - test_name: test_bootstrap_build
+      description: Project builds successfully
+      status: pending
+    - test_name: test_ci_passes
+      description: CI pipeline passes
+      status: pending
+
+** M1: Core Parser
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement tokenizer
+    - [ ] Implement AST builder
+    - [ ] Add error recovery
+
+*** Verification
+    - test_name: test_tokenizer
+      description: Tokenizer handles all inputs
+      status: pending
+    - test_name: test_ast
+      description: AST builds correctly
+      status: pending
+
+** M2: API Layer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Design REST endpoints
+    - [ ] Implement handlers
+    - [ ] Add authentication
+
+*** Verification
+    - test_name: test_api_endpoints
+      description: All endpoints respond correctly
+      status: pending
+"#;
+
+    #[test]
+    fn test_implement_dry_run_end_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("plan.milestones.org");
+        std::fs::write(&file_path, INTEGRATION_ORG).unwrap();
+
+        // Parse and select all pending milestones
+        let all_milestones = parse_milestones(INTEGRATION_ORG);
+        assert_eq!(all_milestones.len(), 3, "Should have 3 milestones");
+
+        let selected = select_milestones(&all_milestones, None).unwrap();
+        assert_eq!(selected.len(), 3, "All 3 should be pending/planned");
+
+        // Build the dry-run output by collecting all prompts
+        let mut dry_run_output = String::new();
+        for (i, ms) in selected.iter().enumerate() {
+            dry_run_output.push_str(&format!("--- Step {} of {} ---\n", i + 1, selected.len()));
+            dry_run_output.push_str(&format!("Milestone: {} - {}\n", ms.id, ms.title));
+            let prompt = build_agent_prompt(ms);
+            dry_run_output.push_str(&prompt);
+            dry_run_output.push('\n');
+        }
+
+        // Verify all milestone names appear
+        assert!(dry_run_output.contains("M0"), "Should contain M0");
+        assert!(dry_run_output.contains("M1"), "Should contain M1");
+        assert!(dry_run_output.contains("M2"), "Should contain M2");
+        assert!(
+            dry_run_output.contains("Bootstrap"),
+            "Should contain M0 title"
+        );
+        assert!(
+            dry_run_output.contains("Core Parser"),
+            "Should contain M1 title"
+        );
+        assert!(
+            dry_run_output.contains("API Layer"),
+            "Should contain M2 title"
+        );
+
+        // Verify all deliverables appear in the prompts
+        assert!(dry_run_output.contains("Initialize repository"));
+        assert!(dry_run_output.contains("Configure CI pipeline"));
+        assert!(dry_run_output.contains("Implement tokenizer"));
+        assert!(dry_run_output.contains("Implement AST builder"));
+        assert!(dry_run_output.contains("Design REST endpoints"));
+        assert!(dry_run_output.contains("Add authentication"));
+
+        // Verify all verification criteria appear
+        assert!(dry_run_output.contains("test_bootstrap_build"));
+        assert!(dry_run_output.contains("test_tokenizer"));
+        assert!(dry_run_output.contains("test_api_endpoints"));
+    }
+
+    #[test]
+    fn test_implement_status_update_roundtrip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("plan.milestones.org");
+        std::fs::write(&file_path, INTEGRATION_ORG).unwrap();
+
+        // Verify initial state: all planned
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let milestones = parse_milestones(&content);
+        for ms in &milestones {
+            assert_eq!(ms.status, "planned", "{} should start as planned", ms.id);
+        }
+
+        // Transition M0: planned -> in_progress
+        update_milestone_status(&file_path, "M0", "in_progress").unwrap();
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let milestones = parse_milestones(&content);
+        assert_eq!(
+            milestones[0].status, "in_progress",
+            "M0 should be in_progress"
+        );
+        assert_eq!(
+            milestones[1].status, "planned",
+            "M1 should still be planned"
+        );
+        assert_eq!(
+            milestones[2].status, "planned",
+            "M2 should still be planned"
+        );
+
+        // Transition M0: in_progress -> completed
+        update_milestone_status(&file_path, "M0", "completed").unwrap();
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let milestones = parse_milestones(&content);
+        assert_eq!(milestones[0].status, "completed", "M0 should be completed");
+        assert_eq!(
+            milestones[1].status, "planned",
+            "M1 should still be planned"
+        );
+
+        // Transition M1: planned -> in_progress
+        update_milestone_status(&file_path, "M1", "in_progress").unwrap();
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let milestones = parse_milestones(&content);
+        assert_eq!(
+            milestones[0].status, "completed",
+            "M0 should remain completed"
+        );
+        assert_eq!(
+            milestones[1].status, "in_progress",
+            "M1 should be in_progress"
+        );
+        assert_eq!(
+            milestones[2].status, "planned",
+            "M2 should still be planned"
+        );
+
+        // Transition M1: in_progress -> completed
+        update_milestone_status(&file_path, "M1", "completed").unwrap();
+
+        // Transition M2: planned -> in_progress -> completed
+        update_milestone_status(&file_path, "M2", "in_progress").unwrap();
+        update_milestone_status(&file_path, "M2", "completed").unwrap();
+
+        // Final state: all completed
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let milestones = parse_milestones(&content);
+        for ms in &milestones {
+            assert_eq!(ms.status, "completed", "{} should be completed", ms.id);
+        }
+
+        // After all completed, select_milestones with None should return empty
+        let selected = select_milestones(&milestones, None).unwrap();
+        assert!(
+            selected.is_empty(),
+            "No milestones should be pending after all are completed"
+        );
+    }
+
+    #[test]
+    fn test_implement_dry_run_with_selector() {
+        // Test that dry-run with a specific selector only shows those milestones
+        let milestones = parse_milestones(INTEGRATION_ORG);
+
+        // Select just M1
+        let selected = select_milestones(&milestones, Some("M1")).unwrap();
+        assert_eq!(selected.len(), 1);
+        let prompt = build_agent_prompt(selected[0]);
+        assert!(prompt.contains("Core Parser"));
+        assert!(prompt.contains("Implement tokenizer"));
+        assert!(
+            !prompt.contains("Initialize repository"),
+            "Should not contain M0 deliverables"
+        );
+
+        // Select range M0-M1
+        let selected = select_milestones(&milestones, Some("M0-M1")).unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(selected[0].id, "M0");
+        assert_eq!(selected[1].id, "M1");
+    }
+
+    #[test]
+    fn test_implement_status_update_preserves_deliverables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("plan.milestones.org");
+        std::fs::write(&file_path, INTEGRATION_ORG).unwrap();
+
+        // Update status
+        update_milestone_status(&file_path, "M1", "in_progress").unwrap();
+
+        // Re-read and verify deliverables are preserved
+        let content = std::fs::read_to_string(&file_path).unwrap();
+        let milestones = parse_milestones(&content);
+        let m1 = milestones.iter().find(|m| m.id == "M1").unwrap();
+
+        assert_eq!(
+            m1.deliverables.len(),
+            3,
+            "M1 deliverables should be preserved"
+        );
+        assert_eq!(m1.deliverables[0].text, "Implement tokenizer");
+        assert_eq!(m1.deliverables[1].text, "Implement AST builder");
+        assert_eq!(m1.deliverables[2].text, "Add error recovery");
+
+        assert_eq!(
+            m1.verifications.len(),
+            2,
+            "M1 verifications should be preserved"
+        );
+        assert_eq!(m1.verifications[0].test_name, "test_tokenizer");
+        assert_eq!(m1.verifications[1].test_name, "test_ast");
+    }
 }

@@ -1386,4 +1386,416 @@ mod tests {
             "Validation should flag empty verification"
         );
     }
+
+    // =========================================================================
+    // Integration tests with mock provider responses
+    // =========================================================================
+
+    /// A realistic mock response that looks like a valid milestones file.
+    const MOCK_MILESTONES_RESPONSE: &str = r#"#+TITLE: Test Project
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: Test plan
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build test project
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Project Setup
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize project
+    - [ ] Set up CI
+
+*** Verification
+    - test_name: smoke_test
+      description: Build passes
+      status: pending
+
+** M1: Core Feature
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement parser
+    - [ ] Add unit tests
+
+*** Verification
+    - test_name: test_parser
+      description: Parser works correctly
+      status: pending
+"#;
+
+    /// Simulate the post-query processing pipeline: validate, write, report.
+    fn run_plan_with_mock_response(response: &str, output_path: &Path) -> Result<()> {
+        // Validate structure (same as run_single_file)
+        validate_milestones_output(response)?;
+
+        // Ensure parent directory exists
+        ensure_parent_dir(output_path)?;
+
+        // Write the file
+        std::fs::write(output_path, response)
+            .with_context(|| format!("Failed to write {}", output_path.display()))?;
+
+        // Validate milestones
+        validate_and_report_milestones(response, output_path);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_plan_single_file_with_mock_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_path = tmp.path().join("plan.milestones.org");
+
+        // Run the pipeline with the mock response
+        run_plan_with_mock_response(MOCK_MILESTONES_RESPONSE, &output_path).unwrap();
+
+        // Verify the output file was created
+        assert!(output_path.exists(), "Output file should be created");
+
+        // Verify the content was written correctly
+        let written = std::fs::read_to_string(&output_path).unwrap();
+        assert_eq!(written, MOCK_MILESTONES_RESPONSE);
+
+        // Verify parse_milestones finds M0 and M1
+        let milestones = crate::milestone::parse_milestones(&written);
+        assert_eq!(milestones.len(), 2, "Should find 2 milestones");
+        assert_eq!(milestones[0].id, "M0");
+        assert_eq!(milestones[0].title, "Project Setup");
+        assert_eq!(milestones[1].id, "M1");
+        assert_eq!(milestones[1].title, "Core Feature");
+
+        // Verify deliverables were parsed
+        assert_eq!(milestones[0].deliverables.len(), 2);
+        assert_eq!(milestones[0].deliverables[0].text, "Initialize project");
+        assert_eq!(milestones[0].deliverables[1].text, "Set up CI");
+
+        // Verify verifications were parsed
+        assert!(!milestones[0].verifications.is_empty());
+        assert_eq!(milestones[0].verifications[0].test_name, "smoke_test");
+    }
+
+    #[test]
+    fn test_plan_parallel_tracks_with_mock_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_dir = tmp.path();
+
+        let tracks = vec!["backend", "frontend"];
+
+        // Simulate generating a track file for each track
+        let mut successes: Vec<(String, PathBuf)> = Vec::new();
+
+        for track in &tracks {
+            let track_response = format!(
+                r#"#+TITLE: {track} Track
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: {track} track plan
+  :END:
+
+* Milestones
+
+** M0: {track} Setup
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize {track}
+
+*** Verification
+    - test_name: test_{track}_setup
+      description: {track} build passes
+      status: pending
+"#,
+                track = track
+            );
+
+            let track_path = output_dir.join(format!("{}.milestones.org", track));
+            validate_milestones_output(&track_response).unwrap();
+            std::fs::write(&track_path, &track_response).unwrap();
+            validate_and_report_milestones(&track_response, &track_path);
+            successes.push((track.to_string(), track_path));
+        }
+
+        // Generate master coordination file
+        let master_path = output_dir.join("master.milestones.org");
+        let master_content = generate_master_file(&successes);
+        std::fs::write(&master_path, &master_content).unwrap();
+
+        // Verify 3 files created: 2 tracks + master
+        assert!(
+            output_dir.join("backend.milestones.org").exists(),
+            "Backend track file should exist"
+        );
+        assert!(
+            output_dir.join("frontend.milestones.org").exists(),
+            "Frontend track file should exist"
+        );
+        assert!(
+            output_dir.join("master.milestones.org").exists(),
+            "Master file should exist"
+        );
+
+        // Verify each track file has milestones
+        for track in &tracks {
+            let content =
+                std::fs::read_to_string(output_dir.join(format!("{}.milestones.org", track)))
+                    .unwrap();
+            let milestones = crate::milestone::parse_milestones(&content);
+            assert!(
+                !milestones.is_empty(),
+                "{} track should have milestones",
+                track
+            );
+            assert_eq!(milestones[0].id, "M0");
+        }
+
+        // Verify master file references both tracks
+        let master = std::fs::read_to_string(&master_path).unwrap();
+        assert!(master.contains("backend.milestones.org"));
+        assert!(master.contains("frontend.milestones.org"));
+    }
+
+    #[test]
+    fn test_plan_review_with_mock_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let output_path = tmp.path().join("plan.milestones.org");
+
+        // Step 1: Generate the plan
+        run_plan_with_mock_response(MOCK_MILESTONES_RESPONSE, &output_path).unwrap();
+
+        // Step 2: Simulate a review response and write the review file
+        let review_response = "## Feasibility Review\n\n\
+             - M0 is well-scoped\n\
+             - M1 dependencies are clear\n\
+             - Overall: feasible\n";
+
+        let review_path = output_path.with_extension("review.md");
+        std::fs::write(&review_path, review_response).unwrap();
+
+        // Step 3: Verify
+        assert!(review_path.exists(), "Review file should be created");
+        let review_content = std::fs::read_to_string(&review_path).unwrap();
+        assert!(review_content.contains("Feasibility Review"));
+        assert!(review_content.contains("feasible"));
+
+        // Verify the original plan file is intact
+        let plan_content = std::fs::read_to_string(&output_path).unwrap();
+        let milestones = crate::milestone::parse_milestones(&plan_content);
+        assert_eq!(milestones.len(), 2, "Plan should still have 2 milestones");
+    }
+
+    #[test]
+    fn test_plan_fix_format_with_mock_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file_path = tmp.path().join("plan.milestones.org");
+
+        // Create a file with slightly messy formatting but valid milestones
+        let messy_content = r#"#+TITLE: Test Project
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: Test plan
+  :END:
+
+* Milestones
+
+** M0: Project Setup
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize project
+    - [ ] Set up CI
+
+*** Verification
+    - test_name: smoke_test
+      description: Build passes
+      status: pending
+
+** M1: Core Feature
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement parser
+
+*** Verification
+    - test_name: test_parser
+      description: Parser works
+      status: pending
+"#;
+        std::fs::write(&file_path, messy_content).unwrap();
+
+        // Simulate a "cleaned" response from the AI (same milestones, cleaner format)
+        let cleaned_content = r#"#+TITLE: Test Project
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: Test plan
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Build test project
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: Project Setup
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize project structure
+    - [ ] Set up CI pipeline
+
+*** Verification
+    - test_name: smoke_test
+      description: Build passes
+      status: pending
+
+** M1: Core Feature
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement parser module
+
+*** Verification
+    - test_name: test_parser
+      description: Parser works correctly
+      status: pending
+"#;
+
+        // Simulate the fix-format safety check
+        let original_milestones = crate::milestone::parse_milestones(messy_content);
+        let cleaned_milestones = crate::milestone::parse_milestones(cleaned_content);
+
+        assert_eq!(
+            original_milestones.len(),
+            cleaned_milestones.len(),
+            "Milestone count must remain the same after fix-format"
+        );
+
+        // Write the cleaned content (simulating successful fix-format)
+        std::fs::write(&file_path, cleaned_content).unwrap();
+
+        // Verify the output is different from the original
+        let final_content = std::fs::read_to_string(&file_path).unwrap();
+        assert_ne!(
+            final_content, messy_content,
+            "Content should be different after fix-format"
+        );
+
+        // Verify milestone count is preserved
+        let final_milestones = crate::milestone::parse_milestones(&final_content);
+        assert_eq!(
+            final_milestones.len(),
+            original_milestones.len(),
+            "Milestone count should be preserved"
+        );
+        assert_eq!(final_milestones[0].id, "M0");
+        assert_eq!(final_milestones[1].id, "M1");
+
+        // Verify validation passes on the fixed file
+        validate_milestones_output(&final_content).unwrap();
+    }
+
+    #[test]
+    fn test_first_successful_result_picks_first_good() {
+        let results = vec![
+            ProviderResult {
+                provider: "failing".to_string(),
+                content: String::new(),
+                model: None,
+                duration_ms: Some(100),
+                error: Some("timed out".to_string()),
+            },
+            ProviderResult {
+                provider: "good".to_string(),
+                content: MOCK_MILESTONES_RESPONSE.to_string(),
+                model: Some("test-model".to_string()),
+                duration_ms: Some(200),
+                error: None,
+            },
+        ];
+
+        let result = first_successful_result(&results).unwrap();
+        assert_eq!(result.provider, "good");
+        assert!(!result.content.is_empty());
+    }
+
+    #[test]
+    fn test_full_pipeline_validate_write_parse() {
+        // End-to-end: validate -> write -> read back -> parse -> verify structure
+        let tmp = tempfile::tempdir().unwrap();
+        let output_path = tmp.path().join("subdir/nested/plan.milestones.org");
+
+        // Ensure nested directories are created
+        run_plan_with_mock_response(MOCK_MILESTONES_RESPONSE, &output_path).unwrap();
+
+        assert!(output_path.exists());
+        assert!(output_path.parent().unwrap().is_dir());
+
+        let content = std::fs::read_to_string(&output_path).unwrap();
+        let milestones = crate::milestone::parse_milestones(&content);
+
+        // Verify full structure
+        assert!(content.contains("#+TITLE:"));
+        assert!(content.contains("* Document"));
+        assert!(content.contains("* Milestones"));
+        assert_eq!(milestones.len(), 2);
+
+        for ms in &milestones {
+            assert!(
+                !ms.deliverables.is_empty(),
+                "{} should have deliverables",
+                ms.id
+            );
+            assert!(
+                !ms.verifications.is_empty(),
+                "{} should have verifications",
+                ms.id
+            );
+        }
+    }
 }
