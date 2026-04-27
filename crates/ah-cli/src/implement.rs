@@ -11,8 +11,10 @@
 //! TypeScript driver.  Supports `--dry-run` to preview the plan without invoking
 //! the driver, and `--mode transparent` to copy the driver to a per-task workspace.
 
+use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
 use clap::Args;
 
 use crate::milestone::{self, Milestone};
@@ -47,6 +49,10 @@ pub struct ImplementArgs {
     /// Non-interactive mode
     #[arg(long)]
     pub non_interactive: bool,
+
+    /// Remote REST API server URL (skips auto-start of local server)
+    #[arg(long)]
+    pub remote_server: Option<String>,
 }
 
 impl ImplementArgs {
@@ -80,24 +86,36 @@ impl ImplementArgs {
             path.display()
         );
 
-        match self.mode.as_str() {
-            "opaque" => {
-                self.invoke_loop_driver(&path, self.milestones.as_deref())?;
-            }
+        // Ensure a REST API server is available (auto-start one if needed)
+        let (api_url, server_process) = self.ensure_server()?;
+
+        let result = match self.mode.as_str() {
+            "opaque" => self.invoke_loop_driver(&path, self.milestones.as_deref(), &api_url),
             "transparent" => {
                 let workspace_dir = self.setup_transparent_workspace(repo_root)?;
                 println!(
                     "Transparent mode: driver copied to {}",
                     workspace_dir.display()
                 );
-                self.invoke_loop_driver_from(&workspace_dir, &path, self.milestones.as_deref())?;
+                self.invoke_loop_driver_from(
+                    &workspace_dir,
+                    &path,
+                    self.milestones.as_deref(),
+                    &api_url,
+                )
             }
             other => {
                 anyhow::bail!("Unknown mode: {other}. Expected \"opaque\" or \"transparent\".");
             }
+        };
+
+        // Clean up server if we started it
+        if let Some(mut child) = server_process {
+            let _ = child.kill();
+            let _ = child.wait();
         }
 
-        Ok(())
+        result
     }
 
     /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
@@ -105,9 +123,10 @@ impl ImplementArgs {
         &self,
         milestones_path: &Path,
         selected_milestones: Option<&str>,
+        api_url: &str,
     ) -> anyhow::Result<()> {
         let driver_path = Self::resolve_driver_path()?;
-        self.invoke_loop_driver_from(&driver_path, milestones_path, selected_milestones)
+        self.invoke_loop_driver_from(&driver_path, milestones_path, selected_milestones, api_url)
     }
 
     /// Invoke the loop driver from a specific directory.
@@ -116,6 +135,7 @@ impl ImplementArgs {
         driver_dir: &Path,
         milestones_path: &Path,
         selected_milestones: Option<&str>,
+        api_url: &str,
     ) -> anyhow::Result<()> {
         let cli_js = driver_dir.join("dist/cli.js");
         if !cli_js.exists() {
@@ -140,6 +160,8 @@ impl ImplementArgs {
         if let Some(ref model) = self.model {
             cmd.arg("--model").arg(model);
         }
+
+        cmd.arg("--api-url").arg(api_url);
 
         println!("Running loop driver: node {}", cli_js.display());
         let status =
@@ -183,6 +205,52 @@ impl ImplementArgs {
         Ok(workspace_dir)
     }
 
+    /// Ensure a REST API server is available, auto-starting one if needed.
+    ///
+    /// Returns the server base URL and an optional child process handle. When we
+    /// spawn a local server the caller is responsible for killing it once the
+    /// loop driver finishes.
+    fn ensure_server(&self) -> anyhow::Result<(String, Option<std::process::Child>)> {
+        // If the user supplied --remote-server, use it directly.
+        if let Some(ref url) = self.remote_server {
+            return Ok((url.clone(), None));
+        }
+
+        // Auto-start a local REST API server on a random port.
+        let port = find_available_port()?;
+        let bind_addr = format!("127.0.0.1:{}", port);
+
+        let mut child = std::process::Command::new("ah-rest-server")
+            .arg("--bind")
+            .arg(&bind_addr)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .context("Failed to start local REST API server (ah-rest-server)")?;
+
+        // Read the port announcement from the server's stdout to confirm it is
+        // ready.  The server prints a line of the form:
+        //   [ah-rest-server] Server listening on port {PORT}
+        let stdout = child.stdout.take().context("failed to capture server stdout")?;
+        let reader = std::io::BufReader::new(stdout);
+
+        let mut actual_port: Option<u16> = None;
+        for line in reader.lines() {
+            let line = line.context("reading server stdout")?;
+            if let Some(rest) = line.strip_prefix("[ah-rest-server] Server listening on port ") {
+                if let Ok(p) = rest.trim().parse::<u16>() {
+                    actual_port = Some(p);
+                    break;
+                }
+            }
+        }
+
+        let port = actual_port.unwrap_or(port);
+        let url = format!("http://127.0.0.1:{}", port);
+        println!("Auto-started local REST API server at {url}");
+        Ok((url, Some(child)))
+    }
+
     /// Resolve the source directory for the loop driver (used for transparent-mode copying).
     fn resolve_driver_source(repo_root: &Path) -> anyhow::Result<PathBuf> {
         let source = repo_root.join("packages/loop-driver");
@@ -199,6 +267,20 @@ impl ImplementArgs {
             source.display()
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Port discovery
+// ---------------------------------------------------------------------------
+
+/// Find an available TCP port by binding to port 0 and reading back the
+/// OS-assigned port number.
+fn find_available_port() -> anyhow::Result<u16> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")
+        .context("bind ephemeral port for REST server")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
 }
 
 // ---------------------------------------------------------------------------
@@ -508,6 +590,7 @@ fn build_loop_driver_args(
     selected_milestones: Option<&str>,
     agent: &str,
     model: Option<&str>,
+    api_url: &str,
 ) -> Vec<String> {
     let cli_js = driver_dir.join("dist/cli.js");
     let mut args = vec![
@@ -531,6 +614,9 @@ fn build_loop_driver_args(
         args.push("--model".to_string());
         args.push(m.to_string());
     }
+
+    args.push("--api-url".to_string());
+    args.push(api_url.to_string());
 
     args
 }
@@ -712,7 +798,14 @@ mod tests {
         let milestones_path = Path::new("/repo/plan.milestones.org");
 
         // Basic invocation without optional fields
-        let args = build_loop_driver_args(driver_dir, milestones_path, None, "claude", None);
+        let args = build_loop_driver_args(
+            driver_dir,
+            milestones_path,
+            None,
+            "claude",
+            None,
+            "http://127.0.0.1:3001",
+        );
         assert_eq!(
             args,
             vec![
@@ -724,6 +817,8 @@ mod tests {
                 "/repo/plan.milestones.org",
                 "--agent",
                 "claude",
+                "--api-url",
+                "http://127.0.0.1:3001",
             ]
         );
 
@@ -734,6 +829,7 @@ mod tests {
             Some("M2-M4"),
             "codex",
             Some("gpt-4o"),
+            "http://127.0.0.1:9090",
         );
         assert_eq!(
             args,
@@ -750,6 +846,8 @@ mod tests {
                 "codex",
                 "--model",
                 "gpt-4o",
+                "--api-url",
+                "http://127.0.0.1:9090",
             ]
         );
     }
