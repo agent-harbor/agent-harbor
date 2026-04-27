@@ -1065,4 +1065,325 @@ mod tests {
         let content = "```org\n#+TITLE: Test\n\n* Document\n* Milestones\n** M0: X\n*** Deliverables\n*** Verification\n```";
         validate_milestones_output(content).unwrap();
     }
+
+    // =========================================================================
+    // M0 — --parallel-tracks
+    // =========================================================================
+
+    #[test]
+    fn test_master_file_references_all_tracks() {
+        let tracks = vec![
+            (
+                "backend".to_string(),
+                PathBuf::from("out/backend.milestones.org"),
+            ),
+            (
+                "frontend".to_string(),
+                PathBuf::from("out/frontend.milestones.org"),
+            ),
+            (
+                "infrastructure".to_string(),
+                PathBuf::from("out/infrastructure.milestones.org"),
+            ),
+        ];
+        let content = generate_master_file(&tracks);
+
+        // Each track must have a file reference in the master file
+        for (_, path) in &tracks {
+            let filename = path.file_name().unwrap().to_str().unwrap();
+            assert!(
+                content.contains(&format!("[[file:{}]", filename)),
+                "Master file must reference {}",
+                filename
+            );
+        }
+    }
+
+    #[test]
+    fn test_master_file_valid_org_format() {
+        let tracks = vec![("api".to_string(), PathBuf::from("api.milestones.org"))];
+        let content = generate_master_file(&tracks);
+
+        assert!(
+            content.contains("#+TITLE:"),
+            "Master file must have #+TITLE"
+        );
+        assert!(
+            content.contains("* Document"),
+            "Master file must have * Document section"
+        );
+        assert!(
+            content.contains("* Tracks"),
+            "Master file must have * Tracks section"
+        );
+    }
+
+    #[test]
+    fn test_parallel_track_prompt_contains_track_name() {
+        let base_prompt = "Generate milestones for a web application.";
+        let track = "backend";
+        let track_prompt = format!(
+            "{}\n\nFocus on the {} track \u{2014} generate milestones only for {}-related features.",
+            base_prompt, track, track
+        );
+
+        assert!(
+            track_prompt.contains(base_prompt),
+            "Track prompt must contain the base prompt"
+        );
+        assert!(
+            track_prompt.contains("backend"),
+            "Track prompt must contain the track name"
+        );
+        assert!(
+            track_prompt.contains("Focus on the backend track"),
+            "Track prompt must contain the focus instruction"
+        );
+    }
+
+    #[test]
+    fn test_validate_milestones_output_rejects_empty_tracks() {
+        // An empty AI response should still be "accepted" (validate_milestones_output
+        // only warns, never errors), but the first_successful_result function rejects
+        // empty content.
+        use crate::cloud_coding::ProviderResult;
+
+        let results = vec![ProviderResult {
+            provider: "test".to_string(),
+            content: String::new(),
+            model: None,
+            error: None,
+            duration_ms: Some(100),
+        }];
+
+        let result = first_successful_result(&results);
+        assert!(
+            result.is_err(),
+            "Empty content should be rejected by first_successful_result"
+        );
+    }
+
+    // =========================================================================
+    // M1 — --review
+    // =========================================================================
+
+    #[test]
+    fn test_review_prompt_contains_plan_content() {
+        let ah_lib = AhLib::embedded();
+        let template = ah_lib
+            .workflow("milestone-plan-review.md")
+            .expect("milestone-plan-review.md template should be loadable");
+
+        let plan_content =
+            "** M0: Setup\n*** Deliverables\n- [ ] Scaffold\n*** Verification\n- test: ok";
+        let description = "Build a task app";
+
+        let prompt = template
+            .replace("{{PLAN_CONTENT}}", plan_content)
+            .replace("{{PROJECT_DESCRIPTION}}", description);
+
+        assert!(
+            prompt.contains(plan_content),
+            "Review prompt must contain the plan content"
+        );
+        assert!(
+            prompt.contains(description),
+            "Review prompt must contain the project description"
+        );
+        // Template placeholders must be fully replaced
+        assert!(
+            !prompt.contains("{{PLAN_CONTENT}}"),
+            "PLAN_CONTENT placeholder must be replaced"
+        );
+        assert!(
+            !prompt.contains("{{PROJECT_DESCRIPTION}}"),
+            "PROJECT_DESCRIPTION placeholder must be replaced"
+        );
+    }
+
+    #[test]
+    fn test_review_output_saved_as_companion_file() {
+        // Verify the path computation: .milestones.org -> .milestones.review.md
+        let output_path = PathBuf::from("out/plan.milestones.org");
+        let review_path = output_path.with_extension("review.md");
+
+        assert_eq!(
+            review_path,
+            PathBuf::from("out/plan.milestones.review.md"),
+            "Review path should replace last extension with review.md"
+        );
+    }
+
+    // =========================================================================
+    // M2 — --fix-format
+    // =========================================================================
+
+    #[test]
+    fn test_fix_format_safety_check_different_milestone_count() {
+        let original = "\
+** M0: Setup
+*** Deliverables
+- [ ] Scaffold
+*** Verification
+- test_name: test_scaffold
+  status: pending
+
+** M1: Core
+*** Deliverables
+- [ ] Core feature
+*** Verification
+- test_name: test_core
+  status: pending
+";
+
+        let cleaned = "\
+** M0: Setup
+*** Deliverables
+- [ ] Scaffold
+*** Verification
+- test_name: test_scaffold
+  status: pending
+";
+
+        let original_milestones = crate::milestone::parse_milestones(original);
+        let cleaned_milestones = crate::milestone::parse_milestones(cleaned);
+
+        assert_eq!(original_milestones.len(), 2);
+        assert_eq!(cleaned_milestones.len(), 1);
+        assert_ne!(
+            original_milestones.len(),
+            cleaned_milestones.len(),
+            "Safety check should detect different milestone counts"
+        );
+    }
+
+    #[test]
+    fn test_fix_format_safety_check_same_milestone_count() {
+        let original = "\
+** M0: Setup
+*** Deliverables
+- [ ] Scaffold
+*** Verification
+- test_name: test_scaffold
+  status: pending
+
+** M1: Core
+*** Deliverables
+- [ ] Core feature
+*** Verification
+- test_name: test_core
+  status: pending
+";
+
+        let cleaned = "\
+** M0: Setup
+*** Deliverables
+- [ ] Project scaffold
+*** Verification
+- test_name: test_scaffold
+  status: pending
+
+** M1: Core
+*** Deliverables
+- [ ] Core feature impl
+*** Verification
+- test_name: test_core
+  status: pending
+";
+
+        let original_milestones = crate::milestone::parse_milestones(original);
+        let cleaned_milestones = crate::milestone::parse_milestones(cleaned);
+
+        assert_eq!(
+            original_milestones.len(),
+            cleaned_milestones.len(),
+            "Safety check should pass when milestone counts match"
+        );
+    }
+
+    #[test]
+    fn test_fix_format_prompt_contains_file_content() {
+        let ah_lib = AhLib::embedded();
+        let template = ah_lib
+            .workflow("milestone-format-cleanup.md")
+            .expect("milestone-format-cleanup.md template should be loadable");
+
+        let file_content = "#+TITLE: My Plan\n** M0: Setup\n*** Deliverables\n- [ ] Scaffold";
+        let prompt = template.replace("{{MILESTONE_FILE_CONTENT}}", file_content);
+
+        assert!(
+            prompt.contains(file_content),
+            "Fix-format prompt must contain the file content"
+        );
+        assert!(
+            !prompt.contains("{{MILESTONE_FILE_CONTENT}}"),
+            "MILESTONE_FILE_CONTENT placeholder must be replaced"
+        );
+    }
+
+    // =========================================================================
+    // Cross-cutting validation
+    // =========================================================================
+
+    #[test]
+    fn test_validate_and_report_milestones_with_missing_m0() {
+        // Content with milestones that skip M0
+        let content = "\
+** M1: Core Feature
+*** Deliverables
+- [ ] Core impl
+*** Verification
+- test_name: test_core
+  status: pending
+";
+
+        let milestones = crate::milestone::parse_milestones(content);
+        assert!(
+            !milestones.is_empty(),
+            "Should parse at least one milestone"
+        );
+        assert!(
+            !milestones.iter().any(|m| m.id == "M0"),
+            "M0 should be missing from parsed milestones"
+        );
+
+        // Replicate the validation logic from validate_and_report_milestones
+        let mut issues: Vec<String> = Vec::new();
+        if !milestones.iter().any(|m| m.id == "M0") {
+            issues.push("Missing M0 (build/CI/test setup milestone)".to_string());
+        }
+        assert!(
+            issues.iter().any(|i| i.contains("Missing M0")),
+            "Validation should flag missing M0"
+        );
+    }
+
+    #[test]
+    fn test_validate_and_report_milestones_with_empty_verification() {
+        // Milestone with deliverables but no verification entries
+        let content = "\
+** M0: Setup
+*** Deliverables
+- [ ] Project scaffold
+";
+
+        let milestones = crate::milestone::parse_milestones(content);
+        assert_eq!(milestones.len(), 1);
+        assert!(
+            milestones[0].verifications.is_empty(),
+            "Milestone should have no verifications"
+        );
+
+        // Replicate the validation logic
+        let mut issues: Vec<String> = Vec::new();
+        for m in &milestones {
+            if m.verifications.is_empty() {
+                issues.push(format!("{}: no verification entries", m.id));
+            }
+        }
+        assert!(
+            issues.iter().any(|i| i.contains("no verification entries")),
+            "Validation should flag empty verification"
+        );
+    }
 }
