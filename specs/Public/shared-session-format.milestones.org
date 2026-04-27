@@ -164,32 +164,42 @@ those producing tool calls) into the AHR file and =ObservedEventTimeline=.
 - =crates/ah-recorder/src/format.rs= (new record type)
 - =crates/llm-api-proxy/src/notification_socket.rs=
 
-** M4: Sub-agent spawning detection and recording
+** M4: Sub-agent activity tracking via LLM API interception
 :PROPERTIES:
 :status: planned
-:depends_on: M1
+:depends_on: M1, M3
 :END:
 
-Detect when a third-party agent spawns sub-agents and recursively record
-their activities within the parent AHR file.
+Sub-agents in third-party coding tools (Claude Code, Codex, etc.) are NOT
+separate processes — they are an internal context management mechanism
+triggered by the LLM responding with a =dispatch_agent= or similar tool_use.
+The sub-agent runs within the same process with its own context window and
+makes its own LLM API calls.
+
+All sub-agent activity is visible in the LLM API traffic. The tracking
+proxy sees both parent and sub-agent requests as separate API calls,
+distinguishable by system prompt content or conversation structure.
 
 *** Deliverables
-- [ ] Detect sub-agent process spawning via command trace shim (=ah-command-trace-shim=)
-- [ ] New AHR record type: =REC_SUBAGENT_START= / =REC_SUBAGENT_END= with parent-child linkage
-- [ ] Sub-agent PTY output recorded as nested events within the parent AHR
-- [ ] Sub-agent session files (if any) tracked and associated with the parent session
-- [ ] =ObservedEventTimeline= gains =SubAgentSpawn= event kind with child session reference
+- [ ] Tracking proxy identifies sub-agent LLM requests by system prompt differences or conversation structure changes
+- [ ] =ObservedEventTimeline= gains =SubAgentStart= / =SubAgentEnd= event kinds with parent-child linkage
+- [ ] Sub-agent tool calls, thinking, and results recorded as nested events within the parent timeline
+- [ ] Mock LLM server scenario format extended to support multi-role within a single agent session (parent + sub-agent roles)
+- [ ] Scenario files can script sub-agent behavior: LLM responds with =dispatch_agent= tool_use, then serves sub-agent requests
+- [ ] AHR records sub-agent activity with clear parent-child correlation
 
 *** Verification
-- [ ] E2E test: Claude Code spawns a sub-agent, both sessions fully recorded
-- [ ] AHR file shows parent-child relationship with timestamps
-- [ ] Sub-agent tool calls visible in parent's =ObservedEventTimeline=
-- [ ] GUI can display sub-agent activity within the parent session timeline
+- [ ] E2E test: mock LLM drives Claude Code to spawn a sub-agent via scripted =dispatch_agent= tool_use
+- [ ] Sub-agent's LLM requests captured by tracking proxy with correct parent association
+- [ ] =ObservedEventTimeline= shows parent tool_use(dispatch_agent) -> sub-agent events -> parent tool_result
+- [ ] Session conversion preserves sub-agent activity (AHR -> native session file includes sub-agent turns)
+- [ ] GUI timeline shows sub-agent activity as nested within the parent agent's timeline
 
 *** Key Source Files
-- =crates/ah-command-trace-shim/src/lib.rs=
-- =crates/ah-recorder/src/format.rs=
-- =crates/ah-recorder/src/passthrough_recorder.rs=
+- =crates/llm-api-proxy/src/notification_socket.rs= (sub-agent request detection)
+- =crates/llm-api-proxy/src/scenario/mod.rs= (multi-role scenario support)
+- =crates/ah-core/src/observed_events.rs= (new event kinds)
+- =crates/ah-recorder/src/format.rs= (AHR records for sub-agent boundaries)
 
 ** M5: mitmproxy integration for development-only observability
 :PROPERTIES:
