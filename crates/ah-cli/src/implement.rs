@@ -984,6 +984,40 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Port discovery
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_find_available_port_returns_valid_port() {
+        let port = find_available_port().expect("should find an available port");
+        // OS-assigned ephemeral ports are always >= 1024
+        assert!(
+            port >= 1024,
+            "port {port} should be in the ephemeral range (>= 1024)"
+        );
+        // Verify we can actually bind to the returned port (it should still be
+        // free immediately after discovery).
+        let listener = std::net::TcpListener::bind(format!("127.0.0.1:{port}"));
+        assert!(
+            listener.is_ok(),
+            "should be able to bind to port {port} right after discovery"
+        );
+    }
+
+    #[test]
+    fn test_find_available_port_returns_unique_ports() {
+        // Two consecutive calls should (almost certainly) return different ports.
+        let p1 = find_available_port().unwrap();
+        let p2 = find_available_port().unwrap();
+        // They *can* theoretically collide, but the OS ephemeral range is large
+        // enough that it essentially never happens in practice.
+        assert_ne!(
+            p1, p2,
+            "consecutive port allocations should return distinct ports"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Integration tests: dry-run end-to-end and status update roundtrip
     // -----------------------------------------------------------------------
 
