@@ -5,9 +5,11 @@
 
 //! `ah implement` -- Run the implementation loop for a milestones plan.
 //!
-//! Reads a `.milestones.org` file, identifies pending milestones, launches an
-//! agent subprocess for each one, optionally runs tests and review, and updates
-//! milestone status in the plan file.  Supports `--dry-run` to preview the plan.
+//! Thin wrapper around the TypeScript loop driver (`packages/loop-driver/`).
+//! Reads a `.milestones.org` file, validates milestone selection, then delegates
+//! the full execution loop (implementation, coordination, review, retry) to the
+//! TypeScript driver.  Supports `--dry-run` to preview the plan without invoking
+//! the driver, and `--mode transparent` to copy the driver to a per-task workspace.
 
 use std::path::{Path, PathBuf};
 
@@ -38,9 +40,9 @@ pub struct ImplementArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Run ah review after each milestone
-    #[arg(long, default_value = "true")]
-    pub review: bool,
+    /// Execution mode: "opaque" (use installed driver) or "transparent" (copy driver for editing)
+    #[arg(long, default_value = "opaque")]
+    pub mode: String,
 
     /// Non-interactive mode
     #[arg(long)]
@@ -58,7 +60,7 @@ impl ImplementArgs {
             anyhow::bail!("No milestones found in {}", path.display());
         }
 
-        // 2. Determine which milestones to run
+        // 2. Determine which milestones to run (validates the selector)
         let selected = select_milestones(&all_milestones, self.milestones.as_deref())?;
 
         if selected.is_empty() {
@@ -71,126 +73,131 @@ impl ImplementArgs {
             return print_dry_run(&selected, &path, &self.agent, self.model.as_deref());
         }
 
-        // 4. Real execution
+        // 4. Real execution -- delegate to the TypeScript loop driver
         println!(
             "Implementing {} milestone(s) from {}\n",
             selected.len(),
             path.display()
         );
 
-        let total = selected.len();
-        let mut completed = 0u32;
-        let mut failed = 0u32;
-
-        for (i, ms) in selected.iter().enumerate() {
-            println!("=== [{}/{}] {} : {} ===", i + 1, total, ms.id, ms.title);
-            println!("  Status: {} -> in_progress", ms.status);
-
-            // Update status to in_progress
-            update_milestone_status(&path, &ms.id, "in_progress")?;
-
-            // Build the agent prompt
-            let prompt = build_agent_prompt(ms);
-            println!("  Agent: {}", self.agent);
-            if let Some(ref model) = self.model {
-                println!("  Model: {model}");
+        match self.mode.as_str() {
+            "opaque" => {
+                self.invoke_loop_driver(&path, self.milestones.as_deref())?;
             }
-            println!("  Prompt length: {} chars", prompt.len());
-            println!();
-
-            // Launch implementation agent
-            println!("  Launching implementation agent...");
-            let mut cmd = std::process::Command::new("ah");
-            cmd.arg("agent").arg("start");
-            cmd.arg("--agent").arg(&self.agent);
-            if let Some(ref model) = self.model {
-                cmd.arg("--model").arg(model);
-            }
-            cmd.arg("--non-interactive");
-            cmd.arg("--prompt").arg(&prompt);
-
-            let agent_status = cmd.status().map_err(|e| {
-                anyhow::anyhow!("Failed to launch agent for milestone {}: {}", ms.id, e)
-            })?;
-
-            let milestone_ok = if agent_status.success() {
-                println!("  Agent completed successfully.");
-
-                // Run tests to verify
-                println!("  Running tests...");
-                let test_result = std::process::Command::new("just").arg("test").status();
-
-                match test_result {
-                    Ok(ts) if ts.success() => {
-                        println!("  Tests passed.");
-                        true
-                    }
-                    Ok(ts) => {
-                        println!("  Tests failed (exit code: {}).", ts.code().unwrap_or(-1));
-                        false
-                    }
-                    Err(e) => {
-                        println!("  Could not run tests: {e}");
-                        // Tests not runnable is not necessarily a failure of the
-                        // milestone itself — treat as success with a warning.
-                        println!("  Warning: skipping test verification.");
-                        true
-                    }
-                }
-            } else {
+            "transparent" => {
+                let workspace_dir = self.setup_transparent_workspace(repo_root)?;
                 println!(
-                    "  Agent failed (exit code: {}).",
-                    agent_status.code().unwrap_or(-1)
+                    "Transparent mode: driver copied to {}",
+                    workspace_dir.display()
                 );
-                false
-            };
-
-            // Optional review step
-            if self.review && milestone_ok {
-                println!("  Running review...");
-                let mut review_cmd = std::process::Command::new("ah");
-                review_cmd.arg("review");
-                review_cmd.arg("--agent").arg(&self.agent);
-                if let Some(ref model) = self.model {
-                    review_cmd.arg("--model").arg(model);
-                }
-                match review_cmd.status() {
-                    Ok(rs) if rs.success() => {
-                        println!("  Review completed.");
-                    }
-                    Ok(rs) => {
-                        println!(
-                            "  Review finished with exit code: {}",
-                            rs.code().unwrap_or(-1)
-                        );
-                    }
-                    Err(e) => {
-                        println!("  Could not run review: {e}");
-                    }
-                }
+                self.invoke_loop_driver_from(&workspace_dir, &path, self.milestones.as_deref())?;
             }
-
-            // Update final status
-            if milestone_ok {
-                update_milestone_status(&path, &ms.id, "completed")?;
-                println!("  Status: in_progress -> completed");
-                completed += 1;
-            } else {
-                update_milestone_status(&path, &ms.id, "failed")?;
-                println!("  Status: in_progress -> failed");
-                failed += 1;
+            other => {
+                anyhow::bail!("Unknown mode: {other}. Expected \"opaque\" or \"transparent\".");
             }
-            println!();
         }
 
-        println!("=== Implementation Summary ===");
-        println!("  Total:     {total}");
-        println!("  Completed: {completed}");
-        println!("  Failed:    {failed}");
-        if failed > 0 {
-            println!("\nSome milestones failed. Review the output above for details.");
+        Ok(())
+    }
+
+    /// Invoke the loop driver from its installed / repo-relative location (opaque mode).
+    fn invoke_loop_driver(
+        &self,
+        milestones_path: &Path,
+        selected_milestones: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let driver_path = Self::resolve_driver_path()?;
+        self.invoke_loop_driver_from(&driver_path, milestones_path, selected_milestones)
+    }
+
+    /// Invoke the loop driver from a specific directory.
+    fn invoke_loop_driver_from(
+        &self,
+        driver_dir: &Path,
+        milestones_path: &Path,
+        selected_milestones: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let cli_js = driver_dir.join("dist/cli.js");
+        if !cli_js.exists() {
+            anyhow::bail!(
+                "Loop driver CLI not found at {}. Has it been built?",
+                cli_js.display()
+            );
+        }
+
+        let mut cmd = std::process::Command::new("node");
+        cmd.arg(&cli_js);
+        cmd.arg("run");
+        cmd.arg("--workspace").arg(".");
+        cmd.arg("--status-file").arg(milestones_path);
+
+        if let Some(milestones) = selected_milestones {
+            cmd.arg("--milestones").arg(milestones);
+        }
+
+        cmd.arg("--agent").arg(&self.agent);
+
+        if let Some(ref model) = self.model {
+            cmd.arg("--model").arg(model);
+        }
+
+        println!("Running loop driver: node {}", cli_js.display());
+        let status =
+            cmd.status().map_err(|e| anyhow::anyhow!("Failed to launch loop driver: {e}"))?;
+
+        if !status.success() {
+            anyhow::bail!(
+                "Loop driver exited with status: {}",
+                status.code().unwrap_or(-1)
+            );
         }
         Ok(())
+    }
+
+    /// Resolve the loop driver installation path.
+    ///
+    /// Looks for the driver in the following order:
+    /// 1. `packages/loop-driver/` relative to the current directory (development)
+    /// 2. Bail with a helpful error message
+    fn resolve_driver_path() -> anyhow::Result<PathBuf> {
+        // Try repo-relative path first (development)
+        let repo_path = PathBuf::from("packages/loop-driver");
+        if repo_path.join("dist/cli.js").exists() {
+            return Ok(repo_path);
+        }
+
+        anyhow::bail!("Loop driver not found. Expected at packages/loop-driver/dist/cli.js")
+    }
+
+    /// Copy the loop driver to a task-specific workspace directory (transparent mode).
+    ///
+    /// This allows the user (or an agent) to inspect and modify the driver code
+    /// for a specific run without affecting the shared installation.
+    fn setup_transparent_workspace(&self, repo_root: &Path) -> anyhow::Result<PathBuf> {
+        let task_id = format!("task-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S"));
+        let workspace_dir = PathBuf::from(".ah/workspace-driver").join(&task_id);
+
+        let source = Self::resolve_driver_source(repo_root)?;
+        copy_dir_recursive(&source, &workspace_dir)?;
+
+        Ok(workspace_dir)
+    }
+
+    /// Resolve the source directory for the loop driver (used for transparent-mode copying).
+    fn resolve_driver_source(repo_root: &Path) -> anyhow::Result<PathBuf> {
+        let source = repo_root.join("packages/loop-driver");
+        if source.join("dist/cli.js").exists() {
+            return Ok(source);
+        }
+        // Also try CWD-relative
+        let cwd_source = PathBuf::from("packages/loop-driver");
+        if cwd_source.join("dist/cli.js").exists() {
+            return Ok(cwd_source);
+        }
+        anyhow::bail!(
+            "Loop driver source not found at {} or packages/loop-driver/",
+            source.display()
+        )
     }
 }
 
@@ -211,6 +218,32 @@ fn resolve_file(file: &Path, repo_root: &Path) -> anyhow::Result<PathBuf> {
 }
 
 // ---------------------------------------------------------------------------
+// Directory copy helper
+// ---------------------------------------------------------------------------
+
+/// Recursively copy a directory tree from `src` to `dst`.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+
+        if file_type.is_dir() {
+            // Skip node_modules to avoid copying a huge tree
+            if entry.file_name() == "node_modules" {
+                continue;
+            }
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Status updates
 // ---------------------------------------------------------------------------
 
@@ -218,6 +251,7 @@ fn resolve_file(file: &Path, repo_root: &Path) -> anyhow::Result<PathBuf> {
 ///
 /// Finds the milestone heading (e.g. `** M1: ...`) and then replaces
 /// the `:status:` property value within its `:PROPERTIES:` block.
+#[allow(dead_code)]
 fn update_milestone_status(
     file_path: &Path,
     milestone_id: &str,
