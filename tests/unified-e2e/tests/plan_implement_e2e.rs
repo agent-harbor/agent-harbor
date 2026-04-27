@@ -1,0 +1,643 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! E2E tests for `ah plan` and `ah implement` commands.
+//!
+//! These tests verify the milestone plan/implement pipeline WITHOUT requiring
+//! real AI providers. They use pre-made `.milestones.org` files and test
+//! through the CLI binary (`ah`) to exercise the real user experience.
+//!
+//! Test categories:
+//! - Plan output validation (parsing, structure)
+//! - Implement dry-run (argument parsing, milestone selection)
+//! - Milestone status updates (file-level roundtrip)
+//! - Milestone check integration (lint + completeness gates)
+
+use std::path::PathBuf;
+use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------
+// Helper: find the `ah` binary
+// ---------------------------------------------------------------------------
+
+fn ah_binary_path() -> Option<PathBuf> {
+    // Look in target/debug first (built by `cargo build -p ah-cli`)
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
+
+    let debug_path = repo_root.join("target/debug/ah");
+    if debug_path.exists() {
+        return Some(debug_path);
+    }
+
+    // Try release build
+    let release_path = repo_root.join("target/release/ah");
+    if release_path.exists() {
+        return Some(release_path);
+    }
+
+    // Fall back to PATH
+    which::which("ah").ok()
+}
+
+/// Skip the test gracefully if the `ah` binary is not available.
+macro_rules! require_ah_binary {
+    () => {
+        match ah_binary_path() {
+            Some(p) => p,
+            None => {
+                // Silently skip — the test name makes the reason obvious,
+                // and println!/eprintln! are disallowed by workspace clippy config.
+                return;
+            }
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Sample milestone plan constants
+// ---------------------------------------------------------------------------
+
+const SIMPLE_PLAN: &str = r#"#+TITLE: Test Plan
+#+PROPERTY: current_milestone M0
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M0
+  :last_updated: 2026-04-27
+  :current_milestone: M0
+  :executive_summary: Test plan for E2E verification
+  :END:
+
+* Milestones
+
+** M0: Project Setup
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] Initialize project structure
+    - [ ] Set up build system
+
+*** Verification
+    - test_name: smoke_build
+      description: Project builds successfully
+      status: pending
+
+** M1: Core Implementation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement main module
+    - [ ] Write unit tests
+
+*** Verification
+    - test_name: test_main_module
+      description: Main module passes tests
+      status: pending
+"#;
+
+/// A plan where M0 is completed (all deliverables checked, verification passed)
+/// so `ah milestone check` should pass its gates.
+const VALID_PLAN: &str = r#"#+TITLE: Valid Test Plan
+
+* Document
+  :PROPERTIES:
+  :next_steps: Begin M1
+  :last_updated: 2026-04-27
+  :current_milestone: M1
+  :executive_summary: Plan with a completed M0 for check validation
+  :END:
+
+* Milestones
+
+** M0: Bootstrap
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] Initialize repository
+    - [x] Configure CI pipeline
+
+*** Verification
+    - test_name: test_bootstrap
+      description: Project initializes
+      status: passed
+
+** M1: Next Phase
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Implement feature A
+    - [ ] Add tests
+
+*** Verification
+    - test_name: test_feature_a
+      description: Feature A works
+      status: pending
+"#;
+
+// ---------------------------------------------------------------------------
+// Test 1: Plan output structure validation
+// ---------------------------------------------------------------------------
+
+/// Verifies that a pre-made milestones file has valid structure that `ah`
+/// tools can parse correctly by running `ah milestone list` against it.
+#[tokio::test]
+async fn plan_implement_plan_produces_valid_output() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+
+    // Create a feature catalog for input context
+    let features_dir = workspace.path().join("specs/features");
+    std::fs::create_dir_all(&features_dir).unwrap();
+    std::fs::write(
+        features_dir.join("user-auth.org"),
+        r#"#+TITLE: User Authentication
+* Feature
+  :PROPERTIES:
+  :status: proposed
+  :priority: P1
+  :complexity: medium
+  :depends_on:
+  :END:
+Email and OAuth login with session management.
+* Acceptance Criteria
+- [ ] Users can register with email
+- [ ] OAuth login with Google
+"#,
+    )
+    .unwrap();
+
+    // Write a pre-made milestones file (simulating what `ah plan` would generate)
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    // Verify the file is parseable by `ah milestone list`
+    let output = std::process::Command::new(&ah)
+        .arg("milestone")
+        .arg("list")
+        .arg(&plan_path)
+        .output()
+        .expect("Failed to run ah milestone list");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "ah milestone list failed: stdout={stdout}\nstderr={stderr}"
+    );
+
+    // Verify both milestones appear in the listing
+    assert!(
+        stdout.contains("M0"),
+        "Listing should show M0. Got: {stdout}"
+    );
+    assert!(
+        stdout.contains("M1"),
+        "Listing should show M1. Got: {stdout}"
+    );
+    assert!(
+        stdout.contains("Project Setup"),
+        "Listing should show M0 title. Got: {stdout}"
+    );
+    assert!(
+        stdout.contains("Core Implementation"),
+        "Listing should show M1 title. Got: {stdout}"
+    );
+
+    // Verify the plan file has the expected org-mode structure
+    let content = std::fs::read_to_string(&plan_path).unwrap();
+    assert!(content.contains("#+TITLE:"), "Should have org-mode title");
+    assert!(
+        content.contains("* Milestones"),
+        "Should have Milestones section"
+    );
+    assert!(
+        content.contains("*** Deliverables"),
+        "Should have Deliverables sub-section"
+    );
+    assert!(
+        content.contains("*** Verification"),
+        "Should have Verification sub-section"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 2: `ah implement --dry-run` via CLI
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah implement --dry-run` correctly parses a milestones file
+/// and displays the execution plan without launching any agents.
+#[tokio::test]
+async fn plan_implement_dry_run() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+
+    // Write a milestones file
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    // Run `ah implement --dry-run --file <path>`
+    let output = std::process::Command::new(&ah)
+        .arg("implement")
+        .arg("--file")
+        .arg(&plan_path)
+        .arg("--dry-run")
+        .output()
+        .expect("Failed to run ah implement");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "ah implement --dry-run failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Dry run should display milestone info
+    assert!(
+        stdout.contains("M0"),
+        "Dry-run should show M0. Got: {stdout}"
+    );
+    assert!(
+        stdout.contains("M1"),
+        "Dry-run should show M1. Got: {stdout}"
+    );
+    assert!(
+        stdout.contains("Deliverables") || stdout.contains("deliverable"),
+        "Dry-run should show deliverables. Got: {stdout}"
+    );
+
+    // Should NOT actually launch agents
+    assert!(
+        stdout.contains("Dry Run") || stdout.contains("dry run") || stdout.contains("dry-run"),
+        "Output should indicate this is a dry run. Got: {stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 3: `ah implement --dry-run` with milestone selector
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah implement --dry-run M1` only shows the selected milestone.
+#[tokio::test]
+async fn plan_implement_dry_run_with_selector() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    // Run `ah implement M1 --dry-run --file <path>`
+    let output = std::process::Command::new(&ah)
+        .arg("implement")
+        .arg("M1")
+        .arg("--file")
+        .arg(&plan_path)
+        .arg("--dry-run")
+        .output()
+        .expect("Failed to run ah implement");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "ah implement M1 --dry-run failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Should show M1
+    assert!(
+        stdout.contains("M1"),
+        "Dry-run with M1 selector should show M1. Got: {stdout}"
+    );
+
+    // Should show "1 milestone(s)" or "Step 1 of 1" (only one selected)
+    assert!(
+        stdout.contains("1 of 1") || stdout.contains("1 milestone"),
+        "Should indicate only 1 milestone selected. Got: {stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 4: `ah implement --dry-run` with --remote-server flag
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah implement --dry-run --remote-server` parses the flag
+/// correctly. The dry-run path does not actually connect to the server, but
+/// this confirms the argument is accepted without error.
+#[tokio::test]
+async fn plan_implement_dry_run_with_remote_server() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    let output = std::process::Command::new(&ah)
+        .arg("implement")
+        .arg("--file")
+        .arg(&plan_path)
+        .arg("--remote-server")
+        .arg("http://127.0.0.1:9999")
+        .arg("--dry-run")
+        .output()
+        .expect("Failed to run ah implement");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "ah implement --dry-run --remote-server failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    assert!(
+        stdout.contains("M0"),
+        "Should display milestones even with --remote-server. Got: {stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 5: Milestone status update roundtrip via `ah milestone status`
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah milestone status` can read the milestones file and
+/// display current progress information.
+#[tokio::test]
+async fn plan_implement_milestone_status_display() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("plan.milestones.org");
+    std::fs::write(&plan_path, SIMPLE_PLAN).unwrap();
+
+    let output = std::process::Command::new(&ah)
+        .arg("milestone")
+        .arg("status")
+        .arg(&plan_path)
+        .output()
+        .expect("Failed to run ah milestone status");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "ah milestone status failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Should show progress information
+    assert!(
+        stdout.contains("progress") || stdout.contains("Progress") || stdout.contains("milestone"),
+        "Should display progress info. Got: {stdout}"
+    );
+
+    // Should reference the file
+    assert!(
+        stdout.contains("milestones.org") || stdout.contains("plan"),
+        "Should reference the milestones file. Got: {stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 6: `ah milestone check` integration with a valid plan
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah milestone check` passes for a well-formed milestones
+/// file where completed milestones have all deliverables checked and
+/// verifications passed.
+#[tokio::test]
+async fn plan_implement_milestone_check_integration() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("test.milestones.org");
+    std::fs::write(&plan_path, VALID_PLAN).unwrap();
+
+    // Run `ah milestone check <file>`
+    let output = std::process::Command::new(&ah)
+        .arg("milestone")
+        .arg("check")
+        .arg(&plan_path)
+        .output()
+        .expect("Failed to run ah milestone check");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        output.status.success(),
+        "ah milestone check failed for a valid plan:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Should indicate checks passed
+    assert!(
+        stdout.contains("PASS") || stdout.contains("pass") || stdout.contains("passed"),
+        "Check output should indicate PASS. Got: {stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 7: `ah milestone check` fails for incomplete plan
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah milestone check` detects when a "completed" milestone
+/// has unchecked deliverables.
+#[tokio::test]
+async fn plan_implement_milestone_check_rejects_incomplete() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("bad.milestones.org");
+
+    // Create a plan where M0 is "completed" but has unchecked deliverables
+    let bad_plan = r#"#+TITLE: Incomplete Plan
+
+* Document
+  :PROPERTIES:
+  :current_milestone: M0
+  :END:
+
+* Milestones
+
+** M0: Incomplete Milestone
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+    - [x] Done task
+    - [ ] NOT done task
+
+*** Verification
+    - test_name: test_something
+      description: A test
+      status: passed
+"#;
+    std::fs::write(&plan_path, bad_plan).unwrap();
+
+    let output = std::process::Command::new(&ah)
+        .arg("milestone")
+        .arg("check")
+        .arg(&plan_path)
+        .output()
+        .expect("Failed to run ah milestone check");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // The check should fail because M0 is "completed" with unchecked deliverables
+    assert!(
+        !output.status.success(),
+        "ah milestone check should FAIL for incomplete plan.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Output should mention the unchecked deliverable
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("FAIL")
+            || combined.contains("unchecked")
+            || combined.contains("NOT done"),
+        "Output should indicate failure reason. Got:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 8: `ah milestone create` generates a valid file
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah milestone create` produces a well-formed milestones
+/// file that can then be parsed by `ah milestone list`.
+#[tokio::test]
+async fn plan_implement_milestone_create_then_list() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let output_dir = workspace.path().join("specs/Public");
+
+    // Create a new milestone file
+    let create_output = std::process::Command::new(&ah)
+        .arg("milestone")
+        .arg("create")
+        .arg("my-project")
+        .arg("--dir")
+        .arg(&output_dir)
+        .arg("--milestones")
+        .arg("3")
+        .output()
+        .expect("Failed to run ah milestone create");
+
+    let stdout = String::from_utf8_lossy(&create_output.stdout);
+    let stderr = String::from_utf8_lossy(&create_output.stderr);
+
+    assert!(
+        create_output.status.success(),
+        "ah milestone create failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    // Verify the file was created
+    let created_path = output_dir.join("my-project.milestones.org");
+    assert!(
+        created_path.exists(),
+        "Milestone file should have been created at {}",
+        created_path.display()
+    );
+
+    // Read it back and verify structure
+    let content = std::fs::read_to_string(&created_path).unwrap();
+    assert!(content.contains("#+TITLE:"), "Should have org-mode title");
+    assert!(
+        content.contains("* Milestones"),
+        "Should have Milestones heading"
+    );
+    assert!(content.contains("** M0:"), "Should have M0");
+    assert!(content.contains("** M1:"), "Should have M1");
+    assert!(content.contains("** M2:"), "Should have M2");
+
+    // Now verify `ah milestone list` can parse the created file
+    let list_output = std::process::Command::new(&ah)
+        .arg("milestone")
+        .arg("list")
+        .arg(&created_path)
+        .output()
+        .expect("Failed to run ah milestone list on created file");
+
+    let list_stdout = String::from_utf8_lossy(&list_output.stdout);
+    let list_stderr = String::from_utf8_lossy(&list_output.stderr);
+
+    assert!(
+        list_output.status.success(),
+        "ah milestone list on created file failed:\nstdout: {list_stdout}\nstderr: {list_stderr}"
+    );
+
+    assert!(
+        list_stdout.contains("M0"),
+        "List output should contain M0. Got: {list_stdout}"
+    );
+    assert!(
+        list_stdout.contains("M1"),
+        "List output should contain M1. Got: {list_stdout}"
+    );
+    assert!(
+        list_stdout.contains("M2"),
+        "List output should contain M2. Got: {list_stdout}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Test 9: `ah implement` rejects empty milestones file
+// ---------------------------------------------------------------------------
+
+/// Verifies that `ah implement` produces a clear error when the milestones
+/// file contains no milestones.
+#[tokio::test]
+async fn plan_implement_rejects_empty_milestones() {
+    let ah = require_ah_binary!();
+
+    let workspace = TempDir::new().unwrap();
+    let plan_path = workspace.path().join("empty.milestones.org");
+
+    // Create a file with no milestones
+    std::fs::write(
+        &plan_path,
+        "#+TITLE: Empty Plan\n\n* Document\n\n* Milestones\n",
+    )
+    .unwrap();
+
+    let output = std::process::Command::new(&ah)
+        .arg("implement")
+        .arg("--file")
+        .arg(&plan_path)
+        .arg("--dry-run")
+        .output()
+        .expect("Failed to run ah implement");
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    assert!(
+        !output.status.success(),
+        "ah implement should fail with empty milestones.\nstdout: {stdout}\nstderr: {stderr}"
+    );
+
+    let combined = format!("{stdout}{stderr}");
+    assert!(
+        combined.contains("No milestones") || combined.contains("no milestones"),
+        "Error should mention no milestones found. Got:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+}
