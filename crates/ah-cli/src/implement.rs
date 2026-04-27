@@ -1245,6 +1245,48 @@ mod tests {
     }
 
     #[test]
+    fn test_remote_server_skips_auto_start() {
+        // When --remote-server is set, ensure_server should return the provided
+        // URL without spawning a process.
+        let args = ImplementArgs {
+            milestones: None,
+            file: PathBuf::from("plan.milestones.org"),
+            agent: "claude".to_string(),
+            model: None,
+            dry_run: false,
+            mode: "opaque".to_string(),
+            non_interactive: false,
+            remote_server: Some("http://example.com:8080".to_string()),
+        };
+
+        let (url, child) = args.ensure_server().unwrap();
+        assert_eq!(url, "http://example.com:8080");
+        assert!(
+            child.is_none(),
+            "No child process should be spawned when --remote-server is set"
+        );
+    }
+
+    #[test]
+    fn test_api_url_in_loop_driver_args() {
+        let driver_dir = Path::new("/opt/loop-driver");
+        let milestones_path = Path::new("/repo/plan.milestones.org");
+        let api_url = "http://127.0.0.1:5555";
+
+        let args =
+            build_loop_driver_args(driver_dir, milestones_path, None, "claude", None, api_url);
+
+        // Verify --api-url is present and has the correct value
+        let pos = args.iter().position(|a| a == "--api-url");
+        assert!(pos.is_some(), "args should contain --api-url");
+        assert_eq!(
+            args[pos.unwrap() + 1],
+            api_url,
+            "--api-url value should match the provided URL"
+        );
+    }
+
+    #[test]
     fn test_implement_status_update_preserves_deliverables() {
         let tmp = tempfile::tempdir().unwrap();
         let file_path = tmp.path().join("plan.milestones.org");

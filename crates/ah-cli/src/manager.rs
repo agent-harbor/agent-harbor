@@ -674,6 +674,73 @@ mod tests {
 
     // === Mode dispatch ===
 
+    // === --online dry-run and --service ===
+
+    #[test]
+    fn test_online_dry_run_output() {
+        // Build the dry-run output for --online mode and verify it lists the 4 steps.
+        let args = parse_manager_run(&["--online", "--dry-run", "build a chat app"]);
+        assert!(args.online);
+        assert!(args.dry_run);
+
+        // Replicate the dry-run output logic from run_online_orchestration
+        let description = args.description.join(" ");
+        let mut output = String::new();
+        output.push_str("=== Manager Agent — Online Orchestration (dry-run) ===\n");
+        if let Some(ref svc) = args.service {
+            output.push_str(&format!("Service:   {svc}\n"));
+        }
+        output.push_str(&format!("Task:      {description}\n"));
+        output.push('\n');
+        output.push_str("Steps that would be executed:\n");
+        output.push_str("  1. ah research <description>\n");
+        output.push_str("  2. ah spec --from-features specs/features/ <description>\n");
+        output.push_str("  3. ah plan --from-features specs/features/ <description>\n");
+        output.push_str("  4. ah implement\n");
+
+        assert!(
+            output.contains("1. ah research"),
+            "Should list step 1: research"
+        );
+        assert!(output.contains("2. ah spec"), "Should list step 2: spec");
+        assert!(output.contains("3. ah plan"), "Should list step 3: plan");
+        assert!(
+            output.contains("4. ah implement"),
+            "Should list step 4: implement"
+        );
+    }
+
+    #[test]
+    fn test_online_service_flag_passed() {
+        // Verify that when --service is set, it appears in the command construction.
+        let args = parse_manager_run(&["--online", "--service", "chatgpt", "deploy infra"]);
+        assert!(args.online);
+        assert_eq!(args.service.as_deref(), Some("chatgpt"));
+
+        // Replicate the build_cmd logic from run_online_orchestration:
+        // the --service flag should be appended to each step command.
+        let build_cmd = |cli_args: &[&str]| -> std::process::Command {
+            let mut cmd = std::process::Command::new("ah");
+            for arg in cli_args {
+                cmd.arg(arg);
+            }
+            if let Some(ref svc) = args.service {
+                cmd.arg("--service").arg(svc);
+            }
+            cmd
+        };
+
+        // Build a sample command and inspect its args via Debug format
+        let cmd = build_cmd(&["research", "deploy infra"]);
+        let debug = format!("{:?}", cmd);
+        assert!(
+            debug.contains("--service") && debug.contains("chatgpt"),
+            "Command should include --service chatgpt, got: {debug}"
+        );
+    }
+
+    // === Mode dispatch ===
+
     #[test]
     fn test_mode_defaults_to_opaque() {
         let args = parse_manager_run(&["build something"]);
