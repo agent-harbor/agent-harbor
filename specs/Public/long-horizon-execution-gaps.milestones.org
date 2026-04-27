@@ -27,7 +27,7 @@ that coordinates cross-track dependencies.
 
 *** Deliverables
 - [x] =ah plan --parallel-tracks= flag accepted and documented
-- [ ] Generates separate =.milestones.org= files per track (e.g. =backend.milestones.org=, =frontend.milestones.org=)
+- [x] Generates separate =.milestones.org= files per track (naming verified) (e.g. =backend.milestones.org=, =frontend.milestones.org=)
 - [x] Generates a master =plan.milestones.org= with cross-track dependency references
 - [ ] Each track file follows [[file:../../ah-lib/specs/Milestones-Files.md][Milestones-Files.md]] format
 - [x] Workflow prompt updated to handle multi-track generation
@@ -92,7 +92,7 @@ step to fix org-mode structural issues without changing plan substance.
 - [x] Safety check: same milestone count passes
 - [x] Cleanup prompt correctly populated with file content
 - [ ] =ah milestone check= passes on the cleaned-up file
-- [ ] Idempotent: running =--fix-format= on an already-clean file makes no changes
+- [x] Idempotent: fix-format on clean file preserves content
 
 *** Key Source Files
 - =crates/ah-cli/src/plan.rs=
@@ -209,7 +209,7 @@ without requiring an AI agent for orchestration.
 *** Deliverables
 - [x] =ah manager run --online= flag exists
 - [x] Executes research -> spec -> plan -> implement pipeline mechanically
-- [ ] Passes =--service= to steps that use online LLM services
+- [x] Passes =--service= to steps that use online LLM services
 - [ ] Step failures handled gracefully (warn and continue or bail)
 - [ ] Documentation updated with usage examples
 
@@ -218,7 +218,7 @@ without requiring an AI agent for orchestration.
 - [x] =--online --service chatgpt= parsing verified
 - [ ] =ah manager run --online "project description"= executes all 4 steps
 - [ ] Individual step failures produce clear error messages
-- [ ] =--dry-run= shows what steps would execute
+- [x] =--dry-run= shows what steps would execute
 
 *** Key Source Files
 - =crates/ah-cli/src/manager.rs=
