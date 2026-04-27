@@ -45,8 +45,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@v5
-        with:
-          submodules: true
+
+      - name: Checkout platform submodule
+        run: |
+          git submodule sync platform
+          git -c "http.https://github.com/.extraheader=$(git config --local --get http.https://github.com/.extraheader)" \
+            submodule update --init platform
 
       - name: Setup Nix
         uses: metacraft-labs/nixos-modules/.github/setup-nix@main
