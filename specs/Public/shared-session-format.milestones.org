@@ -2,7 +2,7 @@
 #+PROPERTY: next_steps Begin M0
 #+PROPERTY: last_updated 2026-04-28
 #+PROPERTY: current_milestone M0
-#+PROPERTY: executive_summary Design and implement AHR as the shared session format enabling cross-client session portability and complete observability of agent behavior.
+#+PROPERTY: executive_summary M0 in progress: Third-Party-Agents specs created (4/4). Remaining: scenario files, LlmMockServer multi-role support, E2E tests.
 
 * Document
 
@@ -63,7 +63,7 @@ sub-agent activities.
 
 ** M0: Step 1 — Drive agents through comprehensive scenarios
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on:
 :END:
 
@@ -91,10 +91,10 @@ pairs. The tool definition docs should cover:
   threading)
 
 *** Deliverables
-- [ ] =specs/Public/Third-Party-Agents/Claude-Code.md= — tool definitions, session format, sub-agent dispatch
-- [ ] =specs/Public/Third-Party-Agents/Codex.md= — tool definitions, rollout format, thinking blocks
-- [ ] =specs/Public/Third-Party-Agents/OpenCode.md= — tool definitions, session format
-- [ ] =specs/Public/Third-Party-Agents/Goose.md= — tool definitions, session format
+- [x] =specs/Public/Third-Party-Agents/Claude-Code.md= — tool definitions, session format, sub-agent dispatch
+- [x] =specs/Public/Third-Party-Agents/Codex.md= — tool definitions, rollout format, thinking blocks
+- [x] =specs/Public/Third-Party-Agents/OpenCode.md= — tool definitions, session format
+- [x] =specs/Public/Third-Party-Agents/Goose.md= — tool definitions, session format
 - [ ] Scenario file for Claude Code covering all event types including sub-agent dispatch
 - [ ] Scenario file for Codex covering all event types including thinking blocks and sub-agent dispatch
 - [ ] Scenario file for OpenCode covering all event types
