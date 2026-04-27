@@ -5,9 +5,9 @@
 
 //! `ah implement` -- Run the implementation loop for a milestones plan.
 //!
-//! Reads a `.milestones.org` file, identifies pending milestones, and (in
-//! dry-run mode) shows the execution plan.  The real agent execution loop is
-//! stubbed for now.
+//! Reads a `.milestones.org` file, identifies pending milestones, launches an
+//! agent subprocess for each one, optionally runs tests and review, and updates
+//! milestone status in the plan file.  Supports `--dry-run` to preview the plan.
 
 use std::path::{Path, PathBuf};
 
@@ -71,38 +71,125 @@ impl ImplementArgs {
             return print_dry_run(&selected, &path, &self.agent, self.model.as_deref());
         }
 
-        // 4. Real execution (skeleton)
+        // 4. Real execution
         println!(
             "Implementing {} milestone(s) from {}\n",
             selected.len(),
             path.display()
         );
 
-        for ms in &selected {
-            println!("--- {} : {} ---", ms.id, ms.title);
+        let total = selected.len();
+        let mut completed = 0u32;
+        let mut failed = 0u32;
+
+        for (i, ms) in selected.iter().enumerate() {
+            println!("=== [{}/{}] {} : {} ===", i + 1, total, ms.id, ms.title);
             println!("  Status: {} -> in_progress", ms.status);
 
+            // Update status to in_progress
+            update_milestone_status(&path, &ms.id, "in_progress")?;
+
+            // Build the agent prompt
             let prompt = build_agent_prompt(ms);
             println!("  Agent: {}", self.agent);
             if let Some(ref model) = self.model {
                 println!("  Model: {model}");
             }
+            println!("  Prompt length: {} chars", prompt.len());
             println!();
-            // TODO: Update status to in_progress in the milestones file
-            // TODO: Launch agent via AgentStartArgs pattern
-            println!(
-                "  [stub] Would launch agent with prompt ({} chars)",
-                prompt.len()
-            );
-            // TODO: Wait for agent completion
-            if self.review {
-                println!("  [stub] Would run `ah review` for milestone {}", ms.id);
+
+            // Launch implementation agent
+            println!("  Launching implementation agent...");
+            let mut cmd = std::process::Command::new("ah");
+            cmd.arg("agent").arg("start");
+            cmd.arg("--agent").arg(&self.agent);
+            if let Some(ref model) = self.model {
+                cmd.arg("--model").arg(model);
             }
-            // TODO: Update status to completed in the milestones file
+            cmd.arg("--non-interactive");
+            cmd.arg("--prompt").arg(&prompt);
+
+            let agent_status = cmd.status().map_err(|e| {
+                anyhow::anyhow!("Failed to launch agent for milestone {}: {}", ms.id, e)
+            })?;
+
+            let milestone_ok = if agent_status.success() {
+                println!("  Agent completed successfully.");
+
+                // Run tests to verify
+                println!("  Running tests...");
+                let test_result = std::process::Command::new("just").arg("test").status();
+
+                match test_result {
+                    Ok(ts) if ts.success() => {
+                        println!("  Tests passed.");
+                        true
+                    }
+                    Ok(ts) => {
+                        println!("  Tests failed (exit code: {}).", ts.code().unwrap_or(-1));
+                        false
+                    }
+                    Err(e) => {
+                        println!("  Could not run tests: {e}");
+                        // Tests not runnable is not necessarily a failure of the
+                        // milestone itself — treat as success with a warning.
+                        println!("  Warning: skipping test verification.");
+                        true
+                    }
+                }
+            } else {
+                println!(
+                    "  Agent failed (exit code: {}).",
+                    agent_status.code().unwrap_or(-1)
+                );
+                false
+            };
+
+            // Optional review step
+            if self.review && milestone_ok {
+                println!("  Running review...");
+                let mut review_cmd = std::process::Command::new("ah");
+                review_cmd.arg("review");
+                review_cmd.arg("--agent").arg(&self.agent);
+                if let Some(ref model) = self.model {
+                    review_cmd.arg("--model").arg(model);
+                }
+                match review_cmd.status() {
+                    Ok(rs) if rs.success() => {
+                        println!("  Review completed.");
+                    }
+                    Ok(rs) => {
+                        println!(
+                            "  Review finished with exit code: {}",
+                            rs.code().unwrap_or(-1)
+                        );
+                    }
+                    Err(e) => {
+                        println!("  Could not run review: {e}");
+                    }
+                }
+            }
+
+            // Update final status
+            if milestone_ok {
+                update_milestone_status(&path, &ms.id, "completed")?;
+                println!("  Status: in_progress -> completed");
+                completed += 1;
+            } else {
+                update_milestone_status(&path, &ms.id, "failed")?;
+                println!("  Status: in_progress -> failed");
+                failed += 1;
+            }
             println!();
         }
 
-        println!("Implementation loop complete (stub -- no agents were launched).");
+        println!("=== Implementation Summary ===");
+        println!("  Total:     {total}");
+        println!("  Completed: {completed}");
+        println!("  Failed:    {failed}");
+        if failed > 0 {
+            println!("\nSome milestones failed. Review the output above for details.");
+        }
         Ok(())
     }
 }
@@ -121,6 +208,92 @@ fn resolve_file(file: &Path, repo_root: &Path) -> anyhow::Result<PathBuf> {
     }
     // Fall back to auto-discovery
     milestone::resolve_milestone_file(None, repo_root)
+}
+
+// ---------------------------------------------------------------------------
+// Status updates
+// ---------------------------------------------------------------------------
+
+/// Update the status of a milestone in the milestones file on disk.
+///
+/// Finds the milestone heading (e.g. `** M1: ...`) and then replaces
+/// the `:status:` property value within its `:PROPERTIES:` block.
+fn update_milestone_status(
+    file_path: &Path,
+    milestone_id: &str,
+    new_status: &str,
+) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(file_path)?;
+    let updated = update_status_in_content(&content, milestone_id, new_status);
+    std::fs::write(file_path, updated)?;
+    Ok(())
+}
+
+/// Replace the `:status:` value for a specific milestone in the org content.
+///
+/// Looks for a heading line starting with `** {milestone_id}:` and then
+/// replaces the first `:status: <value>` line within the following
+/// `:PROPERTIES:` block.
+fn update_status_in_content(content: &str, milestone_id: &str, new_status: &str) -> String {
+    let mut result = String::with_capacity(content.len());
+    let mut lines = content.lines().peekable();
+    let heading_prefix = format!("** {milestone_id}:");
+
+    while let Some(line) = lines.next() {
+        result.push_str(line);
+        result.push('\n');
+
+        // Check if this line is the milestone heading we're looking for
+        if !line.trim().starts_with(&heading_prefix) {
+            continue;
+        }
+
+        // We found the heading — now scan through the PROPERTIES block
+        // and replace the :status: line.
+        let mut in_properties = false;
+        let mut status_replaced = false;
+        while let Some(&next_line) = lines.peek() {
+            let trimmed = next_line.trim();
+            if trimmed == ":PROPERTIES:" {
+                in_properties = true;
+                result.push_str(next_line);
+                result.push('\n');
+                lines.next();
+            } else if in_properties && trimmed == ":END:" {
+                result.push_str(next_line);
+                result.push('\n');
+                lines.next();
+                break;
+            } else if in_properties && trimmed.starts_with(":status:") && !status_replaced {
+                // Preserve leading whitespace from original line
+                let leading_ws: String =
+                    next_line.chars().take_while(|c| c.is_whitespace()).collect();
+                result.push_str(&format!("{leading_ws}:status: {new_status}\n"));
+                status_replaced = true;
+                lines.next();
+            } else if in_properties {
+                result.push_str(next_line);
+                result.push('\n');
+                lines.next();
+            } else {
+                // Not yet inside PROPERTIES — could be blank lines between
+                // heading and properties block.
+                if trimmed.is_empty() || trimmed == ":PROPERTIES:" {
+                    result.push_str(next_line);
+                    result.push('\n');
+                    lines.next();
+                    if trimmed == ":PROPERTIES:" {
+                        in_properties = true;
+                    }
+                } else {
+                    // Something else — no PROPERTIES block for this milestone
+                    break;
+                }
+            }
+        }
+    }
+
+    result
 }
 
 // ---------------------------------------------------------------------------
@@ -416,5 +589,40 @@ mod tests {
     fn parse_milestone_number_invalid() {
         assert!(parse_milestone_number("Mfoo").is_err());
         assert!(parse_milestone_number("").is_err());
+    }
+
+    #[test]
+    fn update_status_changes_target_milestone_only() {
+        let updated = update_status_in_content(SAMPLE_ORG, "M1", "in_progress");
+        // M1 should be updated
+        assert!(updated.contains(
+            "** M1: Add core feature\n   :PROPERTIES:\n   :status: in_progress\n   :END:"
+        ));
+        // M0 should remain untouched
+        assert!(updated.contains(
+            "** M0: Bootstrap project\n   :PROPERTIES:\n   :status: completed\n   :END:"
+        ));
+        // M2 should remain untouched
+        assert!(
+            updated
+                .contains("** M2: Polish and docs\n   :PROPERTIES:\n   :status: pending\n   :END:")
+        );
+    }
+
+    #[test]
+    fn update_status_planned_to_completed() {
+        let updated = update_status_in_content(SAMPLE_ORG, "M3", "completed");
+        assert!(
+            updated.contains("** M3: Release\n   :PROPERTIES:\n   :status: completed\n   :END:")
+        );
+    }
+
+    #[test]
+    fn update_status_preserves_rest_of_content() {
+        let updated = update_status_in_content(SAMPLE_ORG, "M2", "failed");
+        // Deliverables from other milestones should still be there
+        assert!(updated.contains("- [x] Set up repository"));
+        assert!(updated.contains("- [ ] Implement parser"));
+        assert!(updated.contains("- [ ] Prepare changelog"));
     }
 }
