@@ -2,7 +2,7 @@
 #+PROPERTY: next_steps Verify M0-M2 deliverables, then implement M3-M7 properly
 #+PROPERTY: last_updated 2026-04-27
 #+PROPERTY: current_milestone M0
-#+PROPERTY: executive_summary 51 unit/integration tests across M0-M7. Remaining: real agent E2E tests, daemon reuse, and manager run server integration.
+#+PROPERTY: executive_summary 72 tests total (63 unit/integration + 9 E2E). 56/96 deliverables verified. Remaining 40 need real AI agents or missing features.
 
 * Document
 
