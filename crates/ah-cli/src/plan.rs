@@ -14,7 +14,7 @@ use crate::provider_discovery::{self, SelectionMode};
 use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
 /// Arguments for the `ah plan` command.
@@ -131,6 +131,11 @@ pub struct PlanArgs {
     /// Review the generated plan for feasibility issues after creation.
     #[arg(long)]
     pub review: bool,
+
+    /// Fix org-mode formatting issues in an existing milestone file without
+    /// changing plan substance (milestones, deliverables, verification)
+    #[arg(long, value_name = "FILE")]
+    pub fix_format: Option<PathBuf>,
 }
 
 impl PlanArgs {
@@ -140,6 +145,10 @@ impl PlanArgs {
     /// Execute the `ah plan` command.
     #[allow(clippy::disallowed_methods)]
     pub async fn run(self, config: &Config, ah_lib: &AhLib) -> Result<()> {
+        if let Some(ref file_path) = self.fix_format {
+            return self.run_fix_format(file_path, config, ah_lib).await;
+        }
+
         let description = if self.description.is_empty() {
             None
         } else {
@@ -303,6 +312,144 @@ impl PlanArgs {
         }
 
         result
+    }
+
+    /// Fix org-mode formatting in an existing milestone file without changing substance.
+    async fn run_fix_format(
+        &self,
+        file_path: &Path,
+        config: &Config,
+        ah_lib: &AhLib,
+    ) -> Result<()> {
+        // 1. Read the existing file
+        let content = std::fs::read_to_string(file_path)
+            .with_context(|| format!("Failed to read milestone file: {}", file_path.display()))?;
+
+        // 2. Load the cleanup template
+        let template = ah_lib
+            .workflow("milestone-format-cleanup.md")
+            .context("Failed to load milestone-format-cleanup template from ah-lib")?;
+        let prompt = template.replace("{{MILESTONE_FILE_CONTENT}}", &content);
+
+        // 3. Set up providers (same logic as run())
+        let ask_config = config.ask().cloned().unwrap_or_default();
+        let research_config = config.research().cloned().unwrap_or_default();
+
+        let timeout = self
+            .timeout
+            .unwrap_or_else(|| research_config.timeout.unwrap_or(Self::PLAN_TIMEOUT));
+
+        let stream = if self.stream {
+            true
+        } else if self.no_stream {
+            false
+        } else {
+            research_config.stream_enabled()
+        };
+
+        let mode = if self.only_agents {
+            SelectionMode::OnlyAgents
+        } else if self.all {
+            SelectionMode::All
+        } else if let Some(service) = self.service {
+            SelectionMode::Specific(service)
+        } else {
+            SelectionMode::First
+        };
+
+        let browser_profile =
+            self.browser_profile.as_deref().or(ask_config.browser_profile.as_deref());
+
+        let chat_services = if matches!(mode, SelectionMode::OnlyAgents) {
+            Vec::new()
+        } else {
+            provider_discovery::discover_chat_services(browser_profile)
+        };
+
+        let agents = if self.with_agents || matches!(mode, SelectionMode::OnlyAgents) {
+            provider_discovery::discover_agents().await
+        } else {
+            Vec::new()
+        };
+
+        let service_pref = ask_config.service_preference_or_default();
+        let agent_pref = ask_config.agent_preference_or_default();
+
+        let providers = provider_discovery::select_providers(
+            chat_services,
+            agents,
+            &service_pref,
+            &agent_pref,
+            &mode,
+            self.with_agents,
+            self.include.as_deref(),
+            self.exclude.as_deref(),
+        );
+
+        if providers.is_empty() {
+            anyhow::bail!(
+                "No available providers found.\n\n\
+                 To set up a browser profile:\n  \
+                 ah browser-profiles create default && ah browser-profiles login\n\n\
+                 To use local agents:\n  \
+                 ah plan --only-agents --fix-format <file>\n\n\
+                 To allow guest/anonymous access:\n  \
+                 ah plan --allow-login --fix-format <file>"
+            );
+        }
+
+        let query_config = QueryConfig {
+            timeout_secs: timeout,
+            stream,
+            browser_executable: self
+                .browser_executable
+                .clone()
+                .or(ask_config.browser_executable.clone()),
+            deep_research: true,
+        };
+
+        info!("Fixing formatting in: {}", file_path.display());
+        info!(
+            "Using provider(s): {}",
+            providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
+        );
+
+        // 4. Query AI to fix formatting
+        let results = parallel_query::query_parallel(&prompt, &providers, &query_config).await;
+        let result = first_successful_result(&results)?;
+
+        info!(
+            "Got response from {} ({})",
+            result.provider,
+            format_duration(result.duration_ms),
+        );
+
+        // 5. Validate the cleaned version still has the same milestones
+        let original_milestones = crate::milestone::parse_milestones(&content);
+        let cleaned_milestones = crate::milestone::parse_milestones(&result.content);
+
+        if original_milestones.len() != cleaned_milestones.len() {
+            warn!(
+                "Warning: cleanup changed milestone count ({} \u{2192} {}). Writing to .cleaned file instead.",
+                original_milestones.len(),
+                cleaned_milestones.len()
+            );
+            let cleaned_path = file_path.with_extension("cleaned.org");
+            std::fs::write(&cleaned_path, &result.content)
+                .with_context(|| format!("Failed to write {}", cleaned_path.display()))?;
+            info!("Cleaned file written to: {}", cleaned_path.display());
+            return Ok(());
+        }
+
+        // 6. Write back in place
+        std::fs::write(file_path, &result.content)
+            .with_context(|| format!("Failed to write {}", file_path.display()))?;
+        info!("Fixed formatting in: {}", file_path.display());
+
+        // 7. Validate
+        validate_and_report_milestones(&result.content, file_path);
+
+        Ok(())
     }
 
     /// Run a feasibility review on the generated plan file.
