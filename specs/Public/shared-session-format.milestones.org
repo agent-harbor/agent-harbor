@@ -61,82 +61,125 @@ sub-agent activities.
 
 * Milestones
 
-** M0: Verify ObservedEventTimeline captures native session content
+** M0: Step 1 — Drive agents through comprehensive scenarios
 :PROPERTIES:
 :status: planned
 :depends_on:
 :END:
 
-Write E2E tests that drive each supported agent with the mock LLM server,
-then compare the =ObservedEventTimeline= against the natively produced
-session file to identify missing records.
+Create scenario files that exercise EVERY event type supported by each
+third-party agent, including sub-agent spawning. Drive each agent through
+the scenario via the mock LLM server (=LlmMockServer=). The scenario must
+cover: user messages, assistant text, thinking/planning blocks, tool_use
+(file read, file write, terminal commands), tool_result, sub-agent
+dispatch (tool_use that spawns a sub-agent context), sub-agent tool calls,
+sub-agent completion, and session completion.
 
 *** Deliverables
-- [ ] E2E test: drive Claude Code with mock LLM, compare session JSONL entries against =ObservedEventTimeline= events
-- [ ] E2E test: drive Codex with mock LLM, compare rollout JSONL against =ObservedEventTimeline= events
-- [ ] E2E test: drive OpenCode with mock LLM, compare session JSON against =ObservedEventTimeline= events
-- [ ] Document every record type present in native sessions but absent from =ObservedEventTimeline=
-- [ ] Classify gaps as: critical (blocks session conversion), important (loses information), cosmetic (metadata only)
+- [ ] Scenario file for Claude Code covering all event types including sub-agent dispatch
+- [ ] Scenario file for Codex covering all event types including thinking blocks and sub-agent dispatch
+- [ ] Scenario file for OpenCode covering all event types
+- [ ] Each scenario drives the agent through: user prompt → thinking → tool calls → sub-agent spawn → sub-agent work → sub-agent return → more tool calls → completion
+- [ ] =LlmMockServer= correctly serves multi-role responses (main agent + sub-agent) within a single agent session
 
 *** Verification
-- [ ] Test reports show per-field comparison for each agent
-- [ ] Gap classification document produced and reviewed
+- [ ] Each agent completes the scenario without errors
+- [ ] Native session files are produced by each agent
+- [ ] Session files contain all expected event types (manually verified for correctness)
 - [ ] Tests run in CI with mock LLM (no real API calls)
 
 *** Key Source Files
-- =crates/ah-core/src/observed_events.rs=
-- =crates/ah-agents/src/session_watchers/=
-- =crates/ah-agents/src/claude_code/session_writer.rs=
-- =crates/ah-agents/src/codex_session/=
+- =crates/llm-api-proxy/src/scenario/mod.rs= (multi-role scenario support)
+- =tests/e2e-tests/acp-client-runs-scenario/scenarios/=
 
-** M1: Extend ObservedEventTimeline with missing fields
+** M1: Step 2 — Verify ObservedEventTimeline captures every native record
 :PROPERTIES:
 :status: planned
 :depends_on: M0
 :END:
 
-Add the missing fields identified in M0 to =ObservedEventTimeline= so it
-can serve as a complete source for session file generation.
+Parse the native session files produced in M0 and compare every single
+record against what the =ObservedEventTimeline= captured. Every record
+in the native session file MUST have a corresponding event in the
+=ObservedEventTimeline= (and by extension in the AHR file). If not,
+extend the =ObservedEventTimeline= and AHR event model to host the
+missing records.
 
 *** Deliverables
-- [ ] Add per-event CWD tracking
-- [ ] Add request ID correlation
-- [ ] Add thinking/planning content capture (not just boolean flag)
-- [ ] Add agent version and session metadata fields
-- [ ] Add LLM model identifier per event (from proxy tracking)
-- [ ] Populate thinking blocks for Claude Code (currently always false)
-- [ ] Re-run M0 tests to verify gaps are closed
+- [ ] E2E test for Claude Code: parse JSONL session file, iterate every entry, assert a matching =ObservedEvent= exists
+- [ ] E2E test for Codex: parse rollout JSONL, iterate every entry, assert matching =ObservedEvent= exists
+- [ ] E2E test for OpenCode: parse session JSON, iterate every entry, assert matching =ObservedEvent= exists
+- [ ] For each missing record type: extend =ObservedEventKind= with a new variant
+- [ ] For each missing field: extend existing =ObservedEvent= structs
+- [ ] Extend AHR record types if needed (=REC_THINKING=, =REC_LLM_REQUEST=, =REC_SUBAGENT_BOUNDARY=)
+- [ ] Re-run tests until every native record has a match — zero unmatched records
 
 *** Verification
-- [ ] M0 comparison tests now show zero critical gaps
-- [ ] ObservedEventTimeline round-trips through SessionWriter/SessionWatcher without data loss
+- [ ] Test output shows per-record comparison: native record type → =ObservedEvent= type → match/mismatch
+- [ ] Zero unmatched records for all three agents
+- [ ] Extended =ObservedEventTimeline= preserves all information from native session files
+- [ ] AHR files written from the extended timeline contain all records
 
-** M2: Cross-client session conversion E2E tests
+*** Key Source Files
+- =crates/ah-core/src/observed_events.rs= (extend event model)
+- =crates/ah-recorder/src/format.rs= (extend AHR records)
+- =crates/ah-agents/src/session_watchers/= (verify watcher captures everything)
+
+** M2: Step 3 — Generate resumable sessions from ObservedEventTimeline
 :PROPERTIES:
 :status: planned
 :depends_on: M1
 :END:
 
-Verify that sessions can be converted from any source agent to any target
-agent and correctly resumed.
+Test the path of generating resumable native session files from the
+enriched =ObservedEventTimeline= for every supported agent. The generated
+session file must be in the correct native format and contain all records
+needed for the agent to resume the session.
 
 *** Deliverables
-- [ ] E2E test: Claude Code session -> Codex session file -> resume Codex -> verify mock LLM receives correct first request
-- [ ] E2E test: Codex session -> Claude Code session file -> resume Claude Code -> verify
-- [ ] E2E test: OpenCode session -> Claude Code session file -> resume -> verify
-- [ ] Chained proxy setup: tracking proxy -> mock LLM server for request verification
-- [ ] Session conversion preserves: tool calls, tool results, user messages, file edits
-- [ ] Resumed agent includes full conversation history in its first LLM request
+- [ ] For each agent: =ObservedEventTimeline= → =SessionWriter(agent)= → native session file
+- [ ] Generated session file is byte-compatible with natively produced files (same format, same fields)
+- [ ] Diff test: generated file vs natively produced file — differences are only in metadata (timestamps, UUIDs), not in content
+- [ ] Session file placed in correct agent-specific location (=~/.claude/projects/...=, =~/.codex/sessions/...=, etc.)
+- [ ] Cross-client conversion: =ObservedEventTimeline= from agent X → =SessionWriter(agent Y)= → session file for agent Y
 
 *** Verification
-- [ ] Mock LLM server receives first request after resume containing all historical messages
-- [ ] No data loss in conversion (tool calls, results, user messages all present)
-- [ ] Tests pass for all supported agent pairs (N x N matrix minus self-to-self)
+- [ ] Generated session files pass the agent's own validation (agent can load them)
+- [ ] Diff between generated and native files shows only acceptable differences
+- [ ] Cross-client generation works for all N agents (N session writers produce valid output)
 
 *** Key Source Files
 - =crates/ah-agents/src/*/session_writer.rs=
-- =crates/ah-agents/src/session_watchers/=
-- =crates/llm-api-proxy/src/scenario/mod.rs= (mock LLM verification)
+
+** M3: Step 4 — Verify resumed agents send correct first request
+:PROPERTIES:
+:status: planned
+:depends_on: M2
+:END:
+
+Resume each agent with the generated session file and verify that the
+mock LLM server receives precisely the expected first request — one that
+includes all historical messages from the converted session. This proves
+the session was correctly loaded by the target agent.
+
+*** Deliverables
+- [ ] Chained proxy setup: agent → tracking proxy (records first request) → mock LLM server (verifies and responds)
+- [ ] E2E test for each agent: resume with generated session file, capture first LLM request, assert it contains full history
+- [ ] First request must include: all user messages, all assistant responses, all tool_use/tool_result pairs, thinking blocks (if agent supports them)
+- [ ] Cross-client matrix test: for each pair (source_agent, target_agent), verify resume sends correct history
+- [ ] =LlmMockServer= verification mode: assert first request matches expected message array
+
+*** Verification
+- [ ] Mock LLM server's first received request contains ALL historical messages from the original session
+- [ ] Message ordering matches the original session chronology
+- [ ] Tool use/result pairs are correctly paired (tool_use_id matches)
+- [ ] No data loss: every tool call, every user message, every file edit present in the resumed request
+- [ ] Tests pass for the full N×N agent matrix (source × target, excluding self-to-self which is trivial)
+
+*** Key Source Files
+- =crates/llm-api-proxy/src/scenario/mod.rs= (verification mode for first request)
+- =crates/ah-agents/src/*/session_writer.rs= (generate resume files)
+- =tests/e2e-tests/acp-client-runs-scenario/= (chained proxy harness)
 
 ** M3: Capture extra LLM requests via tracking proxy
 :PROPERTIES:
