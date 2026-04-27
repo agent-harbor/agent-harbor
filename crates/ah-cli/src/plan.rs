@@ -15,7 +15,7 @@ use ah_lib_loader::AhLib;
 use anyhow::{Context, Result};
 use clap::Args;
 use std::path::PathBuf;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 /// Arguments for the `ah plan` command.
 #[derive(Args, Clone)]
@@ -102,6 +102,19 @@ pub struct PlanArgs {
     /// Per-service timeout in seconds (default: 600).
     #[arg(long, value_name = "SECONDS")]
     pub timeout: Option<u64>,
+
+    /// Generate separate milestone files for parallel development tracks
+    /// (e.g., backend, frontend, infrastructure) with a master coordination file
+    #[arg(long)]
+    pub parallel_tracks: bool,
+
+    /// Track names for parallel planning (default: backend,frontend,infrastructure)
+    #[arg(
+        long,
+        value_delimiter = ',',
+        default_value = "backend,frontend,infrastructure"
+    )]
+    pub tracks: Vec<String>,
 
     /// Enable streaming output.
     #[arg(long)]
@@ -243,20 +256,20 @@ impl PlanArgs {
             deep_research: true,
         };
 
-        eprintln!(
+        info!(
             "Generating milestone plan{}",
             description.as_deref().map(|d| format!(" for: {}", d)).unwrap_or_default()
         );
-        eprintln!(
+        info!(
             "Using provider(s): {}",
             providers.iter().map(|p| p.name()).collect::<Vec<_>>().join(", ")
         );
-        eprintln!("Target milestones: {}", self.milestones);
+        info!("Target milestones: {}", self.milestones);
 
         let template = ah_lib
             .workflow("milestone-planning.md")
             .context("Failed to load milestone-planning template from ah-lib")?;
-        let prompt = template
+        let base_prompt = template
             .replace(
                 "{{PROJECT_DESCRIPTION}}",
                 description.as_deref().unwrap_or(""),
@@ -265,10 +278,27 @@ impl PlanArgs {
             .replace("{{FEATURE_CONTEXT}}", &feature_context)
             .replace("{{MILESTONE_COUNT}}", &self.milestones.to_string());
 
-        let results = parallel_query::query_parallel(&prompt, &providers, &query_config).await;
+        if self.parallel_tracks {
+            self.run_parallel_tracks(&base_prompt, &output_path, &providers, &query_config)
+                .await
+        } else {
+            self.run_single_file(&base_prompt, &output_path, &providers, &query_config)
+                .await
+        }
+    }
+
+    /// Generate a single milestone file (default behavior).
+    async fn run_single_file(
+        &self,
+        prompt: &str,
+        output_path: &std::path::Path,
+        providers: &[crate::provider_discovery::Provider],
+        query_config: &QueryConfig,
+    ) -> Result<()> {
+        let results = parallel_query::query_parallel(prompt, providers, query_config).await;
         let result = first_successful_result(&results)?;
 
-        eprintln!(
+        info!(
             "Got response from {} ({})",
             result.provider,
             format_duration(result.duration_ms),
@@ -278,59 +308,120 @@ impl PlanArgs {
         validate_milestones_output(&result.content)?;
 
         // Ensure parent directory exists
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).with_context(|| {
-                    format!("Failed to create output directory: {}", parent.display())
-                })?;
-            }
-        }
+        ensure_parent_dir(output_path)?;
 
-        std::fs::write(&output_path, &result.content)
+        std::fs::write(output_path, &result.content)
             .with_context(|| format!("Failed to write {}", output_path.display()))?;
 
-        eprintln!("  Created: {}", output_path.display());
+        info!("  Created: {}", output_path.display());
 
-        // Validate the generated file with the milestone parser
-        let milestones = crate::milestone::parse_milestones(&result.content);
-        let mut issues: Vec<String> = Vec::new();
+        validate_and_report_milestones(&result.content, output_path);
 
-        if milestones.is_empty() {
-            issues.push("No milestones could be parsed from the output".to_string());
-        } else {
-            // Check M0 exists
-            if !milestones.iter().any(|m| m.id == "M0") {
-                issues.push("Missing M0 (build/CI/test setup milestone)".to_string());
-            }
+        info!("Plan generation complete.");
 
-            // Check every milestone has verification
-            for m in &milestones {
-                if m.verifications.is_empty() {
-                    issues.push(format!("{}: no verification entries", m.id));
+        Ok(())
+    }
+
+    /// Generate separate milestone files for each parallel track plus a master file.
+    async fn run_parallel_tracks(
+        &self,
+        base_prompt: &str,
+        output_path: &std::path::Path,
+        providers: &[crate::provider_discovery::Provider],
+        query_config: &QueryConfig,
+    ) -> Result<()> {
+        let tracks = &self.tracks;
+        let total = tracks.len();
+
+        // Determine output directory: parent of --output, or current dir
+        let output_dir = output_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+
+        ensure_parent_dir(&output_dir.join("dummy"))?;
+
+        let mut successes: Vec<(String, PathBuf)> = Vec::new();
+        let mut failures: Vec<(String, String)> = Vec::new();
+
+        for (i, track) in tracks.iter().enumerate() {
+            info!("Generating track {}/{}: {}...", i + 1, total, track);
+
+            let track_prompt = format!(
+                "{}\n\nFocus on the {} track \u{2014} generate milestones only for {}-related features.",
+                base_prompt, track, track
+            );
+
+            let results =
+                parallel_query::query_parallel(&track_prompt, providers, query_config).await;
+
+            match first_successful_result(&results) {
+                Ok(result) => {
+                    info!(
+                        "  Got response from {} ({})",
+                        result.provider,
+                        format_duration(result.duration_ms),
+                    );
+
+                    if let Err(e) = validate_milestones_output(&result.content) {
+                        warn!("  Validation failed: {}", e);
+                        failures.push((track.clone(), e.to_string()));
+                        continue;
+                    }
+
+                    let track_path = output_dir.join(format!("{}.milestones.org", track));
+                    if let Err(e) = std::fs::write(&track_path, &result.content)
+                        .with_context(|| format!("Failed to write {}", track_path.display()))
+                    {
+                        warn!("  Write failed: {}", e);
+                        failures.push((track.clone(), e.to_string()));
+                        continue;
+                    }
+
+                    info!("  Created: {}", track_path.display());
+
+                    validate_and_report_milestones(&result.content, &track_path);
+
+                    successes.push((track.clone(), track_path));
                 }
-                if m.deliverables.is_empty() {
-                    issues.push(format!("{}: no deliverables", m.id));
+                Err(e) => {
+                    warn!("  Failed: {}", e);
+                    failures.push((track.clone(), e.to_string()));
                 }
             }
         }
 
-        if issues.is_empty() {
-            eprintln!(
-                "  Validated: {} milestones, all have deliverables and verification",
-                milestones.len()
-            );
-        } else {
-            eprintln!("  Validation warnings:");
-            for issue in &issues {
-                eprintln!("    - {}", issue);
-            }
-            eprintln!(
-                "  Run `ah milestone check {}` for detailed validation.",
-                output_path.display()
-            );
+        // Generate master coordination file (no AI needed)
+        if !successes.is_empty() {
+            let master_path = output_dir.join("master.milestones.org");
+            let master_content = generate_master_file(&successes);
+            std::fs::write(&master_path, &master_content)
+                .with_context(|| format!("Failed to write {}", master_path.display()))?;
+            info!("  Created: {}", master_path.display());
         }
 
-        eprintln!("\nPlan generation complete.");
+        if failures.is_empty() {
+            info!(
+                "Plan generation complete. {} tracks generated successfully.",
+                successes.len()
+            );
+        } else {
+            warn!(
+                "Plan generation complete. {}/{} tracks succeeded.",
+                successes.len(),
+                total
+            );
+            warn!("Failed tracks:");
+            for (track, err) in &failures {
+                warn!("  - {}: {}", track, err);
+            }
+        }
+
+        // If ALL tracks failed, that's an error
+        if successes.is_empty() {
+            anyhow::bail!("All tracks failed to generate plans.");
+        }
 
         Ok(())
     }
@@ -485,11 +576,11 @@ fn validate_milestones_output(content: &str) -> Result<()> {
     }
 
     if !issues.is_empty() {
-        eprintln!(
-            "Warning: Generated plan has structural issues:\n  - {}",
+        warn!(
+            "Generated plan has structural issues:\n  - {}",
             issues.join("\n  - ")
         );
-        eprintln!("The file has been written but may need manual corrections.");
+        warn!("The file has been written but may need manual corrections.");
     }
 
     // We write the file regardless — a partial plan is better than nothing.
@@ -524,6 +615,95 @@ fn format_duration(ms: Option<u64>) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
+/// Ensure the parent directory of a path exists.
+fn ensure_parent_dir(path: &std::path::Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("Failed to create output directory: {}", parent.display())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate milestones with the parser and print a report.
+fn validate_and_report_milestones(content: &str, output_path: &std::path::Path) {
+    let milestones = crate::milestone::parse_milestones(content);
+    let mut issues: Vec<String> = Vec::new();
+
+    if milestones.is_empty() {
+        issues.push("No milestones could be parsed from the output".to_string());
+    } else {
+        if !milestones.iter().any(|m| m.id == "M0") {
+            issues.push("Missing M0 (build/CI/test setup milestone)".to_string());
+        }
+        for m in &milestones {
+            if m.verifications.is_empty() {
+                issues.push(format!("{}: no verification entries", m.id));
+            }
+            if m.deliverables.is_empty() {
+                issues.push(format!("{}: no deliverables", m.id));
+            }
+        }
+    }
+
+    if issues.is_empty() {
+        info!(
+            "  Validated: {} milestones, all have deliverables and verification",
+            milestones.len()
+        );
+    } else {
+        warn!("  Validation warnings:");
+        for issue in &issues {
+            warn!("    - {}", issue);
+        }
+        info!(
+            "  Run `ah milestone check {}` for detailed validation.",
+            output_path.display()
+        );
+    }
+}
+
+/// Generate the master coordination file for parallel tracks.
+fn generate_master_file(tracks: &[(String, PathBuf)]) -> String {
+    let today = chrono::Local::now().format("%Y-%m-%d");
+    let mut content = format!(
+        "#+TITLE: Master Milestone Plan\n\
+         \n\
+         * Document\n  \
+         :PROPERTIES:\n  \
+         :next_steps: Begin M0 in all tracks\n  \
+         :last_updated: {today}\n  \
+         :current_milestone: M0\n  \
+         :executive_summary: Parallel track plan generated \u{2014} {n} tracks\n  \
+         :END:\n\
+         \n\
+         * Tracks\n",
+        n = tracks.len(),
+    );
+
+    for (track, path) in tracks {
+        let capitalized = capitalize_first(track);
+        let filename = path.file_name().and_then(|s| s.to_str()).unwrap_or("unknown");
+        content.push_str(&format!(
+            "\n** {} Track\n   See [[file:{}][{}]]\n",
+            capitalized, filename, filename,
+        ));
+    }
+
+    content
+}
+
+/// Capitalize the first letter of a string.
+fn capitalize_first(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        None => String::new(),
+        Some(c) => c.to_uppercase().to_string() + chars.as_str(),
+    }
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -531,6 +711,82 @@ fn format_duration(ms: Option<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+
+    /// Wrapper to test PlanArgs parsing via clap.
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        plan: PlanArgs,
+    }
+
+    #[test]
+    fn test_parallel_tracks_flag_default() {
+        let cli = TestCli::parse_from(["test", "Build a thing"]);
+        assert!(!cli.plan.parallel_tracks);
+        assert_eq!(
+            cli.plan.tracks,
+            vec!["backend", "frontend", "infrastructure"]
+        );
+    }
+
+    #[test]
+    fn test_parallel_tracks_flag_enabled() {
+        let cli = TestCli::parse_from(["test", "--parallel-tracks", "Build a thing"]);
+        assert!(cli.plan.parallel_tracks);
+        assert_eq!(
+            cli.plan.tracks,
+            vec!["backend", "frontend", "infrastructure"]
+        );
+    }
+
+    #[test]
+    fn test_parallel_tracks_custom_tracks() {
+        let cli = TestCli::parse_from([
+            "test",
+            "--parallel-tracks",
+            "--tracks",
+            "api,web,mobile",
+            "Go",
+        ]);
+        assert!(cli.plan.parallel_tracks);
+        assert_eq!(cli.plan.tracks, vec!["api", "web", "mobile"]);
+    }
+
+    #[test]
+    fn test_parallel_tracks_single_track() {
+        let cli = TestCli::parse_from(["test", "--parallel-tracks", "--tracks", "backend", "Go"]);
+        assert!(cli.plan.parallel_tracks);
+        assert_eq!(cli.plan.tracks, vec!["backend"]);
+    }
+
+    #[test]
+    fn test_generate_master_file() {
+        let tracks = vec![
+            (
+                "backend".to_string(),
+                PathBuf::from("out/backend.milestones.org"),
+            ),
+            (
+                "frontend".to_string(),
+                PathBuf::from("out/frontend.milestones.org"),
+            ),
+        ];
+        let content = generate_master_file(&tracks);
+        assert!(content.contains("#+TITLE: Master Milestone Plan"));
+        assert!(content.contains("2 tracks"));
+        assert!(content.contains("** Backend Track"));
+        assert!(content.contains("** Frontend Track"));
+        assert!(content.contains("[[file:backend.milestones.org]"));
+        assert!(content.contains("[[file:frontend.milestones.org]"));
+    }
+
+    #[test]
+    fn test_capitalize_first() {
+        assert_eq!(capitalize_first("backend"), "Backend");
+        assert_eq!(capitalize_first(""), "");
+        assert_eq!(capitalize_first("API"), "API");
+    }
 
     #[test]
     fn test_validate_milestones_output_valid() {
