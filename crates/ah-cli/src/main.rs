@@ -264,7 +264,7 @@ async fn main() -> Result<()> {
                 cli.repo.as_deref().map(std::path::PathBuf::from).unwrap_or_else(|| {
                     std::env::current_dir().expect("cannot determine current directory")
                 });
-            ah_cli::manager::run(args, &workspace_root).await
+            ah_cli::manager::run(args, &workspace_root, &ah_lib).await
         }
         Commands::Milestone(ref args) => {
             let repo_root =

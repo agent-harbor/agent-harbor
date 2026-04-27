@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah manager` — Manager Agent communication channel commands.
+//! `ah manager` — Manager Agent orchestration and communication channel commands.
 
 #![allow(clippy::disallowed_methods)] // CLI commands intentionally print to stdout/stderr
 
@@ -9,9 +9,10 @@ use ah_core::channel_registry::ChannelRegistry;
 use ah_core::communication::ChannelRouter;
 use ah_core::heartbeat::{HeartbeatConfig, HeartbeatResult, HeartbeatScheduler};
 use ah_core::status_reporter::StatusReporter;
+use ah_lib_loader::AhLib;
 use clap::{Args, Subcommand};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Args)]
@@ -22,6 +23,8 @@ pub struct ManagerArgs {
 
 #[derive(Subcommand)]
 pub enum ManagerCommands {
+    /// Run the Manager Agent to orchestrate a task through the full pipeline
+    Run(ManagerRunArgs),
     /// Register a communication channel with the workspace's Manager Agent
     Join {
         /// Channel type
@@ -81,8 +84,214 @@ impl std::fmt::Display for ChannelType {
     }
 }
 
-pub async fn run(args: &ManagerArgs, workspace_root: &Path) -> anyhow::Result<()> {
+/// Arguments for `ah manager run`.
+#[derive(Args, Clone)]
+pub struct ManagerRunArgs {
+    /// Task description
+    #[arg(trailing_var_arg = true)]
+    pub description: Vec<String>,
+
+    /// Manager mode: opaque (default) or transparent
+    #[arg(long, default_value = "opaque")]
+    pub mode: String,
+
+    /// Agent to use for the manager (default: claude)
+    #[arg(long, default_value = "claude")]
+    pub agent: String,
+
+    /// Model override
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Workspace path
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Dry-run: show what the manager would do without executing
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Non-interactive mode (agent exits after single turn)
+    #[arg(long)]
+    pub non_interactive: bool,
+}
+
+impl ManagerRunArgs {
+    pub async fn run(&self, workspace_root: &Path, ah_lib: &AhLib) -> anyhow::Result<()> {
+        let description = self.description.join(" ");
+        if description.is_empty() {
+            anyhow::bail!("Task description is required. Usage: ah manager run \"<description>\"");
+        }
+
+        let work_dir = self.workspace.clone().unwrap_or_else(|| workspace_root.to_path_buf());
+
+        match self.mode.as_str() {
+            "opaque" => self.run_opaque(&description, &work_dir, ah_lib).await,
+            "transparent" => self.run_transparent(&description, &work_dir, ah_lib).await,
+            other => {
+                anyhow::bail!("Unknown manager mode: {other}. Valid modes: opaque, transparent")
+            }
+        }
+    }
+
+    async fn run_opaque(
+        &self,
+        description: &str,
+        work_dir: &Path,
+        ah_lib: &AhLib,
+    ) -> anyhow::Result<()> {
+        let prompt_template = ah_lib.workflow("manager-opaque-mode.md")?;
+        let prompt = prompt_template.replace("{{TASK_DESCRIPTION}}", description);
+
+        if self.dry_run {
+            println!("=== Manager Agent — Opaque Mode (dry-run) ===");
+            println!("Agent:     {}", self.agent);
+            if let Some(ref model) = self.model {
+                println!("Model:     {model}");
+            }
+            println!("Workspace: {}", work_dir.display());
+            println!("Task:      {description}");
+            println!();
+            println!("--- Prompt ({} chars) ---", prompt.len());
+            println!("{prompt}");
+            return Ok(());
+        }
+
+        println!("Starting Manager Agent (opaque mode)...");
+        println!("  Agent: {}", self.agent);
+        if let Some(ref model) = self.model {
+            println!("  Model: {model}");
+        }
+        println!("  Workspace: {}", work_dir.display());
+        println!();
+
+        let mut cmd = std::process::Command::new("ah");
+        cmd.arg("agent").arg("start");
+        cmd.arg("--agent").arg(&self.agent);
+        if let Some(ref model) = self.model {
+            cmd.arg("--model").arg(model);
+        }
+        if self.non_interactive {
+            cmd.arg("--non-interactive");
+        }
+        cmd.arg("--prompt").arg(&prompt);
+        cmd.current_dir(work_dir);
+
+        let status = cmd
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch manager agent: {e}"))?;
+        if !status.success() {
+            anyhow::bail!(
+                "Manager agent exited with status: {}",
+                status.code().unwrap_or(-1)
+            );
+        }
+        Ok(())
+    }
+
+    async fn run_transparent(
+        &self,
+        description: &str,
+        work_dir: &Path,
+        ah_lib: &AhLib,
+    ) -> anyhow::Result<()> {
+        let prompt_template = ah_lib.workflow("manager-transparent-mode.md")?;
+        let harness_context = load_harness_context(ah_lib);
+
+        let prompt = prompt_template
+            .replace("{{TASK_DESCRIPTION}}", description)
+            .replace("{{HARNESS_CONTEXT}}", &harness_context);
+
+        if self.dry_run {
+            println!("=== Manager Agent — Transparent Mode (dry-run) ===");
+            println!("Agent:     {}", self.agent);
+            if let Some(ref model) = self.model {
+                println!("Model:     {model}");
+            }
+            println!("Workspace: {}", work_dir.display());
+            println!("Task:      {description}");
+            println!();
+            println!("--- Prompt ({} chars) ---", prompt.len());
+            println!("{prompt}");
+            return Ok(());
+        }
+
+        println!("Starting Manager Agent (transparent mode)...");
+        println!("  Agent: {}", self.agent);
+        if let Some(ref model) = self.model {
+            println!("  Model: {model}");
+        }
+        println!("  Workspace: {}", work_dir.display());
+        println!();
+
+        let mut cmd = std::process::Command::new("ah");
+        cmd.arg("agent").arg("start");
+        cmd.arg("--agent").arg(&self.agent);
+        if let Some(ref model) = self.model {
+            cmd.arg("--model").arg(model);
+        }
+        if self.non_interactive {
+            cmd.arg("--non-interactive");
+        }
+        cmd.arg("--prompt").arg(&prompt);
+        cmd.current_dir(work_dir);
+
+        let status = cmd
+            .status()
+            .map_err(|e| anyhow::anyhow!("Failed to launch manager agent: {e}"))?;
+        if !status.success() {
+            anyhow::bail!(
+                "Manager agent exited with status: {}",
+                status.code().unwrap_or(-1)
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Load harness context files for transparent mode.
+///
+/// Reads key workflow and guide files so the manager agent can see
+/// the actual implementation details rather than just CLI descriptions.
+fn load_harness_context(ah_lib: &AhLib) -> String {
+    let workflow_files = [
+        "subagent-milestone-execution.md",
+        "milestone-planning.md",
+        "spec-generation.md",
+        "feature-discovery.md",
+    ];
+
+    let mut context = String::new();
+
+    for name in &workflow_files {
+        match ah_lib.workflow(name) {
+            Ok(content) => {
+                context.push_str(&format!("\n---\n## File: workflows/{name}\n\n{content}\n"));
+            }
+            Err(_) => {
+                // File not available; skip silently.
+            }
+        }
+    }
+
+    // Load the development guide (guides are not directly accessible via AhLib,
+    // so try reading from the ah-lib directory relative to the binary or CWD).
+    let guide_candidates = [PathBuf::from("ah-lib/guides/AI-Development-Guide.md")];
+    for path in &guide_candidates {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            context.push_str(&format!(
+                "\n---\n## File: {}\n\n{content}\n",
+                path.display()
+            ));
+        }
+    }
+
+    context
+}
+
+pub async fn run(args: &ManagerArgs, workspace_root: &Path, ah_lib: &AhLib) -> anyhow::Result<()> {
     match &args.command {
+        ManagerCommands::Run(run_args) => run_args.run(workspace_root, ah_lib).await?,
         ManagerCommands::Join {
             channel_type,
             webhook_url,
