@@ -75,7 +75,26 @@ cover: user messages, assistant text, thinking/planning blocks, tool_use
 dispatch (tool_use that spawns a sub-agent context), sub-agent tool calls,
 sub-agent completion, and session completion.
 
+*Prerequisites:* Each agent's tool definitions (names, argument schemas,
+result formats, sub-agent dispatch mechanism) must be documented in
+=specs/Public/Third-Party-Agents/<agent-name>.md=. The scenario files
+reference these tool definitions to construct valid tool_use / tool_result
+pairs. The tool definition docs should cover:
+
+- Tool names and their argument schemas (e.g., Claude Code's =Task=,
+  =Bash=, =Read=, =Write=, =Edit=; Codex's =shell=, =apply_diff=;
+  OpenCode's =readFile=, =writeFile=, =runCmd=)
+- Sub-agent dispatch mechanism (which tool_use triggers sub-agent
+  creation, what arguments it takes, how results are returned)
+- Session file format (JSONL structure, entry types, field names)
+- Agent-specific behaviors (thinking blocks, request IDs, UUID
+  threading)
+
 *** Deliverables
+- [ ] =specs/Public/Third-Party-Agents/Claude-Code.md= — tool definitions, session format, sub-agent dispatch
+- [ ] =specs/Public/Third-Party-Agents/Codex.md= — tool definitions, rollout format, thinking blocks
+- [ ] =specs/Public/Third-Party-Agents/OpenCode.md= — tool definitions, session format
+- [ ] =specs/Public/Third-Party-Agents/Goose.md= — tool definitions, session format
 - [ ] Scenario file for Claude Code covering all event types including sub-agent dispatch
 - [ ] Scenario file for Codex covering all event types including thinking blocks and sub-agent dispatch
 - [ ] Scenario file for OpenCode covering all event types
@@ -85,10 +104,12 @@ sub-agent completion, and session completion.
 *** Verification
 - [ ] Each agent completes the scenario without errors
 - [ ] Native session files are produced by each agent
-- [ ] Session files contain all expected event types (manually verified for correctness)
+- [ ] Session files contain all expected event types (verified against tool definition docs)
 - [ ] Tests run in CI with mock LLM (no real API calls)
 
 *** Key Source Files
+- =specs/Public/Third-Party-Agents/= (tool definitions, to be created)
+- =crates/ah-agents/src/= (existing implementation of tool handling per agent)
 - =crates/llm-api-proxy/src/scenario/mod.rs= (multi-role scenario support)
 - =tests/e2e-tests/acp-client-runs-scenario/scenarios/=
 
