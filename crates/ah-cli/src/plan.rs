@@ -127,6 +127,10 @@ pub struct PlanArgs {
     /// Path to browser executable (bypasses Electron).
     #[arg(long, value_name = "PATH")]
     pub browser_executable: Option<std::path::PathBuf>,
+
+    /// Review the generated plan for feasibility issues after creation.
+    #[arg(long)]
+    pub review: bool,
 }
 
 impl PlanArgs {
@@ -278,12 +282,89 @@ impl PlanArgs {
             .replace("{{FEATURE_CONTEXT}}", &feature_context)
             .replace("{{MILESTONE_COUNT}}", &self.milestones.to_string());
 
-        if self.parallel_tracks {
+        let result = if self.parallel_tracks {
             self.run_parallel_tracks(&base_prompt, &output_path, &providers, &query_config)
                 .await
         } else {
             self.run_single_file(&base_prompt, &output_path, &providers, &query_config)
                 .await
+        };
+
+        // Run feasibility review after successful plan generation
+        if result.is_ok() && self.review {
+            self.run_review(
+                ah_lib,
+                description.as_deref(),
+                &output_path,
+                &providers,
+                &query_config,
+            )
+            .await;
+        }
+
+        result
+    }
+
+    /// Run a feasibility review on the generated plan file.
+    async fn run_review(
+        &self,
+        ah_lib: &AhLib,
+        description: Option<&str>,
+        output_path: &std::path::Path,
+        providers: &[crate::provider_discovery::Provider],
+        query_config: &QueryConfig,
+    ) {
+        info!("Reviewing plan for feasibility...");
+
+        let review_template = match ah_lib.workflow("milestone-plan-review.md") {
+            Ok(t) => t,
+            Err(e) => {
+                warn!(
+                    "Failed to load review template: {}. Skipping feasibility check.",
+                    e
+                );
+                return;
+            }
+        };
+
+        // Read the generated plan back from disk
+        let plan_content = match std::fs::read_to_string(output_path) {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(
+                    "Failed to read plan file for review: {}. Skipping feasibility check.",
+                    e
+                );
+                return;
+            }
+        };
+
+        let review_prompt = review_template
+            .replace("{{PLAN_CONTENT}}", &plan_content)
+            .replace("{{PROJECT_DESCRIPTION}}", description.unwrap_or(""));
+
+        let review_results =
+            parallel_query::query_parallel(&review_prompt, providers, query_config).await;
+
+        match first_successful_result(&review_results) {
+            Ok(review) => {
+                info!("--- Plan Review ---");
+                info!("{}", review.content);
+
+                // Save review to companion file
+                let review_path = output_path.with_extension("review.md");
+                match std::fs::write(&review_path, &review.content) {
+                    Ok(()) => {
+                        info!("Review saved to: {}", review_path.display());
+                    }
+                    Err(e) => {
+                        warn!("Failed to write review file: {}", e);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!("Review query failed: {}. Skipping feasibility check.", e);
+            }
         }
     }
 
