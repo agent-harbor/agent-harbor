@@ -82,11 +82,50 @@ ah plan --from-spec specs/collaboration-engine/
 ah implement
 ```
 
+### ITERATIVE LOOP — Repeat until done (Ralph Loop pattern)
+
+**Recognize when:** The task is inherently repetitive — the same action
+needs to run over and over until a completion condition is met. Each
+iteration starts fresh (clean context), reads the current state from
+disk, does work, and exits. An external check verifies whether the task
+is complete.
+
+**Cues:** "fix all lint warnings", "keep going until all tests pass",
+"migrate every file in src/", "refactor until coverage reaches 90%",
+any task where the scope is large but each unit of work is the same
+pattern applied to different targets.
+
+**Why this works:** AI agents have limited context windows. A single
+session can't hold the entire codebase. But each iteration scans the
+current project state fresh, finds remaining work, and tackles the next
+piece. State lives on disk (files, test results, lint output), not in
+the agent's memory.
+
+**Execute:** Use `ah implement` with a single-milestone plan where the
+verification checks the completion condition. Or run a custom loop:
+
+```
+# Loop pattern: repeat until verification passes
+while true; do
+  ah code "Find and fix the next lint warning. Run 'just lint' to verify."
+  just lint && break  # Exit when clean
+done
+```
+
+The loop driver's CUSTOM strategy supports this natively via
+`shouldContinue` and `getPrompt` callbacks — see
+`specs/Public/Long-Horizon-Task-Execution.md` for the TypeScript API.
+
+**Key principle:** Each iteration is stateless. The agent reads the
+current state (lint output, test results, file listing) at the start,
+does one unit of work, and exits. The loop controller decides whether
+to continue based on objective criteria (exit code, file existence,
+test count), not the agent's self-assessment.
+
 ### CUSTOM — User specifies their own workflow
 
 **Recognize when:** The user explicitly describes a workflow or iteration
-pattern. "Run this in a loop until", "first do X then Y", "keep trying
-until the tests pass".
+pattern that doesn't match the patterns above.
 
 **Execute:** Follow the user's instructions literally, using the available
 commands as building blocks.

@@ -40,9 +40,26 @@ table-stakes features the user expects but didn't mention.
 **Cues:** "design", "architect", "spec out", API design, data models.
 **Execute:** `ah spec --deep` → `ah plan` → `ah implement`
 
+### ITERATIVE LOOP — Repeat until done (Ralph Loop pattern)
+
+**Recognize:** Repetitive tasks where the same action runs until a
+completion condition is met. "fix all warnings", "migrate every file",
+"keep going until tests pass". Each iteration starts fresh, reads
+current state from disk, does one unit of work, exits. Loop controller
+checks objective criteria (not agent self-assessment) to decide if done.
+
+**Execute:** Custom loop with `shouldContinue` callback, or:
+
+```
+while true; do
+  ah code "Fix the next issue. Run tests to verify."
+  just test && break
+done
+```
+
 ### CUSTOM — User specifies their own workflow
 
-**Recognize:** User explicitly describes a workflow. Follow literally.
+**Recognize:** User explicitly describes a workflow not matching above patterns.
 
 ## Available Commands
 

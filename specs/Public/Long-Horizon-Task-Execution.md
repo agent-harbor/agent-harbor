@@ -735,11 +735,25 @@ For tasks that benefit from specialized iteration patterns. The Start-Up Agent c
 - Supports bounded (max iterations) or unbounded loops
 - Useful for exploratory or repetitive tasks
 
+**The Ralph Loop Pattern:**
+
+A particularly effective custom loop is the "Ralph Loop" (also known as the iterative completion loop): repeat the same prompt until an objective verification condition passes. Each iteration starts with a fresh context — the agent reads the current project state from disk (lint output, test results, file listings), does one unit of work, and exits. The loop controller checks objective criteria (exit code, file count, test pass rate) to decide whether to continue, rather than trusting the agent's self-assessment of completion.
+
+This pattern is effective because:
+
+- It sidesteps context window limits — each iteration is a fresh session
+- State management shifts from the LLM's memory to the filesystem
+- Verification is objective (did the tests pass?) not subjective (does the agent think it's done?)
+- It naturally handles large-scope tasks by breaking them into identical small units
+
 **Example custom loops:**
 
 - **Bug Hunt**: Iterate searching for bugs until none found
+- **Lint Cleanup**: Repeat "fix the next warning" until `lint` exits clean
+- **Migration**: Repeat "migrate the next file" until all files are converted
 - **Spec Validation**: Iterate checking spec compliance until all pass
 - **Performance Tuning**: Iterate optimizing until benchmark targets met
+- **Test Coverage**: Repeat "add tests for uncovered code" until coverage target reached
 
 ```typescript
 // Example: Bug Hunt Custom Loop
