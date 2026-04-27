@@ -158,8 +158,7 @@ impl ManagerRunArgs {
         work_dir: &Path,
         ah_lib: &AhLib,
     ) -> anyhow::Result<()> {
-        let prompt_template = ah_lib.workflow("manager-opaque-mode.md")?;
-        let prompt = prompt_template.replace("{{TASK_DESCRIPTION}}", description);
+        let prompt = build_opaque_prompt(ah_lib, description)?;
 
         if self.dry_run {
             println!("=== Manager Agent — Opaque Mode (dry-run) ===");
@@ -213,12 +212,7 @@ impl ManagerRunArgs {
         work_dir: &Path,
         ah_lib: &AhLib,
     ) -> anyhow::Result<()> {
-        let prompt_template = ah_lib.workflow("manager-transparent-mode.md")?;
-        let harness_context = load_harness_context(ah_lib);
-
-        let prompt = prompt_template
-            .replace("{{TASK_DESCRIPTION}}", description)
-            .replace("{{HARNESS_CONTEXT}}", &harness_context);
+        let prompt = build_transparent_prompt(ah_lib, description)?;
 
         if self.dry_run {
             println!("=== Manager Agent — Transparent Mode (dry-run) ===");
@@ -405,6 +399,21 @@ fn load_harness_context(ah_lib: &AhLib) -> String {
     context
 }
 
+/// Build the transparent-mode prompt (extracted for testability).
+fn build_transparent_prompt(ah_lib: &AhLib, description: &str) -> anyhow::Result<String> {
+    let prompt_template = ah_lib.workflow("manager-transparent-mode.md")?;
+    let harness_context = load_harness_context(ah_lib);
+    Ok(prompt_template
+        .replace("{{TASK_DESCRIPTION}}", description)
+        .replace("{{HARNESS_CONTEXT}}", &harness_context))
+}
+
+/// Build the opaque-mode prompt (extracted for testability).
+fn build_opaque_prompt(ah_lib: &AhLib, description: &str) -> anyhow::Result<String> {
+    let prompt_template = ah_lib.workflow("manager-opaque-mode.md")?;
+    Ok(prompt_template.replace("{{TASK_DESCRIPTION}}", description))
+}
+
 pub async fn run(args: &ManagerArgs, workspace_root: &Path, ah_lib: &AhLib) -> anyhow::Result<()> {
     match &args.command {
         ManagerCommands::Run(run_args) => run_args.run(workspace_root, ah_lib).await?,
@@ -510,4 +519,165 @@ pub async fn run(args: &ManagerArgs, workspace_root: &Path, ah_lib: &AhLib) -> a
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_lib_loader::AhLib;
+    use clap::Parser;
+
+    /// Helper to parse `ah manager run ...` arguments via clap.
+    #[derive(Parser)]
+    #[command(name = "ah")]
+    struct TestCli {
+        #[command(subcommand)]
+        cmd: TestCommands,
+    }
+
+    #[derive(clap::Subcommand)]
+    enum TestCommands {
+        Manager(ManagerArgs),
+    }
+
+    fn parse_manager_run(args: &[&str]) -> ManagerRunArgs {
+        let mut full = vec!["ah", "manager", "run"];
+        full.extend_from_slice(args);
+        let cli = TestCli::parse_from(full);
+        match cli.cmd {
+            TestCommands::Manager(m) => match m.command {
+                ManagerCommands::Run(r) => r,
+                _ => panic!("expected Run subcommand"),
+            },
+        }
+    }
+
+    // === M4: transparent mode ===
+
+    #[test]
+    fn test_transparent_prompt_contains_harness_context() {
+        let ah_lib = AhLib::embedded();
+        let prompt = build_transparent_prompt(&ah_lib, "build a chat app").unwrap();
+
+        // {{HARNESS_CONTEXT}} must be replaced (absent from result)
+        assert!(
+            !prompt.contains("{{HARNESS_CONTEXT}}"),
+            "placeholder should be substituted"
+        );
+        // The harness context loader pulls in workflow templates; at minimum
+        // the subagent milestone execution file should appear.
+        assert!(
+            prompt.contains("subagent")
+                || prompt.contains("milestone")
+                || prompt.contains("## File: workflows/"),
+            "prompt should contain workflow template content from harness context"
+        );
+    }
+
+    #[test]
+    fn test_transparent_prompt_contains_task_description() {
+        let ah_lib = AhLib::embedded();
+        let task = "implement a REST API for user management";
+        let prompt = build_transparent_prompt(&ah_lib, task).unwrap();
+
+        assert!(
+            !prompt.contains("{{TASK_DESCRIPTION}}"),
+            "placeholder should be substituted"
+        );
+        assert!(
+            prompt.contains(task),
+            "prompt should contain the task description verbatim"
+        );
+    }
+
+    // === M5: opaque mode ===
+
+    #[test]
+    fn test_opaque_prompt_contains_command_descriptions() {
+        let ah_lib = AhLib::embedded();
+        let prompt = build_opaque_prompt(&ah_lib, "some task").unwrap();
+
+        for cmd in &[
+            "ah research",
+            "ah spec",
+            "ah plan",
+            "ah implement",
+            "ah review",
+        ] {
+            assert!(
+                prompt.contains(cmd),
+                "opaque prompt should describe command: {cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_opaque_prompt_contains_task_description() {
+        let ah_lib = AhLib::embedded();
+        let task = "add OAuth2 support to the auth service";
+        let prompt = build_opaque_prompt(&ah_lib, task).unwrap();
+
+        assert!(
+            !prompt.contains("{{TASK_DESCRIPTION}}"),
+            "placeholder should be substituted"
+        );
+        assert!(
+            prompt.contains(task),
+            "prompt should contain the task description verbatim"
+        );
+    }
+
+    #[test]
+    fn test_opaque_prompt_workflow_selection() {
+        let ah_lib = AhLib::embedded();
+        let prompt = build_opaque_prompt(&ah_lib, "x").unwrap();
+
+        // The template should contain guidance for each workflow type
+        assert!(
+            prompt.contains("New project"),
+            "should mention new-project workflow"
+        );
+        assert!(
+            prompt.contains("research")
+                && prompt.contains("spec")
+                && prompt.contains("plan")
+                && prompt.contains("implement"),
+            "should describe research -> spec -> plan -> implement pipeline"
+        );
+        assert!(
+            prompt.contains("Feature") || prompt.contains("feature"),
+            "should mention feature-addition workflow"
+        );
+        assert!(
+            prompt.contains("Bug fix") || prompt.contains("bug fix"),
+            "should mention bug-fix workflow"
+        );
+    }
+
+    // === M6: --online ===
+
+    #[test]
+    fn test_online_mode_flag_parsing() {
+        let args = parse_manager_run(&["--online", "build something"]);
+        assert!(
+            args.online,
+            "--online flag should be accepted and set to true"
+        );
+    }
+
+    #[test]
+    fn test_online_mode_with_service() {
+        let args = parse_manager_run(&["--online", "--service", "chatgpt", "build something"]);
+        assert!(args.online);
+        assert_eq!(args.service.as_deref(), Some("chatgpt"));
+    }
+
+    // === Mode dispatch ===
+
+    #[test]
+    fn test_mode_defaults_to_opaque() {
+        let args = parse_manager_run(&["build something"]);
+        assert_eq!(args.mode, "opaque", "default mode should be opaque");
+        assert!(!args.online);
+    }
 }
