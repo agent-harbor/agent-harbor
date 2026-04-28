@@ -1961,8 +1961,15 @@ pub async fn prepare_workspace_with_fallback(
                         }
                     }
                 }
+                let notes = capabilities.notes.join("; ");
+                tracing::warn!(
+                    provider = "Btrfs",
+                    score = capabilities.score,
+                    notes = %notes,
+                    "Btrfs provider detection failed"
+                );
                 return Err(anyhow::anyhow!(
-                    "Btrfs provider explicitly requested but not available"
+                    "Btrfs provider explicitly requested but not available: {notes}"
                 ));
             }
             #[cfg(not(feature = "btrfs"))]

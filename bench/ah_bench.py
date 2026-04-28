@@ -827,7 +827,8 @@ def run_agent_vanilla(
             remove_vanilla_worktree(repo_dir, wt_path)
 
 
-_AH_AGENT_NAMES = {"claude-code": "claude", "codex": "codex", "opencode": "opencode"}
+# Map user-facing agent names to `ah <agent>` subcommands.
+_AH_AGENT_CMDS = {"claude-code": "claude", "codex": "codex", "opencode": "opencode"}
 
 
 def run_agent_ah(
@@ -839,16 +840,17 @@ def run_agent_ah(
     request_log: Path,
     agent_name: str = "claude-code",
 ) -> RunResult:
-    """Run a real agent through 'ah agent start' with the mock LLM server."""
+    """Run a real agent through 'ah <agent>' with the mock LLM server."""
     assert config.fs_snapshots is not None
 
     # Clear request log.
     request_log.write_text("")
 
-    ah_agent = _AH_AGENT_NAMES.get(agent_name, agent_name)
+    ah_cmd = _AH_AGENT_CMDS.get(agent_name, agent_name)
 
-    cmd: list[str] = [str(ah_binary), "agent", "start"]
-    cmd += ["--agent", ah_agent]
+    # Use the new `ah <agent>` shorthand (e.g., `ah claude`) instead of
+    # the deprecated `ah agent start --agent <agent>`.
+    cmd: list[str] = [str(ah_binary), ah_cmd]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     # Select working-copy mode based on provider:
     # - disable: in-place (no isolation)
@@ -865,7 +867,7 @@ def run_agent_ah(
     cmd += ["--llm-api", f"http://127.0.0.1:{mock_port}"]
     cmd += ["--llm-api-key", f"bench-ah-{config.name}-{time.time_ns()}"]
     if project.initial_prompt:
-        cmd += ["--prompt", project.initial_prompt]
+        cmd.append(project.initial_prompt)
 
     env = os.environ.copy()
     env["RUST_LOG"] = "warn,ah::sandbox::phases=info"
