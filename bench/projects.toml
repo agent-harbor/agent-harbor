@@ -76,6 +76,18 @@ language = "c"
 category = "large-compiled"
 description = "Large C project (~4000 files); tests git worktree add time at scale"
 
+[projects.rustc]
+repo_url = "https://github.com/rust-lang/rust.git"
+commit_sha = "1.79.0"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "python3 x.py check library/core 2>/dev/null || cargo check -p core --manifest-path library/core/Cargo.toml 2>&1 | tail -5; echo done"
+scenario_file = ""
+initial_prompt = ""
+language = "rust"
+category = "large-compiled"
+description = "Very large Rust project (~30k files); tests git worktree add at scale and CoW savings on large trees"
+
 [projects.synthetic-write]
 repo_url = "https://github.com/python/cpython.git"
 commit_sha = "v3.12.4"
