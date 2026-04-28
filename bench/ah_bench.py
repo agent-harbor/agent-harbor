@@ -768,9 +768,10 @@ def run_agent_vanilla(
 
         env = os.environ.copy()
         env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{mock_port}"
-        env["ANTHROPIC_API_KEY"] = "bench-session-vanilla"
+        session_key = f"bench-vanilla-{time.time_ns()}"
+        env["ANTHROPIC_API_KEY"] = session_key
         env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{mock_port}/v1"
-        env["OPENAI_API_KEY"] = "bench-session-vanilla"
+        env["OPENAI_API_KEY"] = session_key
 
         agent_cmd = _build_agent_command(agent_name, project.initial_prompt)
         if not agent_cmd:
@@ -849,11 +850,20 @@ def run_agent_ah(
     cmd: list[str] = [str(ah_binary), "agent", "start"]
     cmd += ["--agent", ah_agent]
     cmd += ["--fs-snapshots", config.fs_snapshots]
-    cmd += ["--working-copy", "auto"]
+    # Select working-copy mode based on provider:
+    # - disable: in-place (no isolation)
+    # - git: worktree (git shadow commits)
+    # - zfs/btrfs/agentfs-*: cow-overlay (CoW snapshots)
+    if config.fs_snapshots == "disable":
+        cmd += ["--working-copy", "in-place"]
+    elif config.fs_snapshots == "git":
+        cmd += ["--working-copy", "worktree"]
+    else:
+        cmd += ["--working-copy", "cow-overlay"]
     cmd += ["--non-interactive"]
     # Pass LLM API URL via --llm-api flag (direct endpoint, not proxy session).
     cmd += ["--llm-api", f"http://127.0.0.1:{mock_port}"]
-    cmd += ["--llm-api-key", "bench-session-ah"]
+    cmd += ["--llm-api-key", f"bench-ah-{config.name}-{time.time_ns()}"]
     if project.initial_prompt:
         cmd += ["--prompt", project.initial_prompt]
 
@@ -871,15 +881,22 @@ def run_agent_ah(
         spawn_ns = time.time_ns()
         result = subprocess.run(
             cmd, cwd=str(repo_dir),
-            stdout=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env, timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
 
         stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+        stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
         phases = extract_phases_from_log(stderr_text)
         timings = extract_timings(request_log, spawn_ns)
+
+        # Log error details for failed runs.
+        if result.returncode != 0 and wall_ns < 5_000_000_000:  # < 5s = likely startup failure
+            err_snippet = (stderr_text + stdout_text).strip()[-200:]
+            if err_snippet:
+                print(f"\n    Agent error: {err_snippet[:150]}", file=sys.stderr)
 
         workspace_dirty = None
         if config.fs_snapshots != "disable":
@@ -1483,6 +1500,19 @@ def main() -> None:
             if not scenario_path.exists():
                 print(f"  Agent mode: SKIPPED (scenario not found: {scenario_path})")
             else:
+                # Ensure repos are cloned into test filesystems for snapshot configs.
+                for config in configs:
+                    fs_key = _CONFIG_FS_ROOTS.get(config.name)
+                    if fs_key and fs_key not in warmed_dirs:
+                        repo_dir_for_config = _get_repo_dir_for_config(
+                            config, project, repo_cache, test_fs_roots, args.system_wide,
+                        )
+                        if repo_dir_for_config:
+                            repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
+                            repo_dir = clone_project(project, repo_dir_for_config.parent)
+                            warm_project(project, repo_dir, args.warmup_level)
+                            warmed_dirs[fs_key] = repo_dir
+
                 request_log = logs_dir / f"{project_name}-agent-requests.jsonl"
 
                 # Start mock server.
