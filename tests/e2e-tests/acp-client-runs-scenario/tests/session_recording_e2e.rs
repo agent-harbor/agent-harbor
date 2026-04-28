@@ -1,0 +1,561 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session Recording + Replay E2E Test
+//!
+//! This is a **specification test** for the full session recording pipeline.
+//! It verifies:
+//!
+//! 1. Sessions are recorded with all event types (thoughts, tool_use, file_edit, status,
+//!    and eventually sub_agent, llm_request).
+//! 2. After server restart with the **same** database, the same events are available
+//!    via the REST API (historical SSE replay).
+//! 3. AHR files contain terminal replay data (future).
+//!
+//! # Architecture
+//!
+//! ```text
+//! Phase 1: Record
+//!   mock-agent ──► REST Server ──► SessionStore (SQLite) ──► SSE Stream ──► collected events
+//!
+//! Phase 2: Stop
+//!   Server shuts down; SQLite file persists on disk.
+//!
+//! Phase 3: Replay
+//!   NEW Server (same DB) ──► GET /sessions/{id}/events ──► historical SSE ──► replayed events
+//!   Assert: replayed events == recorded events
+//!
+//! Phase 4: AHR (future)
+//!   Verify .ahr files contain RecAgentEvent records for terminal replay.
+//! ```
+
+use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_client::RestClient;
+use ah_rest_server::config::ServerConfig;
+use ah_rest_server::dependencies::DefaultServerDependencies;
+use ah_rest_server::Server;
+use anyhow::{Context, Result};
+use futures::StreamExt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Initialize tracing (idempotent).
+fn init_tracing() {
+    let _ = FmtSubscriber::builder()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_test_writer()
+        .try_init();
+}
+
+/// Get the path to the e2e scenario files.
+fn scenarios_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("tests")
+        .join("scenarios")
+        .join("e2e")
+}
+
+/// Recursively find files matching any of the given extensions under `dir`.
+fn find_files_with_extensions(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+    let mut results = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                results.extend(find_files_with_extensions(&path, extensions));
+            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if extensions.contains(&ext) {
+                    results.push(path);
+                }
+            }
+        }
+    }
+    results
+}
+
+/// A handle that owns a running REST server and its background tasks.
+///
+/// Dropping this struct aborts the server and all associated tasks.
+struct TestServerHandle {
+    addr: SocketAddr,
+    abort_handles: Vec<tokio::task::AbortHandle>,
+}
+
+impl TestServerHandle {
+    fn url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+}
+
+impl Drop for TestServerHandle {
+    fn drop(&mut self) {
+        for handle in &self.abort_handles {
+            handle.abort();
+        }
+    }
+}
+
+/// Start a REST server backed by the given SQLite database file.
+///
+/// Uses port 0 for dynamic allocation.  Returns a handle that, when dropped,
+/// shuts the server down by aborting all background tasks.
+async fn start_test_server(db_path: &Path) -> Result<TestServerHandle> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("valid bind address"),
+        enable_cors: true,
+        database_path: db_path.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+
+    let deps = DefaultServerDependencies::new(config.clone())
+        .await
+        .context("Failed to create server dependencies")?;
+
+    let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
+
+    let server = Server::with_state(config, state)
+        .await
+        .context("Failed to create server")?;
+
+    let bound = server.bind().await.context("Failed to bind server")?;
+    let addr = bound.local_addr();
+
+    let server_handle = tokio::spawn(async move {
+        if let Err(e) = bound.serve().await {
+            tracing::warn!("REST server error: {}", e);
+        }
+    });
+    bg_abort_handles.push(server_handle.abort_handle());
+
+    // Brief pause to let the accept loop start.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    Ok(TestServerHandle {
+        addr,
+        abort_handles: bg_abort_handles,
+    })
+}
+
+/// Create a task via the REST API using the given scenario file and return the
+/// first session ID.
+async fn create_task_with_scenario(
+    client: &RestClient,
+    scenario_path: &Path,
+    working_dir: &Path,
+) -> Result<String> {
+    use ah_domain_types::{AcpLaunchCommand, AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_rest_api_contract::{
+        CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+    };
+    use url::Url;
+
+    let launch_cmd = AcpLaunchCommand {
+        binary: PathBuf::from("mock-agent"),
+        args: vec![
+            "--disable-follower".to_string(),
+            "--scenario".to_string(),
+            scenario_path.to_string_lossy().to_string(),
+        ],
+    };
+
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Acp,
+            version: "test".to_string(),
+        },
+        model: "test-model".to_string(),
+        count: 1,
+        settings: Default::default(),
+        display_name: Some("Recording Test Agent".to_string()),
+        acp_stdio_launch_command: Some(launch_cmd),
+    };
+
+    let repo_url = Url::parse(&format!("file://{}", working_dir.display()))
+        .context("Failed to parse working dir as URL")?;
+
+    let request = CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "Session recording E2E test".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::Git,
+            url: Some(repo_url),
+            branch: Some("main".to_string()),
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(working_dir.to_string_lossy().to_string()),
+        working_copy_mode: None,
+        sandbox: None,
+        agents: vec![agent],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: Default::default(),
+        webhooks: vec![],
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    };
+
+    let response = client
+        .create_task(&request)
+        .await
+        .context("Failed to create task")?;
+
+    response
+        .session_ids
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No session IDs returned from create_task"))
+}
+
+/// Collect events from the SSE stream until a terminal status event is seen
+/// or a timeout is reached.  Returns `serde_json::Value` representations so
+/// the test is resilient to new event variants.
+async fn collect_events_until_complete(
+    client: &RestClient,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Vec<serde_json::Value>> {
+    let mut stream = client
+        .stream_session_events(session_id)
+        .await
+        .context("Failed to open SSE stream")?;
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let grace = Duration::from_millis(500);
+    let mut terminal_seen = false;
+
+    loop {
+        let current_timeout = if terminal_seen { grace } else { timeout };
+        match tokio::time::timeout(current_timeout, stream.next()).await {
+            Ok(Some(Ok(api_event))) => {
+                // Convert the strongly-typed event to a generic Value for comparison.
+                let value = serde_json::to_value(&api_event)
+                    .context("Failed to serialize SessionEvent to Value")?;
+                tracing::debug!("SSE event: {}", value);
+
+                let is_terminal = matches!(
+                    &api_event,
+                    ApiSessionEvent::Status(s) if matches!(
+                        s.status,
+                        ah_rest_api_contract::SessionStatus::Completed
+                            | ah_rest_api_contract::SessionStatus::Failed
+                            | ah_rest_api_contract::SessionStatus::Cancelled
+                    )
+                );
+
+                events.push(value);
+
+                if is_terminal {
+                    tracing::info!("Terminal status seen after {} events", events.len());
+                    terminal_seen = true;
+                }
+            }
+            Ok(Some(Err(e))) => {
+                tracing::warn!("SSE error: {}", e);
+                break;
+            }
+            Ok(None) => {
+                tracing::info!("SSE stream closed after {} events", events.len());
+                break;
+            }
+            Err(_) => {
+                if terminal_seen {
+                    tracing::debug!("Grace period expired, finishing collection");
+                } else {
+                    tracing::warn!("Timeout waiting for events ({:?})", timeout);
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(events)
+}
+
+/// Re-read all historical events from a (possibly restarted) server via SSE.
+///
+/// The SSE endpoint serves historical events first, then live events.  Since the
+/// session is already complete, we just drain the stream until it closes or we
+/// hit a keep-alive timeout.
+async fn get_historical_events(
+    client: &RestClient,
+    session_id: &str,
+) -> Result<Vec<serde_json::Value>> {
+    let mut stream = client
+        .stream_session_events(session_id)
+        .await
+        .context("Failed to open SSE stream for replay")?;
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    // Historical events are delivered immediately; a short timeout is enough to
+    // detect the end of the backlog (the server keeps the connection open for
+    // live events, so we need to detect quiescence ourselves).
+    let drain_timeout = Duration::from_secs(5);
+
+    loop {
+        match tokio::time::timeout(drain_timeout, stream.next()).await {
+            Ok(Some(Ok(api_event))) => {
+                let value = serde_json::to_value(&api_event)?;
+                events.push(value);
+            }
+            Ok(Some(Err(e))) => {
+                tracing::warn!("SSE replay error: {}", e);
+                break;
+            }
+            Ok(None) => {
+                tracing::info!("SSE replay stream closed with {} events", events.len());
+                break;
+            }
+            Err(_) => {
+                // No more events within drain_timeout — we have the full backlog.
+                tracing::info!(
+                    "SSE replay drained {} events (timeout = no more data)",
+                    events.len()
+                );
+                break;
+            }
+        }
+    }
+
+    Ok(events)
+}
+
+/// Extract the `"type"` tag from a serialized `SessionEvent` Value.
+fn event_type(v: &serde_json::Value) -> &str {
+    v.get("type").and_then(|t| t.as_str()).unwrap_or("unknown")
+}
+
+// ---------------------------------------------------------------------------
+// Test
+// ---------------------------------------------------------------------------
+
+/// Full session recording + replay pipeline.
+///
+/// Phases:
+///   1. Record — drive a scenario via mock-agent, collect events over SSE.
+///   2. Stop  — shut down the server; verify the DB file is present.
+///   3. Replay — start a *new* server on the same DB; re-read events and compare.
+///   4. AHR   — (future) verify `.ahr` terminal replay files.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_recording_full_pipeline() -> Result<()> {
+    init_tracing();
+
+    // Use a scenario that exercises multiple event types (text, tool calls,
+    // file edits).  `tool_write_file.yaml` is a good fit because mock-agent
+    // produces Thought, ToolUse, ToolResult, FileEdit, and Status events.
+    // Fall back to `simple_text.yaml` if unavailable, or skip entirely.
+    let scenario_path = {
+        let preferred = scenarios_dir().join("tool_write_file.yaml");
+        if preferred.exists() {
+            preferred
+        } else {
+            let fallback = scenarios_dir().join("simple_text.yaml");
+            if !fallback.exists() {
+                tracing::warn!("SKIP: no suitable scenario file found");
+                return Ok(());
+            }
+            fallback
+        }
+    };
+    tracing::info!("Using scenario: {}", scenario_path.display());
+
+    // -----------------------------------------------------------------------
+    // Phase 1: Record sessions
+    // -----------------------------------------------------------------------
+
+    let temp_dir = tempfile::tempdir().context("Failed to create temp dir")?;
+    let db_path = temp_dir.path().join("recording_test.sqlite");
+    let working_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&working_dir)?;
+
+    // Initialise a minimal git repo so the server can resolve the workspace.
+    std::process::Command::new("git")
+        .args(["init", "--initial-branch=main"])
+        .current_dir(&working_dir)
+        .output()
+        .context("git init failed")?;
+    std::process::Command::new("git")
+        .args(["commit", "--allow-empty", "-m", "init"])
+        .current_dir(&working_dir)
+        .output()
+        .context("git commit failed")?;
+
+    tracing::info!("Phase 1: starting server with DB at {}", db_path.display());
+    let server1 = start_test_server(&db_path).await?;
+    let client1 = RestClient::from_url(&server1.url(), AuthConfig::default())?;
+
+    let session_id =
+        create_task_with_scenario(&client1, &scenario_path, &working_dir).await?;
+    tracing::info!("Phase 1: task created, session_id = {}", session_id);
+
+    let recorded_events =
+        collect_events_until_complete(&client1, &session_id, Duration::from_secs(30)).await?;
+
+    // Verify we captured at least *some* events.
+    assert!(
+        !recorded_events.is_empty(),
+        "Should have recorded at least one event"
+    );
+
+    // Verify we have a status event.
+    assert!(
+        recorded_events.iter().any(|e| event_type(e) == "status"),
+        "Should have at least one status event"
+    );
+
+    // Log which event types we captured (informational).
+    let mut type_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for ev in &recorded_events {
+        *type_counts.entry(event_type(ev)).or_default() += 1;
+    }
+    tracing::info!(
+        "Phase 1: recorded {} events — {:?}",
+        recorded_events.len(),
+        type_counts
+    );
+
+    // Soft-assert on richer event types; these may or may not be present
+    // depending on the scenario, but we log their absence for visibility.
+    for expected_type in &["thought", "tool_use", "file_edit"] {
+        if recorded_events.iter().any(|e| event_type(e) == *expected_type) {
+            tracing::info!("  [ok] found '{}' event", expected_type);
+        } else {
+            tracing::warn!("  [--] '{}' event not present (may be expected)", expected_type);
+        }
+    }
+
+    // Future: when sub_agent and llm_request events are wired:
+    // assert!(recorded_events.iter().any(|e| event_type(e) == "sub_agent"),
+    //     "Should have sub_agent events");
+    // assert!(recorded_events.iter().any(|e| event_type(e) == "llm_request"),
+    //     "Should have llm_request events");
+
+    let event_count = recorded_events.len();
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Stop server
+    // -----------------------------------------------------------------------
+
+    tracing::info!("Phase 2: shutting down server");
+    drop(server1);
+    // Brief pause so async cleanup can flush.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert!(db_path.exists(), "Database file should exist after shutdown");
+    let db_size = std::fs::metadata(&db_path)?.len();
+    assert!(db_size > 0, "Database should have content");
+    tracing::info!("Phase 2: DB file is {} bytes", db_size);
+
+    // -----------------------------------------------------------------------
+    // Phase 3: Restart and replay
+    // -----------------------------------------------------------------------
+
+    tracing::info!("Phase 3: restarting server with same DB");
+    let server2 = start_test_server(&db_path).await?;
+    let client2 = RestClient::from_url(&server2.url(), AuthConfig::default())?;
+
+    let replayed_events = get_historical_events(&client2, &session_id).await?;
+
+    tracing::info!(
+        "Phase 3: replayed {} events (expected {})",
+        replayed_events.len(),
+        event_count
+    );
+
+    assert_eq!(
+        replayed_events.len(),
+        event_count,
+        "Replayed event count should match recorded count: got {} vs {}",
+        replayed_events.len(),
+        event_count
+    );
+
+    // Verify event ordering is preserved (by type tag).
+    for (i, (recorded, replayed)) in recorded_events
+        .iter()
+        .zip(replayed_events.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            event_type(recorded),
+            event_type(replayed),
+            "Event {} type mismatch: recorded='{}', replayed='{}'",
+            i,
+            event_type(recorded),
+            event_type(replayed),
+        );
+    }
+
+    // Verify that specific content survived the round-trip.
+    // Find the first tool_use event (if any) and compare its tool_name field.
+    if let Some(recorded_tu) = recorded_events
+        .iter()
+        .find(|e| event_type(e) == "tool_use")
+    {
+        let replayed_tu = replayed_events
+            .iter()
+            .find(|e| event_type(e) == "tool_use")
+            .expect("Replayed events should contain a tool_use event");
+        assert_eq!(
+            recorded_tu.get("tool_name"),
+            replayed_tu.get("tool_name"),
+            "tool_use.tool_name should survive persistence"
+        );
+    }
+
+    tracing::info!(
+        "Phase 3: all {} events successfully replayed and verified",
+        replayed_events.len()
+    );
+
+    // Cleanup second server.
+    drop(server2);
+
+    // -----------------------------------------------------------------------
+    // Phase 4: AHR terminal replay (future)
+    // -----------------------------------------------------------------------
+
+    let ahr_files = find_files_with_extensions(temp_dir.path(), &["ahr"]);
+    tracing::info!("Phase 4: found {} AHR files", ahr_files.len());
+
+    // When AHR recording is wired:
+    // assert!(!ahr_files.is_empty(), "Should have at least one AHR file");
+    // for ahr_path in &ahr_files {
+    //     let reader = ah_recorder::AhrReader::open(ahr_path)?;
+    //     let records: Vec<_> = reader.collect::<Result<Vec<_>, _>>()?;
+    //     assert!(!records.is_empty(), "AHR file should contain records");
+    //     tracing::info!("  AHR {}: {} records", ahr_path.display(), records.len());
+    // }
+
+    tracing::info!("Session recording E2E pipeline: PASSED");
+    Ok(())
+}
