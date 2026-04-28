@@ -126,6 +126,12 @@ impl AhrEventWriterRegistry {
             )
         })?;
 
+        // Flush immediately after each event write. Event AHR files have very few
+        // records (tens to hundreds vs millions for PTY output), so the cost of
+        // per-event flushing is negligible and ensures no events are lost if the
+        // server crashes or is stopped abruptly.
+        writer_guard.flush_current_block().ok();
+
         trace!(
             session_id = %session_id,
             event_idx = event_idx,
@@ -133,6 +139,23 @@ impl AhrEventWriterRegistry {
         );
 
         Ok(())
+    }
+
+    /// Flush the writer's buffer for a session without removing it.
+    /// This ensures all buffered events are written to disk while allowing
+    /// further events to be written (e.g., post-completion status transitions).
+    pub fn flush_session(&self, session_id: &str) {
+        if let Ok(writers) = self.writers.lock() {
+            if let Some(writer) = writers.get(session_id) {
+                if let Ok(mut w) = writer.lock() {
+                    if let Err(e) = w.flush_current_block() {
+                        warn!(session_id = %session_id, error = %e, "Failed to flush AHR writer");
+                    } else {
+                        debug!(session_id = %session_id, "Flushed AHR events writer");
+                    }
+                }
+            }
+        }
     }
 
     /// Remove and finalize the writer for a session (e.g., when session completes).
