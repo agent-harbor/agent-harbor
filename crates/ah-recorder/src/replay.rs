@@ -62,8 +62,8 @@ pub fn replay_ahr_file<P: AsRef<Path>>(path: P) -> std::io::Result<ReplayResult>
                 initial_cols = *cols;
                 initial_rows = *rows;
             }
-            crate::AhrEvent::Snapshot(_) => {
-                // Snapshots don't add to byte count
+            crate::AhrEvent::Snapshot(_) | crate::AhrEvent::AgentEvent { .. } => {
+                // Snapshots and agent events don't add to byte count
             }
         }
     }
@@ -115,6 +115,9 @@ pub fn create_branch_points<P: AsRef<Path>>(
             }
             crate::AhrEvent::Resize { cols, rows, .. } => {
                 terminal_state.resize(*cols, *rows);
+            }
+            crate::AhrEvent::AgentEvent { .. } => {
+                // Agent events are not relevant for terminal replay
             }
         }
     }

@@ -144,8 +144,14 @@ impl AhrReader {
 
                     AhrEvent::Snapshot(snapshot)
                 }
-                Record::Input(_) | Record::Mark(_) | Record::AgentEvent(_) => {
-                    // Skip input, mark, and agent event records for now
+                Record::AgentEvent(agent_event) => AhrEvent::AgentEvent {
+                    ts_ns: agent_event.header.ts_ns,
+                    event_idx: agent_event.event_idx,
+                    event_kind_tag: agent_event.event_kind_tag,
+                    payload: agent_event.payload,
+                },
+                Record::Input(_) | Record::Mark(_) => {
+                    // Skip input and mark records for now
                     continue;
                 }
             };

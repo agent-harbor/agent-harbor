@@ -1812,6 +1812,7 @@ dependencies = [
  "ah-ipc",
  "ah-local-db",
  "ah-logging",
+ "ah-recorder",
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",

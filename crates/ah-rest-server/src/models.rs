@@ -3,6 +3,7 @@
 
 //! Data models and business logic
 
+use crate::ahr_events::AhrEventWriterRegistry;
 use crate::auto_snapshot;
 use ah_core::observed_events::ObservedEventTimeline;
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild, LogLevel};
@@ -116,6 +117,8 @@ pub struct InMemorySessionStore {
     broadcasters: tokio::sync::RwLock<HashMap<String, broadcast::Sender<SessionEvent>>>,
     /// Maps child_session_id -> parent_session_id for event fan-out
     parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Optional AHR event writer for persisting events to AHR files.
+    ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
 }
 
 impl InMemorySessionStore {
@@ -124,6 +127,17 @@ impl InMemorySessionStore {
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             broadcasters: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            ahr_event_writers: None,
+        }
+    }
+
+    /// Create a new in-memory session store with AHR event recording.
+    pub fn with_ahr_writers(ahr_event_writers: Arc<AhrEventWriterRegistry>) -> Self {
+        Self {
+            sessions: tokio::sync::RwLock::new(HashMap::new()),
+            broadcasters: tokio::sync::RwLock::new(HashMap::new()),
+            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            ahr_event_writers: Some(ahr_event_writers),
         }
     }
 }
@@ -401,11 +415,26 @@ impl InMemorySessionStore {
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
         // Store event in child session
         let mut sessions = self.sessions.write().await;
-        if let Some(session) = sessions.get_mut(session_id) {
+        let event_idx = if let Some(session) = sessions.get_mut(session_id) {
+            let idx = session.events.len() as u32;
             session.events.push(event.clone());
             session.updated_at = Utc::now();
-        }
+            idx
+        } else {
+            0
+        };
         drop(sessions);
+
+        // Write to AHR events file
+        if let Some(ref writers) = self.ahr_event_writers {
+            if let Err(e) = writers.write_event(session_id, &event, event_idx) {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to write event to AHR"
+                );
+            }
+        }
 
         // Broadcast to child session subscribers
         if let Some(tx) = self.broadcasters.try_read().ok().and_then(|m| m.get(session_id).cloned())
@@ -470,6 +499,8 @@ pub struct DatabaseSessionStore {
     sessions: tokio::sync::RwLock<HashMap<String, InternalSession>>,
     /// Maps child_session_id -> parent_session_id for event fan-out
     parent_registry: tokio::sync::RwLock<HashMap<String, String>>,
+    /// Optional AHR event writer for persisting events to AHR files.
+    ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
 }
 
 impl DatabaseSessionStore {
@@ -481,6 +512,20 @@ impl DatabaseSessionStore {
             observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
             sessions: tokio::sync::RwLock::new(HashMap::new()),
             parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            ahr_event_writers: None,
+        }
+    }
+
+    /// Create a new database session store with AHR event recording.
+    pub fn with_ahr_writers(db: Arc<Database>, ahr_event_writers: Arc<AhrEventWriterRegistry>) -> Self {
+        Self {
+            db,
+            events: tokio::sync::RwLock::new(HashMap::new()),
+            broadcasters: tokio::sync::RwLock::new(HashMap::new()),
+            observed_timelines: tokio::sync::RwLock::new(HashMap::new()),
+            sessions: tokio::sync::RwLock::new(HashMap::new()),
+            parent_registry: tokio::sync::RwLock::new(HashMap::new()),
+            ahr_event_writers: Some(ahr_event_writers),
         }
     }
 
@@ -971,10 +1016,25 @@ impl SessionStore for DatabaseSessionStore {
             event = ?event,
             "DatabaseSessionStore: storing and broadcasting event"
         );
+        let event_idx;
         {
             let mut events = self.events.write().await;
-            events.entry(session_id.to_string()).or_default().push(event.clone());
+            let entry = events.entry(session_id.to_string()).or_default();
+            event_idx = entry.len() as u32;
+            entry.push(event.clone());
         }
+
+        // Write to AHR events file
+        if let Some(ref writers) = self.ahr_event_writers {
+            if let Err(e) = writers.write_event(session_id, &event, event_idx) {
+                warn!(
+                    session_id = %session_id,
+                    error = %e,
+                    "Failed to write event to AHR"
+                );
+            }
+        }
+
         if let Some(sender) = self.broadcasters.read().await.get(session_id) {
             let receiver_count = sender.receiver_count();
             tracing::debug!(
