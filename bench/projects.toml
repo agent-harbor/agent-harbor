@@ -64,6 +64,42 @@ language = "python"
 category = "standalone-interpreted"
 description = "Python CLI tool; lightweight deps, fast tests, measures baseline overhead"
 
+[projects.cpython]
+repo_url = "https://github.com/python/cpython.git"
+commit_sha = "v3.12.4"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "./configure --disable-optimizations -q && make -j$(nproc) -s && ./python -c 'print(\"OK\")'"
+scenario_file = ""
+initial_prompt = ""
+language = "c"
+category = "large-compiled"
+description = "Large C project (~4000 files); tests git worktree add time at scale"
+
+[projects.synthetic-write]
+repo_url = "https://github.com/python/cpython.git"
+commit_sha = "v3.12.4"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "cp -r Lib/test /tmp/bench-cp-test-$$ && rm -rf /tmp/bench-cp-test-$$"
+scenario_file = ""
+initial_prompt = ""
+language = "synthetic"
+category = "synthetic"
+description = "Synthetic write test: cp -r a large directory tree; measures CoW write amplification"
+
+[projects.synthetic-read]
+repo_url = "https://github.com/python/cpython.git"
+commit_sha = "v3.12.4"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "grep -r 'def ' Lib/ --include='*.py' | wc -l"
+scenario_file = ""
+initial_prompt = ""
+language = "synthetic"
+category = "synthetic"
+description = "Synthetic read test: grep across ~2000 Python files; measures AgentFS read throughput"
+
 [projects.jq]
 repo_url = "https://github.com/jqlang/jq.git"
 commit_sha = "jq-1.7.1"
