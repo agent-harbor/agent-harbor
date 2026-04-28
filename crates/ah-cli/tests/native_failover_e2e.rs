@@ -146,6 +146,10 @@ TRANSCRIPT
 echo "created transcript: $HOME/.claude/projects/$slug/$sid.jsonl" >> "$log"
 echo "MOCK CLAUDE: created session $sid"
 echo "${AH_FAKE_CLAUDE_LIMIT_MESSAGE:-Claude usage limit reached}"
+if [ "${AH_FAKE_CLAUDE_HANG_AFTER_LIMIT:-0}" = "1" ]; then
+  echo "MOCK CLAUDE: waiting in rate-limit options"
+  sleep 300
+fi
 sleep 1
 exit 1
 "#,
@@ -168,6 +172,7 @@ fn run_native_claude_failover_smoke(
     non_interactive: bool,
     expected_prompt: &str,
     limit_message: &str,
+    hang_after_limit: bool,
 ) {
     let home = TempDir::new().expect("create AH_HOME");
     let workspace = TempDir::new().expect("create workspace");
@@ -201,17 +206,19 @@ fn run_native_claude_failover_smoke(
         args.insert(2, "--non-interactive");
     }
 
-    let output = ah_bin()
+    let mut command = ah_bin();
+    command
         .env("AH_HOME", home.path())
         .env("AH_CLAUDE_BINARY", &mock_bin)
         .env("AH_FAKE_CLAUDE_LOG", &mock_log)
         .env("AH_FAKE_CLAUDE_LIMIT_MESSAGE", limit_message)
         .current_dir(workspace.path())
-        .args(args)
-        .assert()
-        .success()
-        .get_output()
-        .clone();
+        .args(args);
+    if hang_after_limit {
+        command.env("AH_FAKE_CLAUDE_HANG_AFTER_LIMIT", "1");
+    }
+
+    let output = command.assert().success().get_output().clone();
 
     let mut combined = output.stdout.clone();
     combined.extend_from_slice(&output.stderr);
@@ -298,6 +305,7 @@ fn native_claude_failover_preserves_same_output_stream_and_resumes_transplant() 
         false,
         "fake failover smoke test",
         "You've hit your session limit",
+        false,
     );
 }
 
@@ -308,6 +316,7 @@ fn native_claude_failover_supports_non_interactive_resume() {
         true,
         "fake noninteractive failover smoke test",
         "You've hit your session limit",
+        false,
     );
 }
 
@@ -318,5 +327,17 @@ fn native_claude_failover_treats_rate_limit_as_switchable_exhaustion() {
         false,
         "fake rate limit failover smoke test",
         "API Error: Server is temporarily limiting requests",
+        false,
+    );
+}
+
+#[test]
+fn native_claude_failover_detects_rate_limit_before_process_exit() {
+    run_native_claude_failover_smoke(
+        "live-rate-limit-trigger",
+        false,
+        "fake live rate limit failover smoke test",
+        "You've hit your limit - resets 5:20am (Asia/Hong_Kong)",
+        true,
     );
 }

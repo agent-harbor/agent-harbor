@@ -41,6 +41,9 @@ pub fn classify_claude_usage_limit(message: &str) -> Option<ClaudeUsageLimit> {
     if normalized.contains("You've hit your Opus limit") {
         return Some(ClaudeUsageLimit::Opus);
     }
+    if normalized.contains("You've hit your limit") {
+        return Some(ClaudeUsageLimit::RateLimited);
+    }
     if normalized.contains("API Error: Request rejected (429)") {
         return Some(ClaudeUsageLimit::RequestRejected429);
     }

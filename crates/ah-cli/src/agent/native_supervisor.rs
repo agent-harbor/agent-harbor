@@ -23,7 +23,7 @@ use crate::show_execution::ShowExecArgs;
 
 const CODEX_EXHAUSTION_THRESHOLD_PERCENT: f64 = 100.0;
 const NATIVE_NON_INTERACTIVE_RESUME_PROMPT: &str =
-    "Continue the previous Agent Harbor session from the last state.";
+    "Continue the previous session from the last state.";
 const SESSION_DISCOVERY_ATTEMPTS: usize = 50;
 const SESSION_DISCOVERY_INTERVAL: Duration = Duration::from_millis(200);
 const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(200);
@@ -207,9 +207,7 @@ impl NativeCliSupervisor {
 
         if let Some(resume) = resume {
             let native_resume_prompt =
-                if matches!(resume, ResumeFailoverDecision::NativeTransplant { .. })
-                    && !self.base_config.interactive
-                {
+                if matches!(resume, ResumeFailoverDecision::NativeTransplant { .. }) {
                     Some(NATIVE_NON_INTERACTIVE_RESUME_PROMPT)
                 } else {
                     None
@@ -278,12 +276,28 @@ impl NativeCliSupervisor {
         };
 
         let mut discovered_state = self.discover_session_state_while_running(account, pid).await;
+        let mut live_usage_limited = false;
 
         while terminal_executor.is_running(&execution_id).await {
             if discovered_state.is_none() {
                 discovered_state = self.discover_session_state(account, pid).await.ok();
             }
+            if self.native_agent == NativeFailoverAgent::Claude {
+                let output = terminal_executor.get_output(&execution_id).await;
+                if classify_claude_usage_limit(&output).is_some() {
+                    live_usage_limited = true;
+                    terminal_executor
+                        .terminate(&execution_id)
+                        .await
+                        .context("failed to terminate Claude after live usage-limit detection")?;
+                    break;
+                }
+            }
             tokio::time::sleep(TERMINAL_POLL_INTERVAL).await;
+        }
+
+        if live_usage_limited {
+            wait_for_terminal_exit(&terminal_executor, &execution_id).await;
         }
 
         if let Some(follower) = follower {
@@ -300,7 +314,9 @@ impl NativeCliSupervisor {
         terminal_executor.release(&execution_id).await;
 
         let usage_limited = match self.native_agent {
-            NativeFailoverAgent::Claude => classify_claude_usage_limit(&output).is_some(),
+            NativeFailoverAgent::Claude => {
+                live_usage_limited || classify_claude_usage_limit(&output).is_some()
+            }
             NativeFailoverAgent::Codex => {
                 self.codex_telemetry_exhausted(discovered_state.as_ref()).await?
             }
@@ -374,6 +390,20 @@ impl NativeCliSupervisor {
             .as_ref()
             .is_some_and(|telemetry| telemetry.is_exhausted(CODEX_EXHAUSTION_THRESHOLD_PERCENT)))
     }
+}
+
+async fn wait_for_terminal_exit(terminal_executor: &TerminalCommandExecutor, execution_id: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if !terminal_executor.is_running(execution_id).await {
+            return;
+        }
+        tokio::time::sleep(TERMINAL_POLL_INTERVAL).await;
+    }
+    warn!(
+        execution_id = %execution_id,
+        "terminal did not exit promptly after usage-limit termination request"
+    );
 }
 
 #[async_trait]
@@ -519,11 +549,17 @@ mod tests {
             AgentSoftware::Claude,
             vec!["--model".to_string(), "opus".to_string()],
             "claude-session",
-            None,
+            Some(NATIVE_NON_INTERACTIVE_RESUME_PROMPT),
         );
         assert_eq!(
             claude,
-            vec!["--model", "opus", "--resume", "claude-session"]
+            vec![
+                "--model",
+                "opus",
+                "--resume",
+                "claude-session",
+                NATIVE_NON_INTERACTIVE_RESUME_PROMPT
+            ]
         );
 
         let codex = apply_native_transplant_resume_args(

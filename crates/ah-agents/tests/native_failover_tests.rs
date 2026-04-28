@@ -21,6 +21,10 @@ fn claude_usage_limit_classifier_accepts_only_quota_limits() {
         ("You've hit your weekly limit", ClaudeUsageLimit::Weekly),
         ("You've hit your Opus limit", ClaudeUsageLimit::Opus),
         (
+            "You've hit your limit - resets 5:20am",
+            ClaudeUsageLimit::RateLimited,
+        ),
+        (
             "API Error: Request rejected (429)",
             ClaudeUsageLimit::RequestRejected429,
         ),

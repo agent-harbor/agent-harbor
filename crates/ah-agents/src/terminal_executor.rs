@@ -701,6 +701,29 @@ impl TerminalCommandExecutor {
         }
     }
 
+    /// Terminate a running terminal execution.
+    ///
+    /// This is intentionally separate from `release()`: callers use this when
+    /// they need the supervised process to stop, then continue reading captured
+    /// output and exit status until the recorder observes process exit.
+    pub async fn terminate(&self, execution_id: &str) -> Result<()> {
+        let handle = self
+            .get_terminal(execution_id)
+            .await
+            .ok_or_else(|| anyhow::anyhow!("terminal execution '{execution_id}' not found"))?;
+        let pid = handle.process_id.ok_or_else(|| {
+            anyhow::anyhow!("terminal execution '{execution_id}' has no process id")
+        })?;
+
+        terminate_process(pid)?;
+        debug!(
+            execution_id = %execution_id,
+            pid,
+            "Requested terminal process termination"
+        );
+        Ok(())
+    }
+
     /// Get the number of active terminal executions.
     pub async fn active_count(&self) -> usize {
         self.active_terminals.lock().await.len()
@@ -762,6 +785,38 @@ impl TerminalCommandExecutor {
             String::new()
         }
     }
+}
+
+#[cfg(unix)]
+fn terminate_process(pid: u32) -> Result<()> {
+    let status = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .context(format!("failed to execute kill for process {pid}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "kill failed for process {pid} with status {status}"
+        ))
+    }
+}
+
+#[cfg(not(unix))]
+fn terminate_process(pid: u32) -> Result<()> {
+    std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .status()
+        .context(format!("failed to execute taskkill for process {pid}"))
+        .and_then(|status| {
+            if status.success() {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!(
+                    "taskkill failed for process {pid} with status {status}"
+                ))
+            }
+        })
 }
 
 #[cfg(test)]
@@ -934,6 +989,62 @@ mod tests {
         // Cleanup
         executor.release(&execution_id).await;
         let _ = fs::remove_dir_all(&session_socket_dir);
+    }
+
+    /// Verifies a caller can terminate a supervised PTY process before natural exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_terminal_executor_terminate_running_process() {
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let session_socket_dir = temp_dir.path().to_path_buf();
+
+        let config = TerminalExecConfig {
+            session_socket_dir: session_socket_dir.clone(),
+            session_socket_grace_period: Duration::from_millis(100),
+            ..Default::default()
+        };
+        let mut executor = TerminalCommandExecutor::new(config);
+
+        let (execution_id, _socket_path) = executor
+            .create_terminal(
+                "sh",
+                &["-c".to_string(), "printf ready; sleep 30".to_string()],
+                None,
+                &[],
+            )
+            .await
+            .expect("Failed to create terminal");
+
+        let mut attempts = 0;
+        while !executor.get_output(&execution_id).await.contains("ready") && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+        assert!(
+            executor.get_output(&execution_id).await.contains("ready"),
+            "command should have started before termination"
+        );
+
+        executor
+            .terminate(&execution_id)
+            .await
+            .expect("terminate should signal child process");
+
+        let mut attempts = 0;
+        while executor.is_running(&execution_id).await && attempts < 50 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            attempts += 1;
+        }
+
+        assert!(
+            !executor.is_running(&execution_id).await,
+            "command should stop after terminate"
+        );
+
+        executor.release(&execution_id).await;
+        let _ = std::fs::remove_dir_all(&session_socket_dir);
     }
 
     // Note: Full integration tests for TerminalCommandExecutor with actual
