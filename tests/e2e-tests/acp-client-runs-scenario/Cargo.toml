@@ -273,6 +273,7 @@ anthropic-ai-sdk = "0.2"
 
 # Core dependencies
 anyhow = "1.0"
+futures = "0.3"
 async-openai = "0.29"
 async-trait = "0.1"
 
@@ -358,6 +359,11 @@ harness = true
 [[test]]
 name = "session_resume_verification"
 path = "tests/session_resume_verification.rs"
+harness = true
+
+[[test]]
+name = "session_recording_e2e"
+path = "tests/session_recording_e2e.rs"
 harness = true
 
 [[test]]

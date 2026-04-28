@@ -30,6 +30,7 @@ dependencies = [
  "ci-skip-tracker",
  "ethereum_ssz",
  "fs-snapshots-test-harness",
+ "futures",
  "llm-api-proxy",
  "mock-agent",
  "nix 0.29.0",
