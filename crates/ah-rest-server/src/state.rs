@@ -4,6 +4,7 @@
 //! Server state management
 
 use crate::{
+    ahr_events::AhrEventWriterRegistry,
     config::ServerConfig, dependencies::TaskController, fleet_assignment::DynamicHostRegistry,
     models::SessionStore,
 };
@@ -54,4 +55,11 @@ pub struct AppState {
     /// Set after binding so that the `AgentHarborExecutor` can tell the loop
     /// driver where to connect back to the REST API.
     pub server_port: Option<u16>,
+
+    /// AHR event writer registry for persisting session events to AHR files.
+    ///
+    /// When `Some`, session events are written to per-session `events.ahr` files
+    /// according to the configured `EventStoragePolicy`. When `None`, AHR event
+    /// writing is disabled (e.g., no recordings_dir configured).
+    pub ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
 }

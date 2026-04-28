@@ -30,6 +30,14 @@ enum EventJson {
         cols: u16,
         rows: u16,
     },
+    #[serde(rename = "agent_event")]
+    AgentEvent {
+        index: usize,
+        timestamp_ns: u64,
+        event_idx: u32,
+        event_kind_tag: u8,
+        payload: String,
+    },
 }
 
 fn main() -> std::io::Result<()> {
@@ -69,6 +77,18 @@ fn main() -> std::io::Result<()> {
                 timestamp_ns: *ts_ns,
                 cols: *cols,
                 rows: *rows,
+            },
+            AhrEvent::AgentEvent {
+                ts_ns,
+                event_idx,
+                event_kind_tag,
+                payload,
+            } => EventJson::AgentEvent {
+                index: i,
+                timestamp_ns: *ts_ns,
+                event_idx: *event_idx,
+                event_kind_tag: *event_kind_tag,
+                payload: String::from_utf8_lossy(payload).to_string(),
             },
         };
 

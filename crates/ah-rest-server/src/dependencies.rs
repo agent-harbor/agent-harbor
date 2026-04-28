@@ -4,6 +4,7 @@
 //! Dependency wiring for the REST server
 
 use crate::{
+    ahr_events::AhrEventWriterRegistry,
     config::ServerConfig,
     executor::TaskExecutor,
     models::{DatabaseSessionStore, SessionStore},
@@ -127,7 +128,22 @@ impl DefaultServerDependencies {
             Arc::new(Database::open(&db_url, &Default::default()).await?)
         };
 
-        let session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        // Create AHR event writer registry if recordings directory is configured
+        let ahr_event_writers = config.recordings_dir.as_ref().map(|recordings_dir| {
+            Arc::new(AhrEventWriterRegistry::new(
+                recordings_dir.clone(),
+                config.event_storage_policy,
+            ))
+        });
+
+        let session_store = if let Some(ref writers) = ahr_event_writers {
+            Arc::new(DatabaseSessionStore::with_ahr_writers(
+                Arc::clone(&db),
+                Arc::clone(writers),
+            ))
+        } else {
+            Arc::new(DatabaseSessionStore::new(Arc::clone(&db)))
+        };
 
         let task_executor = Arc::new(TaskExecutor::new(
             Arc::clone(&db),
@@ -155,6 +171,7 @@ impl DefaultServerDependencies {
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
             server_port: None,
+            ahr_event_writers,
         };
 
         Ok(Self {

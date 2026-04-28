@@ -136,8 +136,9 @@ async fn fast_replay(ahr_path: &PathBuf, no_colors: bool) -> Result<()> {
             ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
                 terminal_state.resize(*cols, *rows);
             }
-            ah_recorder::AhrEvent::Snapshot { .. } => {
-                // Snapshots don't affect the final terminal display
+            ah_recorder::AhrEvent::Snapshot { .. }
+            | ah_recorder::AhrEvent::AgentEvent { .. } => {
+                // Snapshots and agent events don't affect the final terminal display
             }
         }
     }
@@ -181,8 +182,9 @@ async fn run_viewer_mode(ahr_path: &PathBuf, gutter: &CliGutterPosition) -> Resu
                 ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
                     ts.resize(*cols, *rows);
                 }
-                ah_recorder::AhrEvent::Snapshot { .. } => {
-                    // Snapshots don't affect the terminal display
+                ah_recorder::AhrEvent::Snapshot { .. }
+                | ah_recorder::AhrEvent::AgentEvent { .. } => {
+                    // Snapshots and agent events don't affect the terminal display
                 }
             }
         }
@@ -221,6 +223,9 @@ async fn run_viewer_mode(ahr_path: &PathBuf, gutter: &CliGutterPosition) -> Resu
             }
             ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
                 recording_state.resize(*cols, *rows);
+            }
+            ah_recorder::AhrEvent::AgentEvent { .. } => {
+                // Agent events don't affect terminal state
             }
         }
     }

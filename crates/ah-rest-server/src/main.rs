@@ -3,6 +3,7 @@
 
 //! Agent Harbor REST API server binary
 
+use ah_core::EventStoragePolicy;
 use ah_domain_types::LogLevel;
 use ah_logging::{Level, LogFormat, init};
 use ah_rest_server::{Server, ServerConfig};
@@ -31,6 +32,10 @@ struct Args {
     /// Log level
     #[arg(short, long, default_value = "info")]
     log_level: LogLevel,
+
+    /// Event storage policy: ahr_only, sqlite_indexed, hybrid
+    #[arg(long, env = "AH_EVENT_STORAGE_POLICY", default_value = "sqlite_indexed")]
+    event_storage_policy: EventStoragePolicy,
 }
 
 #[tokio::main]
@@ -49,6 +54,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         database_path: args.database,
         enable_cors: args.cors,
         config_file: args.config.clone(),
+        event_storage_policy: args.event_storage_policy,
         ..Default::default()
     };
 

@@ -104,6 +104,7 @@ impl PassthroughRecorderTestHarness {
             starting_point_provider: None,
             host_registry: Arc::new(DynamicHostRegistry::with_standard_hosts()),
             server_port: None,
+            ahr_event_writers: None,
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");

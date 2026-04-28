@@ -22,6 +22,7 @@ pub mod editor;
 pub mod email_channel;
 pub mod error;
 pub mod event_matching;
+pub mod event_storage_policy;
 pub mod expected_events;
 pub mod expected_events_client;
 pub mod filtered_snapshot_policy;
@@ -196,6 +197,9 @@ pub use expected_events_client::{
     ExpectedEventResponse as ClientExpectedEventResponse, ExpectedEventsClient,
     ExpectedEventsClientError,
 };
+
+/// Event storage policy configuration for session event persistence.
+pub use event_storage_policy::EventStoragePolicy;
 
 /// Event matching infrastructure for correlating expected and observed events.
 ///
