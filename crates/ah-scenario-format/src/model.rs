@@ -451,6 +451,10 @@ pub struct ServerConfig {
 pub struct RoleConfig {
     pub llm_api_style: Option<String>,
     pub match_header: Option<MatchHeaderConfig>,
+    /// String that must appear in the system prompt or first user message
+    /// for a request to be identified as belonging to this role.
+    /// Used for sub-agent detection: sub-agents have different system prompts.
+    pub prompt_contains: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

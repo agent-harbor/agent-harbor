@@ -80,6 +80,81 @@ pub enum ExpectedEventRequest {
     ///
     /// The payload is the session_id as bytes.
     SessionEnd(Vec<u8>),
+    /// Full LLM API call notification (for comprehensive request tracking).
+    ///
+    /// This captures all LLM requests/responses, not just those containing
+    /// tool calls. Enables tracking of thinking, planning, and text-only
+    /// responses in the ObservedEventTimeline.
+    LlmApiCall(LlmApiCallData),
+    /// Sub-agent boundary notification (start or end of sub-agent context).
+    ///
+    /// Emitted when the proxy detects a system prompt change, indicating
+    /// that a sub-agent has been spawned or has returned control to the
+    /// main agent.
+    SubAgentBoundary(SubAgentBoundaryData),
+}
+
+/// Data for an LLM API call notification (full request tracking).
+///
+/// This captures metadata about every LLM API request/response pair,
+/// regardless of whether the response contains tool calls. Combined
+/// with the `ExpectedEventData` notifications for tool-bearing responses,
+/// this provides complete observability of the agent's LLM interactions.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmApiCallData {
+    /// Session identifier (UTF-8 encoded)
+    pub session_id: Vec<u8>,
+    /// Model name (UTF-8 encoded)
+    pub model: Vec<u8>,
+    /// Number of messages in the request
+    pub message_count: u32,
+    /// Whether response contained tool calls
+    pub has_tool_calls: bool,
+    /// Input token count (0 if unavailable)
+    pub input_tokens: u64,
+    /// Output token count (0 if unavailable)
+    pub output_tokens: u64,
+    /// Response summary (UTF-8, first 500 chars of text content)
+    pub response_summary: Vec<u8>,
+    /// Timestamp when the response was received (ns since epoch)
+    pub received_at_ns: u64,
+}
+
+/// Data for a sub-agent boundary notification.
+///
+/// Emitted when the proxy detects that the system prompt in an LLM request
+/// differs from the "main" agent's system prompt, indicating a sub-agent
+/// context switch. A `is_start = true` notification marks the beginning of
+/// a sub-agent, and `is_start = false` marks the return to the main agent.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubAgentBoundaryData {
+    /// Session identifier (UTF-8 encoded)
+    pub session_id: Vec<u8>,
+    /// `true` = sub-agent started, `false` = sub-agent ended
+    pub is_start: bool,
+    /// Sub-agent identifier (UTF-8 encoded, e.g., "sub-agent-1")
+    pub sub_agent_id: Vec<u8>,
+    /// Description extracted from the new system prompt (UTF-8, first 200 chars)
+    pub description: Vec<u8>,
+    /// Timestamp when the boundary was detected (ns since epoch)
+    pub received_at_ns: u64,
+}
+
+impl SubAgentBoundaryData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the sub-agent ID as a string.
+    pub fn sub_agent_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.sub_agent_id)
+    }
+
+    /// Get the description as a string.
+    pub fn description_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.description)
+    }
 }
 
 /// Data for an expected event notification.
@@ -214,6 +289,23 @@ impl ExpectedEventData {
     /// Get the signature value as a string.
     pub fn signature_value_str(&self) -> Result<&str, std::str::Utf8Error> {
         std::str::from_utf8(&self.signature_value)
+    }
+}
+
+impl LlmApiCallData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the model name as a string.
+    pub fn model_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.model)
+    }
+
+    /// Get the response summary as a string.
+    pub fn response_summary_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.response_summary)
     }
 }
 
@@ -802,6 +894,78 @@ mod tests {
         server_handle.abort();
     }
 
+    /// Test SSZ roundtrip for LlmApiCallData.
+    #[test]
+    fn test_llm_api_call_data_ssz_roundtrip() {
+        let llm_call = LlmApiCallData {
+            session_id: b"test-session-456".to_vec(),
+            model: b"claude-sonnet-4-20250514".to_vec(),
+            message_count: 7,
+            has_tool_calls: false,
+            input_tokens: 1500,
+            output_tokens: 350,
+            response_summary: b"I'll analyze the code structure...".to_vec(),
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+
+        // Encode
+        let encoded = llm_call.as_ssz_bytes();
+        assert!(!encoded.is_empty());
+
+        // Decode
+        let decoded =
+            LlmApiCallData::from_ssz_bytes(&encoded).expect("Failed to decode LlmApiCallData");
+
+        assert_eq!(decoded, llm_call);
+        assert_eq!(decoded.session_id_str().unwrap(), "test-session-456");
+        assert_eq!(decoded.model_str().unwrap(), "claude-sonnet-4-20250514");
+        assert_eq!(decoded.message_count, 7);
+        assert!(!decoded.has_tool_calls);
+        assert_eq!(decoded.input_tokens, 1500);
+        assert_eq!(decoded.output_tokens, 350);
+        assert_eq!(
+            decoded.response_summary_str().unwrap(),
+            "I'll analyze the code structure..."
+        );
+    }
+
+    /// Test SSZ roundtrip for ExpectedEventRequest::LlmApiCall variant.
+    #[test]
+    fn test_expected_event_request_llm_api_call_roundtrip() {
+        let llm_call = LlmApiCallData {
+            session_id: b"session-789".to_vec(),
+            model: b"gpt-4o".to_vec(),
+            message_count: 3,
+            has_tool_calls: true,
+            input_tokens: 500,
+            output_tokens: 200,
+            response_summary: b"Let me read that file.".to_vec(),
+            received_at_ns: 1_706_400_000_000_000_000,
+        };
+
+        let request = ExpectedEventRequest::LlmApiCall(llm_call.clone());
+
+        // Encode
+        let encoded = request.as_ssz_bytes();
+        assert!(!encoded.is_empty());
+
+        // Decode
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded)
+            .expect("Failed to decode ExpectedEventRequest::LlmApiCall");
+
+        assert_eq!(decoded, request);
+
+        // Verify variant contents
+        match decoded {
+            ExpectedEventRequest::LlmApiCall(data) => {
+                assert_eq!(data.model_str().unwrap(), "gpt-4o");
+                assert!(data.has_tool_calls);
+                assert_eq!(data.message_count, 3);
+            }
+            _ => panic!("Expected LlmApiCall variant"),
+        }
+    }
+
     /// Test send_expected_event helper function.
     #[test]
     fn test_send_expected_event_no_subscribers() {
@@ -823,5 +987,88 @@ mod tests {
         // Should succeed even with no subscribers
         let result = send_expected_event(&tx, test_event);
         assert!(result.is_ok());
+    }
+
+    /// Test SSZ roundtrip for SubAgentBoundaryData.
+    #[test]
+    fn test_sub_agent_boundary_data_ssz_roundtrip() {
+        let boundary = SubAgentBoundaryData {
+            session_id: b"test-session-789".to_vec(),
+            is_start: true,
+            sub_agent_id: b"sub-agent-1".to_vec(),
+            description: b"You are a code review assistant.".to_vec(),
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+
+        // Encode
+        let encoded = boundary.as_ssz_bytes();
+        assert!(!encoded.is_empty());
+
+        // Decode
+        let decoded = SubAgentBoundaryData::from_ssz_bytes(&encoded)
+            .expect("Failed to decode SubAgentBoundaryData");
+
+        assert_eq!(decoded, boundary);
+        assert_eq!(decoded.session_id_str().unwrap(), "test-session-789");
+        assert!(decoded.is_start);
+        assert_eq!(decoded.sub_agent_id_str().unwrap(), "sub-agent-1");
+        assert_eq!(
+            decoded.description_str().unwrap(),
+            "You are a code review assistant."
+        );
+    }
+
+    /// Test SSZ roundtrip for SubAgentBoundaryData (end boundary).
+    #[test]
+    fn test_sub_agent_boundary_data_end_ssz_roundtrip() {
+        let boundary = SubAgentBoundaryData {
+            session_id: b"session-abc".to_vec(),
+            is_start: false,
+            sub_agent_id: b"sub-agent-3".to_vec(),
+            description: Vec::new(),
+            received_at_ns: 1_706_400_000_000_000_000,
+        };
+
+        let encoded = boundary.as_ssz_bytes();
+        let decoded = SubAgentBoundaryData::from_ssz_bytes(&encoded)
+            .expect("Failed to decode SubAgentBoundaryData");
+
+        assert_eq!(decoded, boundary);
+        assert!(!decoded.is_start);
+        assert_eq!(decoded.description_str().unwrap(), "");
+    }
+
+    /// Test SSZ roundtrip for ExpectedEventRequest::SubAgentBoundary variant.
+    #[test]
+    fn test_expected_event_request_sub_agent_boundary_roundtrip() {
+        let boundary = SubAgentBoundaryData {
+            session_id: b"session-xyz".to_vec(),
+            is_start: true,
+            sub_agent_id: b"sub-agent-2".to_vec(),
+            description: b"Analyze test failures".to_vec(),
+            received_at_ns: 1_706_500_000_000_000_000,
+        };
+
+        let request = ExpectedEventRequest::SubAgentBoundary(boundary.clone());
+
+        // Encode
+        let encoded = request.as_ssz_bytes();
+        assert!(!encoded.is_empty());
+
+        // Decode
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded)
+            .expect("Failed to decode ExpectedEventRequest::SubAgentBoundary");
+
+        assert_eq!(decoded, request);
+
+        // Verify variant contents
+        match decoded {
+            ExpectedEventRequest::SubAgentBoundary(data) => {
+                assert!(data.is_start);
+                assert_eq!(data.sub_agent_id_str().unwrap(), "sub-agent-2");
+                assert_eq!(data.description_str().unwrap(), "Analyze test failures");
+            }
+            _ => panic!("Expected SubAgentBoundary variant"),
+        }
     }
 }

@@ -144,6 +144,47 @@ pub struct ScenarioPlayer {
     tool_profiles: Arc<tool_profiles::ToolProfiles>,
 }
 
+/// Extract the system prompt from an API request.
+///
+/// The system prompt appears differently depending on the API format:
+/// - **Anthropic**: `payload.system` (string or array of content blocks)
+/// - **OpenAI**: First message in `payload.messages` with `role: "system"`
+fn extract_system_prompt_from_request(request: &ProxyRequest) -> Option<String> {
+    let payload = &request.payload;
+
+    // Anthropic format: "system" field at top level
+    if let Some(system) = payload.get("system") {
+        if let Some(text) = system.as_str() {
+            return Some(text.to_string());
+        }
+        // Array of content blocks
+        if let Some(parts) = system.as_array() {
+            let mut texts = Vec::new();
+            for part in parts {
+                if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                    texts.push(text.to_string());
+                }
+            }
+            if !texts.is_empty() {
+                return Some(texts.join("\n"));
+            }
+        }
+    }
+
+    // OpenAI format: first message with role "system"
+    if let Some(messages) = payload.get("messages").and_then(|v| v.as_array()) {
+        for message in messages {
+            if message.get("role").and_then(|r| r.as_str()) == Some("system") {
+                if let Some(content) = message.get("content") {
+                    return extract_text_from_content(content);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn extract_prompt_from_request(request: &ProxyRequest) -> Option<String> {
     if let Some(prompt) = request.headers.get("x-scenario-prompt") {
         return Some(prompt.clone());
@@ -892,6 +933,30 @@ impl ScenarioPlayer {
             for (role, prefix) in &role_prefixes {
                 if prompt.contains(prefix) {
                     return Some(role.to_string());
+                }
+            }
+        }
+
+        // 4. Scenario-defined prompt_contains matching against system prompt
+        if let Some(ref server) = scenario.server {
+            if let Some(ref roles) = server.roles {
+                let system_prompt = extract_system_prompt_from_request(request);
+                let user_prompt = extract_prompt_from_request(request);
+
+                for (role_name, role_config) in roles {
+                    if let Some(ref contains) = role_config.prompt_contains {
+                        // Check system prompt first, then user prompt
+                        if let Some(ref sys) = system_prompt {
+                            if sys.contains(contains.as_str()) {
+                                return Some(role_name.clone());
+                            }
+                        }
+                        if let Some(ref usr) = user_prompt {
+                            if usr.contains(contains.as_str()) {
+                                return Some(role_name.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3048,5 +3113,229 @@ timeline:
             result.is_err(),
             "Implementation session should not match manager's userInput"
         );
+    }
+
+    fn make_player() -> ScenarioPlayer {
+        let config = Arc::new(RwLock::new(crate::config::ProxyConfig::default()));
+        ScenarioPlayer {
+            config,
+            scenarios: Vec::new(),
+            active_sessions: HashMap::new(),
+            tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
+        }
+    }
+
+    #[test]
+    fn extract_system_prompt_anthropic_string() {
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "system": "You are a sub-agent for code review.",
+                "messages": [
+                    {"role": "user", "content": "review this code"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let result = extract_system_prompt_from_request(&request);
+        assert_eq!(result, Some("You are a sub-agent for code review.".to_string()));
+    }
+
+    #[test]
+    fn extract_system_prompt_anthropic_array() {
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "system": [
+                    {"type": "text", "text": "You are a sub-agent."},
+                    {"type": "text", "text": "Follow these rules."}
+                ],
+                "messages": [
+                    {"role": "user", "content": "hello"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let result = extract_system_prompt_from_request(&request);
+        assert_eq!(result, Some("You are a sub-agent.\nFollow these rules.".to_string()));
+    }
+
+    #[test]
+    fn extract_system_prompt_openai_format() {
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "system", "content": "You are a sub-agent helper."},
+                    {"role": "user", "content": "do something"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let result = extract_system_prompt_from_request(&request);
+        assert_eq!(result, Some("You are a sub-agent helper.".to_string()));
+    }
+
+    #[test]
+    fn extract_system_prompt_none_when_absent() {
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "hello"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let result = extract_system_prompt_from_request(&request);
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn identify_role_from_prompt_contains_system_prompt() {
+        let player = make_player();
+        let scenario = parse_scenario(r#"
+name: prompt_contains_test
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    main_agent:
+      llmApiStyle: anthropic
+    sub_agent:
+      llmApiStyle: anthropic
+      promptContains: "sub-agent"
+timeline: []
+"#);
+        // Request with "sub-agent" in system prompt should match sub_agent role
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "system": "You are a sub-agent for code review.",
+                "messages": [
+                    {"role": "user", "content": "review this code"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, Some("sub_agent".to_string()));
+    }
+
+    #[test]
+    fn identify_role_prompt_contains_checks_user_prompt_fallback() {
+        let player = make_player();
+        let scenario = parse_scenario(r#"
+name: prompt_contains_user_test
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    helper:
+      llmApiStyle: anthropic
+      promptContains: "special-marker"
+timeline: []
+"#);
+        // No system prompt, but user message contains the marker
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "Please do this special-marker task"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, Some("helper".to_string()));
+    }
+
+    #[test]
+    fn identify_role_prompt_contains_no_match() {
+        let player = make_player();
+        let scenario = parse_scenario(r#"
+name: prompt_contains_no_match_test
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    sub_agent:
+      llmApiStyle: anthropic
+      promptContains: "sub-agent"
+timeline: []
+"#);
+        // Request without the marker should not match
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "system": "You are a main agent.",
+                "messages": [
+                    {"role": "user", "content": "do something"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, None);
+    }
+
+    #[test]
+    fn identify_role_explicit_header_takes_priority_over_prompt_contains() {
+        let player = make_player();
+        let scenario = parse_scenario(r#"
+name: priority_test
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    main_agent:
+      llmApiStyle: anthropic
+    sub_agent:
+      llmApiStyle: anthropic
+      promptContains: "sub-agent"
+timeline: []
+"#);
+        // Request has both an explicit header AND a matching system prompt
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "system": "You are a sub-agent.",
+                "messages": [
+                    {"role": "user", "content": "hello"}
+                ]
+            }),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("x-ah-e2e-role".to_string(), "main_agent".to_string());
+                h
+            },
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+        // Explicit header should win
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, Some("main_agent".to_string()));
     }
 }

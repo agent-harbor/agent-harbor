@@ -45,8 +45,9 @@ pub use expected_events::{
 
 /// SSZ notification protocol types and server for expected events
 pub use notification_socket::{
-    ExpectedEventData, ExpectedEventRequest, ExpectedEventResponse, NotificationSocketServer,
-    send_expected_event, signature_types, source_formats,
+    ExpectedEventData, ExpectedEventRequest, ExpectedEventResponse, LlmApiCallData,
+    NotificationSocketServer, SubAgentBoundaryData, send_expected_event, signature_types,
+    source_formats,
 };
 
 /// Anti-halting feedback verification types and utilities
