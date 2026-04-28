@@ -2,314 +2,295 @@
 
 ## Overview
 
-This document specifies the Agent Harbor end-to-end benchmark suite. The
-benchmarks measure the overhead that Agent Harbor adds — sandbox isolation,
-AgentFS filesystem snapshots, session recording — compared to a vanilla
-git-worktree workflow, using real open-source projects as test subjects.
+This document specifies the Agent Harbor end-to-end benchmark suite.
+The benchmarks answer the question: **how much overhead does Agent Harbor
+add when a real coding agent works on a real project?**
 
-The harness drives the `ah` CLI exactly as a real user would — through
-`ah agent sandbox`. It does **not** instantiate internal library components
-directly, ensuring measurements reflect production behaviour.
+The suite drives real third-party agents (Claude Code, Codex) through
+scripted coding sessions using the `llm-api-proxy` mock server.  Both a
+**vanilla** run (agent launched directly) and an **Agent Harbor** run
+(agent launched via `ah agent start` with workspace isolation) execute
+the same scenario against the same mock server.  The mock server's
+request log reveals exactly where time is spent.
 
 ## Goals
 
-1. **Quantify overhead** of each Agent Harbor layer (sandbox, snapshot
-   provisioning, cleanup) relative to vanilla git worktree isolation.
-2. **Compare snapshot engines** — ZFS, Btrfs, AgentFS FUSE, AgentFS
-   interpose, git shadow-commits — on both time and disk usage.
+1. **Quantify end-to-end overhead** of Agent Harbor (sandbox, AgentFS,
+   session recording, command tracing) vs vanilla agent execution.
+2. **Compare snapshot engines** (ZFS, Btrfs, AgentFS FUSE, AgentFS
+   interpose, git shadow-commits) on time and disk usage.
 3. **Demonstrate CoW advantage** — show that copy-on-write overlays
-   eliminate the dependency-installation tax that worktree-based
-   approaches incur.
-4. **Catch regressions** — track results over time in CI so that
-   performance regressions are detected early.
+   eliminate the dependency-installation tax and share build caches.
+4. **Measure filesystem performance** through realistic operations:
+   file reads, grep, writes, builds, and incremental rebuilds.
+5. **Catch regressions** over time via CI tracking.
+
+## Architecture
+
+### Agent benchmark mode (primary)
+
+The primary benchmark mode drives a real agent through a multi-step
+coding session:
+
+```
+┌──────────────┐     LLM requests     ┌──────────────────┐
+│  Agent       │ ──────────────────→   │  llm-api-proxy   │
+│  (claude,    │                       │  test-server     │
+│   codex)     │ ←──────────────────   │                  │
+│              │     Scripted          │  --scenario file │
+│              │     responses         │  --request-log   │
+└──────────────┘                       └──────────────────┘
+       │
+       │ Vanilla: launched directly with ANTHROPIC_BASE_URL
+       │ AH:     launched via ah agent start --llm-api-proxy-url
+       │
+       ▼
+  Real file operations in the workspace
+  (read, write, grep, build, test)
+```
+
+Both vanilla and AH runs use the **same agent binary**, the **same
+scenario**, and the **same mock server**.  The only difference is
+whether Agent Harbor wraps the execution.
+
+**Vanilla baseline**: The agent is launched directly in a git worktree
+with environment variables pointing to the mock server:
+
+```bash
+ANTHROPIC_BASE_URL=http://localhost:$PORT \
+ANTHROPIC_API_KEY=bench-session \
+claude "Implement the task" --print
+```
+
+**AH baseline**: The agent is launched through Agent Harbor:
+
+```bash
+ah agent start --agent claude-code \
+  --llm-api-proxy-url http://localhost:$PORT \
+  --fs-snapshots zfs \
+  --prompt "Implement the task"
+```
+
+### Sandbox benchmark mode (supplementary)
+
+A faster mode that runs `ah agent sandbox -- <test_command>` without
+the mock server.  Measures raw provider overhead on build/test
+commands.  Good for CI regression detection.
+
+```bash
+ah agent sandbox --fs-snapshots zfs -- sh -c 'make clean && make'
+```
 
 ## What We Measure
 
-### 1. Wall-clock time
+### Timing metrics (agent mode)
 
-Total time from "I want an isolated workspace" to "the command finished and
-everything is cleaned up." This includes workspace provisioning, dependency
-installation, command execution, and cleanup.
+The mock server logs every LLM request with an RFC3339 timestamp.
+The gaps between consecutive requests reveal how long the agent spent
+executing tools — this is where filesystem overhead shows up.
 
-### 2. Phase breakdown
+| Metric | Definition | What it reveals |
+|--------|-----------|-----------------|
+| **T_startup** | Agent spawn → first LLM request | Agent init + workspace mount overhead |
+| **T_first_tool** | 1st request → 2nd request | First tool execution round-trip |
+| **T_build_gap** | Largest inter-request gap | Build/test execution time through overlay |
+| **T_total** | First request → last request | Total agent session time |
+| **Per-step gaps** | Delta between each request pair | Per-operation filesystem overhead |
 
-Each run is decomposed into phases so developers can see **where** time is
-spent:
+### Phase breakdown (sandbox mode)
 
-| Phase                   | Vanilla (git worktree) | AH sandbox (CoW)     | AH sandbox (git)   |
-| ----------------------- | ---------------------- | -------------------- | ------------------ |
-| **workspace_provision** | `git worktree add`     | Snapshot/clone       | Shadow worktree    |
-| **dep_setup**           | pip/npm install        | (shared via CoW — 0) | pip/npm install    |
-| **sandbox_setup**       | —                      | Namespace, cgroups   | Namespace, cgroups |
-| **command**             | build/test             | build/test           | build/test         |
-| **cleanup**             | `git worktree remove`  | Provider cleanup     | Shadow cleanup     |
+Each run is decomposed via `tracing::info!` log lines from
+`ah agent sandbox` (target: `ah::sandbox::phases`):
 
-**Important**: The `ah-git` provider creates a git worktree (not a CoW
-overlay), so it incurs the same dependency-installation tax as vanilla.
-The benchmark harness prepends `worktree_setup_command` to the sandbox
-command for this provider.
+| Phase | What it measures |
+|-------|-----------------|
+| **workspace_provision** | Snapshot/clone/worktree creation |
+| **dep_setup** | pip/npm install in worktree (CoW skips this) |
+| **sandbox_setup** | Namespace, cgroups, network isolation |
+| **command** | Build/test command execution |
+| **cleanup** | Snapshot/worktree teardown |
 
-For AH runs, phases are extracted from structured `tracing::info!` log
-lines emitted by `ah agent sandbox` (target: `ah::sandbox::phases`). For
-vanilla runs, phases are measured by timing each step in the Python harness.
+### Filesystem cost
 
-### 3. Filesystem cost
+Disk usage of each workspace measured from inside the sandbox before
+cleanup.  For CoW providers, `du` reflects only the delta (modified
+files).  For worktrees, `du` reflects the full copy + installed deps.
 
-Disk usage of each workspace after the command completes, before cleanup:
+### Workspace integrity
 
-- **Vanilla worktree**: Full working-tree copy + installed dependencies.
-  Git shares object storage via alternates, but the working tree is a
-  full copy. `du -sb` captures this accurately.
-- **AH with CoW overlay (ZFS, AgentFS FUSE/interpose)**: `du` on the
-  overlay mount reflects only modified/added files (the "delta").
-  The base is shared via CoW.
-- **AH with git provider**: Shadow worktree — similar to vanilla in terms
-  of working-tree copy cost.
+For all non-in-place configs, the harness verifies the original
+workspace was not modified after the run.
 
-### 4. Comparison axes
+### Outcome validation
 
-The report presents results along two independent axes:
-
-**Axis 1 — Sandbox overhead** (snapshot engine held constant or disabled):
-
-| Config        | Sandbox | Snapshots          | Shows                 |
-| ------------- | ------- | ------------------ | --------------------- |
-| `in-place`    | No      | No                 | Absolute baseline     |
-| `vanilla`     | No      | N/A (git worktree) | Traditional isolation |
-| `ah-in-place` | Yes     | Disabled           | Pure sandbox overhead |
-
-**Axis 2 — Snapshot engine comparison** (sandbox always enabled):
-
-| Config                 | Engine             | Type                        |
-| ---------------------- | ------------------ | --------------------------- |
-| `ah-git`               | Git shadow commits | Worktree (not CoW)          |
-| `ah-zfs`               | ZFS                | CoW (snapshot + clone)      |
-| `ah-btrfs`             | Btrfs              | CoW (subvolume snapshot)    |
-| `ah-agentfs-fuse`      | AgentFS FUSE       | CoW (user-space overlay)    |
-| `ah-agentfs-interpose` | AgentFS interpose  | CoW (library interposition) |
-
-For each engine, the report shows both the **time overhead** and the
-**disk usage cost** compared to vanilla and to other engines.
-
-### 5. Outcome validation
-
-Every benchmark run validates that the test command succeeded (exit
-code 0). Runs with non-zero exit codes are excluded from aggregate
-statistics and flagged in the report. This prevents silent failures
-from producing misleading results (e.g., a command that fails
-immediately appearing artificially fast).
-
-### 6. Workspace integrity
-
-For all non-in-place configurations, the harness verifies that the
-original workspace was not modified after the sandbox run. This is a
-correctness check — Agent Harbor should never write to the base repo
-when using snapshot isolation.
+Every run validates exit code = 0.  Runs with non-zero exit codes
+are excluded from aggregates and flagged in the report.
 
 ## Configuration Matrix
 
-| Config                 | How it runs                                         | What it measures                 |
-| ---------------------- | --------------------------------------------------- | -------------------------------- |
-| `in-place`             | Test command directly in base repo                  | Absolute baseline (no isolation) |
-| `vanilla`              | `git worktree add` + dep setup + test + cleanup     | Traditional isolation baseline   |
-| `ah-in-place`          | `ah agent sandbox --fs-snapshots disable`           | Pure sandbox overhead            |
-| `ah-git`               | `ah agent sandbox --fs-snapshots git`               | Git shadow-commit provider       |
-| `ah-zfs`               | `ah agent sandbox --fs-snapshots zfs`               | ZFS snapshot + clone             |
-| `ah-btrfs`             | `ah agent sandbox --fs-snapshots btrfs`             | Btrfs subvolume snapshot         |
-| `ah-agentfs-fuse`      | `ah agent sandbox --fs-snapshots agentfs-fuse`      | AgentFS FUSE overlay             |
-| `ah-agentfs-interpose` | `ah agent sandbox --fs-snapshots agentfs-interpose` | AgentFS interpose overlay        |
+### Overhead comparison (how much does each AH layer cost?)
 
-Not all configs are available on all platforms or for all repo locations.
-The harness probes availability per-repo (via `ah agent fs status`) and
-skips unavailable configs with a clear message.
+| Config | Sandbox | Snapshots | What it shows |
+|--------|---------|-----------|---------------|
+| `in-place` | No | No | Absolute baseline |
+| `vanilla` | No | Git worktree | Traditional isolation |
+| `ah-in-place` | Yes | Disabled | Pure sandbox overhead |
+
+### Snapshot engine comparison (which engine is fastest?)
+
+| Config | Engine | Type |
+|--------|--------|------|
+| `ah-git` | Git shadow commits | Worktree (not CoW) |
+| `ah-zfs` | ZFS | CoW snapshot + clone |
+| `ah-btrfs` | Btrfs | CoW subvolume snapshot |
+| `ah-agentfs-fuse` | AgentFS FUSE | CoW user-space overlay |
+| `ah-agentfs-interpose` | AgentFS interpose | CoW library interposition |
+
+## Pre-Warming Levels
+
+The benchmark supports three warmup levels to show how CoW overlays
+scale with workspace maturity:
+
+### Level 0: source-only
+
+Just the git clone.  No dependencies installed, no build artifacts.
+Shows the full cold-start cost.  This is the worst case for worktrees
+(must install all deps) and the best demonstration of CoW advantage
+(deps are shared from the base).
+
+### Level 1: deps-installed
+
+`setup_command` has been run (pip install, npm install, etc.).
+Dependencies are in the base workspace.  CoW overlays share them
+automatically.  Worktrees must reinstall.
+
+### Level 2: deps-and-build (default)
+
+Both `setup_command` and `test_command` have been run once.  Build
+caches (target/, \_\_pycache\_\_, .o files) are warm.  CoW overlays
+share build artifacts, enabling incremental builds.  Worktrees start
+from scratch.
+
+The report shows all three levels to demonstrate the scaling advantage
+of CoW as the base workspace grows.
+
+## Scenario Design
+
+Each benchmark scenario scripts a realistic multi-step development
+session targeting 30-60 seconds of wall-clock time with 8-15 tool
+calls.  The scenario must exercise:
+
+1. **File reads** — read several source files (tests read throughput)
+2. **Grep/search** — search for patterns across files (tests AgentFS
+   read performance and metadata operations)
+3. **File writes** — modify existing files, create new files (tests
+   CoW write behavior)
+4. **Build** — compile or prepare the project (tests build performance
+   through the overlay, largest single time gap)
+5. **Test execution** — run the test suite (tests command execution
+   through sandbox)
+6. **Iteration** — modify code and rebuild (tests incremental build
+   through CoW overlay, exercises write-after-read paths)
+
+The scenario uses `time <command>` wrappers where possible to get
+command-level timing visible in the output.
+
+### Scenario format
+
+Scenarios use the standard `llm-api-proxy` test-server YAML format.
+The mock server receives LLM requests from the agent and returns
+scripted responses that instruct the agent to perform specific
+operations.
+
+## Project Selection
+
+### Criteria
+
+1. **Reliable test suite** — tests must pass consistently (exit 0).
+2. **Meaningful build time** — target 5-60 seconds for builds.
+3. **Non-trivial file count** — enough files that `git worktree add`
+   takes measurable time and CoW savings are visible.
+4. **Diverse ecosystems** — interpreted (Python), compiled (Rust, C),
+   dependency-heavy (pip/npm) and standalone.
+
+### Catalog
+
+Defined in `bench/projects.toml` with per-project:
+- `repo_url` / `commit_sha` — reproducible clone target
+- `setup_command` — install deps in base repo
+- `test_command` — build/test command for sandbox mode
+- `worktree_setup_command` — dep setup for fresh worktrees
+- `scenario_file` — scenario YAML for agent mode
+- `initial_prompt` — prompt for the agent
 
 ## Test Infrastructure
 
 ### Test filesystem (development)
 
-By default, the benchmark clones projects into the test filesystem created
-by `just create-test-filesystems`. This is a file-backed filesystem (ZFS
-pool `AH_test_zfs`, Btrfs loop mount, AgentFS FUSE mount) that provides
-all snapshot providers in a controlled environment.
+By default, projects are cloned into the test filesystem created by
+`just create-test-filesystems`:
+- ZFS: `/AH_test_zfs/test_dataset`
+- Btrfs: `~/.cache/agent-harbor/btrfs_mount/test_subvol`
+- AgentFS FUSE: worktree-specific mount from `daemonctl print-mount-point`
 
-The test filesystem introduces a small performance penalty because it
-resides on a file within the host filesystem, but this penalty is
-consistent across all configurations and does not affect relative
-comparisons.
+The `ah-fs-snapshots-daemon` (started via
+`just start-ah-fs-snapshots-daemon`) manages snapshot operations.
 
-The benchmark uses the test instance of `ah-fs-snapshots-daemon` started
-via `just start-ah-fs-snapshots-daemon`, which isolates snapshot
-operations to the test datasets (`AH_test_zfs/test_dataset`,
-`btrfs_mount/test_subvol`).
+### System-wide mode
 
-### System-wide mode (production)
-
-With `--system-wide`, the benchmark clones projects into a user-specified
-directory on the real filesystem and uses the system-wide Agent Harbor
-daemon. This mode produces results representative of actual end-user
-performance but requires a running system daemon and appropriate
-filesystem setup.
-
-```bash
-# Development mode (default) — uses test filesystems
-just bench-ah
-
-# System-wide mode — uses real filesystem + system daemon
-just bench-ah -- --system-wide --repo-cache /path/on/zfs/volume
-```
-
-## Project Selection
-
-### Selection Criteria
-
-1. **Open-source** with a stable tagged release (pinned commit).
-2. **Reliable test suite** — tests must pass consistently (exit code 0).
-   Projects with flaky tests are unsuitable.
-3. **Meaningful build/test time** — target 5-60 seconds so benchmark
-   noise is small relative to signal.
-4. **Diverse language/ecosystem mix** — interpreted with dependencies
-   (Python, Node.js), compiled (Rust, C), standalone.
-5. **Dependency patterns** — some projects have heavy dependency trees
-   (the "worktree tax" for pip/npm), others have none.
-6. **Non-trivial project size** — small toy projects don't represent
-   real-world workloads. Projects should have enough files and build
-   complexity to exercise filesystem operations meaningfully.
-
-### Project Catalog
-
-Defined in `bench/projects.toml`. Each project specifies:
-
-| Field                     | Purpose                                               |
-| ------------------------- | ----------------------------------------------------- |
-| `repo_url` / `commit_sha` | Reproducible clone target                             |
-| `setup_command`           | One-time setup in base repo (install deps, configure) |
-| `test_command`            | Build/test command to benchmark                       |
-| `worktree_setup_command`  | Dep setup for fresh worktrees/git-shadows             |
-
-The `worktree_setup_command` is the "worktree tax" — for CoW overlays,
-this cost is zero because the base deps are shared via the overlay. For
-vanilla worktrees and the `ah-git` provider (which also creates worktrees),
-this cost is significant.
-
-## Warmup Strategy
-
-Before benchmark runs, the base repo is warmed in two steps:
-
-1. **Warm deps**: Run `setup_command` (pip install, npm install, configure)
-2. **Warm build**: Run `test_command` once (primes target/, \_\_pycache\_\_,
-   .o files)
-
-This ensures CoW snapshot providers share a warm base. Vanilla worktrees
-and `ah-git` start from scratch — which is the real-world penalty we
-measure.
-
-The warmup steps are logged in the benchmark output so the report shows
-that they were executed.
-
-## Benchmark Scenarios
-
-For future full-agent E2E benchmarks, scenario YAML files in
-`bench/scenarios/` script multi-step coding sessions driven through the
-`llm-api-proxy` mock server. Each scenario simulates a realistic agent
-workflow:
-
-1. Read project structure and source files
-2. Modify code (add a function, fix a bug)
-3. Run build / compile
-4. Run test suite
-5. Iterate on failures
-
-These scenarios exercise the full Agent Harbor pipeline including session
-recording, command tracing, and auto-snapshots. The mock server's
-nanosecond-precision timestamps allow measuring time-to-first-thought,
-inter-tool gaps, and build wait times.
-
-## Phase Instrumentation
-
-### AH sandbox phases (Rust)
-
-`ah agent sandbox` emits structured log lines at INFO level with
-target `ah::sandbox::phases`:
-
-```
-INFO ah::sandbox::phases: phase="workspace_ready" elapsed_ms=142 provider="Zfs" working_copy="CowOverlay" Sandbox workspace prepared
-```
-
-The benchmark harness sets `RUST_LOG=warn,ah::sandbox::phases=info` to
-capture only these lines without impacting performance with verbose
-debug logging.
-
-Phase boundaries:
-
-- `start` — entry to sandbox run
-- `workspace_ready` — snapshot/workspace provisioned
-- `sandbox_ready` — namespace/cgroups configured
-- `command_start` — child process about to spawn
-- `command_end` — child process exited
-- `cleanup_done` — workspace cleanup complete
-
-### Vanilla phases (Python)
-
-The Python harness times each step with `time.time_ns()`:
-`git worktree add` → `worktree_setup_command` → `test_command` →
-`du -sb` → `git worktree remove`.
+With `--system-wide`, the harness uses the real filesystem and
+system daemon.  Produces results representative of end-user
+performance.
 
 ## Output Format
 
-### 1. `bench-results.json` — CI tracking
+### `bench-results.json` — CI tracking
 
 Compatible with `github-action-benchmark` (`customSmallerIsBetter`).
-Includes wall-clock medians, per-phase medians, and disk usage per
-config/project combination.
+Includes wall-clock medians, per-phase medians, timing metrics, and
+disk usage per config/project/warmup-level combination.
 
-### 2. `bench-results-detailed.json` — Full data
+### `bench-results-detailed.json` — Full data
 
-Nested structure with per-run details including phases, disk usage,
-exit codes, errors, and workspace integrity results.
+Nested structure with per-run details: phases, disk usage, exit codes,
+timing metrics (T_startup, T_first_tool, per-step gaps), errors,
+workspace integrity results.
 
-### 3. `bench-results.html` — Human-readable report
+### `bench-results.html` — Human-readable report
 
-Self-contained HTML page with:
-
-- **Stacked bar chart**: Phase breakdown per config (workspace=blue,
-  deps=yellow, sandbox=orange, command=green, cleanup=gray)
-- **Phase columns**: Individual phase durations in the comparison table
-- **Disk usage section**: Per-config disk cost with bar chart
-- **vs-vanilla ratios**: Color-coded (green ≤1.05x, yellow ≤1.20x,
-  red >1.20x)
-- **Workspace integrity**: Pass/fail indicator
-- **Failure counts**: Number of runs excluded due to non-zero exit codes
+Self-contained HTML with:
+- **Sandbox benchmarks**: Stacked phase bars, disk usage, vs-vanilla ratios
+- **Agent benchmarks**: Request timeline, inter-request gaps, T_startup /
+  T_first_tool / T_build_gap comparison
+- **Warmup comparison**: Side-by-side results across warmup levels
 
 ## CI Integration
 
 GitHub Actions workflow (`.github/workflows/benchmarks.yml`):
-
 - Runs on `[self-hosted, nixos, x86-64-v3, bare-metal]`
-- Triggered on pushes to `main` that touch relevant crates, or manual
-  dispatch
-- Sets up test filesystems and daemon before running benchmarks
-- Builds release binaries, runs benchmarks with 5 measured runs
-- Stores results via `benchmark-action/github-action-benchmark` to
-  `gh-pages` at `dev/bench/`
-- 115% alert threshold for regressions
+- Sets up test filesystems and daemon
+- Builds release binaries
+- Runs both sandbox and agent benchmarks
+- Stores results via `benchmark-action/github-action-benchmark`
 
 ## Running Locally
 
 ```bash
-# Prerequisites: start the daemon and create test filesystems
+# Prerequisites
 just clean-restart-ah-fs-snapshots-daemon
 
-# Quick run with one project
-just bench-ah -- --projects lua --configs in-place,vanilla --runs 2
+# Sandbox benchmarks (fast)
+just bench-ah -- --mode sandbox --projects lua
 
-# Full run with HTML report
-just bench-ah-report
+# Agent benchmarks (full pipeline)
+just bench-ah -- --mode agent --projects lua --agent claude-code
 
-# System-wide mode (real filesystem, system daemon)
+# Full run with all warmup levels
+just bench-ah-report -- --warmup-level all
+
+# System-wide mode
 just bench-ah -- --system-wide --repo-cache /path/on/zfs
 ```
-
-The harness auto-builds required binaries (`ah`) if they are not found.
 
 ## License
 

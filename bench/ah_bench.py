@@ -124,6 +124,8 @@ class ProjectDef:
     language: str
     category: str
     description: str
+    scenario_file: str = ""
+    initial_prompt: str = ""
 
 
 def load_projects(catalog_path: Path) -> dict[str, ProjectDef]:
@@ -151,6 +153,8 @@ def load_projects(catalog_path: Path) -> dict[str, ProjectDef]:
             language=attrs.get("language", "unknown"),
             category=attrs.get("category", "unknown"),
             description=attrs.get("description", ""),
+            scenario_file=attrs.get("scenario_file", ""),
+            initial_prompt=attrs.get("initial_prompt", ""),
         )
     return projects
 
@@ -178,6 +182,8 @@ def _parse_projects_toml_fallback(catalog_path: Path) -> dict[str, ProjectDef]:
                 language=current_attrs.get("language", "unknown"),
                 category=current_attrs.get("category", "unknown"),
                 description=current_attrs.get("description", ""),
+                scenario_file=current_attrs.get("scenario_file", ""),
+                initial_prompt=current_attrs.get("initial_prompt", ""),
             )
 
     header_re = re.compile(r"^\[projects\.(\w+)\]")
@@ -363,14 +369,27 @@ def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
         print(f"  Interpose pre-spawn failed (non-critical): {e}")
 
 
-def warm_project(project: ProjectDef, repo_dir: Path) -> None:
-    """Warm deps and build cache in the base repo."""
+def warm_project(project: ProjectDef, repo_dir: Path, level: str = "full") -> None:
+    """Warm deps and build cache in the base repo.
+
+    Levels:
+        source-only: No warming (just the clone)
+        deps: Run setup_command (install deps)
+        full: Run setup_command + test_command (warm build cache)
+    """
+    if level == "source-only":
+        print(f"  Warmup: source-only (no deps, no build)")
+        return
+
     if project.setup_command:
         print(f"  Warming deps: {project.setup_command[:60]}...")
         subprocess.run(
             project.setup_command, shell=True, cwd=str(repo_dir),
             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
+
+    if level == "deps":
+        return
 
     print(f"  Warming build: {project.test_command[:60]}...")
     subprocess.run(
@@ -594,6 +613,294 @@ def run_ah_sandbox(
             config_name=config.name, project_name=project.name,
             wall_clock_ms=0, exit_code=-1, phases={}, error=str(e),
         )
+
+
+# ---------------------------------------------------------------------------
+# Mock LLM server management
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class MockServer:
+    process: subprocess.Popen[bytes]
+    port: int
+    request_log: Path
+
+    def stop(self) -> None:
+        if self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+
+def start_mock_server(
+    proxy_binary: Path,
+    scenario_file: Path,
+    request_log: Path,
+    agent_type: str = "claude-code",
+) -> MockServer:
+    """Start the llm-api-proxy test server and return its port."""
+    port = _find_free_port()
+
+    cmd = [
+        str(proxy_binary),
+        "test-server",
+        "--port", str(port),
+        "--scenario-file", str(scenario_file),
+        "--agent-type", agent_type,
+        "--request-log", str(request_log),
+        "--minimize-logs",
+    ]
+
+    env = os.environ.copy()
+    env["RUST_LOG"] = "warn"
+
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+    )
+    atexit.register(lambda: _kill_proc(proc))
+    _wait_for_port(port, timeout=10.0, proc=proc)
+
+    return MockServer(process=proc, port=port, request_log=request_log)
+
+
+def _find_free_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _wait_for_port(port: int, timeout: float = 10.0, proc: subprocess.Popen | None = None) -> None:
+    import socket
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc and proc.poll() is not None:
+            stderr = proc.stderr.read().decode(errors="replace") if proc.stderr else ""
+            raise RuntimeError(f"Mock server exited early (rc={proc.returncode}): {stderr[:500]}")
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise TimeoutError(f"Mock server did not start on port {port} within {timeout}s")
+
+
+def _kill_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+# ---------------------------------------------------------------------------
+# Agent benchmark mode — scenario-driven with mock LLM server
+# ---------------------------------------------------------------------------
+
+
+def run_agent_vanilla(
+    project: ProjectDef,
+    repo_dir: Path,
+    work_dir: Path,
+    mock_port: int,
+    request_log: Path,
+    agent_name: str,
+    run_index: int,
+) -> RunResult:
+    """Run a real agent in a git worktree with the mock LLM server (vanilla baseline)."""
+    wt_path: Path | None = None
+    phases: dict[str, float] = {}
+    spawn_ns = time.time_ns()
+
+    try:
+        # Phase 1: Workspace provisioning
+        wt_path = create_vanilla_worktree(repo_dir, work_dir, run_index)
+        t1 = time.time_ns()
+        phases["workspace_provision"] = round((t1 - spawn_ns) / 1e6, 2)
+
+        # Phase 2: Dependency setup
+        if project.worktree_setup_command:
+            subprocess.run(
+                project.worktree_setup_command, shell=True, cwd=str(wt_path),
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=TIMEOUT_SEC,
+            )
+        t2 = time.time_ns()
+        phases["dep_setup"] = round((t2 - t1) / 1e6, 2)
+
+        # Phase 3: Launch the agent pointed at the mock server
+        # Clear request log before this run.
+        request_log.write_text("")
+
+        env = os.environ.copy()
+        env["ANTHROPIC_BASE_URL"] = f"http://127.0.0.1:{mock_port}"
+        env["ANTHROPIC_API_KEY"] = "bench-session-vanilla"
+        env["OPENAI_BASE_URL"] = f"http://127.0.0.1:{mock_port}/v1"
+        env["OPENAI_API_KEY"] = "bench-session-vanilla"
+
+        agent_cmd = _build_agent_command(agent_name, project.initial_prompt)
+        if not agent_cmd:
+            return RunResult(
+                config_name="vanilla", project_name=project.name,
+                wall_clock_ms=0, exit_code=-1, phases=phases,
+                error=f"Agent '{agent_name}' not found on PATH",
+            )
+
+        result = subprocess.run(
+            agent_cmd, cwd=str(wt_path),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=env, timeout=TIMEOUT_SEC,
+        )
+        t3 = time.time_ns()
+        phases["command"] = round((t3 - t2) / 1e6, 2)
+
+        # Extract timing from mock server request log.
+        timings = extract_timings(request_log, spawn_ns)
+
+        disk_usage = measure_dir_size(wt_path)
+
+        # Phase 4: Cleanup
+        remove_vanilla_worktree(repo_dir, wt_path)
+        wt_path = None
+        t4 = time.time_ns()
+        phases["cleanup"] = round((t4 - t3) / 1e6, 2)
+
+        wall_ms = round((t4 - spawn_ns) / 1e6, 2)
+        return RunResult(
+            config_name="vanilla",
+            project_name=project.name,
+            wall_clock_ms=wall_ms,
+            exit_code=result.returncode,
+            phases=phases,
+            disk_usage_bytes=disk_usage,
+            timings=timings,
+        )
+
+    except subprocess.TimeoutExpired:
+        return RunResult(
+            config_name="vanilla", project_name=project.name,
+            wall_clock_ms=round((time.time_ns() - spawn_ns) / 1e6, 2),
+            exit_code=-1, phases=phases, error=f"timeout after {TIMEOUT_SEC}s",
+        )
+    except Exception as e:
+        return RunResult(
+            config_name="vanilla", project_name=project.name,
+            wall_clock_ms=0, exit_code=-1, phases={}, error=str(e),
+        )
+    finally:
+        if wt_path and wt_path.exists():
+            remove_vanilla_worktree(repo_dir, wt_path)
+
+
+_AH_AGENT_NAMES = {"claude-code": "claude", "codex": "codex", "opencode": "opencode"}
+
+
+def run_agent_ah(
+    project: ProjectDef,
+    repo_dir: Path,
+    config: BenchConfig,
+    ah_binary: Path,
+    mock_port: int,
+    request_log: Path,
+    agent_name: str = "claude-code",
+) -> RunResult:
+    """Run a real agent through 'ah agent start' with the mock LLM server."""
+    assert config.fs_snapshots is not None
+
+    # Clear request log.
+    request_log.write_text("")
+
+    ah_agent = _AH_AGENT_NAMES.get(agent_name, agent_name)
+
+    cmd: list[str] = [str(ah_binary), "agent", "start"]
+    cmd += ["--agent", ah_agent]
+    cmd += ["--llm-api-proxy-url", f"http://127.0.0.1:{mock_port}"]
+    cmd += ["--fs-snapshots", config.fs_snapshots]
+    cmd += ["--working-copy", "auto"]
+    cmd += ["--headless"]
+    if project.initial_prompt:
+        cmd += ["--prompt", project.initial_prompt]
+
+    env = os.environ.copy()
+    env["RUST_LOG"] = "warn,ah::sandbox::phases=info"
+    if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
+        socket = _find_daemon_socket(ah_binary)
+        if socket:
+            env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
+
+    try:
+        spawn_ns = time.time_ns()
+        result = subprocess.run(
+            cmd, cwd=str(repo_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env, timeout=TIMEOUT_SEC,
+        )
+        wall_ns = time.time_ns() - spawn_ns
+
+        stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+        phases = extract_phases_from_log(stderr_text)
+        timings = extract_timings(request_log, spawn_ns)
+
+        workspace_dirty = None
+        if config.fs_snapshots != "disable":
+            workspace_dirty = check_workspace_clean(repo_dir)
+
+        return RunResult(
+            config_name=config.name,
+            project_name=project.name,
+            wall_clock_ms=round(wall_ns / 1e6, 2),
+            exit_code=result.returncode,
+            phases=phases,
+            timings=timings,
+            workspace_dirty=workspace_dirty,
+        )
+
+    except subprocess.TimeoutExpired:
+        return RunResult(
+            config_name=config.name, project_name=project.name,
+            wall_clock_ms=round((time.time_ns() - spawn_ns) / 1e6, 2),
+            exit_code=-1, phases={}, error=f"timeout after {TIMEOUT_SEC}s",
+        )
+    except Exception as e:
+        return RunResult(
+            config_name=config.name, project_name=project.name,
+            wall_clock_ms=0, exit_code=-1, phases={}, error=str(e),
+        )
+
+
+def _build_agent_command(agent_name: str, prompt: str) -> list[str] | None:
+    """Build the CLI command for a vanilla agent launch."""
+    if agent_name == "claude-code":
+        binary = shutil.which("claude")
+        if not binary:
+            return None
+        cmd = [binary, "--print"]
+        if prompt:
+            cmd.append(prompt)
+        return cmd
+    elif agent_name == "codex":
+        binary = shutil.which("codex")
+        if not binary:
+            return None
+        cmd = [binary, "exec"]
+        if prompt:
+            cmd.append(prompt)
+        return cmd
+    elif agent_name == "opencode":
+        binary = shutil.which("opencode")
+        if not binary:
+            return None
+        cmd = [binary]
+        if prompt:
+            cmd += ["--prompt", prompt]
+        return cmd
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -850,9 +1157,12 @@ def _find_fuse_mount() -> Path | None:
     runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
     for pattern in [f"{runtime}/agentfs-*"]:
         for p in sorted(glob.glob(pattern)):
-            control = Path(p) / ".agentfs" / "control"
-            if control.exists():
-                return Path(p)
+            try:
+                control = Path(p) / ".agentfs" / "control"
+                if control.exists():
+                    return Path(p)
+            except OSError:
+                continue  # Stale FUSE mount
 
     # Fallback: persistent test mount.
     persistent = Path.home() / ".cache/agent-harbor/fuse_mount"
@@ -981,6 +1291,19 @@ def main() -> None:
         "--system-wide", action="store_true",
         help="Use system-wide daemon and real filesystem (not test filesystems)",
     )
+    parser.add_argument(
+        "--mode", default="sandbox", choices=["sandbox", "agent", "all"],
+        help="Benchmark mode: sandbox (fast), agent (full pipeline), all (both)",
+    )
+    parser.add_argument(
+        "--warmup-level", default="full",
+        choices=["source-only", "deps", "full"],
+        help="Pre-warming level: source-only, deps (setup_command), full (deps+build)",
+    )
+    parser.add_argument(
+        "--agent", default="claude-code",
+        help="Agent to benchmark in agent mode (claude-code, codex, opencode)",
+    )
 
     args = parser.parse_args()
 
@@ -1026,6 +1349,15 @@ def main() -> None:
             shutil.rmtree(str(tmp_root), ignore_errors=True)
     atexit.register(cleanup)
 
+    # Resolve proxy binary for agent mode.
+    proxy_binary = None
+    if args.mode in ("agent", "all"):
+        proxy_binary = ensure_binary("llm-api-proxy", args.proxy_binary)
+        print(f"llm-api-proxy binary: {proxy_binary}")
+
+    logs_dir = tmp_root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+
     # Collect results.
     all_results: dict[str, dict[str, list[RunResult]]] = {}
 
@@ -1036,14 +1368,20 @@ def main() -> None:
         default_repo_dir = clone_project(project, repo_cache)
 
         # Warm the base repo: install deps + prime build cache.
-        warm_project(project, default_repo_dir)
+        warm_project(project, default_repo_dir, args.warmup_level)
 
         all_results[project_name] = {}
 
         # Track which test-FS repo dirs we've cloned + warmed.
         warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
 
-        for config in configs:
+        # --- Sandbox benchmark mode ---
+        if args.mode not in ("sandbox", "all"):
+            configs_to_run: list[BenchConfig] = []
+        else:
+            configs_to_run = configs
+
+        for config in configs_to_run:
             # Determine the appropriate repo dir for this config.
             repo_dir_for_config = _get_repo_dir_for_config(
                 config, project, repo_cache, test_fs_roots, args.system_wide,
@@ -1057,7 +1395,7 @@ def main() -> None:
             if fs_key not in warmed_dirs:
                 repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                 repo_dir = clone_project(project, repo_dir_for_config.parent)
-                warm_project(project, repo_dir)
+                warm_project(project, repo_dir, args.warmup_level)
                 warmed_dirs[fs_key] = repo_dir
             else:
                 repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
@@ -1104,6 +1442,73 @@ def main() -> None:
             failed = agg.get("failed", 0)
             fail_str = f" ({failed} failed)" if failed else ""
             print(f"    Median: {agg.get('median_ms', 'N/A')}ms{fail_str}")
+
+        # --- Agent benchmark mode ---
+        if args.mode in ("agent", "all") and project.scenario_file and proxy_binary:
+            scenario_path = REPO_ROOT / project.scenario_file
+            if not scenario_path.exists():
+                print(f"  Agent mode: SKIPPED (scenario not found: {scenario_path})")
+            else:
+                request_log = logs_dir / f"{project_name}-agent-requests.jsonl"
+
+                # Start mock server.
+                mock_server = start_mock_server(
+                    proxy_binary, scenario_path, request_log,
+                    agent_type="claude-code",
+                )
+                print(f"  Mock LLM server on port {mock_server.port}")
+
+                try:
+                    # Vanilla agent run.
+                    agent_key = f"agent-vanilla"
+                    print(f"  Config: {agent_key}")
+                    agent_results: list[RunResult] = []
+                    all_results[project_name][agent_key] = agent_results
+
+                    for i in range(args.runs):
+                        print(f"    Run {i + 1}/{args.runs} ...", end="", flush=True)
+                        result = run_agent_vanilla(
+                            project, default_repo_dir, work_dir,
+                            mock_server.port, request_log, args.agent, 2000 + i,
+                        )
+                        result.config_name = agent_key
+                        agent_results.append(result)
+                        t_info = ""
+                        if result.timings.get("T_total_ms"):
+                            t_info = f" T_total={result.timings['T_total_ms']:.0f}ms"
+                        if result.timings.get("T_startup_ms"):
+                            t_info += f" T_startup={result.timings['T_startup_ms']:.0f}ms"
+                        status = "OK" if result.error is None and result.exit_code == 0 else f"exit={result.exit_code}"
+                        print(f" {result.wall_clock_ms:.0f}ms ({status}){t_info}")
+
+                    # AH agent runs with each snapshot provider.
+                    for config in configs:
+                        if config.in_place or config.fs_snapshots is None:
+                            continue
+                        ah_key = f"agent-{config.name}"
+                        repo_dir = warmed_dirs.get(
+                            _CONFIG_FS_ROOTS.get(config.name, "default"), default_repo_dir
+                        )
+                        print(f"  Config: {ah_key}")
+                        ah_results: list[RunResult] = []
+                        all_results[project_name][ah_key] = ah_results
+
+                        for i in range(args.runs):
+                            print(f"    Run {i + 1}/{args.runs} ...", end="", flush=True)
+                            result = run_agent_ah(
+                                project, repo_dir, config, ah_binary,
+                                mock_server.port, request_log, args.agent,
+                            )
+                            result.config_name = ah_key
+                            ah_results.append(result)
+                            t_info = ""
+                            if result.timings.get("T_total_ms"):
+                                t_info = f" T_total={result.timings['T_total_ms']:.0f}ms"
+                            status = "OK" if result.error is None and result.exit_code == 0 else f"exit={result.exit_code}"
+                            print(f" {result.wall_clock_ms:.0f}ms ({status}){t_info}")
+
+                finally:
+                    mock_server.stop()
 
         print()
 

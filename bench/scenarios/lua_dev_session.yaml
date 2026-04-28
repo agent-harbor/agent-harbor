@@ -1,0 +1,348 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: Lua development session
+#
+# A multi-step coding session that exercises file reads, grep, writes,
+# builds, and iteration. Designed to test AgentFS performance under
+# realistic development patterns.
+#
+# Steps:
+#   1. Read project structure (ls, Makefile)
+#   2. Read source files (lstrlib.c, lmathlib.c)
+#   3. Grep for function patterns
+#   4. Modify source (add a helper function)
+#   5. Build the project (make)
+#   6. Verify the build works
+#   7. Read test output
+#   8. Modify code again (fix/improve)
+#   9. Rebuild (incremental build test)
+#  10. Run final verification
+
+name: lua_dev_session
+description: "Benchmark: Lua multi-step development with reads, grep, builds"
+tags: [benchmark, lua, multi-step]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+
+timeline:
+  # User prompt
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Examine the Lua string library, add a helper function that
+          counts vowels in a string, build the project, verify it works,
+          then optimize the function and rebuild.
+
+  # Step 1: Think and plan
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              I need to:
+              1. Read the project structure and Makefile
+              2. Examine lstrlib.c for string library patterns
+              3. Add a vowel counting function
+              4. Build and test
+              5. Optimize and rebuild
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll start by examining the Lua source structure and string
+              library implementation.
+
+  # Step 2: List project files
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-ls
+      args:
+        command: "ls *.c *.h makefile Makefile 2>/dev/null | head -30"
+      result: |
+        lapi.c lcode.c ldebug.c ldo.c ldump.c lfunc.c lgc.c llex.c
+        lmem.c lobject.c lopcodes.c lparser.c lstate.c lstring.c
+        lstrlib.c ltable.c ltm.c lundump.c lvm.c lzio.c ltests.c
+        lua.c lauxlib.c lbaselib.c ldblib.c liolib.c lmathlib.c
+        loslib.c ltablib.c lutf8lib.c loadlib.c lcorolib.c linit.c
+        lua.h luaconf.h lualib.h lauxlib.h
+        makefile
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: Let me read the Makefile and string library source.
+
+  # Step 3: Read Makefile
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: bench-read-makefile
+      args:
+        path: makefile
+      result: "File read successfully"
+      status: ok
+
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: Standard Lua Makefile. Let me examine the string library.
+      - assistant:
+          - relativeTime: 50
+            content: Now examining the string library implementation.
+
+  # Step 4: Read lstrlib.c
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: bench-read-strlib
+      args:
+        path: lstrlib.c
+      result: "File read successfully"
+      status: ok
+
+  # Step 5: Grep for string function patterns
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-grep-strfuncs
+      args:
+        command: "grep -n 'static int str_' lstrlib.c | head -20"
+      result: |
+        112:static int str_len (lua_State *L) {
+        125:static int str_sub (lua_State *L) {
+        152:static int str_rep (lua_State *L) {
+        198:static int str_reverse (lua_State *L) {
+        212:static int str_lower (lua_State *L) {
+        232:static int str_upper (lua_State *L) {
+        252:static int str_byte (lua_State *L) {
+        274:static int str_char (lua_State *L) {
+      status: ok
+
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              I can see the pattern for string functions. Each is a static
+              function that takes lua_State *L. I'll add str_countvowels
+              following the same pattern.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              I see the string function pattern. Let me also read the math
+              library for comparison, then add the vowel counter.
+
+  # Step 6: Read lmathlib.c for additional patterns
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: bench-read-mathlib
+      args:
+        path: lmathlib.c
+      result: "File read successfully"
+      status: ok
+
+  # Step 7: Grep for registration pattern
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-grep-luareg
+      args:
+        command: "grep -n 'luaL_Reg.*strlib' lstrlib.c | head -5"
+      result: |
+        1510:static const luaL_Reg strlib[] = {
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Now I'll add the vowel counting function to lstrlib.c and
+              register it in the strlib table.
+
+  # Step 8: Write the helper function (append to lstrlib.c)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-write-func
+      args:
+        command: |
+          cat >> lstrlib.c << 'ENDOFCODE'
+
+          /* Count vowels in a string (benchmark helper) */
+          static int str_countvowels (lua_State *L) {
+            size_t l;
+            const char *s = luaL_checklstring(L, 1, &l);
+            int count = 0;
+            size_t i;
+            for (i = 0; i < l; i++) {
+              char c = s[i] | 0x20; /* lowercase */
+              if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u')
+                count++;
+            }
+            lua_pushinteger(L, count);
+            return 1;
+          }
+          ENDOFCODE
+          echo "Function appended"
+      result: "Function appended"
+      status: ok
+
+  - agentEdits:
+      path: lstrlib.c
+      linesAdded: 15
+      linesRemoved: 0
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: Function added. Now building the project.
+
+  # Step 9: Build (this is the main time-consuming step)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-build-1
+      args:
+        command: "make -j$(nproc) MYCFLAGS='-DLUA_USE_LINUX' MYLIBS='-lm -ldl' 2>&1 | tail -5"
+      result: |
+        gcc -o lua lua.o liblua.a -lm -ldl
+        touch all
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: Build succeeded. Let me verify the Lua interpreter works.
+
+  # Step 10: Verify build
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-verify-1
+      args:
+        command: "./lua -e \"print('Build OK, version: ' .. _VERSION)\""
+      result: "Build OK, version: Lua 5.4"
+      status: ok
+
+  # Step 11: Run comprehensive string tests
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-test-strings
+      args:
+        command: |
+          ./lua -e "
+          assert(string.len('hello') == 5)
+          assert(string.upper('hello') == 'HELLO')
+          assert(string.rep('ab', 3) == 'ababab')
+          assert(string.find('hello world', 'world') == 7)
+          assert(string.sub('hello', 2, 4) == 'ell')
+          print('All string tests passed')
+          "
+      result: "All string tests passed"
+      status: ok
+
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              The basic string functions work. Now let me optimize the
+              vowel counter by using a lookup table instead of conditional
+              branches. This requires modifying the file and rebuilding.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Tests pass. Now I'll optimize the vowel counter with a
+              lookup table approach and rebuild.
+
+  # Step 12: Read the file again to plan the edit
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-grep-vowels
+      args:
+        command: "grep -n 'countvowels' lstrlib.c"
+      result: |
+        1520:static int str_countvowels (lua_State *L) {
+      status: ok
+
+  # Step 13: Modify the function (overwrite with optimized version)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-write-optimized
+      args:
+        command: |
+          python3 -c "
+          import re
+          with open('lstrlib.c') as f:
+              content = f.read()
+          # Replace the simple version with lookup table version
+          old = '''static int str_countvowels (lua_State *L) {
+            size_t l;
+            const char *s = luaL_checklstring(L, 1, &l);
+            int count = 0;
+            size_t i;
+            for (i = 0; i < l; i++) {
+              char c = s[i] | 0x20; /* lowercase */
+              if (c == 'a' || c == 'e' || c == 'i' || c == 'o' || c == 'u')
+                count++;
+            }
+            lua_pushinteger(L, count);
+            return 1;
+          }'''
+          new = '''static int str_countvowels (lua_State *L) {
+            static const char vowels[256] = {
+              ['a']=1,['e']=1,['i']=1,['o']=1,['u']=1,
+              ['A']=1,['E']=1,['I']=1,['O']=1,['U']=1
+            };
+            size_t l;
+            const unsigned char *s = (const unsigned char *)luaL_checklstring(L, 1, &l);
+            int count = 0;
+            size_t i;
+            for (i = 0; i < l; i++)
+              count += vowels[s[i]];
+            lua_pushinteger(L, count);
+            return 1;
+          }'''
+          content = content.replace(old, new)
+          with open('lstrlib.c', 'w') as f:
+              f.write(content)
+          print('Function optimized')
+          "
+      result: "Function optimized"
+      status: ok
+
+  - agentEdits:
+      path: lstrlib.c
+      linesAdded: 14
+      linesRemoved: 13
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: Rebuilding with the optimized version.
+
+  # Step 14: Rebuild (incremental — only lstrlib.o should recompile)
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-build-2
+      args:
+        command: "make -j$(nproc) MYCFLAGS='-DLUA_USE_LINUX' MYLIBS='-lm -ldl' 2>&1 | tail -5"
+      result: |
+        gcc -o lua lua.o liblua.a -lm -ldl
+        touch all
+      status: ok
+
+  # Step 15: Final verification
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-final-verify
+      args:
+        command: |
+          ./lua -e "
+          assert(string.len('hello world') == 11)
+          assert(string.upper('test') == 'TEST')
+          print('All verifications passed')
+          "
+      result: "All verifications passed"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Done. Added and optimized a vowel counting function in the
+              Lua string library. The build compiles cleanly and all
+              verifications pass.

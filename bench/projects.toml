@@ -14,6 +14,8 @@
 #   test_command            — The build/test command to benchmark
 #   worktree_setup_command  — Command to set up deps in a fresh worktree
 #                             (the "worktree tax" — CoW overlays skip this)
+#   scenario_file           — Scenario YAML for agent benchmark mode
+#   initial_prompt          — Prompt for the agent in agent mode
 #   language                — Primary language (for reporting)
 #   category                — Benchmark category tag
 #   description             — Why this project is a good benchmark target
@@ -44,6 +46,8 @@ commit_sha = "v5.4.7"
 setup_command = ""
 worktree_setup_command = ""
 test_command = "make clean && make -j$(nproc) MYCFLAGS='-DLUA_USE_LINUX' MYLIBS='-lm -ldl' && ./lua -e 'print(\"OK\")'"
+scenario_file = "bench/scenarios/lua_dev_session.yaml"
+initial_prompt = "Examine the Lua string library, add a helper function that counts vowels in a string, build the project, verify it works, then optimize the function and rebuild."
 language = "c"
 category = "standalone-compiled"
 description = "Minimal C project with zero deps; measures pure sandbox/snapshot overhead"
@@ -54,6 +58,8 @@ commit_sha = "3.2.4"
 setup_command = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' -q 2>/dev/null || .venv/bin/pip install -e . -q"
 worktree_setup_command = "python3 -m venv .venv && .venv/bin/pip install -e . -q"
 test_command = ".venv/bin/python -m pytest tests/test_output.py -x -q --tb=no --no-header -p no:cacheprovider 2>/dev/null || true"
+scenario_file = "bench/scenarios/httpie_dev_session.yaml"
+initial_prompt = "Examine HTTPie's output formatting module, add a helper function that truncates long header values, write a test for it, run the tests, then improve the function and rerun."
 language = "python"
 category = "standalone-interpreted"
 description = "Python CLI tool; lightweight deps, fast tests, measures baseline overhead"

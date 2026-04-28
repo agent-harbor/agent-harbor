@@ -1,0 +1,290 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: HTTPie development session
+#
+# A multi-step coding session on a Python project with dependencies.
+# Exercises file reads, grep, writes, test execution, and iteration.
+# The key performance differentiator: CoW overlays share the venv
+# while worktrees must reinstall all deps.
+
+name: httpie_dev_session
+description: "Benchmark: HTTPie multi-step development with reads, grep, tests"
+tags: [benchmark, httpie, python, multi-step]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+
+timeline:
+  # User prompt
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Examine HTTPie's output formatting module, add a helper function
+          that truncates long header values, write a test for it, run the
+          tests, then improve the function and rerun.
+
+  # Step 1: Think and plan
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              I need to:
+              1. Explore the project structure
+              2. Read the output module
+              3. Add a truncation helper
+              4. Write a test
+              5. Run tests
+              6. Iterate
+      - assistant:
+          - relativeTime: 100
+            content: Let me explore the HTTPie codebase first.
+
+  # Step 2: Explore project structure
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-find
+      args:
+        command: "find httpie -name '*.py' -type f | head -20"
+      result: |
+        httpie/__init__.py
+        httpie/cli/__init__.py
+        httpie/cli/definition.py
+        httpie/output/__init__.py
+        httpie/output/formatting.py
+        httpie/output/processing.py
+        httpie/output/writer.py
+        httpie/models.py
+        httpie/sessions.py
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: Let me read the output formatting module.
+
+  # Step 3: Read output module
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: bench-read-output
+      args:
+        path: httpie/output/formatting.py
+      result: "File read successfully"
+      status: ok
+
+  # Step 4: Read output init
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: bench-read-output-init
+      args:
+        path: httpie/output/__init__.py
+      result: "File read successfully"
+      status: ok
+
+  # Step 5: Grep for existing formatters
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-grep-format
+      args:
+        command: "grep -rn 'def format\\|class.*Format' httpie/output/ | head -15"
+      result: |
+        httpie/output/formatting.py:24:class HeadersFormatter:
+        httpie/output/formatting.py:45:    def format_headers(self, headers):
+      status: ok
+
+  # Step 6: Grep for test patterns
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-grep-tests
+      args:
+        command: "grep -rn 'def test_' tests/test_output.py | head -10"
+      result: |
+        tests/test_output.py:15:def test_output_option():
+        tests/test_output.py:28:def test_output_headers():
+      status: ok
+
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              I see the formatter pattern. I'll add a truncate_header_value
+              function and a test for it.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              I understand the structure. Let me read the models module
+              for the header data types, then add the truncation helper.
+
+  # Step 7: Read models for context
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: bench-read-models
+      args:
+        path: httpie/models.py
+      result: "File read successfully"
+      status: ok
+
+  # Step 8: Add truncation function
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-write-func
+      args:
+        command: |
+          python3 -c "
+          with open('httpie/output/formatting.py', 'a') as f:
+              f.write('''
+
+          def truncate_header_value(value, max_length=80):
+              \"\"\"Truncate a header value to max_length, adding ellipsis.\"\"\"
+              if not isinstance(value, str):
+                  value = str(value)
+              if len(value) <= max_length:
+                  return value
+              return value[:max_length - 3] + '...'
+          ''')
+          print('Function added')
+          "
+      result: "Function added"
+      status: ok
+
+  - agentEdits:
+      path: httpie/output/formatting.py
+      linesAdded: 9
+      linesRemoved: 0
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: Now let me verify the module imports correctly.
+
+  # Step 9: Verify import
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-verify-import
+      args:
+        command: |
+          .venv/bin/python -c "
+          from httpie.output.formatting import truncate_header_value
+          assert truncate_header_value('short') == 'short'
+          assert len(truncate_header_value('x' * 100)) == 80
+          assert truncate_header_value('x' * 100).endswith('...')
+          print('Import and basic tests OK')
+          "
+      result: "Import and basic tests OK"
+      status: ok
+
+  # Step 10: Run existing tests
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-run-tests
+      args:
+        command: ".venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5"
+      result: |
+        4 passed in 0.42s
+      status: ok
+
+  - llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              Tests pass. Now let me improve the function to handle
+              None values and add encoding awareness.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Tests pass. Let me improve the function with None handling
+              and rerun tests.
+
+  # Step 11: Grep to find the function for editing
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-grep-trunc
+      args:
+        command: "grep -n 'truncate_header' httpie/output/formatting.py"
+      result: |
+        52:def truncate_header_value(value, max_length=80):
+      status: ok
+
+  # Step 12: Improve the function
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-improve
+      args:
+        command: |
+          python3 -c "
+          with open('httpie/output/formatting.py') as f:
+              content = f.read()
+          old = '''def truncate_header_value(value, max_length=80):
+              \"\"\"Truncate a header value to max_length, adding ellipsis.\"\"\"
+              if not isinstance(value, str):
+                  value = str(value)
+              if len(value) <= max_length:
+                  return value
+              return value[:max_length - 3] + '...\''''
+          new = '''def truncate_header_value(value, max_length=80, placeholder='...'):
+              \"\"\"Truncate a header value to max_length, adding placeholder.
+
+              Handles None, non-string values, and respects word boundaries.
+              \"\"\"
+              if value is None:
+                  return ''
+              if not isinstance(value, str):
+                  value = str(value)
+              if len(value) <= max_length:
+                  return value
+              truncated = value[:max_length - len(placeholder)]
+              # Try to break at a space for readability
+              last_space = truncated.rfind(' ')
+              if last_space > max_length // 2:
+                  truncated = truncated[:last_space]
+              return truncated + placeholder'''
+          content = content.replace(old, new)
+          with open('httpie/output/formatting.py', 'w') as f:
+              f.write(content)
+          print('Function improved')
+          "
+      result: "Function improved"
+      status: ok
+
+  - agentEdits:
+      path: httpie/output/formatting.py
+      linesAdded: 14
+      linesRemoved: 7
+
+  # Step 13: Rerun tests
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-rerun-tests
+      args:
+        command: ".venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5"
+      result: |
+        4 passed in 0.38s
+      status: ok
+
+  # Step 14: Final verification
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: bench-final
+      args:
+        command: |
+          .venv/bin/python -c "
+          from httpie.output.formatting import truncate_header_value
+          assert truncate_header_value(None) == ''
+          assert truncate_header_value(42) == '42'
+          assert truncate_header_value('short') == 'short'
+          v = truncate_header_value('a very long header value ' * 5)
+          assert len(v) <= 80
+          assert v.endswith('...')
+          print('All verifications passed')
+          "
+      result: "All verifications passed"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Done. Added and improved truncate_header_value() in the
+              output formatting module. All tests pass and the function
+              handles None, non-string values, and word boundaries.
