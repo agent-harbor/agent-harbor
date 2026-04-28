@@ -111,9 +111,7 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
     tracing::info!("Seeded session: {}", session_id);
 
     // Verify the session file was actually written
-    let encoded_path = project_dir
-        .to_string_lossy()
-        .replace(['\\', '/', ':'], "-");
+    let encoded_path = project_dir.to_string_lossy().replace(['\\', '/', ':'], "-");
     let session_file = temp_dir
         .path()
         .join(".claude")
@@ -215,7 +213,10 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
                 let _ = stderr.read_to_end(&mut buf).await;
                 let stderr_text = String::from_utf8_lossy(&buf);
                 if !stderr_text.is_empty() {
-                    tracing::debug!("Claude Code stderr (first 2000 chars): {}", &stderr_text[..stderr_text.len().min(2000)]);
+                    tracing::debug!(
+                        "Claude Code stderr (first 2000 chars): {}",
+                        &stderr_text[..stderr_text.len().min(2000)]
+                    );
                 }
             }
         }
@@ -250,10 +251,9 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
         // - The original user message "List the files"
         // - The assistant's tool use / response about listing files
         // - The tool result containing "README.md"
-        let has_user_history = log_content.contains("List the files")
-            || log_content.contains("list the files");
-        let has_tool_result = log_content.contains("README.md")
-            || log_content.contains("main.rs");
+        let has_user_history =
+            log_content.contains("List the files") || log_content.contains("list the files");
+        let has_tool_result = log_content.contains("README.md") || log_content.contains("main.rs");
         let has_assistant_history = log_content.contains("files in the current directory")
             || log_content.contains("list the files");
 
@@ -265,9 +265,7 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
         );
 
         if has_user_history || has_tool_result {
-            tracing::info!(
-                "SUCCESS: First LLM request contains historical conversation context"
-            );
+            tracing::info!("SUCCESS: First LLM request contains historical conversation context");
             true
         } else {
             tracing::warn!(
@@ -276,10 +274,7 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
             );
             // Log first 3000 chars for debugging
             let preview_len = log_content.len().min(3000);
-            tracing::debug!(
-                "Request log preview:\n{}",
-                &log_content[..preview_len]
-            );
+            tracing::debug!("Request log preview:\n{}", &log_content[..preview_len]);
             false
         }
     } else {
@@ -290,19 +285,12 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
         // Check if there are any request log files with a different naming pattern
         let request_files: Vec<_> = std::fs::read_dir(temp_dir.path())?
             .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .contains("request")
-            })
+            .filter(|e| e.file_name().to_string_lossy().contains("request"))
             .collect();
         if !request_files.is_empty() {
             tracing::info!(
                 "Found alternative request files: {:?}",
-                request_files
-                    .iter()
-                    .map(|e| e.path())
-                    .collect::<Vec<_>>()
+                request_files.iter().map(|e| e.path()).collect::<Vec<_>>()
             );
         }
         false
@@ -366,9 +354,7 @@ fn session_resume_seeded_file_has_correct_structure() {
         std::env::set_var("HOME", home);
     }
 
-    let encoded_path = project_dir
-        .to_string_lossy()
-        .replace(['\\', '/', ':'], "-");
+    let encoded_path = project_dir.to_string_lossy().replace(['\\', '/', ':'], "-");
     let session_file = temp_dir
         .path()
         .join(".claude")
@@ -389,8 +375,8 @@ fn session_resume_seeded_file_has_correct_structure() {
     // Parse each line and verify required fields
     let mut prev_uuid: Option<String> = None;
     for (i, line) in lines.iter().enumerate() {
-        let entry: serde_json::Value =
-            serde_json::from_str(line).unwrap_or_else(|e| panic!("Line {} is not valid JSON: {}", i + 1, e));
+        let entry: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("Line {} is not valid JSON: {}", i + 1, e));
 
         // Every entry must have uuid, message, sessionId
         assert!(
@@ -410,10 +396,7 @@ fn session_resume_seeded_file_has_correct_structure() {
         );
 
         // Verify UUID threading: first entry has null parent, rest point to previous
-        let parent_uuid = entry
-            .get("parentUuid")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        let parent_uuid = entry.get("parentUuid").and_then(|v| v.as_str()).map(|s| s.to_string());
 
         if i == 0 {
             assert!(
@@ -429,10 +412,7 @@ fn session_resume_seeded_file_has_correct_structure() {
         }
 
         // Track UUID for next iteration
-        prev_uuid = entry
-            .get("uuid")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        prev_uuid = entry.get("uuid").and_then(|v| v.as_str()).map(|s| s.to_string());
     }
 
     // Verify the session contains the expected content from the scenario

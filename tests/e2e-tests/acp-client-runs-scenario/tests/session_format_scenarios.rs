@@ -99,9 +99,7 @@ async fn session_format_claude_code_all_events() -> Result<()> {
     );
 
     let session_id = "session-format-claude-code";
-    let agent_result = launcher
-        .spawn_agent(AgentType::ClaudeCode, port, session_id)
-        .await;
+    let agent_result = launcher.spawn_agent(AgentType::ClaudeCode, port, session_id).await;
 
     match agent_result {
         Ok(agent) => {
@@ -139,9 +137,7 @@ async fn session_format_claude_code_all_events() -> Result<()> {
                 tracing::warn!("Failed to kill agent: {}", e);
             }
 
-            tracing::info!(
-                "session_format_claude_code_all_events test completed successfully"
-            );
+            tracing::info!("session_format_claude_code_all_events test completed successfully");
         }
         Err(e) => {
             tracing::warn!("Failed to spawn Claude Code agent: {}", e);
@@ -201,9 +197,7 @@ async fn session_format_codex_all_events() -> Result<()> {
     );
 
     let session_id = "session-format-codex";
-    let agent_result = launcher
-        .spawn_agent(AgentType::Codex, port, session_id)
-        .await;
+    let agent_result = launcher.spawn_agent(AgentType::Codex, port, session_id).await;
 
     match agent_result {
         Ok(agent) => {
@@ -297,9 +291,7 @@ async fn session_format_opencode_all_events() -> Result<()> {
     );
 
     let session_id = "session-format-opencode";
-    let agent_result = launcher
-        .spawn_agent(AgentType::OpenCode, port, session_id)
-        .await;
+    let agent_result = launcher.spawn_agent(AgentType::OpenCode, port, session_id).await;
 
     match agent_result {
         Ok(agent) => {
@@ -317,8 +309,7 @@ async fn session_format_opencode_all_events() -> Result<()> {
             }
 
             // Check for session JSON/JSONL production
-            let session_files =
-                find_files_with_extensions(temp_dir.path(), &["jsonl", "json"]);
+            let session_files = find_files_with_extensions(temp_dir.path(), &["jsonl", "json"]);
 
             if !session_files.is_empty() {
                 tracing::info!(
@@ -334,9 +325,7 @@ async fn session_format_opencode_all_events() -> Result<()> {
                 tracing::warn!("Failed to kill agent: {}", e);
             }
 
-            tracing::info!(
-                "session_format_opencode_all_events test completed successfully"
-            );
+            tracing::info!("session_format_opencode_all_events test completed successfully");
         }
         Err(e) => {
             tracing::warn!("Failed to spawn OpenCode agent: {}", e);

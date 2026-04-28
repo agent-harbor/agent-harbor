@@ -65,19 +65,19 @@ export function shortModelName(model: string): string {
 
   // Claude models: strip "claude-" prefix and date suffix
   const claudeMatch = model.match(/^claude-(.+?)(?:-\d{8})?$/);
-  if (claudeMatch) {
+  if (claudeMatch?.[1]) {
     return claudeMatch[1];
   }
 
   // GPT models: strip date suffix but keep "gpt-" prefix
   const gptMatch = model.match(/^(gpt-.+?)(?:-\d{4}-\d{2}-\d{2})?$/);
-  if (gptMatch) {
+  if (gptMatch?.[1]) {
     return gptMatch[1];
   }
 
   // Other models with date suffix (YYYY-MM-DD or YYYYMMDD)
   const dateSuffixMatch = model.match(/^(.+?)(?:-\d{4}(?:-\d{2}-\d{2}|\d{4}))?$/);
-  if (dateSuffixMatch && dateSuffixMatch[1] !== model) {
+  if (dateSuffixMatch?.[1] && dateSuffixMatch[1] !== model) {
     return dateSuffixMatch[1];
   }
 

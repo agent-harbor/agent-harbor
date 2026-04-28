@@ -990,10 +990,10 @@ fn test_timeline_tool_execution_details() {
         PathBuf::from("/test/project"),
     );
 
-    // Find the Bash tool execution
+    // Find the runCmd tool execution (canonical scenario name for Bash)
     let bash_execution = timeline.events.iter().find(|e| {
         if let ObservedEventKind::ToolExecution { tool_name, .. } = &e.kind {
-            tool_name == "Bash"
+            tool_name == "runCmd"
         } else {
             false
         }
@@ -1001,7 +1001,7 @@ fn test_timeline_tool_execution_details() {
 
     assert!(
         bash_execution.is_some(),
-        "Should have a Bash tool execution"
+        "Should have a runCmd tool execution"
     );
 
     if let ObservedEventKind::ToolExecution {
@@ -1011,7 +1011,7 @@ fn test_timeline_tool_execution_details() {
         ..
     } = &bash_execution.unwrap().kind
     {
-        assert_eq!(tool_name, "Bash", "Tool name should be Bash");
+        assert_eq!(tool_name, "runCmd", "Tool name should be runCmd");
         assert!(
             args.get("command").is_some(),
             "Should have command argument"

@@ -182,6 +182,13 @@ function createCardConfig(
     'sub-agent': { subAgentId: 'sa-1', kind: 'spawned', task: 'Test task' },
     delegation: { kind: 'started', activeSubAgents: 1, totalSubAgents: 2 },
     orchestration: { kind: 'milestone_updated', description: 'Test orchestration' },
+    'llm-request': {
+      model: 'test-model',
+      inputTokens: 100,
+      outputTokens: 50,
+      hasToolCalls: false,
+      responseSummary: 'Test',
+    },
   };
 
   return {

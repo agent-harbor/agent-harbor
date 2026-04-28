@@ -227,7 +227,9 @@ fn create_claude_style_timeline() -> ObservedEventTimeline {
             args: serde_json::json!({
                 "file_path": "/workspace/cross-client/src/lib.rs"
             }),
-            result: ToolResult::success("pub fn add(a: i32, b: i32) -> i32 {\n    a - b // BUG: should be +\n}"),
+            result: ToolResult::success(
+                "pub fn add(a: i32, b: i32) -> i32 {\n    a - b // BUG: should be +\n}",
+            ),
             duration_ms: 10,
         },
         200,
@@ -386,8 +388,8 @@ fn session_writer_handles_new_event_types() {
             "OpenCode should produce application/json"
         );
 
-        let parsed: serde_json::Value = serde_json::from_str(content_str)
-            .expect("OpenCode output should be valid JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_str(content_str).expect("OpenCode output should be valid JSON");
         assert!(
             parsed.is_object() || parsed.is_array(),
             "OpenCode output should be a JSON object or array"
@@ -450,9 +452,7 @@ fn cross_client_session_conversion() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Claude Code writer should succeed");
 
-    let claude_str = claude_content
-        .as_str()
-        .expect("Claude content should be UTF-8");
+    let claude_str = claude_content.as_str().expect("Claude content should be UTF-8");
     assert!(
         !claude_content.is_empty(),
         "Claude output should not be empty"
@@ -488,9 +488,7 @@ fn cross_client_session_conversion() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Codex writer should succeed");
 
-    let codex_str = codex_content
-        .as_str()
-        .expect("Codex content should be UTF-8");
+    let codex_str = codex_content.as_str().expect("Codex content should be UTF-8");
     assert!(
         !codex_content.is_empty(),
         "Codex output should not be empty"
@@ -523,17 +521,15 @@ fn cross_client_session_conversion() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("OpenCode writer should succeed");
 
-    let opencode_str = opencode_content
-        .as_str()
-        .expect("OpenCode content should be UTF-8");
+    let opencode_str = opencode_content.as_str().expect("OpenCode content should be UTF-8");
     assert!(
         !opencode_content.is_empty(),
         "OpenCode output should not be empty"
     );
 
     // Verify JSON validity
-    let opencode_parsed: serde_json::Value = serde_json::from_str(opencode_str)
-        .expect("OpenCode output should be valid JSON");
+    let opencode_parsed: serde_json::Value =
+        serde_json::from_str(opencode_str).expect("OpenCode output should be valid JSON");
     assert!(
         opencode_parsed.is_object() || opencode_parsed.is_array(),
         "OpenCode output should be structured JSON"
@@ -551,9 +547,7 @@ fn cross_client_session_conversion() {
         .generate_session_file(&timeline, timeline.len(), &timeline.session)
         .expect("Goose writer should succeed");
 
-    let goose_str = goose_content
-        .as_str()
-        .expect("Goose content should be UTF-8");
+    let goose_str = goose_content.as_str().expect("Goose content should be UTF-8");
     assert!(
         !goose_content.is_empty(),
         "Goose output should not be empty"
@@ -759,7 +753,8 @@ fn session_roundtrip_parse_and_regenerate() {
 
     // Entry 1: tool_use for "Read"
     assert_eq!(parsed_entries[1].entry_type, "assistant");
-    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) = &parsed_entries[1].message.content
+    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) =
+        &parsed_entries[1].message.content
     {
         match &blocks[0] {
             ah_agents::claude_code::ClaudeContentBlock::ToolUse { name, .. } => {
@@ -773,7 +768,8 @@ fn session_roundtrip_parse_and_regenerate() {
 
     // Entry 2: tool_result for "Read"
     assert_eq!(parsed_entries[2].entry_type, "user");
-    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) = &parsed_entries[2].message.content
+    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) =
+        &parsed_entries[2].message.content
     {
         match &blocks[0] {
             ah_agents::claude_code::ClaudeContentBlock::ToolResult {
@@ -796,7 +792,8 @@ fn session_roundtrip_parse_and_regenerate() {
 
     // Entry 4: tool_use for "Bash"
     assert_eq!(parsed_entries[4].entry_type, "assistant");
-    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) = &parsed_entries[4].message.content
+    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) =
+        &parsed_entries[4].message.content
     {
         match &blocks[0] {
             ah_agents::claude_code::ClaudeContentBlock::ToolUse { name, .. } => {
@@ -905,8 +902,8 @@ fn new_event_types_only_produce_valid_output() {
 
     // Claude Code: should produce empty content (all new events are skipped)
     let claude_writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
-    let claude_result = claude_writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    let claude_result =
+        claude_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
     assert!(
         claude_result.is_ok(),
         "Claude writer should not error on new-only events"
@@ -919,8 +916,8 @@ fn new_event_types_only_produce_valid_output() {
 
     // Codex: should produce at least the session_meta header
     let codex_writer = CodexSessionWriter::new("0.1.0".to_string());
-    let codex_result = codex_writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    let codex_result =
+        codex_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
     assert!(
         codex_result.is_ok(),
         "Codex writer should not error on new-only events"
@@ -928,8 +925,8 @@ fn new_event_types_only_produce_valid_output() {
 
     // OpenCode: should succeed
     let opencode_writer = OpenCodeSessionWriter::new();
-    let opencode_result = opencode_writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    let opencode_result =
+        opencode_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
     assert!(
         opencode_result.is_ok(),
         "OpenCode writer should not error on new-only events"
@@ -937,8 +934,8 @@ fn new_event_types_only_produce_valid_output() {
 
     // Goose: should succeed
     let goose_writer = GooseSessionWriter::new();
-    let goose_result = goose_writer
-        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    let goose_result =
+        goose_writer.generate_session_file(&timeline, timeline.len(), &timeline.session);
     assert!(
         goose_result.is_ok(),
         "Goose writer should not error on new-only events"

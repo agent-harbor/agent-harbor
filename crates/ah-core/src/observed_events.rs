@@ -941,8 +941,7 @@ mod tests {
                 "git_branch": "main"
             }),
         };
-        let json =
-            serde_json::to_string(&session_info).expect("Failed to serialize SessionInfo");
+        let json = serde_json::to_string(&session_info).expect("Failed to serialize SessionInfo");
         assert!(json.contains("\"type\":\"session_info\""));
         let deserialized: ObservedEventKind =
             serde_json::from_str(&json).expect("Failed to deserialize SessionInfo");
@@ -965,8 +964,7 @@ mod tests {
             description: "Fix linting errors in src/".to_string(),
             trigger_tool_use_id: Some("toolu_abc".to_string()),
         };
-        let json =
-            serde_json::to_string(&sub_start).expect("Failed to serialize SubAgentStart");
+        let json = serde_json::to_string(&sub_start).expect("Failed to serialize SubAgentStart");
         assert!(json.contains("\"type\":\"sub_agent_start\""));
         let deserialized: ObservedEventKind =
             serde_json::from_str(&json).expect("Failed to deserialize SubAgentStart");
@@ -1035,8 +1033,7 @@ mod tests {
             input_tokens: Some(1500),
             output_tokens: Some(350),
         };
-        let json =
-            serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
+        let json = serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
         assert!(json.contains("\"type\":\"llm_request\""));
         let deserialized: ObservedEventKind =
             serde_json::from_str(&json).expect("Failed to deserialize LlmRequest");
@@ -1118,17 +1115,13 @@ mod tests {
         assert!(!json.contains("\"cwd\""));
 
         // Verify cwd is included when Some
-        let json_with_cwd =
-            serde_json::to_string(&event_with_cwd).expect("Failed to serialize");
+        let json_with_cwd = serde_json::to_string(&event_with_cwd).expect("Failed to serialize");
         assert!(json_with_cwd.contains("\"cwd\""));
 
         // Round-trip
         let deserialized: ObservedEvent =
             serde_json::from_str(&json_with_cwd).expect("Failed to deserialize");
-        assert_eq!(
-            deserialized.cwd,
-            Some(PathBuf::from("/workspace/project"))
-        );
+        assert_eq!(deserialized.cwd, Some(PathBuf::from("/workspace/project")));
     }
 
     /// Test ToolResult helper methods.

@@ -44,4 +44,4 @@ timeline:
         id: 'tool-session'
         activityRowCount: 1
         activityContains:
-          - 'Tool usage: Bash'
+          - 'Tool usage: runCmd'

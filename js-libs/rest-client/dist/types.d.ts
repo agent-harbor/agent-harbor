@@ -363,6 +363,22 @@ export interface Session {
     delivery?: Delivery;
     /** Custom labels */
     labels?: Record<string, string>;
+    /**
+     * Parent session IDs for DAG topology.
+     *
+     * Sessions form a directed acyclic graph (DAG):
+     * - Empty/absent for root sessions or parallel-start sessions
+     * - Single entry for simple branching (e.g., manager spawns implementation)
+     * - Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)
+     */
+    parentSessionIds?: string[];
+    /**
+     * If this session is a compaction continuation, the session it continues from.
+     *
+     * Distinct from `parentSessionIds`: continuations represent the same logical
+     * session split due to context window limits, not a fork in the DAG.
+     */
+    continuesFrom?: string;
     /** HATEOAS links for related resources */
     links: {
         /** Link to this session */
@@ -432,6 +448,21 @@ export interface CreateSessionRequest {
     taskExecutor?: TaskExecutorRequest;
     /** Labels for session categorization and filtering */
     labels?: Record<string, string>;
+    /**
+     * Parent session IDs for DAG topology.
+     *
+     * Declares which sessions are parents of this one in the session graph.
+     * Unlike `parentSessionId` (used for event fan-out), this field is purely
+     * for graph topology and has no runtime side-effects.
+     */
+    parentSessionIds?: string[];
+    /**
+     * If this session is a compaction continuation, the session it continues from.
+     *
+     * Distinct from `parentSessionIds`: continuations represent the same logical
+     * session split due to context window limits, not a fork in the DAG.
+     */
+    continuesFrom?: string;
 }
 /**
  * Response from session creation.
@@ -499,6 +530,18 @@ export interface OrchestrationEvent {
     payload?: Record<string, unknown>;
     timestamp: number;
 }
+/** LLM API request event -- captured when request tracking is enabled */
+export interface LlmRequestEvent {
+    type: 'llm_request';
+    model: string;
+    messageCount: number;
+    responseSummary: string;
+    hasToolCalls: boolean;
+    inputTokens: number;
+    outputTokens: number;
+    isSessionTied: boolean;
+    timestamp: number;
+}
 /**
  * Discriminated union for all session event types.
  *
@@ -506,7 +549,7 @@ export interface OrchestrationEvent {
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
-export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent;
+export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent;
 /**
  * Event indicating a session status change.
  */
@@ -829,6 +872,10 @@ export declare const isDelegationEvent: (e: SessionEvent) => e is DelegationEven
  * Type guard for OrchestrationEvent.
  */
 export declare const isOrchestrationEvent: (e: SessionEvent) => e is OrchestrationEvent;
+/**
+ * Type guard for LlmRequestEvent.
+ */
+export declare const isLlmRequestEvent: (e: SessionEvent) => e is LlmRequestEvent;
 /**
  * A single log entry.
  */
@@ -2509,6 +2556,95 @@ export interface SemanticSearchResponse {
 /**
  * Response for `GET /api/v1/tasks/{id}/diff`.
  *
+ * Returns the accumulated git diff for a task's workspace.
+ */
+/**
+ * A single research thread, representing a session within a task.
+ */
+export interface ResearchThread {
+    /** Session ID */
+    id: string;
+    /** The session prompt / research query */
+    query: string;
+    /** Thread status */
+    status: 'active' | 'completed';
+}
+/**
+ * Response for the research threads endpoint.
+ *
+ * Returns sessions associated with a task represented as research threads.
+ */
+export interface ResearchThreadsResponse {
+    /** List of research threads for the task */
+    threads: ResearchThread[];
+}
+/**
+ * A single feature entry in the feature catalog.
+ */
+export interface FeatureEntry {
+    /** Unique identifier for the feature */
+    id: string;
+    /** Human-readable feature name */
+    name: string;
+    /** Description of the feature */
+    description: string;
+    /** Feature status */
+    status: 'proposed' | 'approved' | 'in_progress' | 'completed' | 'deferred';
+    /** Priority level (P1 through P10) */
+    priority: string;
+    /** Complexity estimate */
+    complexity: string;
+    /** IDs of features this feature depends on */
+    depends_on: string[];
+}
+/**
+ * Counts of features grouped by status.
+ */
+export interface FeatureStatusCounts {
+    proposed: number;
+    approved: number;
+    in_progress: number;
+    completed: number;
+    deferred: number;
+}
+/**
+ * Response for the feature catalog endpoint.
+ */
+export interface FeatureCatalogResponse {
+    /** List of features in the feature catalog */
+    features: FeatureEntry[];
+    /** Total number of features */
+    total: number;
+    /** Feature counts grouped by status */
+    by_status: FeatureStatusCounts;
+}
+/**
+ * Response for conversation export endpoint.
+ *
+ * Returns a session's conversation serialized in the requested format.
+ */
+export interface ConversationExportResponse {
+    /** Export format used (e.g. "markdown") */
+    format: string;
+    /** Rendered content in the requested format */
+    content: string;
+    /** Session ID */
+    session_id: string;
+}
+/**
+ * User preferences stored server-side.
+ *
+ * All fields are optional to support partial updates (merge semantics).
+ */
+export interface UserPreferences {
+    /** Auto-show inbox when tasks need input */
+    auto_show_inbox?: boolean;
+    /** Last selected agent configuration (opaque JSON blob) */
+    agent_selection?: unknown;
+    /** Theme preference (e.g. "light", "dark", "system") */
+    theme?: string;
+}
+/**
  * Returns the accumulated git diff for a task's workspace.
  */
 export interface TaskDiffResponse {

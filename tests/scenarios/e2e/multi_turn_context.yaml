@@ -8,6 +8,8 @@ acp:
   capabilities:
     loadSession: true
 timeline:
+  - sessionStart:
+      sessionId: 'e2e-multi-turn-context'
   # Turn 1: Create a preferences file
   - userInputs:
       - relativeTime: 0
@@ -15,8 +17,6 @@ timeline:
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
-  - sessionStart:
-      sessionId: 'e2e-multi-turn-context'
   - llmResponse:
       - assistant:
           - relativeTime: 100

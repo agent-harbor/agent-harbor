@@ -311,6 +311,7 @@ fn event_type_name(event: &SessionEvent) -> &'static str {
         SessionEvent::SubAgent(_) => "SubAgent",
         SessionEvent::Delegation(_) => "Delegation",
         SessionEvent::Orchestration(_) => "Orchestration",
+        SessionEvent::LlmRequest(_) => "LlmRequest",
     }
 }
 

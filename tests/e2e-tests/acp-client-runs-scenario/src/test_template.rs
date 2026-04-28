@@ -234,8 +234,9 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
             drop(ctx); // Release lock before async operation
 
             info!("Sending prompt from scenario: {}", prompt_text);
-            let prompt_response = connection
-                .prompt(acp::PromptRequest {
+            let prompt_response = tokio::time::timeout(
+                std::time::Duration::from_secs(120),
+                connection.prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                         text: prompt_text,
@@ -243,9 +244,11 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                         meta: None,
                     })],
                     meta: None,
-                })
-                .await
-                .context("Prompt failed")?;
+                }),
+            )
+            .await
+            .context("Prompt timed out after 120s")?
+            .context("Prompt failed")?;
 
             info!(
                 "Prompt response received: stop_reason={:?}",

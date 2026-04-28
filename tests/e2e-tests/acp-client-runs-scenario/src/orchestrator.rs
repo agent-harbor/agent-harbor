@@ -449,7 +449,12 @@ impl TestOrchestrator {
         // OpenCode ACP mode uses OPENCODE_CONFIG env var to specify custom config location
         // See vendor/opencode/packages/opencode/src/flag/flag.ts
         let mut cmd = Command::new("opencode-local");
-        cmd.arg("acp").env("OPENCODE_CONFIG", &config_path);
+        cmd.arg("acp")
+            .arg("--print-logs")
+            .current_dir(&self.working_dir)
+            .env("HOME", &self.working_dir)
+            .env("OPENCODE_CONFIG", &config_path)
+            .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true");
 
         // Spawn with timeout
         let spawn_future = AgentHandle::spawn(cmd, config_path);

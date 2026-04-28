@@ -547,7 +547,8 @@ async fn error_permission_denied() -> Result<()> {
     // Verify that the scenario has recovery with a successful operation
     let has_successful_write = matcher.scenario().timeline.iter().any(|e| {
         if let ah_scenario_format::TimelineEvent::AgentToolUse { agent_tool_use, .. } = &e.event {
-            agent_tool_use.tool_name == "Write" && agent_tool_use.status.as_deref() == Some("ok")
+            agent_tool_use.tool_name == "writeFile"
+                && agent_tool_use.status.as_deref() == Some("ok")
         } else {
             false
         }

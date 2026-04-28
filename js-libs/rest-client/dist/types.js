@@ -72,4 +72,8 @@ export const isDelegationEvent = (e) => e.type === 'delegation';
  * Type guard for OrchestrationEvent.
  */
 export const isOrchestrationEvent = (e) => e.type === 'orchestration';
+/**
+ * Type guard for LlmRequestEvent.
+ */
+export const isLlmRequestEvent = (e) => e.type === 'llm_request';
 //# sourceMappingURL=types.js.map

@@ -579,9 +579,7 @@ impl Record {
             REC_INPUT => Record::Input(RecInput::read_from(&mut cursor, header)?),
             REC_MARK => Record::Mark(RecMark::read_from(&mut cursor, header)?),
             REC_SNAPSHOT => Record::Snapshot(RecSnapshot::read_from(&mut cursor, header)?),
-            REC_AGENT_EVENT => {
-                Record::AgentEvent(RecAgentEvent::read_from(&mut cursor, header)?)
-            }
+            REC_AGENT_EVENT => Record::AgentEvent(RecAgentEvent::read_from(&mut cursor, header)?),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -782,8 +780,12 @@ mod tests {
     #[test]
     fn test_rec_agent_event_sub_agent_tags() {
         let start_payload = br#"{"agent_id":"sub-1","model":"claude-opus"}"#.to_vec();
-        let start =
-            RecAgentEvent::new(7000000000, 10, EVENT_TAG_SUB_AGENT_START, start_payload.clone());
+        let start = RecAgentEvent::new(
+            7000000000,
+            10,
+            EVENT_TAG_SUB_AGENT_START,
+            start_payload.clone(),
+        );
 
         let end_payload = br#"{"agent_id":"sub-1","exit_code":0}"#.to_vec();
         let end = RecAgentEvent::new(8000000000, 11, EVENT_TAG_SUB_AGENT_END, end_payload.clone());

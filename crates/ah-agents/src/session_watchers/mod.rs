@@ -247,11 +247,9 @@ impl SessionEntryType {
                 content: content.clone(),
                 is_thinking: *is_thinking,
             }),
-            SessionEntryType::UserMessage { content } => {
-                Some(ObservedEventKind::UserMessage {
-                    content: content.clone(),
-                })
-            }
+            SessionEntryType::UserMessage { content } => Some(ObservedEventKind::UserMessage {
+                content: content.clone(),
+            }),
             SessionEntryType::ToolUse {
                 tool_name, args, ..
             } => Some(ObservedEventKind::ToolExecution {

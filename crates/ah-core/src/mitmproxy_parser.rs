@@ -125,18 +125,14 @@ pub fn merge_mitmproxy_events(
 /// Check whether the given host belongs to a known LLM API provider.
 fn is_llm_api_host(host: &str) -> bool {
     let host_lower = host.to_lowercase();
-    LLM_API_HOSTS
-        .iter()
-        .any(|suffix| host_lower.ends_with(suffix))
+    LLM_API_HOSTS.iter().any(|suffix| host_lower.ends_with(suffix))
 }
 
 /// Convert a Unix timestamp (seconds, possibly fractional) to a `DateTime<Utc>`.
 fn timestamp_to_datetime(ts: f64) -> DateTime<Utc> {
     let secs = ts as i64;
     let nanos = ((ts - secs as f64) * 1_000_000_000.0) as u32;
-    Utc.timestamp_opt(secs, nanos)
-        .single()
-        .unwrap_or_else(Utc::now)
+    Utc.timestamp_opt(secs, nanos).single().unwrap_or_else(Utc::now)
 }
 
 /// Parse a single mitmproxy dump directory into an `ObservedEvent`.
@@ -177,10 +173,7 @@ fn parse_single_dump(dir: &Path) -> crate::Result<Option<ObservedEvent>> {
 
     // Timestamps
     let started_at = timestamp_to_datetime(req_meta.timestamp_start);
-    let completed_at = resp_meta
-        .as_ref()
-        .and_then(|r| r.timestamp_end)
-        .map(timestamp_to_datetime);
+    let completed_at = resp_meta.as_ref().and_then(|r| r.timestamp_end).map(timestamp_to_datetime);
 
     // Build a stable ID from the directory name
     let id = dir
@@ -292,10 +285,7 @@ fn extract_response_summary(body: &Option<serde_json::Value>) -> (String, bool) 
         if let Some(first) = choices.first() {
             let message = first.get("message").or_else(|| first.get("delta"));
             if let Some(msg) = message {
-                let content = msg
-                    .get("content")
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("");
+                let content = msg.get("content").and_then(|c| c.as_str()).unwrap_or("");
                 let has_tool_calls = msg
                     .get("tool_calls")
                     .and_then(|tc| tc.as_array())
@@ -382,15 +372,24 @@ mod tests {
             "content_encoding": [],
             "decoded": false,
         });
-        fs::write(dir.join("request.json"), serde_json::to_string_pretty(&req_meta).unwrap()).unwrap();
+        fs::write(
+            dir.join("request.json"),
+            serde_json::to_string_pretty(&req_meta).unwrap(),
+        )
+        .unwrap();
 
         // Write request body
         if let Some(body) = request_body {
-            fs::write(dir.join("request.body"), serde_json::to_string(body).unwrap()).unwrap();
+            fs::write(
+                dir.join("request.body"),
+                serde_json::to_string(body).unwrap(),
+            )
+            .unwrap();
             fs::write(
                 dir.join("request.body.decoded.json"),
                 serde_json::to_string_pretty(body).unwrap(),
-            ).unwrap();
+            )
+            .unwrap();
         } else {
             fs::write(dir.join("request.body"), b"").unwrap();
         }
@@ -407,15 +406,24 @@ mod tests {
             "content_encoding": [],
             "decoded": false,
         });
-        fs::write(dir.join("response.json"), serde_json::to_string_pretty(&resp_meta).unwrap()).unwrap();
+        fs::write(
+            dir.join("response.json"),
+            serde_json::to_string_pretty(&resp_meta).unwrap(),
+        )
+        .unwrap();
 
         // Write response body
         if let Some(body) = response_body {
-            fs::write(dir.join("response.body"), serde_json::to_string(body).unwrap()).unwrap();
+            fs::write(
+                dir.join("response.body"),
+                serde_json::to_string(body).unwrap(),
+            )
+            .unwrap();
             fs::write(
                 dir.join("response.body.decoded.json"),
                 serde_json::to_string_pretty(body).unwrap(),
-            ).unwrap();
+            )
+            .unwrap();
         } else {
             fs::write(dir.join("response.body"), b"").unwrap();
         }
@@ -717,7 +725,11 @@ mod tests {
             "headers": [],
             "content_length": 0,
         });
-        fs::write(dir.join("request.json"), serde_json::to_string(&req_meta).unwrap()).unwrap();
+        fs::write(
+            dir.join("request.json"),
+            serde_json::to_string(&req_meta).unwrap(),
+        )
+        .unwrap();
 
         let events = parse_mitmproxy_dumps(tmp.path()).unwrap();
         assert_eq!(events.len(), 1);

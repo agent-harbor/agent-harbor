@@ -51,18 +51,18 @@ async fn test_tool_profiles_claude_mapping() {
     );
 }
 
-/// Tests Codex tool profiles map writeFile to write_file correctly.
+/// Tests Codex tool profiles map writeFile to apply_patch (v0.118+ format).
 #[tokio::test]
 async fn test_tool_profiles_codex_mapping() {
     let profiles = ToolProfiles::new();
 
     // Test that Codex tools are properly mapped
-    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "write_file"));
-    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "read_file"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "apply_patch"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Codex, "exec_command"));
     assert!(!profiles.is_valid_tool(AgentSoftware::Codex, "invalid_tool"));
 
-    // Test tool mapping for writeFile -> write_file
-    let args = vec![("path", "test.txt"), ("content", "hello")]
+    // Test tool mapping for writeFile -> apply_patch (template-based)
+    let args = vec![("path", "test.txt"), ("text", "hello")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
         .collect::<HashMap<_, _>>();
@@ -70,14 +70,16 @@ async fn test_tool_profiles_codex_mapping() {
     let tool_call = profiles.map_tool_call(AgentSoftware::Codex, "writeFile", &args);
     assert!(tool_call.is_some());
     let call = tool_call.unwrap();
-    assert_eq!(call.name, "write_file");
-    assert_eq!(
-        call.args["path"],
-        serde_yaml::Value::String("test.txt".to_string())
+    assert_eq!(call.name, "apply_patch");
+    // Template-based mapping produces a "patch" arg with substituted values
+    let patch = call.args["patch"].as_str().unwrap();
+    assert!(
+        patch.contains("test.txt"),
+        "Patch should contain the file path"
     );
-    assert_eq!(
-        call.args["text"],
-        serde_yaml::Value::String("hello".to_string())
+    assert!(
+        patch.contains("hello"),
+        "Patch should contain the file content"
     );
 }
 
@@ -249,7 +251,7 @@ timeline:
       toolName: "writeFile"
       args:
         path: "output.txt"
-        content: "Generated content"
+        text: "Generated content"
       result: "File created"
       status: "ok"
   - llmResponse:
@@ -268,7 +270,7 @@ expect:
     // Create config with scenario file
     let mut config = ProxyConfig::default();
     config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
-    config.scenario.agent_type = Some("codex".to_string()); // Use Codex for write_file mapping
+    config.scenario.agent_type = Some("codex".to_string()); // Use Codex for apply_patch mapping
     config.scenario.agent_version = Some("test".to_string());
     let config = Arc::new(RwLock::new(config));
 
@@ -300,12 +302,13 @@ expect:
     assert_eq!(tool_calls.len(), 1);
 
     let tool_call = &tool_calls[0];
-    assert_eq!(tool_call["function"]["name"], "write_file"); // Codex mapping for OpenAI format
+    assert_eq!(tool_call["function"]["name"], "apply_patch"); // Codex v0.118+ mapping
 
     let args: serde_json::Value =
         serde_json::from_str(tool_call["function"]["arguments"].as_str().unwrap()).unwrap();
-    assert_eq!(args["path"], "output.txt");
-    assert_eq!(args["text"], "Generated content");
+    // Template-based mapping produces a "patch" arg
+    assert!(args["patch"].as_str().unwrap().contains("output.txt"));
+    assert!(args["patch"].as_str().unwrap().contains("Generated content"));
 }
 
 /// Tests system messages are extracted and user/assistant messages alternate.
@@ -500,7 +503,7 @@ expect:
     let mut headers = HashMap::new();
     headers.insert("x-api-key".to_string(), "session-1".to_string());
 
-    let mut base_request = ProxyRequest {
+    let base_request = ProxyRequest {
         client_format: ApiFormat::Anthropic,
         mode: ProxyMode::Scenario,
         payload: serde_json::json!({"messages": [{"role": "user", "content": "start"}]}),
@@ -509,22 +512,18 @@ expect:
         streaming: false,
     };
 
-    // First call: thinking + assistant blocks (grouped in llmResponse)
+    // Single call: look-ahead merges llmResponse + agentEdits into one response
+    // Result: thinking + text + tool_use (3 content blocks)
     let response1 = player.play_request(&base_request).await.unwrap();
     let content1 = response1.payload["content"].as_array().unwrap();
-    assert_eq!(content1.len(), 2);
+    assert_eq!(content1.len(), 3);
     assert_eq!(content1[0]["type"], "thinking");
     assert_eq!(content1[0]["thinking"], "Reasoning about the task");
     assert_eq!(content1[1]["type"], "text");
     assert_eq!(content1[1]["text"], "All done");
-
-    // Second call: agent edits produce tool_use block
-    base_request.request_id = "anthropic-2".to_string();
-    let response2 = player.play_request(&base_request).await.unwrap();
-    let content2 = response2.payload["content"].as_array().unwrap();
-    assert_eq!(content2[0]["type"], "tool_use");
-    assert_eq!(content2[0]["name"], "edit_file");
-    let input = &content2[0]["input"];
+    assert_eq!(content1[2]["type"], "tool_use");
+    assert_eq!(content1[2]["name"], "edit_file");
+    let input = &content1[2]["input"];
     assert_eq!(input["path"], "foo.txt");
     assert_eq!(input["linesAdded"], 2);
     assert_eq!(input["linesRemoved"], 1);

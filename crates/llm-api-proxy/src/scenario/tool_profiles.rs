@@ -122,12 +122,31 @@ impl ToolProfiles {
             // Template-based mapping (typically run_terminal_cmd with command templates)
             let template_args = mapping.template_args.as_ref()?;
 
+            // Normalize scenario arg names using args_map before template substitution.
+            // This allows scenarios to use either canonical names (path, text) or
+            // agent-specific names (file_path, content) — the args_map maps aliases
+            // back to the canonical placeholder names used in templates.
+            let normalized_args: HashMap<String, serde_yaml::Value> = if mapping.args_map.is_empty()
+            {
+                scenario_args.clone()
+            } else {
+                let mut normalized = HashMap::new();
+                for (key, value) in scenario_args {
+                    if let Some(canonical) = mapping.args_map.get(key) {
+                        normalized.insert(canonical.clone(), value.clone());
+                    } else {
+                        normalized.insert(key.clone(), value.clone());
+                    }
+                }
+                normalized
+            };
+
             // Substitute scenario args into the template
             let mut mapped_args = HashMap::new();
             for (key, value) in template_args {
                 if let serde_yaml::Value::String(template) = value {
                     // String template substitution
-                    let substituted = self.substitute_template(template, scenario_args);
+                    let substituted = self.substitute_template(template, &normalized_args);
                     mapped_args.insert(key.clone(), serde_yaml::Value::String(substituted));
                 } else {
                     mapped_args.insert(key.clone(), value.clone());
@@ -135,7 +154,7 @@ impl ToolProfiles {
             }
 
             // Merge any additional scenario args that weren't templated
-            for (key, value) in scenario_args {
+            for (key, value) in &normalized_args {
                 if !mapped_args.contains_key(key) {
                     mapped_args.insert(key.clone(), value.clone());
                 }
@@ -192,12 +211,19 @@ impl ToolProfiles {
 
         // Canonical tool names from Scenario Format → Codex v0.118+ tools.
         // `writeFile` maps to `apply_patch` with a freeform patch body.
+        // The args_map normalizes common aliases (file_path→path, content→text)
+        // so template placeholders {path} and {text} resolve correctly.
         codex_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
                 name: "apply_patch".to_string(),
                 direct: false,
-                args_map: HashMap::new(),
+                args_map: [
+                    ("file_path".to_string(), "path".to_string()),
+                    ("content".to_string(), "text".to_string()),
+                ]
+                .into_iter()
+                .collect(),
                 template_args: Some(
                     [(
                         "patch".to_string(),
@@ -217,7 +243,7 @@ impl ToolProfiles {
             ToolMapping {
                 name: "exec_command".to_string(),
                 direct: false,
-                args_map: HashMap::new(),
+                args_map: [("file_path".to_string(), "path".to_string())].into_iter().collect(),
                 template_args: Some(
                     [(
                         "command".to_string(),
@@ -253,7 +279,12 @@ impl ToolProfiles {
             ToolMapping {
                 name: "apply_patch".to_string(),
                 direct: false,
-                args_map: HashMap::new(),
+                args_map: [
+                    ("file_path".to_string(), "path".to_string()),
+                    ("content".to_string(), "text".to_string()),
+                ]
+                .into_iter()
+                .collect(),
                 template_args: Some(
                     [(
                         "patch".to_string(),
@@ -674,10 +705,113 @@ impl ToolProfiles {
         self.valid_tools.insert(AgentSoftware::Gemini, std::collections::HashSet::new());
         self.tool_mappings.insert(AgentSoftware::Gemini, HashMap::new());
 
-        // OpenCode - placeholder
-        self.valid_tools
-            .insert(AgentSoftware::Opencode, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentSoftware::Opencode, HashMap::new());
+        // OpenCode tools
+        let mut opencode_tools = std::collections::HashSet::new();
+        opencode_tools.insert("shell".to_string());
+        opencode_tools.insert("read_file".to_string());
+        opencode_tools.insert("write_file".to_string());
+        opencode_tools.insert("edit_file".to_string());
+        opencode_tools.insert("glob".to_string());
+        opencode_tools.insert("grep".to_string());
+        self.valid_tools.insert(AgentSoftware::Opencode, opencode_tools);
+
+        let mut opencode_mappings = HashMap::new();
+
+        opencode_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "shell".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        opencode_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        opencode_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "write_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        opencode_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "edit_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        opencode_mappings.insert(
+            "listDir".to_string(),
+            ToolMapping {
+                name: "glob".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "pattern".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        opencode_mappings.insert(
+            "grep".to_string(),
+            ToolMapping {
+                name: "grep".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "pattern".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::Opencode, opencode_mappings);
 
         // Qwen - placeholder
         self.valid_tools.insert(AgentSoftware::Qwen, std::collections::HashSet::new());

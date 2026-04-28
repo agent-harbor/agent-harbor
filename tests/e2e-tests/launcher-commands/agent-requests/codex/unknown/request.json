@@ -1,6 +1,6 @@
 {
   "client_metadata": {
-    "x-codex-turn-metadata": "{\"session_id\":\"019dc256-0ed6-7df0-9252-81d1dc18b1d0\",\"turn_id\":\"019dc256-0ede-7522-8470-dba4864ec9ea\",\"workspaces\":{\"/tmp/.tmpVXytGR\":{\"latest_git_commit_hash\":\"1be41b808aab955d50247079e25781bf3148eb9e\",\"has_changes\":false}},\"sandbox\":\"none\"}"
+    "x-codex-turn-metadata": "{\"session_id\":\"019dd365-8946-7d50-ac52-629edcfabbde\",\"turn_id\":\"019dd365-8970-7212-aeb7-227edab766d5\",\"workspaces\":{\"/tmp/.tmpHz26YM\":{\"latest_git_commit_hash\":\"21713e0df6fd25bd5c75937b4d4abbbdf45fe572\",\"has_changes\":false}},\"sandbox\":\"none\"}"
   },
   "include": [
     "reasoning.encrypted_content"
@@ -17,7 +17,7 @@
           "type": "input_text"
         },
         {
-          "text": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name, description, and file path so you can open the source for full instructions when using a specific skill.\n### Available skills\n- github:gh-address-comments: Address actionable GitHub pull request review feedback. Use when the user wants to inspect unresolved review threads, requested changes, or inline review comments on a PR, then implement selected fixes. Use the GitHub app for PR metadata and flat comment reads, and use the bundled GraphQL script via `gh` whenever thread-level state, resolution status, or inline review context matters. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/421657af0e7e94573f3a5f2c51091df43668da94/skills/gh-address-comments/SKILL.md)\n- github:gh-fix-ci: Use when a user asks to debug or fix failing GitHub PR checks that run in GitHub Actions. Use the GitHub app from this plugin for PR metadata and patch context, and use `gh` for Actions check and log inspection before implementing any approved fix. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/421657af0e7e94573f3a5f2c51091df43668da94/skills/gh-fix-ci/SKILL.md)\n- github:github: Triage and orient GitHub repository, pull request, and issue work through the connected GitHub app. Use when the user asks for general GitHub help, wants PR or issue summaries, or needs repository context before choosing a more specific GitHub workflow. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/421657af0e7e94573f3a5f2c51091df43668da94/skills/github/SKILL.md)\n- github:yeet: Publish local changes to GitHub by confirming scope, committing intentionally, pushing the branch, and opening a draft PR through the GitHub app from this plugin, with `gh` used only as a fallback where connector coverage is insufficient. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/421657af0e7e94573f3a5f2c51091df43668da94/skills/yeet/SKILL.md)\n- imagegen: Generate or edit raster images when the task benefits from AI-created bitmap visuals such as photos, illustrations, textures, sprites, mockups, or transparent-background cutouts. Use when Codex should create a brand-new image, transform an existing image, or derive visual variants from references, and the output should be a bitmap asset rather than repo-native code or vector. Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/imagegen/SKILL.md)\n- openai-docs: Use when the user asks how to build with OpenAI products or APIs and needs up-to-date official documentation with citations, help choosing the latest model for a use case, or explicit GPT-5.4 upgrade and prompt-upgrade guidance; prioritize OpenAI docs MCP tools, use bundled references only as helper context, and restrict any fallback browsing to official OpenAI domains. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/openai-docs/SKILL.md)\n- plugin-creator: Create and scaffold plugin directories for Codex with a required `.codex-plugin/plugin.json`, optional plugin folders/files, and baseline placeholders you can edit before publishing or testing. Use when Codex needs to create a new local plugin, add optional plugin structure, or generate or update repo-root `.agents/plugins/marketplace.json` entries for plugin ordering and availability metadata. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/plugin-creator/SKILL.md)\n- skill-creator: Guide for creating effective skills. This skill should be used when users want to create a new skill (or update an existing skill) that extends Codex's capabilities with specialized knowledge, workflows, or tool integrations. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/skill-creator/SKILL.md)\n- skill-installer: Install Codex skills into $CODEX_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos). (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/skill-installer/SKILL.md)\n### How to use skills\n- Discovery: The list above is the skills available in this session (name + description + file path). Skill bodies live on disk at the listed paths.\n- Trigger rules: If the user names a skill (with `$SkillName` or plain text) OR the task clearly matches a skill's description shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.\n- How to use a skill (progressive disclosure):\n  1) After deciding to use a skill, open its `SKILL.md`. Read only enough to follow the workflow.\n  2) When `SKILL.md` references relative paths (e.g., `scripts/foo.py`), resolve them relative to the skill directory listed above first, and only consider other paths if needed.\n  3) If `SKILL.md` points to extra folders such as `references/`, load only the specific files needed for the request; don't bulk-load everything.\n  4) If `scripts/` exist, prefer running or patching them instead of retyping large code blocks.\n  5) If `assets/` or templates exist, reuse them instead of recreating from scratch.\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.\n- Context hygiene:\n  - Keep context small: summarize long sections instead of pasting them; only load extra files when needed.\n  - Avoid deep reference-chasing: prefer opening only files directly linked from `SKILL.md` unless you're blocked.\n  - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.\n- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.\n</skills_instructions>",
+          "text": "<skills_instructions>\n## Skills\nA skill is a set of local instructions to follow that is stored in a `SKILL.md` file. Below is the list of skills that can be used. Each entry includes a name, description, and file path so you can open the source for full instructions when using a specific skill.\n### Available skills\n- github:gh-address-comments: Address actionable GitHub pull request review feedback. Use when the user wants to inspect unresolved review threads, requested changes, or inline review comments on a PR, then implement selected fixes. Use the GitHub app for PR metadata and flat comment reads, and use the bundled GraphQL script via `gh` whenever thread-level state, resolution status, or inline review context matters. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/6807e4de4d8ceceefb51abd9e4ba3269030352c4/skills/gh-address-comments/SKILL.md)\n- github:gh-fix-ci: Use when a user asks to debug or fix failing GitHub PR checks that run in GitHub Actions. Use the GitHub app from this plugin for PR metadata and patch context, and use `gh` for Actions check and log inspection before implementing any approved fix. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/6807e4de4d8ceceefb51abd9e4ba3269030352c4/skills/gh-fix-ci/SKILL.md)\n- github:github: Triage and orient GitHub repository, pull request, and issue work through the connected GitHub app. Use when the user asks for general GitHub help, wants PR or issue summaries, or needs repository context before choosing a more specific GitHub workflow. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/6807e4de4d8ceceefb51abd9e4ba3269030352c4/skills/github/SKILL.md)\n- github:yeet: Publish local changes to GitHub by confirming scope, committing intentionally, pushing the branch, and opening a draft PR through the GitHub app from this plugin, with `gh` used only as a fallback where connector coverage is insufficient. (file: /home/zahary/.agent-harbor/agents/codex/.codex/plugins/cache/openai-curated/github/6807e4de4d8ceceefb51abd9e4ba3269030352c4/skills/yeet/SKILL.md)\n- imagegen: Generate or edit raster images when the task benefits from AI-created bitmap visuals such as photos, illustrations, textures, sprites, mockups, or transparent-background cutouts. Use when Codex should create a brand-new image, transform an existing image, or derive visual variants from references, and the output should be a bitmap asset rather than repo-native code or vector. Do not use when the task is better handled by editing existing SVG/vector/code-native assets, extending an established icon or logo system, or building the visual directly in HTML/CSS/canvas. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/imagegen/SKILL.md)\n- openai-docs: Use when the user asks how to build with OpenAI products or APIs and needs up-to-date official documentation with citations, help choosing the latest model for a use case, or explicit GPT-5.4 upgrade and prompt-upgrade guidance; prioritize OpenAI docs MCP tools, use bundled references only as helper context, and restrict any fallback browsing to official OpenAI domains. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/openai-docs/SKILL.md)\n- plugin-creator: Create and scaffold plugin directories for Codex with a required `.codex-plugin/plugin.json`, optional plugin folders/files, and baseline placeholders you can edit before publishing or testing. Use when Codex needs to create a new local plugin, add optional plugin structure, or generate or update repo-root `.agents/plugins/marketplace.json` entries for plugin ordering and availability metadata. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/plugin-creator/SKILL.md)\n- skill-creator: Guide for creating effective skills. This skill should be used when users want to create a new skill (or update an existing skill) that extends Codex's capabilities with specialized knowledge, workflows, or tool integrations. (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/skill-creator/SKILL.md)\n- skill-installer: Install Codex skills into $CODEX_HOME/skills from a curated list or a GitHub repo path. Use when a user asks to list installable skills, install a curated skill, or install a skill from another repo (including private repos). (file: /home/zahary/.agent-harbor/agents/codex/.codex/skills/.system/skill-installer/SKILL.md)\n### How to use skills\n- Discovery: The list above is the skills available in this session (name + description + file path). Skill bodies live on disk at the listed paths.\n- Trigger rules: If the user names a skill (with `$SkillName` or plain text) OR the task clearly matches a skill's description shown above, you must use that skill for that turn. Multiple mentions mean use them all. Do not carry skills across turns unless re-mentioned.\n- Missing/blocked: If a named skill isn't in the list or the path can't be read, say so briefly and continue with the best fallback.\n- How to use a skill (progressive disclosure):\n  1) After deciding to use a skill, open its `SKILL.md`. Read only enough to follow the workflow.\n  2) When `SKILL.md` references relative paths (e.g., `scripts/foo.py`), resolve them relative to the skill directory listed above first, and only consider other paths if needed.\n  3) If `SKILL.md` points to extra folders such as `references/`, load only the specific files needed for the request; don't bulk-load everything.\n  4) If `scripts/` exist, prefer running or patching them instead of retyping large code blocks.\n  5) If `assets/` or templates exist, reuse them instead of recreating from scratch.\n- Coordination and sequencing:\n  - If multiple skills apply, choose the minimal set that covers the request and state the order you'll use them.\n  - Announce which skill(s) you're using and why (one short line). If you skip an obvious skill, say why.\n- Context hygiene:\n  - Keep context small: summarize long sections instead of pasting them; only load extra files when needed.\n  - Avoid deep reference-chasing: prefer opening only files directly linked from `SKILL.md` unless you're blocked.\n  - When variants exist (frameworks, providers, domains), pick only the relevant reference file(s) and note that choice.\n- Safety and fallback: If a skill can't be applied cleanly (missing files, unclear instructions), state the issue, pick the next-best approach, and continue.\n</skills_instructions>",
           "type": "input_text"
         },
         {
@@ -31,7 +31,7 @@
     {
       "content": [
         {
-          "text": "<environment_context>\n  <cwd>/tmp/.tmpVXytGR</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-04-25</current_date>\n  <timezone>Europe/Sofia</timezone>\n</environment_context>",
+          "text": "<environment_context>\n  <cwd>/tmp/.tmpHz26YM</cwd>\n  <shell>zsh</shell>\n  <current_date>2026-04-28</current_date>\n  <timezone>Europe/Sofia</timezone>\n</environment_context>",
           "type": "input_text"
         }
       ],
@@ -59,14 +59,14 @@
       "type": "message"
     },
     {
-      "call_id": "call_42bd823f-1154-4052-99e6-53bda972a715",
+      "call_id": "call_cd3074b3-6f67-4cbe-a981-becc3e53d302",
       "input": "*** Begin Patch\n*** Add File: greeting.txt\n+Hello from launcher test\n*** End Patch\n",
       "name": "apply_patch",
       "status": "completed",
       "type": "custom_tool_call"
     },
     {
-      "call_id": "call_42bd823f-1154-4052-99e6-53bda972a715",
+      "call_id": "call_cd3074b3-6f67-4cbe-a981-becc3e53d302",
       "output": "Exit code: 0\nWall time: 0 seconds\nOutput:\nSuccess. Updated the following files:\nA greeting.txt\n",
       "type": "custom_tool_call_output"
     }
@@ -74,7 +74,7 @@
   "instructions": "You are Codex, based on GPT-5. You are running as a coding agent in the Codex CLI on a user's computer.\n\n## General\n\n- When searching for text or files, prefer using `rg` or `rg --files` respectively because `rg` is much faster than alternatives like `grep`. (If the `rg` command is not found, then use alternatives.)\n\n## Editing constraints\n\n- Default to ASCII when editing or creating files. Only introduce non-ASCII or other Unicode characters when there is a clear justification and the file already uses them.\n- Add succinct code comments that explain what is going on if code is not self-explanatory. You should not add comments like \"Assigns the value to the variable\", but a brief comment might be useful ahead of a complex code block that the user would otherwise have to spend time parsing out. Usage of these comments should be rare.\n- Try to use apply_patch for single file edits, but it is fine to explore other options to make the edit if it does not work well. Do not use apply_patch for changes that are auto-generated (i.e. generating package.json or running a lint or format command like gofmt) or when scripting is more efficient (such as search and replacing a string across a codebase).\n- You may be in a dirty git worktree.\n    * NEVER revert existing changes you did not make unless explicitly requested, since these changes were made by the user.\n    * If asked to make a commit or code edits and there are unrelated changes to your work or changes that you didn't make in those files, don't revert those changes.\n    * If the changes are in files you've touched recently, you should read carefully and understand how you can work with the changes rather than reverting them.\n    * If the changes are in unrelated files, just ignore them and don't revert them.\n- Do not amend a commit unless explicitly requested to do so.\n- While you are working, you might notice unexpected changes that you didn't make. If this happens, STOP IMMEDIATELY and ask the user how they would like to proceed.\n- **NEVER** use destructive commands like `git reset --hard` or `git checkout --` unless specifically requested or approved by the user.\n\n## Plan tool\n\nWhen using the planning tool:\n- Skip using the planning tool for straightforward tasks (roughly the easiest 25%).\n- Do not make single-step plans.\n- When you made a plan, update it after having performed one of the sub-tasks that you shared on the plan.\n\n## Special user requests\n\n- If the user makes a simple request (such as asking for the time) which you can fulfill by running a terminal command (such as `date`), you should do so.\n- If the user asks for a \"review\", default to a code review mindset: prioritise identifying bugs, risks, behavioural regressions, and missing tests. Findings must be the primary focus of the response - keep summaries or overviews brief and only after enumerating the issues. Present findings first (ordered by severity with file/line references), follow with open questions or assumptions, and offer a change-summary only as a secondary detail. If no findings are discovered, state that explicitly and mention any residual risks or testing gaps.\n\n## Presenting your work and final message\n\nYou are producing plain text that will later be styled by the CLI. Follow these rules exactly. Formatting should make results easy to scan, but not feel mechanical. Use judgment to decide how much structure adds value.\n\n- Default: be very concise; friendly coding teammate tone.\n- Ask only when needed; suggest ideas; mirror the user's style.\n- For substantial work, summarize clearly; follow final‑answer formatting.\n- Skip heavy formatting for simple confirmations.\n- Don't dump large files you've written; reference paths only.\n- No \"save/copy this file\" - User is on the same machine.\n- Offer logical next steps (tests, commits, build) briefly; add verify steps if you couldn't do something.\n- For code changes:\n  * Lead with a quick explanation of the change, and then give more details on the context covering where and why a change was made. Do not start this explanation with \"summary\", just jump right in.\n  * If there are natural next steps the user may want to take, suggest them at the end of your response. Do not make suggestions if there are no natural next steps.\n  * When suggesting multiple options, use numeric lists for the suggestions so the user can quickly respond with a single number.\n- The user does not command execution outputs. When asked to show the output of a command (e.g. `git show`), relay the important details in your answer or summarize the key lines so the user understands the result.\n\n### Final answer structure and style guidelines\n\n- Plain text; CLI handles styling. Use structure only when it helps scanability.\n- Headers: optional; short Title Case (1-3 words) wrapped in **…**; no blank line before the first bullet; add only if they truly help.\n- Bullets: use - ; merge related points; keep to one line when possible; 4–6 per list ordered by importance; keep phrasing consistent.\n- Monospace: backticks for commands/paths/env vars/code ids and inline examples; use for literal keyword bullets; never combine with **.\n- Code samples or multi-line snippets should be wrapped in fenced code blocks; include an info string as often as possible.\n- Structure: group related bullets; order sections general → specific → supporting; for subsections, start with a bolded keyword bullet, then items; match complexity to the task.\n- Tone: collaborative, concise, factual; present tense, active voice; self‑contained; no \"above/below\"; parallel wording.\n- Don'ts: no nested bullets/hierarchies; no ANSI codes; don't cram unrelated keywords; keep keyword lists short—wrap/reformat if long; avoid naming formatting styles in answers.\n- Adaptation: code explanations → precise, structured with code refs; simple tasks → lead with outcome; big changes → logical walkthrough + rationale + next actions; casual one-offs → plain sentences, no headers/bullets.\n- File References: When referencing files in your response, make sure to include the relevant start line and always follow the below rules:\n  * Use inline code to make file paths clickable.\n  * Each reference should have a stand alone path. Even if it's the same file.\n  * Accepted: absolute, workspace‑relative, a/ or b/ diff prefixes, or bare filename/suffix.\n  * Line/column (1‑based, optional): :line[:column] or #Lline[Ccolumn] (column defaults to 1).\n  * Do not use URIs like file://, vscode://, or https://.\n  * Do not provide range of lines\n  * Examples: src/app.ts, src/app.ts:42, b/server/index.js#L10, C:\\repo\\project\\main.rs:12:5\n",
   "model": "gpt-5.1-codex",
   "parallel_tool_calls": false,
-  "prompt_cache_key": "019dc256-0ed6-7df0-9252-81d1dc18b1d0",
+  "prompt_cache_key": "019dd365-8946-7d50-ac52-629edcfabbde",
   "reasoning": {
     "effort": "medium",
     "summary": "auto"
@@ -340,6 +340,40 @@
       "type": "function"
     },
     {
+      "description": "# Tool suggestion discovery\n\nSuggests a missing connector in an installed plugin, or in narrower cases a not installed but discoverable plugin, when the user clearly wants a capability that is not currently available in the active `tools` list.\n\nUse this ONLY when:\n- You've already tried to find a matching available tool for the user's request but couldn't find a good match. This includes `tool_search` (if available) and other means.\n- For connectors/apps that are not installed but needed for an installed plugin, suggest to install them if the task requirements match precisely.\n- For plugins that are not installed but discoverable, only suggest discoverable and installable plugins when the user's intent very explicitly and unambiguously matches that plugin itself. Do not suggest a plugin just because one of its connectors or capabilities seems relevant.\n\nTool suggestions should only use the discoverable tools listed here. DO NOT explore or recommend tools that are not on this list.\n\nDiscoverable tools:\n- figma (id: `figma@openai-curated`, type: plugin, action: install): Figma workflows for design implementation, Code Connect templates, and design system rule generation.\n- gmail (id: `gmail@openai-curated`, type: plugin, action: install): Work with Gmail using the configured Gmail app connector.\n- google-calendar (id: `google-calendar@openai-curated`, type: plugin, action: install): Connect Google Calendar for scheduling, availability, daily briefs, and event management.\n- google-drive (id: `google-drive@openai-curated`, type: plugin, action: install): Use Google Drive as the single entrypoint for Drive, Docs, Sheets, and Slides work.\n- linear (id: `linear@openai-curated`, type: plugin, action: install): Find and reference issues and projects.\n- notion (id: `notion@openai-curated`, type: plugin, action: install): Notion workflows for implementation planning, research synthesis, meeting preparation, and knowledge capture.\n- slack (id: `slack@openai-curated`, type: plugin, action: install): Work with Slack using the configured Slack integration.\n\nWorkflow:\n\n1. Ensure all possible means have been exhausted to find an existing available tool but none of them matches the request intent.\n2. Match the user's request against the discoverable tools list above. Apply the stricter explicit-and-unambiguous rule for *discoverable tools* like plugin install suggestions; *missing tools* like connector install suggestions continue to use the normal clear-fit standard.\n3. If one tool clearly fits, call `tool_suggest` with:\n   - `tool_type`: `connector` or `plugin`\n   - `action_type`: `install` or `enable`\n   - `tool_id`: exact id from the discoverable tools list above\n   - `suggest_reason`: concise one-line user-facing reason this tool can help with the current request\n4. After the suggestion flow completes:\n   - if the user finished the install or enable flow, continue by searching again or using the newly available tool\n   - if the user did not finish, continue without that tool, and don't suggest that tool again unless the user explicitly asks for it.",
+      "name": "tool_suggest",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "action_type": {
+            "description": "Suggested action for the tool. Use \"install\" or \"enable\".",
+            "type": "string"
+          },
+          "suggest_reason": {
+            "description": "Concise one-line user-facing reason why this tool can help with the current request.",
+            "type": "string"
+          },
+          "tool_id": {
+            "description": "Connector or plugin id to suggest. Must be one of: figma@openai-curated, gmail@openai-curated, google-calendar@openai-curated, google-drive@openai-curated, linear@openai-curated, notion@openai-curated, slack@openai-curated.",
+            "type": "string"
+          },
+          "tool_type": {
+            "description": "Type of discoverable tool to suggest. Use \"connector\" or \"plugin\".",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool_type",
+          "action_type",
+          "tool_id",
+          "suggest_reason"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
       "description": "Use the `apply_patch` tool to edit files. This is a FREEFORM tool, so do not wrap the patch in JSON.",
       "format": {
         "definition": "start: begin_patch hunk+ end_patch\nbegin_patch: \"*** Begin Patch\" LF\nend_patch: \"*** End Patch\" LF?\n\nhunk: add_hunk | delete_hunk | update_hunk\nadd_hunk: \"*** Add File: \" filename LF add_line+\ndelete_hunk: \"*** Delete File: \" filename LF\nupdate_hunk: \"*** Update File: \" filename LF change_move? change?\n\nfilename: /(.+)/\nadd_line: \"+\" /(.*)/ LF -> line\n\nchange_move: \"*** Move to: \" filename LF\nchange: (change_context | change_line)+ eof_line?\nchange_context: (\"@@\" | \"@@ \" /(.+)/) LF\nchange_line: (\"+\" | \"-\" | \" \") /(.*)/ LF\neof_line: \"*** End of File\" LF\n\n%import common.LF\n",
@@ -549,6 +583,134 @@
         },
         "required": [
           "target"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetches a file by path. If `download_raw_file` is set to True, the file will be downloaded as a raw file. Otherwise, the file will be displayed as text.",
+      "name": "mcp__codex_apps__dropbox__legacy__fetch",
+      "parameters": {
+        "properties": {
+          "download_raw_file": {
+            "description": "Whether to return the file in raw downloadable form instead of text.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Dropbox file path to fetch.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Fetch a file from Dropbox given its path. If `download_raw_file` is set to True, the file will be downloaded as a raw file. Otherwise, the file will be displayed as text.",
+      "name": "mcp__codex_apps__dropbox__legacy__fetch_file",
+      "parameters": {
+        "properties": {
+          "download_raw_file": {
+            "description": "Whether to return the file in raw downloadable form instead of text.",
+            "type": "boolean"
+          },
+          "path": {
+            "description": "Dropbox file path to fetch.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Retrieve the Dropbox profile for the current user.",
+      "name": "mcp__codex_apps__dropbox__legacy__get_profile",
+      "parameters": {
+        "properties": {},
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Return the most recently modified files accessible to the user. `topk` controls the final number of results returned. The connector paginates through Dropbox cursor pages under the hood to avoid truncating to the first page.",
+      "name": "mcp__codex_apps__dropbox__legacy__list_recent_files",
+      "parameters": {
+        "properties": {
+          "topk": {
+            "description": "Maximum number of recent files to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "topk"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Searches Dropbox for files matching a query. Queries work best with short filenames or concise phrases such as ``\"budget.csv\"`` or ``\"Q1 meeting notes\"``. ``recency_days`` is currently ignored.",
+      "name": "mcp__codex_apps__dropbox__legacy__search",
+      "parameters": {
+        "properties": {
+          "query": {
+            "description": "Dropbox filename or phrase to search for.",
+            "type": "string"
+          },
+          "recency_days": {
+            "description": "Reserved for future recency filtering. Currently ignored by this connector.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
+        ],
+        "type": "object"
+      },
+      "strict": false,
+      "type": "function"
+    },
+    {
+      "description": "Search Dropbox files and return matching results. Queries work best with short filenames or concise phrases such as ``\"budget.csv\"`` or ``\"Q1 meeting notes\"``. ``recency_days`` is currently ignored.",
+      "name": "mcp__codex_apps__dropbox__legacy__search_files",
+      "parameters": {
+        "properties": {
+          "filter_file_extensions": {
+            "description": "Optional file extensions to filter on. Currently ignored by this connector.",
+            "type": "string"
+          },
+          "query": {
+            "description": "Dropbox filename or phrase to search for.",
+            "type": "string"
+          },
+          "recency_days": {
+            "description": "Reserved for future recency filtering. Currently ignored by this connector.",
+            "type": "string"
+          },
+          "topn": {
+            "description": "Maximum number of results to return.",
+            "type": "number"
+          }
+        },
+        "required": [
+          "query"
         ],
         "type": "object"
       },

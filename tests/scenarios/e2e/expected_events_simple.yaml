@@ -21,7 +21,7 @@ timeline:
           - relativeTime: 100
             content: "I'll read that file for you."
   - agentToolUse:
-      toolName: read_file
+      toolName: readFile
       toolCallId: toolu_simple_001
       args:
         path: 'config.toml'

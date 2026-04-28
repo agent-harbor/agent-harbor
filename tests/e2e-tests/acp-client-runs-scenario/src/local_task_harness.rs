@@ -609,9 +609,10 @@ impl LocalTaskHarness {
                     Some(TestEvent::Text { content, ts })
                 }
             }
-            // Plan and turn complete events
+            // Plan, turn complete, and LLM request events
             SessionEvent::Plan { .. } => None,
             SessionEvent::TurnComplete { .. } => None,
+            SessionEvent::LlmRequest { .. } => None,
         }
     }
 }

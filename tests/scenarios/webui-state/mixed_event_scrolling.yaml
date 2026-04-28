@@ -52,7 +52,7 @@ timeline:
         activityRowCount: 2
         activityContains:
           - 'Thoughts: Analyzing requirements'
-          - 'Tool usage: ReadFile'
+          - 'Tool usage: readFile'
 
   # Row 3: file edit (fills display)
   - agentEdits:
@@ -70,7 +70,7 @@ timeline:
         activityRowCount: 3
         activityContains:
           - 'Thoughts: Analyzing requirements'
-          - 'Tool usage: ReadFile'
+          - 'Tool usage: readFile'
           - 'File edits: src/config.ts (+1 -0)'
 
   # Row 4: new thinking scrolls out the oldest (the first thinking)
@@ -85,7 +85,7 @@ timeline:
         id: 'mixed-session'
         activityRowCount: 3
         activityContains:
-          - 'Tool usage: ReadFile'
+          - 'Tool usage: readFile'
           - 'File edits: src/config.ts (+1 -0)'
           - 'Thoughts: Implementing solution'
         activityNotContains:

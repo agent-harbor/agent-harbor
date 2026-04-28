@@ -311,6 +311,20 @@ export class ApiClient {
         return this.request(`/sessions/${id}/logs${params}`);
     }
     /**
+     * Exports a session's conversation in the requested format.
+     *
+     * Serializes session events into a human-readable document (currently
+     * only "markdown" format is supported).
+     *
+     * @param sessionId - Session ID
+     * @param format - Export format (defaults to "markdown")
+     * @returns Exported conversation content
+     */
+    async exportConversation(sessionId, format) {
+        const params = format ? `?format=${encodeURIComponent(format)}` : '';
+        return this.request(`/sessions/${sessionId}/conversation${params}`);
+    }
+    /**
      * Sends a follow-up message to a session.
      *
      * This is used to send additional context or instructions to an active session,
@@ -1220,6 +1234,30 @@ export class ApiClient {
     async getTaskDiff(taskId) {
         return this.request(`/tasks/${taskId}/diff`);
     }
+    /**
+     * Lists research threads for a task.
+     *
+     * Returns all sessions associated with the task represented as research
+     * threads. Each session's prompt is used as the thread query.
+     *
+     * @param taskId - Task ID
+     * @returns Research threads response
+     */
+    async listResearchThreads(taskId) {
+        return this.request(`/tasks/${taskId}/research-threads`);
+    }
+    /**
+     * Returns the feature catalog for a task.
+     *
+     * Reads the feature catalog from the task's workspace loop-state directory.
+     * Returns an empty feature list if no feature catalog has been created yet.
+     *
+     * @param taskId - Task ID
+     * @returns Feature catalog response with features, total count, and status counts
+     */
+    async getFeatureCatalog(taskId) {
+        return this.request(`/tasks/${taskId}/features`);
+    }
     // ===========================================================================
     // Notification Operations (Manager Agent)
     // ===========================================================================
@@ -1623,6 +1661,34 @@ export class ApiClient {
             searchParams.set('category', params.category);
         const query = searchParams.toString();
         return this.request(`/arena/battles${query ? `?${query}` : ''}`);
+    }
+    // ===========================================================================
+    // User Preferences
+    // ===========================================================================
+    /**
+     * Gets the current user preferences.
+     *
+     * Returns default (empty) preferences if none have been saved yet.
+     *
+     * @returns Current user preferences
+     */
+    async getUserPreferences() {
+        return this.request('/user/preferences');
+    }
+    /**
+     * Updates user preferences with merge semantics.
+     *
+     * Only the fields present in `prefs` are updated; absent fields retain
+     * their previous values.
+     *
+     * @param prefs - Partial preferences to merge
+     * @returns Full merged preferences after the update
+     */
+    async updateUserPreferences(prefs) {
+        return this.request('/user/preferences', {
+            method: 'PUT',
+            body: JSON.stringify(prefs),
+        });
     }
 }
 // =============================================================================

@@ -1038,6 +1038,9 @@ pub enum ResponsePart {
 pub struct ScenarioSession {
     pub session_id: String,
     pub current_event_index: usize,
+    /// Number of requests served for this session. Used to detect infinite loops
+    /// where an agent keeps sending requests after the scenario is exhausted.
+    pub requests_served: usize,
     pub start_time: std::time::Instant,
     pub tool_profiles: Arc<tool_profiles::ToolProfiles>,
     pub agent_type: tool_profiles::AgentSoftware,
@@ -1064,6 +1067,7 @@ impl ScenarioSession {
         Self {
             session_id,
             current_event_index: 0,
+            requests_served: 0,
             start_time: std::time::Instant::now(),
             tool_profiles,
             agent_type,
@@ -1101,6 +1105,24 @@ impl ScenarioSession {
         request: &ProxyRequest,
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
+        self.requests_served += 1;
+
+        // Guard against infinite loops: if we've served far more requests than
+        // the scenario has timeline events, the agent is stuck in a loop.
+        // A reasonable limit is 3× the event count (for tool result round-trips)
+        // plus a base of 10 for session setup, auth, etc.
+        let max_requests = scenario.timeline.len() * 3 + 10;
+        if self.requests_served > max_requests {
+            return Err(Error::Scenario {
+                message: format!(
+                    "Scenario exhausted: {} requests served for {} timeline events (session {})",
+                    self.requests_served,
+                    scenario.timeline.len(),
+                    self.session_id,
+                ),
+            });
+        }
+
         // Check if this is a session load scenario (has sessionStart boundary with loadSession)
         // Detect load_session by checking if scenario has sessionStart and this is the first request
         if !self.scenario_started {
@@ -1209,7 +1231,8 @@ impl ScenarioSession {
             0
         };
 
-        // Scan timeline from the appropriate starting point to find matching userInput
+        // Scan timeline from the appropriate starting point to find matching userInput.
+        // Only match events that haven't been consumed yet (at or after current_event_index).
         for (idx, tagged) in scenario.timeline.iter().enumerate().skip(start_index) {
             if !self.event_visible(tagged) {
                 continue;
@@ -1275,6 +1298,14 @@ impl ScenarioSession {
                         // Stop at any other event type (userInputs, llmResponse, etc.)
                         _ => break,
                     }
+                }
+
+                // Advance the session cursor past all consumed events so
+                // subsequent requests don't replay the same content.
+                // Only advance forward — backward matches (replays of earlier
+                // events) should not rewind the cursor.
+                if look_ahead_idx > self.current_event_index {
+                    self.current_event_index = look_ahead_idx;
                 }
 
                 let aggregated = self.process_response_parts(response_parts)?;
@@ -1594,6 +1625,8 @@ impl ScenarioSession {
                 }
             }
         }
+        // All timeline events have been consumed.
+        tracing::debug!("Scenario exhausted — returning minimal end_turn response");
         self.generate_minimal_response(client_format)
     }
 
@@ -1744,7 +1777,7 @@ impl ScenarioSession {
             crate::converters::ApiFormat::Anthropic => {
                 let content = vec![serde_json::json!({
                     "type": "text",
-                    "text": "Initializing..."
+                    "text": ""
                 })];
 
                 let payload = serde_json::json!({
@@ -1778,7 +1811,7 @@ impl ScenarioSession {
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": "Initializing..."
+                            "content": null
                         },
                         "finish_reason": "stop"
                     }],
@@ -1807,7 +1840,7 @@ impl ScenarioSession {
                         "role": "assistant",
                         "content": [{
                             "type": "output_text",
-                            "text": "Initializing..."
+                            "text": ""
                         }]
                     }],
                     "usage": {
@@ -3141,7 +3174,10 @@ timeline:
             streaming: false,
         };
         let result = extract_system_prompt_from_request(&request);
-        assert_eq!(result, Some("You are a sub-agent for code review.".to_string()));
+        assert_eq!(
+            result,
+            Some("You are a sub-agent for code review.".to_string())
+        );
     }
 
     #[test]
@@ -3163,7 +3199,10 @@ timeline:
             streaming: false,
         };
         let result = extract_system_prompt_from_request(&request);
-        assert_eq!(result, Some("You are a sub-agent.\nFollow these rules.".to_string()));
+        assert_eq!(
+            result,
+            Some("You are a sub-agent.\nFollow these rules.".to_string())
+        );
     }
 
     #[test]
@@ -3206,7 +3245,8 @@ timeline:
     #[test]
     fn identify_role_from_prompt_contains_system_prompt() {
         let player = make_player();
-        let scenario = parse_scenario(r#"
+        let scenario = parse_scenario(
+            r#"
 name: prompt_contains_test
 server:
   mode: mock
@@ -3218,7 +3258,8 @@ server:
       llmApiStyle: anthropic
       promptContains: "sub-agent"
 timeline: []
-"#);
+"#,
+        );
         // Request with "sub-agent" in system prompt should match sub_agent role
         let request = ProxyRequest {
             client_format: crate::converters::ApiFormat::Anthropic,
@@ -3240,7 +3281,8 @@ timeline: []
     #[test]
     fn identify_role_prompt_contains_checks_user_prompt_fallback() {
         let player = make_player();
-        let scenario = parse_scenario(r#"
+        let scenario = parse_scenario(
+            r#"
 name: prompt_contains_user_test
 server:
   mode: mock
@@ -3250,7 +3292,8 @@ server:
       llmApiStyle: anthropic
       promptContains: "special-marker"
 timeline: []
-"#);
+"#,
+        );
         // No system prompt, but user message contains the marker
         let request = ProxyRequest {
             client_format: crate::converters::ApiFormat::Anthropic,
@@ -3271,7 +3314,8 @@ timeline: []
     #[test]
     fn identify_role_prompt_contains_no_match() {
         let player = make_player();
-        let scenario = parse_scenario(r#"
+        let scenario = parse_scenario(
+            r#"
 name: prompt_contains_no_match_test
 server:
   mode: mock
@@ -3281,7 +3325,8 @@ server:
       llmApiStyle: anthropic
       promptContains: "sub-agent"
 timeline: []
-"#);
+"#,
+        );
         // Request without the marker should not match
         let request = ProxyRequest {
             client_format: crate::converters::ApiFormat::Anthropic,
@@ -3303,7 +3348,8 @@ timeline: []
     #[test]
     fn identify_role_explicit_header_takes_priority_over_prompt_contains() {
         let player = make_player();
-        let scenario = parse_scenario(r#"
+        let scenario = parse_scenario(
+            r#"
 name: priority_test
 server:
   mode: mock
@@ -3315,7 +3361,8 @@ server:
       llmApiStyle: anthropic
       promptContains: "sub-agent"
 timeline: []
-"#);
+"#,
+        );
         // Request has both an explicit header AND a matching system prompt
         let request = ProxyRequest {
             client_format: crate::converters::ApiFormat::Anthropic,

@@ -75,9 +75,7 @@ fn find_session_files_for_agent(dir: &Path, agent_type: AgentType) -> Vec<PathBu
             let all_jsonl = find_files_with_extensions(dir, &["jsonl"]);
             all_jsonl
                 .into_iter()
-                .filter(|p| {
-                    p.to_string_lossy().ends_with(".rollout.jsonl")
-                })
+                .filter(|p| p.to_string_lossy().ends_with(".rollout.jsonl"))
                 .collect()
         }
         AgentType::OpenCode => find_files_with_extensions(dir, &["json"]),
@@ -137,9 +135,7 @@ fn parse_claude_code_session(path: &Path) -> Result<Vec<SessionFileEvent>> {
 }
 
 /// Convert a ClaudeSessionEntry to a SessionEntryType (mirrors watcher logic).
-fn convert_claude_entry(
-    entry: &ah_agents::claude_code::ClaudeSessionEntry,
-) -> SessionEntryType {
+fn convert_claude_entry(entry: &ah_agents::claude_code::ClaudeSessionEntry) -> SessionEntryType {
     use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock};
 
     match entry.entry_type.as_str() {
@@ -234,11 +230,7 @@ fn parse_codex_session(path: &Path) -> Result<Vec<SessionFileEvent>> {
                 events.extend(parsed);
             }
             Err(e) => {
-                tracing::warn!(
-                    "Failed to parse Codex entry at offset {}: {}",
-                    offset,
-                    e
-                );
+                tracing::warn!("Failed to parse Codex entry at offset {}: {}", offset, e);
             }
         }
     }
@@ -523,7 +515,8 @@ fn assert_completeness(summary: &CompletenessSummary, agent_name: &str) {
     // Every entry that is not ToolResult or Unknown should map successfully
     let expected_mapped = summary.total_entries - summary.unmapped_entries;
     assert_eq!(
-        summary.mapped_entries, expected_mapped,
+        summary.mapped_entries,
+        expected_mapped,
         "[{}] Some non-ToolResult/non-Unknown entries failed to map to ObservedEventKind. \
          Total: {}, Mapped: {}, Unmapped: {} (Unknown: {})",
         agent_name,
@@ -623,13 +616,13 @@ async fn session_completeness_claude_code() -> Result<()> {
 
             // Look for session files in both the temp dir and the HOME-based location
             // Claude Code writes to ~/.claude/projects/... so check working dir too
-            let mut session_files = find_session_files_for_agent(working_dir, AgentType::ClaudeCode);
+            let mut session_files =
+                find_session_files_for_agent(working_dir, AgentType::ClaudeCode);
 
             // Also check the temp HOME .claude directory
             let claude_dir = temp_dir.path().join(".claude");
             if session_files.is_empty() && claude_dir.exists() {
-                let home_files =
-                    find_session_files_for_agent(&claude_dir, AgentType::ClaudeCode);
+                let home_files = find_session_files_for_agent(&claude_dir, AgentType::ClaudeCode);
                 // Filter to recent files (last 2 minutes)
                 let cutoff = std::time::SystemTime::now() - Duration::from_secs(120);
                 for f in home_files {
@@ -807,9 +800,7 @@ async fn session_completeness_codex() -> Result<()> {
                 match parse_codex_session(session_file) {
                     Ok(events) => {
                         if events.is_empty() {
-                            tracing::warn!(
-                                "Rollout file is empty, skipping completeness check"
-                            );
+                            tracing::warn!("Rollout file is empty, skipping completeness check");
                         } else {
                             let summary = analyze_completeness(&events, "Codex");
                             assert_completeness(&summary, "Codex");
@@ -938,9 +929,7 @@ async fn session_completeness_opencode() -> Result<()> {
             };
 
             if session_files.is_empty() {
-                tracing::warn!(
-                    "No OpenCode session files found. Skipping completeness check."
-                );
+                tracing::warn!("No OpenCode session files found. Skipping completeness check.");
             } else {
                 tracing::info!(
                     "Found {} OpenCode session file(s): {:?}",

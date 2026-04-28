@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -240,6 +240,17 @@ export declare class ApiClient {
      * @returns Log entries
      */
     getSessionLogs(id: string, tail?: number): Promise<LogsResponse>;
+    /**
+     * Exports a session's conversation in the requested format.
+     *
+     * Serializes session events into a human-readable document (currently
+     * only "markdown" format is supported).
+     *
+     * @param sessionId - Session ID
+     * @param format - Export format (defaults to "markdown")
+     * @returns Exported conversation content
+     */
+    exportConversation(sessionId: string, format?: string): Promise<ConversationExportResponse>;
     /**
      * Sends a follow-up message to a session.
      *
@@ -799,6 +810,26 @@ export declare class ApiClient {
      */
     getTaskDiff(taskId: string): Promise<TaskDiffResponse>;
     /**
+     * Lists research threads for a task.
+     *
+     * Returns all sessions associated with the task represented as research
+     * threads. Each session's prompt is used as the thread query.
+     *
+     * @param taskId - Task ID
+     * @returns Research threads response
+     */
+    listResearchThreads(taskId: string): Promise<ResearchThreadsResponse>;
+    /**
+     * Returns the feature catalog for a task.
+     *
+     * Reads the feature catalog from the task's workspace loop-state directory.
+     * Returns an empty feature list if no feature catalog has been created yet.
+     *
+     * @param taskId - Task ID
+     * @returns Feature catalog response with features, total count, and status counts
+     */
+    getFeatureCatalog(taskId: string): Promise<FeatureCatalogResponse>;
+    /**
      * Lists manager agent notifications.
      *
      * @param params - Optional filter parameters
@@ -1053,6 +1084,24 @@ export declare class ApiClient {
         limit?: number;
         category?: ArenaCategory;
     }): Promise<ArenaBattle[]>;
+    /**
+     * Gets the current user preferences.
+     *
+     * Returns default (empty) preferences if none have been saved yet.
+     *
+     * @returns Current user preferences
+     */
+    getUserPreferences(): Promise<UserPreferences>;
+    /**
+     * Updates user preferences with merge semantics.
+     *
+     * Only the fields present in `prefs` are updated; absent fields retain
+     * their previous values.
+     *
+     * @param prefs - Partial preferences to merge
+     * @returns Full merged preferences after the update
+     */
+    updateUserPreferences(prefs: Partial<UserPreferences>): Promise<UserPreferences>;
 }
 /**
  * Creates a new API client.

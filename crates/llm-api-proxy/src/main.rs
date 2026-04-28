@@ -92,11 +92,7 @@ impl SubAgentTracker {
             self.in_sub_agent = true;
             self.sub_agent_counter += 1;
             let sub_agent_id = format!("sub-agent-{}", self.sub_agent_counter);
-            let description = system_prompt
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect::<String>();
+            let description = system_prompt.unwrap_or("").chars().take(200).collect::<String>();
             Some((true, sub_agent_id, description))
         } else if hash == self.main_system_prompt_hash && self.in_sub_agent {
             // Returning to the main agent.
@@ -109,11 +105,7 @@ impl SubAgentTracker {
             // The caller can handle paired end+start if needed.
             self.sub_agent_counter += 1;
             let sub_agent_id = format!("sub-agent-{}", self.sub_agent_counter);
-            let description = system_prompt
-                .unwrap_or("")
-                .chars()
-                .take(200)
-                .collect::<String>();
+            let description = system_prompt.unwrap_or("").chars().take(200).collect::<String>();
             Some((true, sub_agent_id, description))
         } else {
             None
@@ -193,9 +185,7 @@ fn check_sub_agent_boundary(
 
     let boundary = {
         let mut map = tracker_map.lock().unwrap();
-        let tracker = map
-            .entry(session_id.to_string())
-            .or_insert_with(SubAgentTracker::new);
+        let tracker = map.entry(session_id.to_string()).or_insert_with(SubAgentTracker::new);
         tracker.process_system_prompt(system_prompt.as_deref())
     };
 
@@ -565,7 +555,14 @@ async fn run_proxy_server(
         .route(
             "/v1/chat/completions",
             post(move |headers: HeaderMap, body| {
-                handle_chat_completion(proxy_for_chat.clone(), headers, body, event_tx_chat.clone(), capture_all_chat, tracker_chat.clone())
+                handle_chat_completion(
+                    proxy_for_chat.clone(),
+                    headers,
+                    body,
+                    event_tx_chat.clone(),
+                    capture_all_chat,
+                    tracker_chat.clone(),
+                )
             }),
         )
         .route(
@@ -763,7 +760,14 @@ async fn run_test_server(
         .route(
             "/v1/messages",
             post(move |headers: HeaderMap, body| {
-                handle_anthropic_messages(proxy_for_messages.clone(), headers, body, None, false, None)
+                handle_anthropic_messages(
+                    proxy_for_messages.clone(),
+                    headers,
+                    body,
+                    None,
+                    false,
+                    None,
+                )
             }),
         )
         .route(
@@ -1731,17 +1735,11 @@ fn broadcast_llm_api_call_openai(
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
 
-    let model = payload
-        .get("model")
-        .and_then(|m| m.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let model = payload.get("model").and_then(|m| m.as_str()).unwrap_or("unknown").to_string();
 
     let usage = payload.get("usage");
-    let input_tokens = usage
-        .and_then(|u| u.get("prompt_tokens"))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(0);
+    let input_tokens =
+        usage.and_then(|u| u.get("prompt_tokens")).and_then(|t| t.as_u64()).unwrap_or(0);
     let output_tokens = usage
         .and_then(|u| u.get("completion_tokens"))
         .and_then(|t| t.as_u64())
@@ -1798,7 +1796,12 @@ fn broadcast_llm_api_call_openai(
     // extended to handle LlmApiCall messages for full wire support.
     tracing::debug!(
         "LLM API call captured: model={}, messages={}, has_tools={}, in_tokens={}, out_tokens={}, session={}",
-        model, message_count, has_tool_calls, input_tokens, output_tokens, session_id
+        model,
+        message_count,
+        has_tool_calls,
+        input_tokens,
+        output_tokens,
+        session_id
     );
 
     // Store in a thread-local or use a separate channel in the future.
@@ -1819,21 +1822,13 @@ fn broadcast_llm_api_call_anthropic(
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
 
-    let model = payload
-        .get("model")
-        .and_then(|m| m.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+    let model = payload.get("model").and_then(|m| m.as_str()).unwrap_or("unknown").to_string();
 
     let usage = payload.get("usage");
-    let input_tokens = usage
-        .and_then(|u| u.get("input_tokens"))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(0);
-    let output_tokens = usage
-        .and_then(|u| u.get("output_tokens"))
-        .and_then(|t| t.as_u64())
-        .unwrap_or(0);
+    let input_tokens =
+        usage.and_then(|u| u.get("input_tokens")).and_then(|t| t.as_u64()).unwrap_or(0);
+    let output_tokens =
+        usage.and_then(|u| u.get("output_tokens")).and_then(|t| t.as_u64()).unwrap_or(0);
 
     // Check if response contains tool_use blocks
     let has_tool_calls = payload
@@ -1888,7 +1883,12 @@ fn broadcast_llm_api_call_anthropic(
 
     tracing::debug!(
         "LLM API call captured: model={}, messages={}, has_tools={}, in_tokens={}, out_tokens={}, session={}",
-        model, message_count, has_tool_calls, input_tokens, output_tokens, session_id
+        model,
+        message_count,
+        has_tool_calls,
+        input_tokens,
+        output_tokens,
+        session_id
     );
 
     let _ = llm_call;

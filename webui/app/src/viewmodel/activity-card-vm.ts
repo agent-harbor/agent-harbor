@@ -132,7 +132,8 @@ export type ActivityCardType =
   | 'plan'
   | 'sub-agent'
   | 'delegation'
-  | 'orchestration';
+  | 'orchestration'
+  | 'llm-request';
 
 /**
  * Exit status for 'ran' type cards.
@@ -345,6 +346,17 @@ export interface OrchestrationContent {
 }
 
 /**
+ * Content for LLM request activity cards.
+ */
+export interface LlmRequestContent {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  hasToolCalls: boolean;
+  responseSummary: string;
+}
+
+/**
  * Union type for all card content types.
  */
 export type CardContent =
@@ -358,7 +370,8 @@ export type CardContent =
   | PlanContent
   | SubAgentContent
   | DelegationContent
-  | OrchestrationContent;
+  | OrchestrationContent
+  | LlmRequestContent;
 
 // =============================================================================
 // Configuration

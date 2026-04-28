@@ -22,7 +22,7 @@ timeline:
           - relativeTime: 100
             content: "I'll read the README file for you."
   - agentToolUse:
-      toolName: read_file
+      toolName: readFile
       toolCallId: toolu_cross_001
       args:
         path: 'README.md'

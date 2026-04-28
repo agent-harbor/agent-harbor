@@ -54,40 +54,42 @@ pub struct ResumeArgs {
 pub async fn handle_session_command(cmd: SessionCommands) -> anyhow::Result<()> {
     match cmd {
         SessionCommands::Export(args) => {
-            println!(
+            tracing::info!(
                 "Exporting {} to {} format",
                 args.ahr_file.display(),
                 args.format
             );
             if let Some(output) = &args.output {
-                println!("Output: {}", output.display());
+                tracing::info!("Output: {}", output.display());
             }
             // TODO: Read AHR file, extract timeline, generate session file
-            println!("Not yet fully implemented — session writer infrastructure is in place");
+            tracing::info!("Not yet fully implemented — session writer infrastructure is in place");
             Ok(())
         }
         SessionCommands::Import(args) => {
-            println!("Importing {}", args.session_file.display());
+            tracing::info!("Importing {}", args.session_file.display());
             if let Some(agent) = &args.agent {
-                println!("Agent type: {}", agent);
+                tracing::info!("Agent type: {}", agent);
             } else {
-                println!("Agent type: auto-detect");
+                tracing::info!("Agent type: auto-detect");
             }
             // TODO: Parse session file, convert to ObservedEvents, write AHR
-            println!("Not yet fully implemented — session watcher infrastructure is in place");
+            tracing::info!(
+                "Not yet fully implemented — session watcher infrastructure is in place"
+            );
             Ok(())
         }
         SessionCommands::Resume(args) => {
-            println!(
+            tracing::info!(
                 "Resuming {} in {} agent",
                 args.ahr_file.display(),
                 args.agent
             );
             if let Some(prompt) = &args.prompt {
-                println!("Continuation prompt: {}", prompt);
+                tracing::info!("Continuation prompt: {}", prompt);
             }
             // TODO: Read AHR, generate session file, launch agent
-            println!(
+            tracing::info!(
                 "Not yet fully implemented — session writer + agent launcher infrastructure is in place"
             );
             Ok(())

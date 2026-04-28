@@ -22,7 +22,7 @@ timeline:
             content: "I'll read the config file first, then build the project."
   # First tool: read_file (may_modify_fs = false)
   - agentToolUse:
-      toolName: read_file
+      toolName: readFile
       toolCallId: toolu_multi_001
       args:
         path: 'Cargo.toml'
