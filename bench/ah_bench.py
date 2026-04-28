@@ -751,12 +751,16 @@ _CONFIG_FS_ROOTS: dict[str, str | None] = {
     "ah-zfs": "zfs",
     "ah-btrfs": "btrfs",
     "ah-agentfs-fuse": "fuse",
-    "ah-agentfs-interpose": "fuse",  # interpose uses the same FUSE mount
+    "ah-agentfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
 }
 
 
 def _detect_test_fs_roots() -> dict[str, Path]:
-    """Detect available test filesystem roots."""
+    """Detect available test filesystem roots.
+
+    Uses the worktree-specific paths from daemonctl when available,
+    falling back to the persistent test filesystem paths.
+    """
     roots: dict[str, Path] = {}
 
     # ZFS test dataset
@@ -770,12 +774,51 @@ def _detect_test_fs_roots() -> dict[str, Path]:
     if btrfs_path.is_dir():
         roots["btrfs"] = btrfs_path
 
-    # AgentFS FUSE mount
-    fuse_path = Path.home() / ".cache/agent-harbor/fuse_mount"
-    if fuse_path.is_dir() and (fuse_path / ".agentfs" / "control").exists():
+    # AgentFS FUSE mount — prefer worktree-specific mount from daemonctl
+    fuse_path = _find_fuse_mount()
+    if fuse_path and fuse_path.is_dir():
         roots["fuse"] = fuse_path
 
     return roots
+
+
+def _find_fuse_mount() -> Path | None:
+    """Find the AgentFS FUSE mount point.
+
+    Prefers the worktree-specific mount (discovered via daemonctl) over
+    the persistent test mount at ~/.cache/agent-harbor/fuse_mount.
+    """
+    # Try daemonctl print-mount-point first.
+    for bin_name in ["ah-fs-snapshots-daemonctl"]:
+        daemonctl = find_binary(bin_name)
+        if daemonctl:
+            try:
+                result = subprocess.run(
+                    [str(daemonctl), "print-mount-point"],
+                    capture_output=True, text=True, timeout=5,
+                )
+                if result.returncode == 0:
+                    path = Path(result.stdout.strip())
+                    if path.is_dir() and (path / ".agentfs" / "control").exists():
+                        return path
+            except (subprocess.TimeoutExpired, Exception):
+                pass
+
+    # Fallback: search for worktree-specific mounts in XDG_RUNTIME_DIR.
+    import glob
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    for pattern in [f"{runtime}/agentfs-*"]:
+        for p in sorted(glob.glob(pattern)):
+            control = Path(p) / ".agentfs" / "control"
+            if control.exists():
+                return Path(p)
+
+    # Fallback: persistent test mount.
+    persistent = Path.home() / ".cache/agent-harbor/fuse_mount"
+    if persistent.is_dir() and (persistent / ".agentfs" / "control").exists():
+        return persistent
+
+    return None
 
 
 def _is_config_available(config: BenchConfig) -> bool:
