@@ -573,7 +573,8 @@ impl LocalTaskHarness {
             SessionEvent::RawAcpMessage { .. } => None,
             SessionEvent::SubAgent { .. }
             | SessionEvent::Delegation { .. }
-            | SessionEvent::Orchestration { .. } => None,
+            | SessionEvent::Orchestration { .. }
+            | SessionEvent::LlmRequest { .. } => None,
 
             // Workspace lifecycle events - convert to TestEvent::Workspace
             // The core SessionEvent has WorkspacePrepared which represents a "ready" state
