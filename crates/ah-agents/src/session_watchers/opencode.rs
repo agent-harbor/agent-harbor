@@ -736,8 +736,8 @@ impl OpenCodeSessionWatcher {
         }
     }
 
-    /// Static version of part_to_event for use in watch loop.
-    fn part_to_event_static(
+    /// Static version of part_to_event for use in watch loop and external parsing.
+    pub fn part_to_event_static(
         message: &OpenCode11xMessage,
         part: &OpenCode11xPart,
         index: u64,

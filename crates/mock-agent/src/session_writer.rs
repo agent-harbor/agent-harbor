@@ -196,6 +196,24 @@ impl SessionEntry {
                 is_thinking: *is_thinking,
                 timestamp,
             },
+
+            ObservedEventKind::UserMessage { content } => SessionEntry::UserMessage {
+                content: content.clone(),
+                timestamp,
+            },
+
+            ObservedEventKind::SessionInfo { .. }
+            | ObservedEventKind::SubAgentStart { .. }
+            | ObservedEventKind::SubAgentEnd { .. }
+            | ObservedEventKind::LlmRequest { .. } => {
+                // Session metadata and sub-agent boundaries are not represented
+                // in the mock agent's session format; skip them
+                SessionEntry::AgentMessage {
+                    content: String::new(),
+                    is_thinking: false,
+                    timestamp,
+                }
+            }
         }
     }
 

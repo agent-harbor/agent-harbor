@@ -29,6 +29,7 @@ pub mod heartbeat;
 pub mod local_branches_enumerator;
 pub mod local_repositories_enumerator;
 pub mod local_task_manager;
+pub mod mitmproxy_parser;
 pub mod nodejs_interpreter;
 pub mod observed_events;
 pub mod onboard;

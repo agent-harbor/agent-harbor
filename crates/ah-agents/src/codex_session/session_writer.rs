@@ -562,9 +562,15 @@ impl CodexSessionWriter {
                     lines.push(line);
                 }
 
-                ObservedEventKind::FileModification { .. } => {
-                    // File modifications are not directly represented in Codex rollout format
+                ObservedEventKind::FileModification { .. }
+                | ObservedEventKind::UserMessage { .. }
+                | ObservedEventKind::SessionInfo { .. }
+                | ObservedEventKind::SubAgentStart { .. }
+                | ObservedEventKind::SubAgentEnd { .. }
+                | ObservedEventKind::LlmRequest { .. } => {
+                    // These event types are not directly represented in Codex rollout format
                     // They are typically side effects of tool executions
+                    // or session-level metadata handled elsewhere
                     continue;
                 }
             }

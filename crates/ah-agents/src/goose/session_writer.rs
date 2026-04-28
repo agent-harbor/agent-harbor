@@ -485,9 +485,15 @@ impl GooseSessionWriter {
                 }
 
                 ObservedEventKind::FileModification { .. }
-                | ObservedEventKind::TerminalCommand { .. } => {
+                | ObservedEventKind::TerminalCommand { .. }
+                | ObservedEventKind::UserMessage { .. }
+                | ObservedEventKind::SessionInfo { .. }
+                | ObservedEventKind::SubAgentStart { .. }
+                | ObservedEventKind::SubAgentEnd { .. }
+                | ObservedEventKind::LlmRequest { .. } => {
                     // These event types don't directly map to Goose messages
                     // They are typically side effects of tool executions
+                    // or session-level metadata handled elsewhere
                     continue;
                 }
             }

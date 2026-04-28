@@ -149,7 +149,8 @@ impl AhrWriter {
             Record::Resize(_) => 12 + 4,
             Record::Input(r) => 12 + 4 + r.bytes.len(),
             Record::Mark(_) => 12 + 8,
-            Record::Snapshot(r) => 12 + 8 + 8 + 2 + r.label.len(), // header + snapshot_id + anchor_byte + label_len + label bytes
+            Record::Snapshot(r) => 12 + 8 + 8 + 4 + 4 + 2 + r.label.len(), // header + snapshot_id + anchor_byte + event indices + label_len + label bytes
+            Record::AgentEvent(r) => 12 + 4 + 1 + 4 + r.payload.len(), // header + event_idx + kind_tag + payload_len + payload
         };
 
         self.current_records.push(record);

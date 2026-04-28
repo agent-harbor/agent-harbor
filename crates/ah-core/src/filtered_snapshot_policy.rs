@@ -657,8 +657,14 @@ impl FilteredSnapshotPolicy {
                         | "htop"
                 )
             }
-            ObservedEventKind::AgentMessage { .. } => {
-                // Agent messages never modify the filesystem
+            ObservedEventKind::AgentMessage { .. }
+            | ObservedEventKind::UserMessage { .. }
+            | ObservedEventKind::SessionInfo { .. }
+            | ObservedEventKind::SubAgentStart { .. }
+            | ObservedEventKind::SubAgentEnd { .. }
+            | ObservedEventKind::LlmRequest { .. } => {
+                // Messages, session metadata, sub-agent boundaries,
+                // and LLM request tracking never modify the filesystem
                 false
             }
         }
@@ -1220,6 +1226,67 @@ mod tests {
             )
             .contains("0.40")
         );
+    }
+
+    /// Test that LlmRequest events are skipped as ineligible for snapshots.
+    ///
+    /// LlmRequest events represent LLM API interactions, not filesystem
+    /// operations, and should never trigger snapshots.
+    #[test]
+    fn test_llm_request_events_skipped() {
+        let policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
+
+        let observed = ObservedEvent::new(
+            "obs_llm".to_string(),
+            ObservedEventKind::LlmRequest {
+                model: "claude-sonnet-4-20250514".to_string(),
+                message_count: 5,
+                response_summary: "I'll analyze the code.".to_string(),
+                has_tool_calls: false,
+                input_tokens: Some(1000),
+                output_tokens: Some(200),
+            },
+            0,
+        );
+
+        let decision = policy.should_snapshot(&observed);
+
+        match decision {
+            SnapshotDecision::Skip { reason } => {
+                assert_eq!(reason, SkipReason::IneligibleEventType);
+            }
+            _ => panic!("LlmRequest should be skipped as ineligible"),
+        }
+    }
+
+    /// Test that LlmRequest events are not considered FS-modifying even
+    /// when filtering is disabled.
+    #[test]
+    fn test_llm_request_no_fs_modification() {
+        let mut policy = FilteredSnapshotPolicy::new(MatchingConfig::default());
+        policy.set_enabled(false);
+
+        let observed = ObservedEvent::new(
+            "obs_llm".to_string(),
+            ObservedEventKind::LlmRequest {
+                model: "gpt-4o".to_string(),
+                message_count: 3,
+                response_summary: "Sure, let me help.".to_string(),
+                has_tool_calls: true,
+                input_tokens: None,
+                output_tokens: None,
+            },
+            0,
+        );
+
+        // LlmRequest is not eligible, so it gets IneligibleEventType even with filtering disabled
+        let decision = policy.should_snapshot(&observed);
+        match decision {
+            SnapshotDecision::Skip { reason } => {
+                assert_eq!(reason, SkipReason::IneligibleEventType);
+            }
+            _ => panic!("LlmRequest should be skipped as ineligible"),
+        }
     }
 
     /// Test empty timeline behavior.

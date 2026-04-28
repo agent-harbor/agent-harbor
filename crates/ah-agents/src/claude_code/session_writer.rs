@@ -75,18 +75,23 @@ pub struct ClaudeSessionEntry {
 
     /// Whether this entry is part of a side conversation (branch from main).
     /// Typically false for linear conversations.
+    #[serde(default)]
     pub is_sidechain: bool,
 
     /// Type of user making the request ("external" for CLI users).
+    #[serde(default)]
     pub user_type: String,
 
     /// Current working directory at the time of this entry.
+    #[serde(default)]
     pub cwd: String,
 
     /// Unique session identifier.
+    #[serde(default)]
     pub session_id: String,
 
     /// Claude Code version string.
+    #[serde(default)]
     pub version: String,
 
     /// Git branch active at the time of this entry (if in a git repository).
@@ -628,9 +633,15 @@ impl ClaudeCodeSessionWriter {
                 }
 
                 ObservedEventKind::FileModification { .. }
-                | ObservedEventKind::TerminalCommand { .. } => {
+                | ObservedEventKind::TerminalCommand { .. }
+                | ObservedEventKind::UserMessage { .. }
+                | ObservedEventKind::SessionInfo { .. }
+                | ObservedEventKind::SubAgentStart { .. }
+                | ObservedEventKind::SubAgentEnd { .. }
+                | ObservedEventKind::LlmRequest { .. } => {
                     // These event types don't directly map to Claude session entries
                     // They are typically observed as side effects of tool executions
+                    // or session-level metadata handled elsewhere
                     continue;
                 }
             }

@@ -196,6 +196,14 @@ impl ObservedEventTimeline {
     pub fn unmatched_events(&self) -> impl Iterator<Item = &ObservedEvent> {
         self.events.iter().filter(|e| e.matched_expected_index.is_none())
     }
+
+    /// Sort events by their start timestamp.
+    ///
+    /// This is useful after merging events from different sources (e.g.,
+    /// mitmproxy dumps) to restore chronological order.
+    pub fn sort_by_timestamp(&mut self) {
+        self.events.sort_by_key(|e| e.started_at);
+    }
 }
 
 /// Individual observed event from agent execution.
@@ -220,6 +228,9 @@ pub struct ObservedEvent {
     pub pty_byte_offset: u64,
     /// Index of matched expected event for verification (None if unmatched)
     pub matched_expected_index: Option<usize>,
+    /// Working directory at the time of this event (if known)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<PathBuf>,
 }
 
 impl ObservedEvent {
@@ -256,6 +267,7 @@ impl ObservedEvent {
             snapshot_id: None,
             pty_byte_offset,
             matched_expected_index: None,
+            cwd: None,
         }
     }
 
@@ -283,7 +295,14 @@ impl ObservedEvent {
             snapshot_id: None,
             pty_byte_offset,
             matched_expected_index: None,
+            cwd: None,
         }
+    }
+
+    /// Set the working directory for this event.
+    pub fn with_cwd(mut self, cwd: PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
     }
 
     /// Mark the event as completed with the current timestamp.
@@ -386,6 +405,71 @@ pub enum ObservedEventKind {
         content: String,
         /// Whether this is thinking/reasoning content vs. user-facing
         is_thinking: bool,
+    },
+
+    /// User message in the conversation.
+    ///
+    /// Captures input from the user for full session reconstruction.
+    UserMessage {
+        /// The message content
+        content: String,
+    },
+
+    /// Session metadata from the native session file header.
+    ///
+    /// Captures agent-specific session information such as version,
+    /// model, working directory, and other metadata.
+    SessionInfo {
+        /// Session ID from the agent
+        session_id: String,
+        /// Working directory
+        cwd: String,
+        /// Agent-specific metadata (version, model, git branch, etc.)
+        metadata: serde_json::Value,
+    },
+
+    /// Sub-agent spawned by the parent agent.
+    ///
+    /// Marks the beginning of a sub-agent session, typically triggered
+    /// by a task/delegation tool.
+    SubAgentStart {
+        /// ID of this sub-agent session
+        sub_agent_id: String,
+        /// Description of the sub-agent task
+        description: String,
+        /// Tool use ID that triggered the sub-agent (e.g., Task tool)
+        trigger_tool_use_id: Option<String>,
+    },
+
+    /// Sub-agent completed and returned to parent.
+    ///
+    /// Marks the end of a sub-agent session with the result returned
+    /// to the parent agent.
+    SubAgentEnd {
+        /// ID of the sub-agent session
+        sub_agent_id: String,
+        /// Result returned to the parent
+        result: String,
+    },
+
+    /// Full LLM API request/response captured by the tracking proxy.
+    ///
+    /// This captures requests that don't produce tool calls (thinking,
+    /// planning, text-only responses) as well as those that do, providing
+    /// comprehensive LLM interaction tracking.
+    LlmRequest {
+        /// Model used for this request
+        model: String,
+        /// Number of messages in the request
+        message_count: u32,
+        /// Summary of the response (first 500 chars of text content)
+        response_summary: String,
+        /// Whether the response contained tool calls
+        has_tool_calls: bool,
+        /// Token counts if available
+        input_tokens: Option<u64>,
+        /// Output token count
+        output_tokens: Option<u64>,
     },
 }
 
@@ -827,6 +911,224 @@ mod tests {
         } else {
             panic!("Expected AgentMessage variant");
         }
+    }
+
+    /// Test serialization of new ObservedEventKind variants (UserMessage, SessionInfo,
+    /// SubAgentStart, SubAgentEnd).
+    #[test]
+    fn test_new_event_kinds_serialization() {
+        // Test UserMessage
+        let user_msg = ObservedEventKind::UserMessage {
+            content: "Please fix the bug in main.rs".to_string(),
+        };
+        let json = serde_json::to_string(&user_msg).expect("Failed to serialize UserMessage");
+        assert!(json.contains("\"type\":\"user_message\""));
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize UserMessage");
+        if let ObservedEventKind::UserMessage { content } = deserialized {
+            assert_eq!(content, "Please fix the bug in main.rs");
+        } else {
+            panic!("Expected UserMessage variant");
+        }
+
+        // Test SessionInfo
+        let session_info = ObservedEventKind::SessionInfo {
+            session_id: "ses-abc123".to_string(),
+            cwd: "/home/user/project".to_string(),
+            metadata: serde_json::json!({
+                "version": "1.2.0",
+                "model": "claude-sonnet-4-20250514",
+                "git_branch": "main"
+            }),
+        };
+        let json =
+            serde_json::to_string(&session_info).expect("Failed to serialize SessionInfo");
+        assert!(json.contains("\"type\":\"session_info\""));
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize SessionInfo");
+        if let ObservedEventKind::SessionInfo {
+            session_id,
+            cwd,
+            metadata,
+        } = deserialized
+        {
+            assert_eq!(session_id, "ses-abc123");
+            assert_eq!(cwd, "/home/user/project");
+            assert_eq!(metadata["version"], "1.2.0");
+        } else {
+            panic!("Expected SessionInfo variant");
+        }
+
+        // Test SubAgentStart
+        let sub_start = ObservedEventKind::SubAgentStart {
+            sub_agent_id: "sub-001".to_string(),
+            description: "Fix linting errors in src/".to_string(),
+            trigger_tool_use_id: Some("toolu_abc".to_string()),
+        };
+        let json =
+            serde_json::to_string(&sub_start).expect("Failed to serialize SubAgentStart");
+        assert!(json.contains("\"type\":\"sub_agent_start\""));
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize SubAgentStart");
+        if let ObservedEventKind::SubAgentStart {
+            sub_agent_id,
+            description,
+            trigger_tool_use_id,
+        } = deserialized
+        {
+            assert_eq!(sub_agent_id, "sub-001");
+            assert_eq!(description, "Fix linting errors in src/");
+            assert_eq!(trigger_tool_use_id, Some("toolu_abc".to_string()));
+        } else {
+            panic!("Expected SubAgentStart variant");
+        }
+
+        // Test SubAgentStart without trigger
+        let sub_start_no_trigger = ObservedEventKind::SubAgentStart {
+            sub_agent_id: "sub-002".to_string(),
+            description: "Review changes".to_string(),
+            trigger_tool_use_id: None,
+        };
+        let json = serde_json::to_string(&sub_start_no_trigger)
+            .expect("Failed to serialize SubAgentStart without trigger");
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize SubAgentStart");
+        if let ObservedEventKind::SubAgentStart {
+            trigger_tool_use_id,
+            ..
+        } = deserialized
+        {
+            assert_eq!(trigger_tool_use_id, None);
+        } else {
+            panic!("Expected SubAgentStart variant");
+        }
+
+        // Test SubAgentEnd
+        let sub_end = ObservedEventKind::SubAgentEnd {
+            sub_agent_id: "sub-001".to_string(),
+            result: "Fixed 3 linting errors in 2 files".to_string(),
+        };
+        let json = serde_json::to_string(&sub_end).expect("Failed to serialize SubAgentEnd");
+        assert!(json.contains("\"type\":\"sub_agent_end\""));
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize SubAgentEnd");
+        if let ObservedEventKind::SubAgentEnd {
+            sub_agent_id,
+            result,
+        } = deserialized
+        {
+            assert_eq!(sub_agent_id, "sub-001");
+            assert_eq!(result, "Fixed 3 linting errors in 2 files");
+        } else {
+            panic!("Expected SubAgentEnd variant");
+        }
+    }
+
+    /// Test LlmRequest serialization roundtrip.
+    #[test]
+    fn test_llm_request_serialization() {
+        let llm_request = ObservedEventKind::LlmRequest {
+            model: "claude-sonnet-4-20250514".to_string(),
+            message_count: 5,
+            response_summary: "I'll analyze the code and...".to_string(),
+            has_tool_calls: false,
+            input_tokens: Some(1500),
+            output_tokens: Some(350),
+        };
+        let json =
+            serde_json::to_string(&llm_request).expect("Failed to serialize LlmRequest");
+        assert!(json.contains("\"type\":\"llm_request\""));
+        let deserialized: ObservedEventKind =
+            serde_json::from_str(&json).expect("Failed to deserialize LlmRequest");
+        if let ObservedEventKind::LlmRequest {
+            model,
+            message_count,
+            response_summary,
+            has_tool_calls,
+            input_tokens,
+            output_tokens,
+        } = deserialized
+        {
+            assert_eq!(model, "claude-sonnet-4-20250514");
+            assert_eq!(message_count, 5);
+            assert_eq!(response_summary, "I'll analyze the code and...");
+            assert!(!has_tool_calls);
+            assert_eq!(input_tokens, Some(1500));
+            assert_eq!(output_tokens, Some(350));
+        } else {
+            panic!("Expected LlmRequest variant");
+        }
+
+        // Test with tool calls and no token counts
+        let llm_request_tools = ObservedEventKind::LlmRequest {
+            model: "gpt-4o".to_string(),
+            message_count: 3,
+            response_summary: "Let me read that file.".to_string(),
+            has_tool_calls: true,
+            input_tokens: None,
+            output_tokens: None,
+        };
+        let json2 = serde_json::to_string(&llm_request_tools)
+            .expect("Failed to serialize LlmRequest with tools");
+        let deserialized2: ObservedEventKind =
+            serde_json::from_str(&json2).expect("Failed to deserialize LlmRequest");
+        if let ObservedEventKind::LlmRequest {
+            has_tool_calls,
+            input_tokens,
+            output_tokens,
+            ..
+        } = deserialized2
+        {
+            assert!(has_tool_calls);
+            assert_eq!(input_tokens, None);
+            assert_eq!(output_tokens, None);
+        } else {
+            panic!("Expected LlmRequest variant");
+        }
+    }
+
+    /// Test ObservedEvent cwd field.
+    #[test]
+    fn test_observed_event_cwd() {
+        let event = ObservedEvent::new(
+            "test-cwd".to_string(),
+            ObservedEventKind::AgentMessage {
+                content: "Hello".to_string(),
+                is_thinking: false,
+            },
+            0,
+        );
+        assert!(event.cwd.is_none());
+
+        let event_with_cwd = ObservedEvent::new(
+            "test-cwd-2".to_string(),
+            ObservedEventKind::UserMessage {
+                content: "Fix the bug".to_string(),
+            },
+            0,
+        )
+        .with_cwd(PathBuf::from("/workspace/project"));
+        assert_eq!(
+            event_with_cwd.cwd,
+            Some(PathBuf::from("/workspace/project"))
+        );
+
+        // Verify cwd is skipped in serialization when None
+        let json = serde_json::to_string(&event).expect("Failed to serialize");
+        assert!(!json.contains("\"cwd\""));
+
+        // Verify cwd is included when Some
+        let json_with_cwd =
+            serde_json::to_string(&event_with_cwd).expect("Failed to serialize");
+        assert!(json_with_cwd.contains("\"cwd\""));
+
+        // Round-trip
+        let deserialized: ObservedEvent =
+            serde_json::from_str(&json_with_cwd).expect("Failed to deserialize");
+        assert_eq!(
+            deserialized.cwd,
+            Some(PathBuf::from("/workspace/project"))
+        );
     }
 
     /// Test ToolResult helper methods.

@@ -24,6 +24,18 @@ pub const REC_RESIZE: u8 = 1;
 pub const REC_INPUT: u8 = 2;
 pub const REC_MARK: u8 = 3;
 pub const REC_SNAPSHOT: u8 = 4;
+pub const REC_AGENT_EVENT: u8 = 5;
+
+/// Event kind tag constants for RecAgentEvent.
+/// Maps to ObservedEventKind discriminants for quick filtering without JSON deserialization.
+pub const EVENT_TAG_TOOL_EXECUTION: u8 = 0;
+pub const EVENT_TAG_FILE_MODIFICATION: u8 = 1;
+pub const EVENT_TAG_TERMINAL_COMMAND: u8 = 2;
+pub const EVENT_TAG_AGENT_MESSAGE: u8 = 3;
+pub const EVENT_TAG_USER_MESSAGE: u8 = 4;
+pub const EVENT_TAG_SESSION_INFO: u8 = 5;
+pub const EVENT_TAG_SUB_AGENT_START: u8 = 6;
+pub const EVENT_TAG_SUB_AGENT_END: u8 = 7;
 
 /// Block header (48 bytes, little-endian)
 /// Describes a single Brotli-compressed block of records
@@ -467,6 +479,58 @@ impl RecSnapshot {
     }
 }
 
+/// Agent event record — captures observed events in AHR files.
+///
+/// Stores the event kind as a JSON-encoded payload, making the format
+/// extensible to new event types without binary format changes.
+/// Used for: thinking blocks, LLM requests, sub-agent boundaries,
+/// user messages, session metadata, tool executions, etc.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecAgentEvent {
+    pub header: RecHeader,
+    /// ObservedEvent index in the timeline
+    pub event_idx: u32,
+    /// Event kind tag (for quick filtering without deserializing JSON).
+    /// Maps to ObservedEventKind discriminant — see EVENT_TAG_* constants.
+    pub event_kind_tag: u8,
+    /// JSON-encoded event data (the ObservedEventKind payload)
+    pub payload: Vec<u8>,
+}
+
+impl RecAgentEvent {
+    pub fn new(ts_ns: u64, event_idx: u32, event_kind_tag: u8, payload: Vec<u8>) -> Self {
+        Self {
+            header: RecHeader::new(REC_AGENT_EVENT, ts_ns),
+            event_idx,
+            event_kind_tag,
+            payload,
+        }
+    }
+
+    pub fn write_to<W: Write>(&self, mut w: W) -> io::Result<()> {
+        self.header.write_to(&mut w)?;
+        w.write_u32::<LittleEndian>(self.event_idx)?;
+        w.write_u8(self.event_kind_tag)?;
+        w.write_u32::<LittleEndian>(self.payload.len() as u32)?;
+        w.write_all(&self.payload)?;
+        Ok(())
+    }
+
+    pub fn read_from<R: Read>(mut r: R, header: RecHeader) -> io::Result<Self> {
+        let event_idx = r.read_u32::<LittleEndian>()?;
+        let event_kind_tag = r.read_u8()?;
+        let payload_len = r.read_u32::<LittleEndian>()? as usize;
+        let mut payload = vec![0u8; payload_len];
+        r.read_exact(&mut payload)?;
+        Ok(Self {
+            header,
+            event_idx,
+            event_kind_tag,
+            payload,
+        })
+    }
+}
+
 /// Unified record type for all record kinds
 #[derive(Debug, Clone, PartialEq)]
 pub enum Record {
@@ -475,6 +539,7 @@ pub enum Record {
     Input(RecInput),
     Mark(RecMark),
     Snapshot(RecSnapshot),
+    AgentEvent(RecAgentEvent),
 }
 
 impl Record {
@@ -486,6 +551,7 @@ impl Record {
             Record::Input(r) => r.header.ts_ns,
             Record::Mark(r) => r.header.ts_ns,
             Record::Snapshot(r) => r.header.ts_ns,
+            Record::AgentEvent(r) => r.header.ts_ns,
         }
     }
 
@@ -497,6 +563,7 @@ impl Record {
             Record::Input(r) => r.write_to(w),
             Record::Mark(r) => r.write_to(w),
             Record::Snapshot(r) => r.write_to(w),
+            Record::AgentEvent(r) => r.write_to(w),
         }
     }
 
@@ -512,6 +579,9 @@ impl Record {
             REC_INPUT => Record::Input(RecInput::read_from(&mut cursor, header)?),
             REC_MARK => Record::Mark(RecMark::read_from(&mut cursor, header)?),
             REC_SNAPSHOT => Record::Snapshot(RecSnapshot::read_from(&mut cursor, header)?),
+            REC_AGENT_EVENT => {
+                Record::AgentEvent(RecAgentEvent::read_from(&mut cursor, header)?)
+            }
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -533,6 +603,7 @@ impl Record {
             REC_INPUT => Ok(Record::Input(RecInput::read_from(r, header)?)),
             REC_MARK => Ok(Record::Mark(RecMark::read_from(r, header)?)),
             REC_SNAPSHOT => Ok(Record::Snapshot(RecSnapshot::read_from(r, header)?)),
+            REC_AGENT_EVENT => Ok(Record::AgentEvent(RecAgentEvent::read_from(r, header)?)),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Unknown record tag: {}", header.tag),
@@ -671,6 +742,63 @@ mod tests {
         assert_eq!(decoded.expected_event_index(), None);
     }
 
+    /// Verifies RecAgentEvent serialization and deserialization preserves all fields.
+    #[test]
+    fn test_rec_agent_event_roundtrip() {
+        let payload = br#"{"tool":"bash","command":"ls -la"}"#.to_vec();
+        let event = RecAgentEvent::new(5555555555, 42, EVENT_TAG_TOOL_EXECUTION, payload.clone());
+
+        let mut buf = Vec::new();
+        event.write_to(&mut buf).unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let header = RecHeader::read_from(&mut cursor).unwrap();
+        assert_eq!(header.tag, REC_AGENT_EVENT);
+        let decoded = RecAgentEvent::read_from(&mut cursor, header).unwrap();
+
+        assert_eq!(event, decoded);
+        assert_eq!(decoded.event_idx, 42);
+        assert_eq!(decoded.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+        assert_eq!(decoded.payload, payload);
+    }
+
+    /// Verifies RecAgentEvent works with an empty payload.
+    #[test]
+    fn test_rec_agent_event_empty_payload() {
+        let event = RecAgentEvent::new(6666666666, 0, EVENT_TAG_SESSION_INFO, Vec::new());
+
+        let mut buf = Vec::new();
+        event.write_to(&mut buf).unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let header = RecHeader::read_from(&mut cursor).unwrap();
+        let decoded = RecAgentEvent::read_from(&mut cursor, header).unwrap();
+
+        assert_eq!(event, decoded);
+        assert!(decoded.payload.is_empty());
+    }
+
+    /// Verifies RecAgentEvent with sub-agent event tags.
+    #[test]
+    fn test_rec_agent_event_sub_agent_tags() {
+        let start_payload = br#"{"agent_id":"sub-1","model":"claude-opus"}"#.to_vec();
+        let start =
+            RecAgentEvent::new(7000000000, 10, EVENT_TAG_SUB_AGENT_START, start_payload.clone());
+
+        let end_payload = br#"{"agent_id":"sub-1","exit_code":0}"#.to_vec();
+        let end = RecAgentEvent::new(8000000000, 11, EVENT_TAG_SUB_AGENT_END, end_payload.clone());
+
+        for event in [start, end] {
+            let mut buf = Vec::new();
+            event.write_to(&mut buf).unwrap();
+
+            let mut cursor = Cursor::new(buf);
+            let header = RecHeader::read_from(&mut cursor).unwrap();
+            let decoded = RecAgentEvent::read_from(&mut cursor, header).unwrap();
+            assert_eq!(event, decoded);
+        }
+    }
+
     /// Verifies all Record variants serialize and deserialize correctly.
     #[test]
     fn test_record_enum_roundtrip() {
@@ -687,6 +815,12 @@ mod tests {
                 7,
                 "test-snapshot".to_string(),
             )),
+            Record::AgentEvent(RecAgentEvent::new(
+                600,
+                99,
+                EVENT_TAG_AGENT_MESSAGE,
+                br#"{"text":"thinking..."}"#.to_vec(),
+            )),
         ];
 
         for record in records {
@@ -698,5 +832,23 @@ mod tests {
 
             assert_eq!(record, decoded);
         }
+    }
+
+    /// Verifies Record::parse_from_bytes works for AgentEvent.
+    #[test]
+    fn test_record_parse_from_bytes_agent_event() {
+        let record = Record::AgentEvent(RecAgentEvent::new(
+            12345,
+            7,
+            EVENT_TAG_USER_MESSAGE,
+            br#"{"content":"hello"}"#.to_vec(),
+        ));
+
+        let mut buf = Vec::new();
+        record.write_to(&mut buf).unwrap();
+
+        let (decoded, consumed) = Record::parse_from_bytes(&buf).unwrap();
+        assert_eq!(record, decoded);
+        assert_eq!(consumed, buf.len());
     }
 }

@@ -225,6 +225,62 @@ pub enum SessionEntryType {
     },
 }
 
+impl SessionEntryType {
+    /// Convert a `SessionEntryType` to an [`ObservedEventKind`].
+    ///
+    /// Returns `None` for entry types that don't map to standalone observed events:
+    /// - `ToolResult` entries complete a previous `ToolExecution` rather than creating
+    ///   a new event
+    /// - `Unknown` entries are not meaningful for the observed timeline
+    ///
+    /// For `ToolUse` entries, the resulting `ToolExecution` will have an empty result
+    /// and zero duration; these should be completed later when the corresponding
+    /// `ToolResult` arrives.
+    pub fn to_observed_event_kind(&self) -> Option<ah_core::observed_events::ObservedEventKind> {
+        use ah_core::observed_events::{ObservedEventKind, ToolResult as ObservedToolResult};
+
+        match self {
+            SessionEntryType::AgentMessage {
+                content,
+                is_thinking,
+            } => Some(ObservedEventKind::AgentMessage {
+                content: content.clone(),
+                is_thinking: *is_thinking,
+            }),
+            SessionEntryType::UserMessage { content } => {
+                Some(ObservedEventKind::UserMessage {
+                    content: content.clone(),
+                })
+            }
+            SessionEntryType::ToolUse {
+                tool_name, args, ..
+            } => Some(ObservedEventKind::ToolExecution {
+                tool_name: tool_name.clone(),
+                args: args.clone(),
+                result: ObservedToolResult {
+                    content: String::new(),
+                    is_error: false,
+                },
+                duration_ms: 0,
+            }),
+            SessionEntryType::ToolResult { .. } => {
+                // Tool results complete a previous ToolExecution - not a new event
+                None
+            }
+            SessionEntryType::SessionHeader {
+                session_id,
+                cwd,
+                metadata,
+            } => Some(ObservedEventKind::SessionInfo {
+                session_id: session_id.clone(),
+                cwd: cwd.clone(),
+                metadata: metadata.clone(),
+            }),
+            SessionEntryType::Unknown { .. } => None,
+        }
+    }
+}
+
 /// Errors that can occur during session file watching.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionWatcherError {
@@ -806,6 +862,188 @@ mod tests {
             let deserialized: SessionEntryType =
                 serde_json::from_str(&json).expect("Failed to deserialize");
             assert_eq!(entry, deserialized);
+        }
+    }
+
+    // ========================================================================
+    // SessionEntryType -> ObservedEventKind Conversion Tests
+    // ========================================================================
+
+    #[test]
+    fn test_agent_message_converts_to_observed_event() {
+        use ah_core::observed_events::ObservedEventKind;
+
+        let entry = SessionEntryType::AgentMessage {
+            content: "I'll help you fix that.".to_string(),
+            is_thinking: false,
+        };
+        let result = entry.to_observed_event_kind();
+        assert!(result.is_some());
+        if let Some(ObservedEventKind::AgentMessage {
+            content,
+            is_thinking,
+        }) = result
+        {
+            assert_eq!(content, "I'll help you fix that.");
+            assert!(!is_thinking);
+        } else {
+            panic!("Expected AgentMessage");
+        }
+    }
+
+    #[test]
+    fn test_thinking_message_converts_to_observed_event() {
+        use ah_core::observed_events::ObservedEventKind;
+
+        let entry = SessionEntryType::AgentMessage {
+            content: "Let me think step by step...".to_string(),
+            is_thinking: true,
+        };
+        let result = entry.to_observed_event_kind();
+        assert!(result.is_some());
+        if let Some(ObservedEventKind::AgentMessage { is_thinking, .. }) = result {
+            assert!(is_thinking);
+        } else {
+            panic!("Expected AgentMessage");
+        }
+    }
+
+    #[test]
+    fn test_user_message_converts_to_observed_event() {
+        use ah_core::observed_events::ObservedEventKind;
+
+        let entry = SessionEntryType::UserMessage {
+            content: "Fix the bug in main.rs".to_string(),
+        };
+        let result = entry.to_observed_event_kind();
+        assert!(result.is_some());
+        if let Some(ObservedEventKind::UserMessage { content }) = result {
+            assert_eq!(content, "Fix the bug in main.rs");
+        } else {
+            panic!("Expected UserMessage");
+        }
+    }
+
+    #[test]
+    fn test_tool_use_converts_to_observed_event() {
+        use ah_core::observed_events::ObservedEventKind;
+
+        let entry = SessionEntryType::ToolUse {
+            tool_name: "read_file".to_string(),
+            tool_id: Some("toolu_123".to_string()),
+            args: serde_json::json!({"path": "src/main.rs"}),
+        };
+        let result = entry.to_observed_event_kind();
+        assert!(result.is_some());
+        if let Some(ObservedEventKind::ToolExecution {
+            tool_name,
+            args,
+            result,
+            duration_ms,
+        }) = result
+        {
+            assert_eq!(tool_name, "read_file");
+            assert_eq!(args["path"], "src/main.rs");
+            assert_eq!(result.content, "");
+            assert!(!result.is_error);
+            assert_eq!(duration_ms, 0);
+        } else {
+            panic!("Expected ToolExecution");
+        }
+    }
+
+    #[test]
+    fn test_tool_result_returns_none() {
+        let entry = SessionEntryType::ToolResult {
+            tool_id: "toolu_123".to_string(),
+            content: "File contents here".to_string(),
+            is_error: false,
+        };
+        assert!(entry.to_observed_event_kind().is_none());
+    }
+
+    #[test]
+    fn test_session_header_converts_to_observed_event() {
+        use ah_core::observed_events::ObservedEventKind;
+
+        let entry = SessionEntryType::SessionHeader {
+            session_id: "sess-001".to_string(),
+            cwd: "/workspace".to_string(),
+            metadata: serde_json::json!({"version": "1.0", "model": "claude-sonnet-4-20250514"}),
+        };
+        let result = entry.to_observed_event_kind();
+        assert!(result.is_some());
+        if let Some(ObservedEventKind::SessionInfo {
+            session_id,
+            cwd,
+            metadata,
+        }) = result
+        {
+            assert_eq!(session_id, "sess-001");
+            assert_eq!(cwd, "/workspace");
+            assert_eq!(metadata["version"], "1.0");
+        } else {
+            panic!("Expected SessionInfo");
+        }
+    }
+
+    #[test]
+    fn test_unknown_returns_none() {
+        let entry = SessionEntryType::Unknown {
+            description: "Unrecognized entry".to_string(),
+        };
+        assert!(entry.to_observed_event_kind().is_none());
+    }
+
+    #[test]
+    fn test_all_convertible_entry_types_produce_events() {
+        // Verify that every SessionEntryType except ToolResult and Unknown
+        // produces a valid ObservedEventKind
+        let convertible_entries = vec![
+            SessionEntryType::AgentMessage {
+                content: "Hello".to_string(),
+                is_thinking: false,
+            },
+            SessionEntryType::UserMessage {
+                content: "Hi".to_string(),
+            },
+            SessionEntryType::ToolUse {
+                tool_name: "bash".to_string(),
+                tool_id: None,
+                args: serde_json::json!({}),
+            },
+            SessionEntryType::SessionHeader {
+                session_id: "s1".to_string(),
+                cwd: "/tmp".to_string(),
+                metadata: serde_json::json!({}),
+            },
+        ];
+
+        for entry in &convertible_entries {
+            assert!(
+                entry.to_observed_event_kind().is_some(),
+                "Expected Some for {:?}",
+                entry
+            );
+        }
+
+        let non_convertible_entries = vec![
+            SessionEntryType::ToolResult {
+                tool_id: "id".to_string(),
+                content: "result".to_string(),
+                is_error: false,
+            },
+            SessionEntryType::Unknown {
+                description: "unknown".to_string(),
+            },
+        ];
+
+        for entry in &non_convertible_entries {
+            assert!(
+                entry.to_observed_event_kind().is_none(),
+                "Expected None for {:?}",
+                entry
+            );
         }
     }
 }
