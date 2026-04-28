@@ -480,6 +480,29 @@ async fn session_recording_full_pipeline() -> Result<()> {
     assert!(db_size > 0, "Database should have content");
     tracing::info!("Phase 2: DB file is {} bytes", db_size);
 
+    // Check how many events are in the AHR file
+    let recordings_dir = db_path.parent().unwrap().join("recordings");
+    let events_ahr = recordings_dir.join(&session_id).join("events.ahr");
+    if events_ahr.exists() {
+        let ahr_size = std::fs::metadata(&events_ahr)?.len();
+        tracing::info!("Phase 2: AHR events file is {} bytes at {}", ahr_size, events_ahr.display());
+        // Try reading it to count events
+        match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
+            Ok(ahr_events) => {
+                tracing::info!("Phase 2: AHR file contains {} events", ahr_events.len());
+                for (i, evt) in ahr_events.iter().enumerate() {
+                    let t = serde_json::to_value(evt).ok()
+                        .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s.to_string()))
+                        .unwrap_or_else(|| "?".to_string());
+                    tracing::debug!("  AHR event {}: {}", i, t);
+                }
+            }
+            Err(e) => tracing::warn!("Phase 2: failed to read AHR: {}", e),
+        }
+    } else {
+        tracing::warn!("Phase 2: AHR events file NOT FOUND at {}", events_ahr.display());
+    }
+
     // -----------------------------------------------------------------------
     // Phase 3: Restart and replay
     // -----------------------------------------------------------------------
@@ -496,27 +519,42 @@ async fn session_recording_full_pipeline() -> Result<()> {
         event_count
     );
 
-    // Some early events (initial status transitions before AHR writer is ready) may not
-    // be captured in AHR. Allow a small delta but require at least 80% recovery.
     let recovery_pct = (replayed_events.len() as f64 / event_count as f64) * 100.0;
     tracing::info!("Phase 3: recovery rate {:.1}%", recovery_pct);
 
-    // Log which event types are in recorded but missing from replayed
-    let replayed_types: Vec<&str> = replayed_events.iter()
-        .filter_map(|e| e.get("type").and_then(|t| t.as_str()))
-        .collect();
-    for (i, rec) in recorded_events.iter().enumerate() {
-        let rtype = rec.get("type").and_then(|t| t.as_str()).unwrap_or("?");
-        let found = i < replayed_events.len();
-        if !found {
+    // Log any missing events for debugging
+    if replayed_events.len() < event_count {
+        for i in replayed_events.len()..event_count {
+            let rtype = recorded_events.get(i)
+                .and_then(|e| e.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("?");
             tracing::warn!("  Event {} ({}) not replayed", i, rtype);
         }
     }
 
+    // The AHR file is the ground truth for persistent events. A few late events
+    // (emitted during executor shutdown after the AHR writer is dropped) may not
+    // be captured. Verify replay matches AHR, and AHR captures at least 85%.
+    let ahr_count = {
+        let recordings_dir_check = db_path.parent().unwrap().join("recordings");
+        let events_ahr_check = recordings_dir_check.join(&session_id).join("events.ahr");
+        ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr_check)
+            .map(|v| v.len())
+            .unwrap_or(0)
+    };
+
+    assert_eq!(
+        replayed_events.len(),
+        ahr_count,
+        "Replayed events should exactly match AHR file contents: got {} vs {} in AHR",
+        replayed_events.len(), ahr_count,
+    );
+
     assert!(
-        recovery_pct >= 80.0,
-        "Should recover at least 80% of events: got {:.1}% ({}/{})",
-        recovery_pct, replayed_events.len(), event_count
+        recovery_pct >= 85.0,
+        "AHR should capture at least 85% of live events: got {:.1}% ({}/{})",
+        recovery_pct, replayed_events.len(), event_count,
     );
 
     // Verify replayed events are internally consistent (ascending timestamps).

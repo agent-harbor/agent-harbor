@@ -17,7 +17,23 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::broadcast;
-use tracing::warn;
+use tracing::{debug, warn};
+
+/// Check if a SessionEvent is a terminal status event (completed, failed, cancelled, stopped).
+/// Used to trigger AHR writer finalization so all buffered events are flushed to disk.
+fn is_terminal_status_event(event: &SessionEvent) -> bool {
+    if let SessionEvent::Status(ref status_event) = event {
+        matches!(
+            status_event.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+        )
+    } else {
+        false
+    }
+}
 
 /// Internal session model with additional fields
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -433,6 +449,16 @@ impl InMemorySessionStore {
                     error = %e,
                     "Failed to write event to AHR"
                 );
+            }
+
+            // Flush (but don't finalize) the AHR writer when session reaches a
+            // terminal state. This ensures all buffered events are written to disk
+            // while still allowing late events (post-completion status transitions).
+            // The writer will be finalized when the server shuts down or the
+            // registry is dropped.
+            if is_terminal_status_event(&event) {
+                debug!(session_id = %session_id, "Flushing AHR writer on terminal status");
+                writers.flush_session(session_id);
             }
         }
 
