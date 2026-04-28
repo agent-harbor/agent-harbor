@@ -41,6 +41,7 @@ export type {
   SubAgentEvent,
   DelegationEvent,
   OrchestrationEvent,
+  LlmRequestEvent,
   // Log types
   LogEntry,
   LogsResponse,
@@ -114,6 +115,7 @@ export {
   isSubAgentEvent,
   isDelegationEvent,
   isOrchestrationEvent,
+  isLlmRequestEvent,
 } from '@agent-harbor/rest-client';
 
 // Re-export additional event types for M0.5

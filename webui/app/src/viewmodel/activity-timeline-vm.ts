@@ -87,7 +87,8 @@ export type ActivityCardType =
   | 'plan'
   | 'sub-agent'
   | 'delegation'
-  | 'orchestration';
+  | 'orchestration'
+  | 'llm-request';
 
 /**
  * Represents a single activity card in the timeline.
@@ -135,6 +136,8 @@ export interface ActivityTimelineConfig {
   onForkChange?: (position: number | null) => void;
   /** Callback when search state changes */
   onSearchChange?: (state: TimelineSearchState | null) => void;
+  /** Callback when sub-agent navigation changes */
+  onSubAgentNavigate?: (subAgentId: string | null) => void;
   /** Threshold for considering scroll at bottom (default: 50 pixels) */
   scrollBottomThreshold?: number;
 }
@@ -1182,6 +1185,42 @@ export class ActivityTimelineVM {
     if (this.config.onSearchChange) {
       this.config.onSearchChange(this._searchState);
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sub-agent Navigation
+  // ---------------------------------------------------------------------------
+
+  private _subAgentStack: string[] = [];
+
+  /** Get current sub-agent context (empty = top-level agent) */
+  get currentSubAgentId(): string | null {
+    return this._subAgentStack.length > 0
+      ? this._subAgentStack[this._subAgentStack.length - 1]!
+      : null;
+  }
+
+  /** Get the breadcrumb trail for sub-agent navigation */
+  get subAgentBreadcrumbs(): string[] {
+    return ['Top-level Agent', ...this._subAgentStack];
+  }
+
+  /** Drill into a sub-agent's activity */
+  drillIntoSubAgent(subAgentId: string): void {
+    this._subAgentStack.push(subAgentId);
+    this.config.onSubAgentNavigate?.(subAgentId);
+  }
+
+  /** Navigate back to parent agent */
+  navigateBack(): void {
+    this._subAgentStack.pop();
+    this.config.onSubAgentNavigate?.(this.currentSubAgentId);
+  }
+
+  /** Navigate to a specific breadcrumb level */
+  navigateToBreadcrumb(index: number): void {
+    this._subAgentStack.splice(index);
+    this.config.onSubAgentNavigate?.(this.currentSubAgentId);
   }
 
   // ---------------------------------------------------------------------------

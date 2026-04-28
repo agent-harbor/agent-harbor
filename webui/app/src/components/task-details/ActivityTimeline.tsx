@@ -69,6 +69,7 @@ import { DeletedCard } from './cards/DeletedCard';
 import { UserCard } from './cards/UserCard';
 import { TaskCompletedCard } from './cards/TaskCompletedCard';
 import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard';
+import { LlmRequestCard } from './cards/LlmRequestCard';
 import { HeroCardVM } from '~/viewmodel/hero-card-vm';
 
 // =============================================================================
@@ -207,6 +208,12 @@ function getCardSummary(card: ActivityCardType): string {
       const entries = (content['entries'] as Array<{ content: string }>) ?? [];
       const first = entries[0]?.content ?? 'Plan';
       return entries.length > 1 ? `${first} (+${entries.length - 1} more)` : first;
+    }
+    case 'llm-request': {
+      const model = (content['model'] as string) ?? 'LLM';
+      const inputTokens = (content['inputTokens'] as number) ?? 0;
+      const outputTokens = (content['outputTokens'] as number) ?? 0;
+      return `${model} (${(inputTokens + outputTokens).toLocaleString()} tokens)`;
     }
     default:
       return 'Activity';
@@ -352,6 +359,30 @@ function renderCardContent(
       if (isUpdate) planProps.isUpdate = isUpdate;
 
       return <PlanCard {...planProps} />;
+    }
+
+    case 'llm-request': {
+      const model = (content['model'] as string) ?? '';
+      const messageCount = (content['messageCount'] as number) ?? 0;
+      const responseSummary = (content['responseSummary'] as string) ?? '';
+      const hasToolCalls = (content['hasToolCalls'] as boolean) ?? false;
+      const inputTokens = (content['inputTokens'] as number) ?? 0;
+      const outputTokens = (content['outputTokens'] as number) ?? 0;
+      const isSessionTied = (content['isSessionTied'] as boolean) ?? true;
+
+      const llmProps: import('./cards/LlmRequestCard').LlmRequestCardProps = {
+        model,
+        messageCount,
+        responseSummary,
+        hasToolCalls,
+        inputTokens,
+        outputTokens,
+        isSessionTied,
+        timestamp,
+      };
+      if (isDimmed) llmProps.isDimmed = isDimmed;
+
+      return <LlmRequestCard {...llmProps} />;
     }
 
     default:
@@ -1021,6 +1052,11 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
         case 'plan': {
           const entries = (content['entries'] as Array<{ content: string }>) ?? [];
           return entries.map(e => e.content).join(' ');
+        }
+        case 'llm-request': {
+          const model = (content['model'] as string) ?? '';
+          const summary = (content['responseSummary'] as string) ?? '';
+          return `${model} ${summary}`;
         }
         default:
           return JSON.stringify(content);

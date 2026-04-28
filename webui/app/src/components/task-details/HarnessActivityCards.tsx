@@ -41,6 +41,8 @@ export interface SubAgentActivityCardProps {
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
+  /** Callback when user wants to drill into sub-agent activity */
+  onDrillDown?: (subAgentId: string) => void;
 }
 
 /**
@@ -75,6 +77,16 @@ export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Elem
             <span>{props.innerEventSummary}</span>
           </Show>
         </div>
+        <Show when={props.onDrillDown}>
+          <button
+            class="text-xs text-indigo-400 hover:text-indigo-300 mt-2 flex items-center gap-1"
+            onClick={() => props.onDrillDown?.(props.subAgentId)}
+            data-testid="sub-agent-drill-down"
+          >
+            <span>{'\u2192'}</span>
+            <span>View sub-agent activity</span>
+          </button>
+        </Show>
       </div>
     </ActivityCard>
   );

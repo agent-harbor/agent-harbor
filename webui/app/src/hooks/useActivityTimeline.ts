@@ -39,6 +39,7 @@ import {
   type SessionFileReadEvent,
   type SessionUserInputEvent,
   type SessionTurnCompleteEvent,
+  type LlmRequestEvent,
   isThinkingEvent,
   isToolExecutionEvent,
   isFileEditEvent,
@@ -46,6 +47,7 @@ import {
   isUserInputEvent,
   isTurnCompleteEvent,
   isStatusEvent,
+  isLlmRequestEvent,
 } from '~/lib/api';
 import { ActivityTimelineVM, type ActivityCard } from '~/viewmodel/activity-timeline-vm';
 
@@ -269,6 +271,26 @@ function convertTurnCompleteEvent(event: SessionTurnCompleteEvent): ActivityCard
 }
 
 /**
+ * Converts a LlmRequestEvent to ActivityCard content.
+ */
+function convertLlmRequestEvent(event: LlmRequestEvent): ActivityCard {
+  return {
+    id: `llm-request-${event.timestamp}`,
+    type: 'llm-request',
+    timestamp: new Date(event.timestamp),
+    content: {
+      model: event.model,
+      messageCount: event.messageCount,
+      responseSummary: event.responseSummary,
+      hasToolCalls: event.hasToolCalls,
+      inputTokens: event.inputTokens,
+      outputTokens: event.outputTokens,
+      isSessionTied: event.isSessionTied,
+    },
+  };
+}
+
+/**
  * Converts an SSE SessionEvent to an ActivityCard.
  *
  * Returns null for events that don't map to activity cards (e.g., status, log, progress).
@@ -296,6 +318,10 @@ export function convertSessionEventToCard(event: SessionEvent): ActivityCard | n
 
   if (isTurnCompleteEvent(event)) {
     return convertTurnCompleteEvent(event);
+  }
+
+  if (isLlmRequestEvent(event)) {
+    return convertLlmRequestEvent(event);
   }
 
   // Plan events, diff events, status events, log events, and progress events
