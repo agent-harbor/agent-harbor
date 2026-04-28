@@ -138,8 +138,9 @@ export const CompleteActivityFeed: StoryObj = {
       <SubAgentActivityCard
         subAgentId="sess-test-001"
         parentSessionId="sess-main-000"
-        innerEventType="spawned"
-        innerEventSummary="Write integration tests for OAuth2 flow"
+        latestActivity="Starting..."
+        status="spawned"
+        eventCount={0}
         timestamp="10:21:00"
         onDrillDown={(id) => console.log('Navigate to sub-agent:', id)}
       />

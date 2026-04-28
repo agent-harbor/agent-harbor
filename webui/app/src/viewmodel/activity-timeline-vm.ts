@@ -362,6 +362,24 @@ export class ActivityTimelineVM {
   }
 
   /**
+   * Updates an existing card in-place (same ID, new content).
+   *
+   * Used by sub-agent cards where each SSE event updates the same card
+   * rather than creating a new one.
+   *
+   * @param card - Card with an existing ID but updated content
+   * @returns True if the card was found and updated
+   */
+  updateCard(card: ActivityCard): boolean {
+    const index = this.getCardIndex(card.id);
+    if (index === -1) {
+      return false;
+    }
+    this._cards[index] = card;
+    return true;
+  }
+
+  /**
    * Adds multiple cards to the timeline.
    *
    * @param cards - Cards to add

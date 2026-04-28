@@ -92,31 +92,31 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
         {/* Body */}
         <div class="px-4 py-4 space-y-3">
           {/* Detail rows */}
-          <div class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2 text-sm">
-            <span class="text-muted">Model</span>
-            <span class="font-mono text-primary">{props.model}</span>
+          <div class="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
+            <span class="text-text-muted font-normal text-xs">Model</span>
+            <span class="font-mono text-text-primary font-medium text-sm">{props.model}</span>
 
-            <span class="text-muted">Type</span>
-            <span class="text-primary">
+            <span class="text-text-muted font-normal text-xs">Type</span>
+            <span class="text-text-primary font-medium text-sm">
               {props.isSessionTied ? 'Session-tied' : 'Auxiliary'}
             </span>
 
-            <span class="text-muted">Messages</span>
-            <span class="text-primary">
+            <span class="text-text-muted font-normal text-xs">Messages</span>
+            <span class="text-text-primary font-medium text-sm">
               {props.messageCount} message{props.messageCount !== 1 ? 's' : ''} in conversation
             </span>
 
-            <span class="text-muted">Tokens</span>
-            <span class="text-primary">
+            <span class="text-text-muted font-normal text-xs">Tokens</span>
+            <span class="text-text-primary font-medium text-sm">
               {props.inputTokens.toLocaleString('en-US')} in /{' '}
               {props.outputTokens.toLocaleString('en-US')} out ({totalTokens().toLocaleString('en-US')} total)
             </span>
 
-            <span class="text-muted">Tool Calls</span>
-            <span class="text-primary">{props.hasToolCalls ? 'Yes' : 'No'}</span>
+            <span class="text-text-muted font-normal text-xs">Tool Calls</span>
+            <span class="text-text-primary font-medium text-sm">{props.hasToolCalls ? 'Yes' : 'No'}</span>
 
-            <span class="text-muted">Timestamp</span>
-            <span class="font-mono text-primary">{props.timestamp}</span>
+            <span class="text-text-muted font-normal text-xs">Timestamp</span>
+            <span class="font-mono text-text-primary font-medium text-sm">{props.timestamp}</span>
           </div>
 
           {/* Response summary */}
