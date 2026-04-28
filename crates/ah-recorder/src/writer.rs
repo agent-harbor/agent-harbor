@@ -199,6 +199,14 @@ impl AhrWriter {
         Ok(())
     }
 
+    /// Flush the current buffered records to disk without finalizing.
+    ///
+    /// This is useful when you want to ensure events are persisted but
+    /// the session is still active and more events may follow.
+    pub fn flush_current_block(&mut self) -> Result<()> {
+        self.flush_block(false)
+    }
+
     /// Flush the current block to disk
     ///
     /// If `is_final` is true, marks the block as the last in the stream.
