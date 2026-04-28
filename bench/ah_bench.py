@@ -819,10 +819,12 @@ def run_agent_ah(
 
     cmd: list[str] = [str(ah_binary), "agent", "start"]
     cmd += ["--agent", ah_agent]
-    cmd += ["--llm-api-proxy-url", f"http://127.0.0.1:{mock_port}"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     cmd += ["--working-copy", "auto"]
-    cmd += ["--headless"]
+    cmd += ["--non-interactive"]
+    # Pass LLM API URL via --llm-api flag (direct endpoint, not proxy session).
+    cmd += ["--llm-api", f"http://127.0.0.1:{mock_port}"]
+    cmd += ["--llm-api-key", "bench-session-ah"]
     if project.initial_prompt:
         cmd += ["--prompt", project.initial_prompt]
 
