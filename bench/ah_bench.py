@@ -526,6 +526,12 @@ def run_ah_sandbox(
     else:
         full_cmd = project.test_command
 
+    # Append disk usage measurement inside the sandbox.  The `du` output
+    # goes to stdout with a marker prefix so we can parse it from the
+    # captured output.  This runs after the test command, measuring the
+    # workspace size before the sandbox tears down the mount.
+    full_cmd += '; echo "AH_BENCH_DU=$(du -sb . 2>/dev/null | cut -f1)"'
+
     cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
     cmd += ["--"]
@@ -545,15 +551,19 @@ def run_ah_sandbox(
         spawn_ns = time.time_ns()
         result = subprocess.run(
             cmd, cwd=str(repo_dir),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,  # Capture for phase extraction
+            stdout=subprocess.PIPE,   # Capture for disk usage marker
+            stderr=subprocess.PIPE,   # Capture for phase extraction
             env=env,
             timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
 
         stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+        stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
         phases = extract_phases_from_log(stderr_text)
+
+        # Parse disk usage from the AH_BENCH_DU marker in stdout.
+        disk_usage = _parse_du_marker(stdout_text)
 
         # Workspace integrity check for non-in-place modes.
         workspace_dirty = None
@@ -568,6 +578,7 @@ def run_ah_sandbox(
             wall_clock_ms=round(wall_ns / 1e6, 2),
             exit_code=result.returncode,
             phases=phases,
+            disk_usage_bytes=disk_usage,
             workspace_dirty=workspace_dirty,
         )
 
@@ -930,6 +941,15 @@ def _find_daemon_socket(ah_binary: Path) -> str | None:
                 _DAEMON_SOCKET_CACHE = p
                 return p
 
+    return None
+
+
+def _parse_du_marker(stdout: str) -> int | None:
+    """Parse AH_BENCH_DU=<bytes> from sandbox stdout."""
+    import re
+    m = re.search(r"AH_BENCH_DU=(\d+)", stdout)
+    if m:
+        return int(m.group(1))
     return None
 
 
