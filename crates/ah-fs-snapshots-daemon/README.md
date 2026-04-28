@@ -202,3 +202,116 @@ For debugging test failures, enable verbose logging:
 # Run daemon with debug logging during tests
 RUST_LOG=debug cargo test -p ah-fs-snapshots --test agentfs_provider
 ```
+
+## Troubleshooting
+
+### Daemon disappears unexpectedly
+
+If the daemon stops without an explicit `just stop-ah-fs-snapshots-daemon`,
+check the following:
+
+**1. Check the log file for the shutdown reason:**
+
+```bash
+tail -30 /run/user/$(id -u)/agentfsd/*/logs/ah-fs-snapshots-daemon.log
+```
+
+Look for the last entries — a graceful shutdown always logs
+`Received SIGTERM, shutting down` or `Received SIGINT, shutting down`.
+If neither is present, the daemon was killed by SIGKILL or crashed.
+
+**2. Check if the PID file is stale:**
+
+```bash
+cat /run/user/$(id -u)/agentfsd/*/ah-fs-snapshots-daemon.pid
+# Compare with:
+pgrep -f ah-fs-snapshots-daemon
+```
+
+If the PID file exists but the process doesn't, the daemon was killed
+without a graceful shutdown (SIGKILL, OOM, or kernel kill).
+
+**3. Common causes of unexpected SIGTERM:**
+
+- **Killing benchmark/test processes**: Commands like `kill $(pgrep -f pattern)`
+  can accidentally match the daemon if the pattern is too broad. The daemon
+  now calls `setsid()` at startup to isolate itself from the parent shell's
+  process group, which prevents `Ctrl-C` in the parent terminal from
+  propagating. However, explicit `kill <pid>` will still terminate it.
+
+- **Shell exit**: If the daemon was launched without `nohup` or `setsid`,
+  closing the parent terminal sends SIGHUP. The daemon now ignores SIGHUP.
+
+- **OOM killer**: Check `dmesg | grep -i oom` for kernel OOM events.
+
+**4. Check for panics:**
+
+The daemon installs a custom panic hook that logs panics before aborting.
+Search the log for `DAEMON PANIC`:
+
+```bash
+grep -i panic /run/user/$(id -u)/agentfsd/*/logs/ah-fs-snapshots-daemon.log
+```
+
+If a panic is found, it includes the file:line location and payload —
+this is a bug that should be reported.
+
+**5. Verify the socket is accessible:**
+
+```bash
+# Check socket exists
+ls -la /run/user/$(id -u)/agentfsd/*/ah-fs-snapshots-daemon
+
+# Ping the daemon
+ah-fs-snapshots-daemonctl ping
+```
+
+If the socket exists but ping fails, the daemon may be in a broken state
+(process alive but not accepting connections). Kill and restart it:
+
+```bash
+just clean-restart-ah-fs-snapshots-daemon
+```
+
+### Daemon doesn't start
+
+**1. Socket already in use:**
+
+If a previous daemon instance didn't clean up its socket:
+
+```bash
+rm /run/user/$(id -u)/agentfsd/*/ah-fs-snapshots-daemon
+just start-ah-fs-snapshots-daemon
+```
+
+**2. Permission issues:**
+
+The daemon needs sudo for ZFS/Btrfs operations. Ensure password-less
+sudo is configured or run the start script interactively to enter the
+password:
+
+```bash
+just start-ah-fs-snapshots-daemon
+```
+
+### AgentFS FUSE mount issues
+
+```bash
+# Check if FUSE mount is active
+mount | grep agentfs
+
+# Check FUSE host process
+pgrep -a agentfs-fuse-host
+
+# Check FUSE host log
+cat /run/user/$(id -u)/agentfsd/*/fuse-runtime/agentfs-fuse-host.log
+```
+
+### AgentFS interpose daemon issues
+
+The interpose daemon is spawned by the supervisor (ah-fs-snapshots-daemon)
+on demand. Check its status:
+
+```bash
+ah-fs-snapshots-daemonctl interpose status
+```
