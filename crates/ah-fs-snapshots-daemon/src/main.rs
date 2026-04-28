@@ -182,11 +182,66 @@ async fn main() -> Result<()> {
     let span = tracing::info_span!("daemon", component = "ah-fs-snapshots-daemon");
     let _enter = span.enter();
 
-    info!("Starting AH filesystem snapshots daemon");
+    // Install a panic hook that logs the panic before aborting.
+    // Without this, tokio task panics silently kill the process.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".to_string());
+        let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            s.to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic payload".to_string()
+        };
+        // Use eprintln as a last resort since tracing may not work during panic.
+        eprintln!("ah-fs-snapshots-daemon PANIC at {location}: {payload}");
+        // Also try tracing in case the subscriber is still functional.
+        tracing::error!(
+            operation = "panic",
+            location = %location,
+            payload = %payload,
+            "DAEMON PANIC — this is a bug, please report it"
+        );
+        default_hook(info);
+    }));
+
+    // Write a PID file next to the socket for debugging.
+    let pid_file = socket_path.with_extension("pid");
+    if let Some(parent) = pid_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Err(e) = std::fs::write(&pid_file, std::process::id().to_string()) {
+        tracing::warn!(error = %e, path = %pid_file.display(), "Failed to write PID file");
+    }
+
+    // Create a new session so the daemon doesn't receive signals
+    // intended for the parent shell's process group (e.g., Ctrl-C in the
+    // terminal that ran `just start-ah-fs-snapshots-daemon`).
+    #[cfg(unix)]
+    {
+        // setsid() fails with EPERM if already a session leader (e.g., under systemd).
+        // That's fine — we only need it when launched from a shell.
+        let result = unsafe { libc::setsid() };
+        if result < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EPERM) {
+                tracing::warn!(error = %err, "setsid() failed");
+            }
+        } else {
+            debug!(operation = "setsid", sid = result, "Created new session");
+        }
+    }
+
+    info!(
+        pid = std::process::id(),
+        "Starting AH filesystem snapshots daemon"
+    );
     debug!(
         operation = "daemon_startup",
         socket_path = %socket_path.display(),
         stdin_mode = args.stdin_mode,
+        pid = std::process::id(),
         "Daemon startup parameters"
     );
 
@@ -293,13 +348,16 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
 
     notify_ready();
 
-    // Set up signal handlers for graceful shutdown
+    // Set up signal handlers for graceful shutdown.
+    // SIGHUP is explicitly ignored so that terminal disconnects don't kill
+    // the daemon (it's a long-running background service).
     debug!(
         operation = "signal_handlers_setup",
-        "Setting up SIGINT and SIGTERM signal handlers"
+        "Setting up SIGINT, SIGTERM, and SIGHUP signal handlers"
     );
     let mut sigint = signal(SignalKind::interrupt())?;
     let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sighup = signal(SignalKind::hangup())?;
     debug!(
         operation = "signal_handlers_ready",
         "Signal handlers configured successfully"
@@ -309,28 +367,73 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
         operation = "server_run_loop_start",
         "Entering server run loop with signal handling"
     );
-    tokio::select! {
-        result = server.run() => {
-            if let Err(e) = result {
-                error!(error = %e, operation = "server_run", "Server error during execution");
-                return Err(e);
-            } else {
-                debug!(operation = "server_run", "Server run completed normally");
+
+    // Helper to log signal details — captures /proc/self/status for debugging.
+    let log_signal = |sig_name: &str| {
+        // On Linux, try to read /proc/self/status for SigPnd/SigBlk info.
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+                for line in status.lines() {
+                    if line.starts_with("PPid:") || line.starts_with("TracerPid:") {
+                        tracing::info!(
+                            operation = "signal_context",
+                            signal = sig_name,
+                            detail = line.trim(),
+                            "Process status at signal receipt"
+                        );
+                    }
+                }
             }
         }
-        _ = sigint.recv() => {
-            info!(operation = "shutdown", signal = "SIGINT", "Received SIGINT, shutting down");
-            debug!(operation = "shutdown_initiated", signal = "SIGINT", "Starting graceful shutdown procedure");
-            server.shutdown().await?;
-            debug!(operation = "shutdown_completed", signal = "SIGINT", "Graceful shutdown completed");
-        }
-        _ = sigterm.recv() => {
-            info!(operation = "shutdown", signal = "SIGTERM", "Received SIGTERM, shutting down");
-            debug!(operation = "shutdown_initiated", signal = "SIGTERM", "Starting graceful shutdown procedure");
-            server.shutdown().await?;
-            debug!(operation = "shutdown_completed", signal = "SIGTERM", "Graceful shutdown completed");
+        tracing::info!(
+            operation = "shutdown",
+            signal = sig_name,
+            pid = std::process::id(),
+            "Received {sig_name}, shutting down"
+        );
+    };
+
+    loop {
+        tokio::select! {
+            result = server.run() => {
+                if let Err(e) = result {
+                    error!(error = %e, operation = "server_run", "Server error during execution");
+                    return Err(e);
+                } else {
+                    debug!(operation = "server_run", "Server run completed normally");
+                }
+                break;
+            }
+            _ = sigint.recv() => {
+                log_signal("SIGINT");
+                server.shutdown().await?;
+                debug!(operation = "shutdown_completed", signal = "SIGINT", "Graceful shutdown completed");
+                break;
+            }
+            _ = sigterm.recv() => {
+                log_signal("SIGTERM");
+                server.shutdown().await?;
+                debug!(operation = "shutdown_completed", signal = "SIGTERM", "Graceful shutdown completed");
+                break;
+            }
+            _ = sighup.recv() => {
+                // Ignore SIGHUP — daemon should survive terminal disconnects.
+                info!(
+                    operation = "signal_ignored",
+                    signal = "SIGHUP",
+                    pid = std::process::id(),
+                    "Received SIGHUP, ignoring (daemon is a background service)"
+                );
+                // Continue the loop — don't shut down.
+                continue;
+            }
         }
     }
+
+    // Clean up PID file.
+    let pid_file = socket_path.with_extension("pid");
+    let _ = std::fs::remove_file(&pid_file);
 
     Ok(())
 }
