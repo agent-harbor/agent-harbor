@@ -1,0 +1,491 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: claude_code_all_events
+#
+# Purpose: Comprehensive scenario exercising EVERY Claude Code event type
+# including sub-agent dispatch via the Task tool.
+#
+# Flow:
+#   1. User sends initial prompt
+#   2. Agent thinks + plans (llmResponse with think + assistant)
+#   3. Agent reads a config file (readFile -> Read)
+#   4. Agent searches for patterns (grep -> Grep)
+#   5. Agent lists project files (listDir -> Glob)
+#   6. Agent creates a new module file (writeFile -> Write / agentEdits)
+#   7. Agent edits the file (editFile -> Edit)
+#   8. Agent runs a shell command (runCmd -> Bash)
+#   9. Agent dispatches sub-agent via Task tool (task -> Task)
+#  10. Sub-agent reads a file, writes a file, then completes
+#  11. Agent runs final verification (runCmd -> Bash)
+#  12. Agent responds with completion summary
+#
+# Role matching: main_agent and sub_agent are distinguished by initial
+# prompt content in the LlmMockServer.
+
+name: claude_code_all_events
+description: 'Exercises every Claude Code event type with sub-agent dispatch'
+tags: [e2e, claude-code, all-events, multi-role, session-format]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    main_agent:
+      llmApiStyle: anthropic
+    sub_agent:
+      llmApiStyle: anthropic
+      promptContains: "sub-agent"
+
+timeline:
+  # =============================================================
+  # Step 1: User sends initial prompt
+  # =============================================================
+
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Create a utils module for the project. Read the existing config,
+          search for related patterns, then create and refine the module.
+          Delegate test file creation to a sub-agent.
+
+  # =============================================================
+  # Step 2: Agent thinks and plans
+  # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              The user wants me to create a utils module. I should:
+              1. Read the existing project config to understand the structure
+              2. Search for existing utility patterns in the codebase
+              3. List the project files to see the layout
+              4. Create the new utils module
+              5. Edit it to add a missing docstring
+              6. Run a lint check
+              7. Dispatch a sub-agent to create the test file
+              8. Verify everything at the end
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll create a utils module for the project. Let me start by
+              examining the existing configuration and codebase structure.
+
+  # =============================================================
+  # Step 3: Agent reads a file (readFile -> Read)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: readFile
+      toolCallId: claude-read-config
+      args:
+        path: 'project.toml'
+        offset: 0
+        limit: 50
+      result: |
+        [project]
+        name = "example-project"
+        version = "0.1.0"
+
+        [dependencies]
+        serde = "1.0"
+        tokio = { version = "1", features = ["full"] }
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Good, this is a Rust project using serde and tokio. Let me
+              search for existing utility functions in the codebase.
+
+  # =============================================================
+  # Step 4: Agent searches for patterns (grep -> Grep)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: grep
+      toolCallId: claude-grep-utils
+      args:
+        pattern: 'pub fn'
+        path: 'src/'
+        output_mode: 'content'
+        head_limit: 20
+      result: |
+        src/main.rs:5:pub fn main() {
+        src/lib.rs:3:pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+        src/lib.rs:12:pub fn version() -> &'static str {
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Found existing public functions. Let me check the full
+              directory structure before creating the utils module.
+
+  # =============================================================
+  # Step 5: Agent lists files (listDir -> Glob)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: listDir
+      toolCallId: claude-glob-src
+      args:
+        pattern: 'src/**/*.rs'
+        path: '.'
+      result: |
+        src/main.rs
+        src/lib.rs
+        src/config.rs
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              The project has main.rs, lib.rs, and config.rs. I'll create
+              src/utils.rs with common utility functions, then register it
+              in lib.rs.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The project has three source files. I'll create src/utils.rs
+              with helper functions for string formatting and error handling.
+
+  # =============================================================
+  # Step 6: Agent creates a new file (writeFile -> Write)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: claude-write-utils
+      args:
+        path: 'src/utils.rs'
+        text: |
+          //! Utility functions for the example project.
+
+          use std::fmt;
+
+          /// Format a greeting message.
+          pub fn format_greeting(name: &str) -> String {
+              format!("Hello, {}!", name)
+          }
+
+          /// Wrap an error with additional context.
+          pub fn wrap_error<E: fmt::Display>(context: &str, err: E) -> String {
+              format!("{}: {}", context, err)
+          }
+      result: 'File written: src/utils.rs'
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Created src/utils.rs. I notice I forgot to add a module-level
+              example. Let me edit the file to add one.
+
+  # =============================================================
+  # Step 7: Agent edits the file (editFile -> Edit)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: editFile
+      toolCallId: claude-edit-utils
+      args:
+        path: 'src/utils.rs'
+        old_string: '//! Utility functions for the example project.'
+        new_string: |-
+          //! Utility functions for the example project.
+          //!
+          //! # Examples
+          //!
+          //! ```
+          //! use example_project::utils::format_greeting;
+          //! assert_eq!(format_greeting("World"), "Hello, World!");
+          //! ```
+      result: 'File edited: src/utils.rs'
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Added module documentation with an example. Let me run
+              clippy to make sure everything compiles cleanly.
+
+  # =============================================================
+  # Step 8: Agent runs a shell command (runCmd -> Bash)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: claude-bash-lint
+      args:
+        cmd: 'cargo clippy -- -D warnings 2>&1 | head -20'
+        description: 'Run clippy linter on the project'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 3000
+            exitCode: 0
+      result: |
+        Compiling example-project v0.1.0
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.3s
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              Clippy passes. Now I need to dispatch a sub-agent to create
+              the test file. I'll use the Task tool.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Clippy reports no warnings. Now I'll dispatch a sub-agent
+              to create the unit tests for the utils module.
+
+  # =============================================================
+  # Step 9: Agent dispatches sub-agent via Task tool
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: task
+      toolCallId: claude-task-tests
+      args:
+        description: 'Create unit tests for src/utils.rs'
+        prompt: >
+          Create comprehensive unit tests for the utils module at
+          src/utils.rs. The module has two public functions:
+          format_greeting(name: &str) -> String and
+          wrap_error(context: &str, err: E) -> String.
+          Read the source file first, then create tests/test_utils.rs.
+
+  # =============================================================
+  # Step 10: Sub-agent executes its own tool calls
+  # =============================================================
+  # The sub-agent runs in its own API session, identified by its
+  # system prompt content. It performs Read + Write before completing.
+
+  - role: sub_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              I need to read src/utils.rs to understand the exact function
+              signatures, then write comprehensive tests.
+      - assistant:
+          - relativeTime: 50
+            content: |
+              I'll read the utils module first to understand the API,
+              then create the test file.
+
+  # Sub-agent reads the source file
+  - role: sub_agent
+    agentToolUse:
+      toolName: readFile
+      toolCallId: claude-sub-read-utils
+      args:
+        path: 'src/utils.rs'
+      result: |
+        //! Utility functions for the example project.
+        //!
+        //! # Examples
+        //!
+        //! ```
+        //! use example_project::utils::format_greeting;
+        //! assert_eq!(format_greeting("World"), "Hello, World!");
+        //! ```
+
+        use std::fmt;
+
+        /// Format a greeting message.
+        pub fn format_greeting(name: &str) -> String {
+            format!("Hello, {}!", name)
+        }
+
+        /// Wrap an error with additional context.
+        pub fn wrap_error<E: fmt::Display>(context: &str, err: E) -> String {
+            format!("{}: {}", context, err)
+        }
+      status: ok
+
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              I see both functions. Let me create comprehensive tests
+              covering normal cases, edge cases, and special characters.
+
+  # Sub-agent writes the test file
+  - role: sub_agent
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: claude-sub-write-tests
+      args:
+        path: 'tests/test_utils.rs'
+        text: |
+          //! Unit tests for the utils module.
+
+          use example_project::utils::{format_greeting, wrap_error};
+
+          #[test]
+          fn test_format_greeting_normal() {
+              assert_eq!(format_greeting("World"), "Hello, World!");
+          }
+
+          #[test]
+          fn test_format_greeting_empty() {
+              assert_eq!(format_greeting(""), "Hello, !");
+          }
+
+          #[test]
+          fn test_format_greeting_special_chars() {
+              assert_eq!(format_greeting("O'Brien"), "Hello, O'Brien!");
+          }
+
+          #[test]
+          fn test_wrap_error_with_io_error() {
+              let err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+              let result = wrap_error("file read", err);
+              assert_eq!(result, "file read: missing");
+          }
+
+          #[test]
+          fn test_wrap_error_with_string() {
+              let result = wrap_error("parse failed", "invalid input");
+              assert_eq!(result, "parse failed: invalid input");
+          }
+      result: 'File written: tests/test_utils.rs'
+      status: ok
+
+  # Sub-agent runs the tests to verify
+  - role: sub_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: claude-sub-bash-test
+      args:
+        cmd: 'cargo test --test test_utils -- --nocapture 2>&1'
+        description: 'Run the newly created utils tests'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 5000
+            exitCode: 0
+      result: |
+        running 5 tests
+        test test_format_greeting_normal ... ok
+        test test_format_greeting_empty ... ok
+        test test_format_greeting_special_chars ... ok
+        test test_wrap_error_with_io_error ... ok
+        test test_wrap_error_with_string ... ok
+
+        test result: ok. 5 passed; 0 failed; 0 ignored
+      status: ok
+
+  # Sub-agent completes
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Created tests/test_utils.rs with 5 unit tests covering both
+              format_greeting and wrap_error functions. All tests pass:
+              - format_greeting: normal input, empty string, special characters
+              - wrap_error: io::Error and string error types
+
+  - role: sub_agent
+    complete: true
+
+  # =============================================================
+  # Step 11: Parent agent receives sub-agent result, runs verification
+  # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The sub-agent created 5 unit tests and they all pass.
+              Let me run the full test suite one final time to confirm
+              everything works together.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: claude-bash-verify
+      args:
+        cmd: 'cargo test 2>&1'
+        description: 'Run the full test suite for final verification'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 4000
+            exitCode: 0
+      result: |
+        running 5 tests
+        test test_format_greeting_normal ... ok
+        test test_format_greeting_empty ... ok
+        test test_format_greeting_special_chars ... ok
+        test test_wrap_error_with_io_error ... ok
+        test test_wrap_error_with_string ... ok
+
+        test result: ok. 5 passed; 0 failed; 0 ignored
+
+        Doc-tests example-project
+        running 1 test
+        test src/utils.rs - utils (line 6) ... ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored
+      status: ok
+
+  # =============================================================
+  # Step 12: Agent responds with completion summary
+  # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              The utils module is complete. Here is a summary of what was done:
+
+              1. Read project.toml to understand project structure
+              2. Searched for existing public functions in the codebase
+              3. Listed source files to determine module layout
+              4. Created src/utils.rs with format_greeting() and wrap_error() functions
+              5. Edited the file to add module-level documentation with examples
+              6. Ran clippy with no warnings
+              7. Dispatched a sub-agent to create tests/test_utils.rs with 5 tests
+              8. Verified all tests pass (5 unit tests + 1 doc test)
+
+              Files created:
+              - src/utils.rs (utility functions)
+              - tests/test_utils.rs (unit tests)
+
+  - role: main_agent
+    complete: true
+
+expect:
+  exitCode: 0

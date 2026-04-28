@@ -274,6 +274,9 @@ async fn main() -> Result<()> {
             ah_cli::milestone::run(args, &repo_root).await
         }
         Commands::StartingPoints(args) => args.run().await,
+        Commands::Session { subcommand } => {
+            ah_cli::session_cmd::handle_session_command(subcommand).await
+        }
         Commands::System { subcommand } => subcommand.run().await,
         Commands::Vm(args) => args.run(),
         Commands::Voice(ref args) => {

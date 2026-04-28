@@ -1,0 +1,670 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: codex_all_events
+#
+# Purpose: Comprehensive scenario exercising EVERY Codex CLI event type
+# including thinking blocks and sub-agent dispatch.
+#
+# Codex-specific notes:
+#   - Uses OpenAI API format (not Anthropic)
+#   - Captures thinking blocks (CodexContentBlock::Thinking)
+#   - Uses local_shell_call for shell commands (exec_command)
+#   - Uses apply_patch for file writes (freeform patch format)
+#   - No dedicated Read/Write/Edit tools — file ops go through shell
+#   - No UUID threading — entries are sequential by timestamp
+#
+# Flow:
+#   1. User sends initial prompt
+#   2. Agent responds with thinking block + planning text
+#   3. Agent reads a file via shell (readFile -> exec_command with cat)
+#   4. Agent writes a new file (writeFile -> apply_patch)
+#   5. Agent runs a shell command (runCmd -> exec_command)
+#   6. Agent dispatches sub-agent for test creation
+#   7. Sub-agent reads source, writes tests, runs them
+#   8. Agent runs final verification
+#   9. Agent completion summary
+#
+# Role matching: main_agent and sub_agent are distinguished by initial
+# prompt content in the LlmMockServer.
+
+name: codex_all_events
+description: 'Exercises every Codex CLI event type with thinking blocks and sub-agent dispatch'
+tags: [e2e, codex, all-events, multi-role, session-format, thinking]
+
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "sub-agent"
+
+timeline:
+  # =============================================================
+  # Step 1: User sends initial prompt
+  # =============================================================
+
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Create a data validation module for the project. Read the existing
+          config, create the module with validation helpers, run the linter,
+          then delegate test creation to a sub-agent.
+
+  # =============================================================
+  # Step 2: Agent thinks and plans (with thinking block)
+  # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 50
+            content: |
+              The user wants a data validation module. Let me plan:
+              1. Read the project config to understand structure and deps
+              2. Create src/validate.rs with input validation helpers
+              3. Run cargo clippy to check for issues
+              4. Dispatch a sub-agent to create tests
+              5. Run final verification
+              I should check what serialization framework they use
+              since validation often pairs with deserialization.
+      - assistant:
+          - relativeTime: 120
+            content: |
+              I'll create a data validation module for the project. Let me
+              start by reading the project configuration to understand the
+              existing structure and dependencies.
+
+  # =============================================================
+  # Step 3: Agent reads config file (readFile -> exec_command cat)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: readFile
+      toolCallId: codex-read-config
+      args:
+        path: 'Cargo.toml'
+      result: |
+        [package]
+        name = "data-pipeline"
+        version = "0.2.0"
+        edition = "2021"
+
+        [dependencies]
+        serde = { version = "1.0", features = ["derive"] }
+        serde_json = "1.0"
+        thiserror = "1.0"
+        regex = "1.10"
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 40
+            content: |
+              Good — they have serde, serde_json, thiserror, and regex.
+              I can use thiserror for validation error types and regex
+              for pattern-based validation. Let me also check the existing
+              source files to understand the module layout.
+      - assistant:
+          - relativeTime: 80
+            content: |
+              The project uses serde for serialization and thiserror for
+              error handling. Let me read the main library file to see
+              the current module structure.
+
+  # =============================================================
+  # Step 4: Agent reads another file (readFile -> exec_command cat)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: readFile
+      toolCallId: codex-read-lib
+      args:
+        path: 'src/lib.rs'
+      result: |
+        //! Data pipeline library.
+
+        pub mod config;
+        pub mod transform;
+
+        pub use config::Config;
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              The project has config and transform modules. I'll add a
+              validate module alongside them. I need to create
+              src/validate.rs and add `pub mod validate;` to lib.rs.
+      - assistant:
+          - relativeTime: 60
+            content: |
+              I see the project has config and transform modules. I'll
+              create a validate module with email, URL, and range
+              validation helpers.
+
+  # =============================================================
+  # Step 5: Agent writes new module file (writeFile -> apply_patch)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-validate
+      args:
+        path: 'src/validate.rs'
+        text: |
+          //! Data validation helpers for the pipeline.
+
+          use regex::Regex;
+          use thiserror::Error;
+
+          /// Validation error types.
+          #[derive(Debug, Error)]
+          pub enum ValidationError {
+              #[error("invalid email address: {0}")]
+              InvalidEmail(String),
+
+              #[error("value {value} out of range [{min}, {max}]")]
+              OutOfRange {
+                  value: f64,
+                  min: f64,
+                  max: f64,
+              },
+
+              #[error("field '{0}' is required but empty")]
+              RequiredField(String),
+
+              #[error("pattern mismatch: {0}")]
+              PatternMismatch(String),
+          }
+
+          /// Validate that a string looks like an email address.
+          pub fn validate_email(input: &str) -> Result<(), ValidationError> {
+              let re = Regex::new(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$").unwrap();
+              if re.is_match(input) {
+                  Ok(())
+              } else {
+                  Err(ValidationError::InvalidEmail(input.to_string()))
+              }
+          }
+
+          /// Validate that a value falls within a range (inclusive).
+          pub fn validate_range(value: f64, min: f64, max: f64) -> Result<(), ValidationError> {
+              if value >= min && value <= max {
+                  Ok(())
+              } else {
+                  Err(ValidationError::OutOfRange { value, min, max })
+              }
+          }
+
+          /// Validate that a required field is non-empty.
+          pub fn validate_required(field_name: &str, value: &str) -> Result<(), ValidationError> {
+              if value.trim().is_empty() {
+                  Err(ValidationError::RequiredField(field_name.to_string()))
+              } else {
+                  Ok(())
+              }
+          }
+      result: 'File written: src/validate.rs'
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              Module created. Now I need to register it in lib.rs by
+              adding `pub mod validate;`. I'll also add a re-export
+              of ValidationError for convenience.
+      - assistant:
+          - relativeTime: 60
+            content: |
+              Created the validation module. Now I need to register it
+              in lib.rs and run the linter to verify everything compiles.
+
+  # =============================================================
+  # Step 6: Agent writes updated lib.rs (writeFile -> apply_patch)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-lib
+      args:
+        path: 'src/lib.rs'
+        text: |
+          //! Data pipeline library.
+
+          pub mod config;
+          pub mod transform;
+          pub mod validate;
+
+          pub use config::Config;
+          pub use validate::ValidationError;
+      result: 'File written: src/lib.rs'
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Updated lib.rs to include the validate module and
+              re-export ValidationError. Let me run clippy to verify
+              everything compiles cleanly.
+
+  # =============================================================
+  # Step 7: Agent runs linter (runCmd -> exec_command)
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-run-clippy
+      args:
+        cmd: 'cargo clippy -- -D warnings 2>&1 | head -30'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 4000
+            exitCode: 0
+      result: |
+        Compiling data-pipeline v0.2.0
+        Checking data-pipeline v0.2.0
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.5s
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              Clippy passes with no warnings. Now I should dispatch a
+              sub-agent to create comprehensive tests for the validation
+              module. The sub-agent should:
+              1. Read the validate.rs source
+              2. Create tests/test_validate.rs
+              3. Run the tests to verify they pass
+      - assistant:
+          - relativeTime: 60
+            content: |
+              Clippy passes with no warnings. Now I'll dispatch a
+              sub-agent to create comprehensive unit tests for the
+              validation module.
+
+  # =============================================================
+  # Step 8: Agent dispatches sub-agent for test creation
+  # =============================================================
+
+  - role: main_agent
+    agentToolUse:
+      toolName: task
+      toolCallId: codex-task-tests
+      args:
+        description: 'Create unit tests for src/validate.rs'
+        prompt: >
+          Create comprehensive unit tests for the validation module at
+          src/validate.rs. The module has three public functions:
+          validate_email, validate_range, and validate_required.
+          Each returns Result<(), ValidationError>.
+          Read the source file first, then create tests/test_validate.rs,
+          and run the tests to confirm they pass.
+
+  # =============================================================
+  # Step 9: Sub-agent thinks and plans
+  # =============================================================
+
+  - role: sub_agent
+    llmResponse:
+      - think:
+          - relativeTime: 40
+            content: |
+              I need to create tests for three validation functions:
+              - validate_email: test valid emails, invalid formats
+              - validate_range: test in-range, below, above, boundary
+              - validate_required: test non-empty, empty, whitespace-only
+              Let me read the source first to get exact signatures
+              and error types.
+      - assistant:
+          - relativeTime: 80
+            content: |
+              I'll read the validation module source to understand the
+              exact function signatures and error types, then create
+              comprehensive tests.
+
+  # Sub-agent reads the source file
+  - role: sub_agent
+    agentToolUse:
+      toolName: readFile
+      toolCallId: codex-sub-read-validate
+      args:
+        path: 'src/validate.rs'
+      result: |
+        //! Data validation helpers for the pipeline.
+
+        use regex::Regex;
+        use thiserror::Error;
+
+        /// Validation error types.
+        #[derive(Debug, Error)]
+        pub enum ValidationError {
+            #[error("invalid email address: {0}")]
+            InvalidEmail(String),
+
+            #[error("value {value} out of range [{min}, {max}]")]
+            OutOfRange {
+                value: f64,
+                min: f64,
+                max: f64,
+            },
+
+            #[error("field '{0}' is required but empty")]
+            RequiredField(String),
+
+            #[error("pattern mismatch: {0}")]
+            PatternMismatch(String),
+        }
+
+        /// Validate that a string looks like an email address.
+        pub fn validate_email(input: &str) -> Result<(), ValidationError> {
+            let re = Regex::new(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$").unwrap();
+            if re.is_match(input) {
+                Ok(())
+            } else {
+                Err(ValidationError::InvalidEmail(input.to_string()))
+            }
+        }
+
+        /// Validate that a value falls within a range (inclusive).
+        pub fn validate_range(value: f64, min: f64, max: f64) -> Result<(), ValidationError> {
+            if value >= min && value <= max {
+                Ok(())
+            } else {
+                Err(ValidationError::OutOfRange { value, min, max })
+            }
+        }
+
+        /// Validate that a required field is non-empty.
+        pub fn validate_required(field_name: &str, value: &str) -> Result<(), ValidationError> {
+            if value.trim().is_empty() {
+                Err(ValidationError::RequiredField(field_name.to_string()))
+            } else {
+                Ok(())
+            }
+        }
+      status: ok
+
+  - role: sub_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              I can see the three functions and four error variants.
+              I'll write tests covering:
+              - validate_email: valid, missing @, missing domain, empty
+              - validate_range: within range, at boundaries, below, above
+              - validate_required: normal text, empty string, whitespace
+              - Error display messages for each variant
+      - assistant:
+          - relativeTime: 60
+            content: |
+              I see all three functions and the error types. Let me
+              create comprehensive tests covering valid inputs, invalid
+              inputs, and boundary conditions.
+
+  # Sub-agent writes the test file
+  - role: sub_agent
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-sub-write-tests
+      args:
+        path: 'tests/test_validate.rs'
+        text: |
+          //! Unit tests for the validate module.
+
+          use data_pipeline::validate::{validate_email, validate_range, validate_required};
+          use data_pipeline::ValidationError;
+
+          // ---- validate_email tests ----
+
+          #[test]
+          fn test_email_valid_simple() {
+              assert!(validate_email("user@example.com").is_ok());
+          }
+
+          #[test]
+          fn test_email_valid_with_dots() {
+              assert!(validate_email("first.last@example.co.uk").is_ok());
+          }
+
+          #[test]
+          fn test_email_invalid_no_at() {
+              let err = validate_email("not-an-email").unwrap_err();
+              assert!(matches!(err, ValidationError::InvalidEmail(_)));
+          }
+
+          #[test]
+          fn test_email_invalid_no_domain() {
+              assert!(validate_email("user@").is_err());
+          }
+
+          #[test]
+          fn test_email_invalid_empty() {
+              assert!(validate_email("").is_err());
+          }
+
+          // ---- validate_range tests ----
+
+          #[test]
+          fn test_range_within() {
+              assert!(validate_range(5.0, 0.0, 10.0).is_ok());
+          }
+
+          #[test]
+          fn test_range_at_min_boundary() {
+              assert!(validate_range(0.0, 0.0, 10.0).is_ok());
+          }
+
+          #[test]
+          fn test_range_at_max_boundary() {
+              assert!(validate_range(10.0, 0.0, 10.0).is_ok());
+          }
+
+          #[test]
+          fn test_range_below_min() {
+              let err = validate_range(-1.0, 0.0, 10.0).unwrap_err();
+              assert!(matches!(err, ValidationError::OutOfRange { .. }));
+          }
+
+          #[test]
+          fn test_range_above_max() {
+              assert!(validate_range(11.0, 0.0, 10.0).is_err());
+          }
+
+          // ---- validate_required tests ----
+
+          #[test]
+          fn test_required_non_empty() {
+              assert!(validate_required("name", "Alice").is_ok());
+          }
+
+          #[test]
+          fn test_required_empty_string() {
+              let err = validate_required("name", "").unwrap_err();
+              assert!(matches!(err, ValidationError::RequiredField(_)));
+          }
+
+          #[test]
+          fn test_required_whitespace_only() {
+              assert!(validate_required("name", "   ").is_err());
+          }
+
+          // ---- Error display tests ----
+
+          #[test]
+          fn test_error_display_email() {
+              let err = validate_email("bad").unwrap_err();
+              assert_eq!(err.to_string(), "invalid email address: bad");
+          }
+
+          #[test]
+          fn test_error_display_range() {
+              let err = validate_range(15.0, 0.0, 10.0).unwrap_err();
+              assert!(err.to_string().contains("out of range"));
+          }
+      result: 'File written: tests/test_validate.rs'
+      status: ok
+
+  # Sub-agent runs the tests
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 40
+            content: |
+              Test file created. Let me run the tests to verify they
+              all pass.
+
+  - role: sub_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-sub-run-tests
+      args:
+        cmd: 'cargo test --test test_validate -- --nocapture 2>&1'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 6000
+            exitCode: 0
+      result: |
+        running 15 tests
+        test test_email_valid_simple ... ok
+        test test_email_valid_with_dots ... ok
+        test test_email_invalid_no_at ... ok
+        test test_email_invalid_no_domain ... ok
+        test test_email_invalid_empty ... ok
+        test test_range_within ... ok
+        test test_range_at_min_boundary ... ok
+        test test_range_at_max_boundary ... ok
+        test test_range_below_min ... ok
+        test test_range_above_max ... ok
+        test test_required_non_empty ... ok
+        test test_required_empty_string ... ok
+        test test_required_whitespace_only ... ok
+        test test_error_display_email ... ok
+        test test_error_display_range ... ok
+
+        test result: ok. 15 passed; 0 failed; 0 ignored
+      status: ok
+
+  # Sub-agent completes
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 80
+            content: |
+              Created tests/test_validate.rs with 15 unit tests covering
+              all three validation functions. All tests pass:
+              - validate_email: 5 tests (valid, dots, no-at, no-domain, empty)
+              - validate_range: 5 tests (within, min boundary, max boundary, below, above)
+              - validate_required: 3 tests (non-empty, empty, whitespace)
+              - Error display: 2 tests (email error message, range error message)
+
+  - role: sub_agent
+    complete: true
+
+  # =============================================================
+  # Step 10: Parent agent receives sub-agent result, runs verification
+  # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - think:
+          - relativeTime: 30
+            content: |
+              The sub-agent created 15 tests and they all pass. I should
+              run the full test suite including doc tests to make sure
+              everything integrates correctly.
+      - assistant:
+          - relativeTime: 60
+            content: |
+              The sub-agent created 15 unit tests and they all pass.
+              Let me run the full test suite for final verification.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-run-verify
+      args:
+        cmd: 'cargo test 2>&1'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 5000
+            exitCode: 0
+      result: |
+        running 15 tests
+        test test_email_valid_simple ... ok
+        test test_email_valid_with_dots ... ok
+        test test_email_invalid_no_at ... ok
+        test test_email_invalid_no_domain ... ok
+        test test_email_invalid_empty ... ok
+        test test_range_within ... ok
+        test test_range_at_min_boundary ... ok
+        test test_range_at_max_boundary ... ok
+        test test_range_below_min ... ok
+        test test_range_above_max ... ok
+        test test_required_non_empty ... ok
+        test test_required_empty_string ... ok
+        test test_required_whitespace_only ... ok
+        test test_error_display_email ... ok
+        test test_error_display_range ... ok
+
+        test result: ok. 15 passed; 0 failed; 0 ignored
+      status: ok
+
+  # =============================================================
+  # Step 11: Agent responds with completion summary
+  # =============================================================
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              The data validation module is complete. Here is a summary:
+
+              1. Read Cargo.toml — confirmed serde, thiserror, and regex deps
+              2. Read src/lib.rs — found existing config and transform modules
+              3. Created src/validate.rs with three validation functions:
+                 - validate_email() — regex-based email format check
+                 - validate_range() — inclusive numeric range validation
+                 - validate_required() — non-empty/non-whitespace check
+              4. Updated src/lib.rs to register the module and re-export ValidationError
+              5. Ran clippy — no warnings
+              6. Dispatched sub-agent to create tests/test_validate.rs (15 tests)
+              7. Full test suite passes (15/15)
+
+              Files created:
+              - src/validate.rs (validation helpers)
+              - tests/test_validate.rs (unit tests)
+
+              Files modified:
+              - src/lib.rs (added module registration)
+
+  - role: main_agent
+    complete: true
+
+expect:
+  exitCode: 0

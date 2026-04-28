@@ -1,0 +1,375 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: opencode_all_events
+#
+# Purpose: Comprehensive scenario exercising EVERY OpenCode event type.
+# OpenCode is a single-role agent — no sub-agent dispatch.
+#
+# OpenCode-specific notes:
+#   - Uses OpenAI API format (not Anthropic)
+#   - No thinking blocks (OpenCode does not capture model reasoning)
+#   - No sub-agent dispatch (no Task tool equivalent)
+#   - Tools: shell, read_file, write_file, edit_file, glob, grep
+#   - Canonical tool names used here are mapped by tool_profiles.rs
+#
+# Flow:
+#   1. User sends initial prompt
+#   2. Agent responds with planning text (no thinking blocks)
+#   3. Agent lists project files (listDir -> glob)
+#   4. Agent reads a file (readFile -> read_file)
+#   5. Agent searches for patterns (grep -> grep)
+#   6. Agent creates a new file (writeFile -> write_file)
+#   7. Agent edits the file (editFile -> edit_file)
+#   8. Agent runs a shell command (runCmd -> shell)
+#   9. Agent runs verification tests (runCmd -> shell)
+#  10. Agent completion summary
+
+name: opencode_all_events
+description: 'Exercises every OpenCode event type — single-role, no sub-agents, no thinking blocks'
+tags: [e2e, opencode, all-events, single-role, session-format]
+
+server:
+  mode: mock
+  llmApiStyle: openai
+
+timeline:
+  # =============================================================
+  # Step 1: User sends initial prompt
+  # =============================================================
+
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Create a string helpers module for the project. Read the existing
+          config, search for related patterns, list the source files, then
+          create and refine the module. Run tests to verify everything works.
+
+  # =============================================================
+  # Step 2: Agent responds with planning text (no thinking blocks)
+  # =============================================================
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll create a string helpers module for the project. Let me
+              start by examining the project structure and existing code.
+
+              My plan:
+              1. List the project files to understand the layout
+              2. Read the project config for dependencies
+              3. Search for existing string utility patterns
+              4. Create the new module
+              5. Edit it to add documentation
+              6. Run linting and tests to verify
+
+  # =============================================================
+  # Step 3: Agent lists project files (listDir -> glob)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: listDir
+      toolCallId: opencode-glob-src
+      args:
+        pattern: 'src/**/*.rs'
+        path: '.'
+      result: |
+        src/main.rs
+        src/lib.rs
+        src/config.rs
+        src/parser.rs
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The project has four source files. Let me read the project
+              config to understand the dependencies.
+
+  # =============================================================
+  # Step 4: Agent reads a file (readFile -> read_file)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: opencode-read-config
+      args:
+        path: 'Cargo.toml'
+        offset: 0
+        limit: 30
+      result: |
+        [package]
+        name = "text-processor"
+        version = "0.3.0"
+        edition = "2021"
+
+        [dependencies]
+        regex = "1.10"
+        unicode-segmentation = "1.10"
+        thiserror = "1.0"
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Good, the project uses regex and unicode-segmentation — I can
+              leverage those in the string helpers module. Let me search for
+              any existing string utility patterns in the codebase.
+
+  # =============================================================
+  # Step 5: Agent searches for patterns (grep -> grep)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: grep
+      toolCallId: opencode-grep-strings
+      args:
+        pattern: 'fn.*str.*->.*String'
+        path: 'src/'
+        include: '*.rs'
+      result: |
+        src/parser.rs:8:pub fn trim_and_lower(input: &str) -> String {
+        src/parser.rs:15:pub fn extract_first_word(input: &str) -> String {
+        src/config.rs:22:fn default_name() -> String {
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Found existing string functions in parser.rs and config.rs.
+              I'll create a dedicated string helpers module that complements
+              these without duplicating functionality. Let me also read
+              the lib.rs to see the current module registrations.
+
+  # =============================================================
+  # Step 5b: Agent reads lib.rs to understand module structure
+  # =============================================================
+
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: opencode-read-lib
+      args:
+        path: 'src/lib.rs'
+      result: |
+        //! Text processor library.
+
+        pub mod config;
+        pub mod parser;
+
+        pub use config::Config;
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              The project has config and parser modules. I'll create
+              src/strings.rs with helper functions for truncation, slug
+              generation, and word counting.
+
+  # =============================================================
+  # Step 6: Agent creates a new file (writeFile -> write_file)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: opencode-write-strings
+      args:
+        path: 'src/strings.rs'
+        text: |
+          //! String helper utilities for the text processor.
+
+          use unicode_segmentation::UnicodeSegmentation;
+
+          /// Truncate a string to a maximum number of grapheme clusters,
+          /// appending an ellipsis if truncated.
+          pub fn truncate(input: &str, max_len: usize) -> String {
+              let graphemes: Vec<&str> = input.graphemes(true).collect();
+              if graphemes.len() <= max_len {
+                  input.to_string()
+              } else {
+                  let truncated: String = graphemes[..max_len].concat();
+                  format!("{}...", truncated)
+              }
+          }
+
+          /// Convert a string to a URL-safe slug.
+          pub fn slugify(input: &str) -> String {
+              input
+                  .to_lowercase()
+                  .split_whitespace()
+                  .collect::<Vec<&str>>()
+                  .join("-")
+                  .chars()
+                  .filter(|c| c.is_alphanumeric() || *c == '-')
+                  .collect()
+          }
+
+          /// Count the number of words in a string.
+          pub fn word_count(input: &str) -> usize {
+              input.unicode_words().count()
+          }
+      result: 'File written: src/strings.rs'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Created src/strings.rs with truncate, slugify, and word_count
+              functions. I notice I should add module-level examples in the
+              doc comments. Let me edit the file to add those.
+
+  # =============================================================
+  # Step 7: Agent edits the file (editFile -> edit_file)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: opencode-edit-strings
+      args:
+        path: 'src/strings.rs'
+        old_string: '//! String helper utilities for the text processor.'
+        new_string: |-
+          //! String helper utilities for the text processor.
+          //!
+          //! # Examples
+          //!
+          //! ```
+          //! use text_processor::strings::{truncate, slugify, word_count};
+          //!
+          //! assert_eq!(truncate("Hello, World!", 5), "Hello...");
+          //! assert_eq!(slugify("Hello World"), "hello-world");
+          //! assert_eq!(word_count("one two three"), 3);
+          //! ```
+      result: 'File edited: src/strings.rs — replaced 1 occurrence'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Added module-level documentation with usage examples. Now let
+              me register the module in lib.rs and run clippy to verify
+              everything compiles.
+
+  # =============================================================
+  # Step 7b: Agent edits lib.rs to register the module
+  # =============================================================
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: opencode-edit-lib
+      args:
+        path: 'src/lib.rs'
+        old_string: |-
+          pub mod config;
+          pub mod parser;
+        new_string: |-
+          pub mod config;
+          pub mod parser;
+          pub mod strings;
+      result: 'File edited: src/lib.rs — replaced 1 occurrence'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Registered the strings module in lib.rs. Let me run clippy
+              to make sure everything compiles without warnings.
+
+  # =============================================================
+  # Step 8: Agent runs a shell command (runCmd -> shell)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: opencode-shell-lint
+      args:
+        cmd: 'cargo clippy -- -D warnings 2>&1 | head -20'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 3500
+            exitCode: 0
+      result: |
+        Compiling text-processor v0.3.0
+        Checking text-processor v0.3.0
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 3.1s
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: |
+              Clippy passes with no warnings. Let me run the full test suite
+              including doc tests to make sure everything works correctly.
+
+  # =============================================================
+  # Step 9: Agent runs verification tests (runCmd -> shell)
+  # =============================================================
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: opencode-shell-test
+      args:
+        cmd: 'cargo test 2>&1'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 5000
+            exitCode: 0
+      result: |
+        Compiling text-processor v0.3.0
+        Running unittests src/lib.rs
+
+        running 0 tests
+        test result: ok. 0 passed; 0 failed; 0 ignored
+
+        Doc-tests text-processor
+        running 1 test
+        test src/strings.rs - strings (line 5) ... ok
+
+        test result: ok. 1 passed; 0 failed; 0 ignored
+      status: ok
+
+  # =============================================================
+  # Step 10: Agent completion summary
+  # =============================================================
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              The string helpers module is complete. Here is a summary:
+
+              1. Listed project files — found main.rs, lib.rs, config.rs, parser.rs
+              2. Read Cargo.toml — confirmed regex and unicode-segmentation deps
+              3. Searched for existing string functions — found 3 in parser.rs and config.rs
+              4. Read src/lib.rs — understood current module structure
+              5. Created src/strings.rs with three helper functions:
+                 - truncate() — grapheme-aware string truncation with ellipsis
+                 - slugify() — URL-safe slug generation
+                 - word_count() — Unicode-aware word counting
+              6. Edited src/strings.rs to add module-level documentation with examples
+              7. Edited src/lib.rs to register the new module
+              8. Ran clippy — no warnings
+              9. Ran tests — doc test passes
+
+              Files created:
+              - src/strings.rs (string helper utilities)
+
+              Files modified:
+              - src/lib.rs (added module registration)
+
+  - complete: true
+
+expect:
+  exitCode: 0

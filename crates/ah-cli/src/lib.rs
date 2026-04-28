@@ -39,6 +39,7 @@ pub mod research_cmd;
 pub mod review;
 pub mod sandbox;
 pub mod search;
+pub mod session_cmd;
 pub mod show_execution;
 pub mod spec;
 pub mod starting_points;
@@ -208,6 +209,11 @@ pub enum Commands {
     Manager(manager::ManagerArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
+    /// Session management commands (export, import, resume)
+    Session {
+        #[command(subcommand)]
+        subcommand: session_cmd::SessionCommands,
+    },
     /// Platform-level system configuration
     System {
         #[command(subcommand)]
@@ -386,6 +392,7 @@ impl Cli {
             Commands::Manager(_) => {}
             Commands::Milestone(_) => {}
             Commands::StartingPoints(_) => {}
+            Commands::Session { .. } => {}
             Commands::System { .. } => {}
             Commands::Vm(_) => {}
             Commands::Voice(_) => {}

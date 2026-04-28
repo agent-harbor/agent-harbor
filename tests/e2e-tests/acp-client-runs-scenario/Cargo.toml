@@ -213,6 +213,11 @@ path = "tests/opencode_integration.rs"
 harness = true
 
 [[test]]
+name = "session_format_roundtrip"
+path = "tests/session_format_roundtrip.rs"
+harness = true
+
+[[test]]
 name = "agent_resume_integration"
 path = "tests/agent_resume_integration.rs"
 harness = true
@@ -347,4 +352,20 @@ serial_test = { workspace = true }
 [[test]]
 name = "stuck_command_scenarios"
 path = "tests/stuck_command_scenarios.rs"
+harness = true
+
+# Session format scenario tests (comprehensive event taxonomy)
+[[test]]
+name = "session_resume_verification"
+path = "tests/session_resume_verification.rs"
+harness = true
+
+[[test]]
+name = "session_completeness_e2e"
+path = "tests/session_completeness_e2e.rs"
+harness = true
+
+[[test]]
+name = "session_format_scenarios"
+path = "tests/session_format_scenarios.rs"
 harness = true

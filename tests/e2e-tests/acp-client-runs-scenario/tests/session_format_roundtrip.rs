@@ -1,0 +1,948 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Session Format Roundtrip Tests
+//!
+//! These tests verify that all session writers correctly handle the full
+//! ObservedEventKind taxonomy (including the new variants: UserMessage,
+//! SessionInfo, SubAgentStart, SubAgentEnd) and can perform cross-client
+//! session conversion from a single ObservedEventTimeline.
+//!
+//! # Test Coverage
+//!
+//! 1. **New event type handling** - All four session writers (Claude Code, Codex,
+//!    OpenCode, Goose) handle timelines containing every ObservedEventKind variant
+//!    without panicking or producing invalid output.
+//! 2. **Cross-client conversion** - A single timeline with Claude-style tool names
+//!    can be converted to all four session formats, and the key content (user messages,
+//!    tool calls, agent responses) is preserved.
+//! 3. **Parse-and-regenerate roundtrip** - A Claude Code session file can be parsed
+//!    back through ClaudeCodeSessionWatcher and the parsed events match the original
+//!    timeline structure.
+
+use ah_agents::claude_code::ClaudeCodeSessionWriter;
+use ah_agents::codex_session::CodexSessionWriter;
+use ah_agents::goose::GooseSessionWriter;
+use ah_agents::opencode_session::OpenCodeSessionWriter;
+use ah_core::AgentSessionWriter;
+use ah_core::observed_events::{
+    AgentType, FileModificationType, ObservedEvent, ObservedEventKind, ObservedEventTimeline,
+    SessionMetadata, ToolResult,
+};
+use std::path::PathBuf;
+use tracing_subscriber::{EnvFilter, FmtSubscriber};
+
+/// Initialize tracing for tests.
+fn init_tracing() {
+    let _ = FmtSubscriber::builder()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_test_writer()
+        .try_init();
+}
+
+/// Create a comprehensive test timeline with ALL event kinds including the new ones.
+///
+/// This timeline exercises every variant of ObservedEventKind:
+/// - UserMessage
+/// - AgentMessage (thinking=true)
+/// - AgentMessage (thinking=false)
+/// - ToolExecution (read_file)
+/// - ToolExecution (bash)
+/// - FileModification
+/// - TerminalCommand
+/// - SessionInfo
+/// - SubAgentStart
+/// - SubAgentEnd
+fn create_full_taxonomy_timeline() -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(
+        "full-taxonomy-test-session".to_string(),
+        PathBuf::from("/workspace/test-project"),
+    )
+    .with_agent_version("test-agent-1.0.0")
+    .with_model("test-model-v1")
+    .with_provider("test-provider")
+    .with_git_branch("main");
+
+    let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+    // 1. UserMessage
+    timeline.push_event(ObservedEvent::new(
+        "evt-user-msg".to_string(),
+        ObservedEventKind::UserMessage {
+            content: "Please analyze this codebase and fix the bug in main.rs".to_string(),
+        },
+        0,
+    ));
+
+    // 2. AgentMessage (thinking=true)
+    timeline.push_event(ObservedEvent::new(
+        "evt-thinking".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "I need to read main.rs first to understand the bug.".to_string(),
+            is_thinking: true,
+        },
+        100,
+    ));
+
+    // 3. AgentMessage (thinking=false)
+    timeline.push_event(ObservedEvent::new(
+        "evt-agent-msg".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "I'll start by reading the main source file.".to_string(),
+            is_thinking: false,
+        },
+        200,
+    ));
+
+    // 4. ToolExecution (Read - a read_file style tool)
+    timeline.push_event(ObservedEvent::new(
+        "evt-tool-read".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Read".to_string(),
+            args: serde_json::json!({
+                "file_path": "/workspace/test-project/src/main.rs"
+            }),
+            result: ToolResult::success("fn main() {\n    println!(\"Hello, world!\");\n}"),
+            duration_ms: 12,
+        },
+        300,
+    ));
+
+    // 5. ToolExecution (Bash)
+    timeline.push_event(ObservedEvent::new(
+        "evt-tool-bash".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({
+                "command": "cargo test --no-run"
+            }),
+            result: ToolResult::success("Compiling test-project v0.1.0\n    Finished test"),
+            duration_ms: 3500,
+        },
+        400,
+    ));
+
+    // 6. FileModification
+    timeline.push_event(ObservedEvent::new(
+        "evt-file-mod".to_string(),
+        ObservedEventKind::FileModification {
+            path: PathBuf::from("src/main.rs"),
+            modification_type: FileModificationType::Modified,
+            bytes_changed: 256,
+        },
+        500,
+    ));
+
+    // 7. TerminalCommand
+    timeline.push_event(ObservedEvent::new(
+        "evt-terminal".to_string(),
+        ObservedEventKind::TerminalCommand {
+            command: "git".to_string(),
+            args: vec!["status".to_string(), "--short".to_string()],
+            exit_code: Some(0),
+            stdout_bytes: 128,
+            stderr_bytes: 0,
+        },
+        600,
+    ));
+
+    // 8. SessionInfo
+    timeline.push_event(ObservedEvent::new(
+        "evt-session-info".to_string(),
+        ObservedEventKind::SessionInfo {
+            session_id: "native-session-abc123".to_string(),
+            cwd: "/workspace/test-project".to_string(),
+            metadata: serde_json::json!({
+                "version": "2.0.15",
+                "model": "claude-3-opus",
+                "git_branch": "main"
+            }),
+        },
+        700,
+    ));
+
+    // 9. SubAgentStart
+    timeline.push_event(ObservedEvent::new(
+        "evt-sub-start".to_string(),
+        ObservedEventKind::SubAgentStart {
+            sub_agent_id: "sub-agent-001".to_string(),
+            description: "Investigate test failures in test_utils.rs".to_string(),
+            trigger_tool_use_id: Some("toolu_abc123def456".to_string()),
+        },
+        800,
+    ));
+
+    // 10. SubAgentEnd
+    timeline.push_event(ObservedEvent::new(
+        "evt-sub-end".to_string(),
+        ObservedEventKind::SubAgentEnd {
+            sub_agent_id: "sub-agent-001".to_string(),
+            result: "Fixed 3 failing tests by correcting assertion logic.".to_string(),
+        },
+        900,
+    ));
+
+    timeline
+}
+
+/// Create a timeline with Claude Code-style tool names for cross-client testing.
+fn create_claude_style_timeline() -> ObservedEventTimeline {
+    let metadata = SessionMetadata::new(
+        "cross-client-test-session".to_string(),
+        PathBuf::from("/workspace/cross-client"),
+    )
+    .with_agent_version("claude-code-2.0.15")
+    .with_model("claude-3-opus-20240229")
+    .with_provider("anthropic")
+    .with_git_branch("feature/cross-client");
+
+    let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+    // User message
+    timeline.push_event(ObservedEvent::new(
+        "cc-user".to_string(),
+        ObservedEventKind::UserMessage {
+            content: "Fix the bug in src/lib.rs".to_string(),
+        },
+        0,
+    ));
+
+    // Agent response
+    timeline.push_event(ObservedEvent::new(
+        "cc-agent".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "I'll read the file and fix the issue.".to_string(),
+            is_thinking: false,
+        },
+        100,
+    ));
+
+    // Claude-style Read tool
+    timeline.push_event(ObservedEvent::new(
+        "cc-read".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Read".to_string(),
+            args: serde_json::json!({
+                "file_path": "/workspace/cross-client/src/lib.rs"
+            }),
+            result: ToolResult::success("pub fn add(a: i32, b: i32) -> i32 {\n    a - b // BUG: should be +\n}"),
+            duration_ms: 10,
+        },
+        200,
+    ));
+
+    // Claude-style Write tool
+    timeline.push_event(ObservedEvent::new(
+        "cc-write".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Write".to_string(),
+            args: serde_json::json!({
+                "file_path": "/workspace/cross-client/src/lib.rs",
+                "content": "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}"
+            }),
+            result: ToolResult::success("File written successfully"),
+            duration_ms: 8,
+        },
+        300,
+    ));
+
+    // Claude-style Bash tool
+    timeline.push_event(ObservedEvent::new(
+        "cc-bash".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({
+                "command": "cargo test"
+            }),
+            result: ToolResult::success("test result: ok. 5 passed; 0 failed"),
+            duration_ms: 2000,
+        },
+        400,
+    ));
+
+    // Final agent message
+    timeline.push_event(ObservedEvent::new(
+        "cc-final".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "I fixed the bug in the add function. All tests pass now.".to_string(),
+            is_thinking: false,
+        },
+        500,
+    ));
+
+    timeline
+}
+
+// ============================================================================
+// Test 1: session_writer_handles_new_event_types
+// ============================================================================
+
+/// Verify that all session writers handle timelines containing every
+/// ObservedEventKind variant without panicking or producing invalid output.
+///
+/// For each writer (Claude Code, Codex, OpenCode, Goose):
+/// 1. Call generate_session_file with the full taxonomy timeline
+/// 2. Assert it succeeds (no panic/error)
+/// 3. Assert the generated content is non-empty (or at least valid)
+/// 4. Parse the generated content as JSONL/JSON and verify validity
+#[test]
+fn session_writer_handles_new_event_types() {
+    init_tracing();
+
+    let timeline = create_full_taxonomy_timeline();
+
+    // ---- Claude Code ----
+    {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("ClaudeCodeSessionWriter should handle all event types");
+
+        // Claude skips thinking, FileModification, TerminalCommand, UserMessage,
+        // SessionInfo, SubAgentStart, SubAgentEnd - but AgentMessage + ToolExecution remain
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        tracing::info!(
+            "Claude Code: {} bytes, {} lines",
+            content.len(),
+            content_str.lines().count()
+        );
+
+        // Each line must be valid JSON
+        for (i, line) in content_str.lines().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Claude line {} is not valid JSON: {}", i, e));
+            assert!(
+                parsed.is_object(),
+                "Claude line {} should be a JSON object",
+                i
+            );
+        }
+
+        // Should have at least the non-thinking agent message and the two tool executions
+        // (each tool exec produces tool_use + tool_result = 2 entries)
+        let line_count = content_str.lines().count();
+        assert!(
+            line_count >= 3,
+            "Claude should produce at least 3 entries (1 agent msg + 2 tool pairs), got {}",
+            line_count
+        );
+
+        assert!(content.verify_checksum());
+    }
+
+    // ---- Codex ----
+    {
+        let writer = CodexSessionWriter::new("0.1.0".to_string());
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("CodexSessionWriter should handle all event types");
+
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        tracing::info!(
+            "Codex: {} bytes, {} lines",
+            content.len(),
+            content_str.lines().count()
+        );
+
+        // Codex always has a session_meta header as line 0
+        assert!(
+            !content.is_empty(),
+            "Codex content should not be empty (at minimum the session_meta header)"
+        );
+
+        for (i, line) in content_str.lines().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Codex line {} is not valid JSON: {}", i, e));
+            assert!(
+                parsed.is_object(),
+                "Codex line {} should be a JSON object",
+                i
+            );
+            assert!(
+                parsed.get("type").is_some(),
+                "Codex line {} should have a 'type' field",
+                i
+            );
+        }
+
+        assert!(content.verify_checksum());
+    }
+
+    // ---- OpenCode ----
+    {
+        let writer = OpenCodeSessionWriter::new();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("OpenCodeSessionWriter should handle all event types");
+
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        tracing::info!("OpenCode: {} bytes", content.len());
+
+        // OpenCode produces JSON (not JSONL)
+        assert_eq!(
+            content.mime_type, "application/json",
+            "OpenCode should produce application/json"
+        );
+
+        let parsed: serde_json::Value = serde_json::from_str(content_str)
+            .expect("OpenCode output should be valid JSON");
+        assert!(
+            parsed.is_object() || parsed.is_array(),
+            "OpenCode output should be a JSON object or array"
+        );
+
+        assert!(content.verify_checksum());
+    }
+
+    // ---- Goose ----
+    {
+        let writer = GooseSessionWriter::new();
+        let content = writer
+            .generate_session_file(&timeline, timeline.len(), &timeline.session)
+            .expect("GooseSessionWriter should handle all event types");
+
+        let content_str = content.as_str().expect("Should be valid UTF-8");
+        tracing::info!(
+            "Goose: {} bytes, {} lines",
+            content.len(),
+            content_str.lines().count()
+        );
+
+        // Goose produces JSONL with a header as the first line
+        assert!(
+            !content.is_empty(),
+            "Goose content should not be empty (at minimum the header)"
+        );
+
+        for (i, line) in content_str.lines().enumerate() {
+            let parsed: serde_json::Value = serde_json::from_str(line)
+                .unwrap_or_else(|e| panic!("Goose line {} is not valid JSON: {}", i, e));
+            assert!(
+                parsed.is_object(),
+                "Goose line {} should be a JSON object",
+                i
+            );
+        }
+
+        assert!(content.verify_checksum());
+    }
+
+    tracing::info!("All four session writers handled the full event taxonomy successfully");
+}
+
+// ============================================================================
+// Test 2: cross_client_session_conversion
+// ============================================================================
+
+/// Build a timeline with Claude-style tool names and verify that all four
+/// session writers produce valid output preserving key content.
+#[test]
+fn cross_client_session_conversion() {
+    init_tracing();
+
+    let timeline = create_claude_style_timeline();
+
+    // ---- Generate as Claude Code ----
+    let claude_writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+    let claude_content = claude_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Claude Code writer should succeed");
+
+    let claude_str = claude_content
+        .as_str()
+        .expect("Claude content should be UTF-8");
+    assert!(
+        !claude_content.is_empty(),
+        "Claude output should not be empty"
+    );
+
+    // Verify JSONL validity
+    for (i, line) in claude_str.lines().enumerate() {
+        let _: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("Claude JSONL line {} invalid: {}", i, e));
+    }
+
+    // Verify key content is preserved: tool names and agent messages
+    assert!(
+        claude_str.contains("Read"),
+        "Claude output should contain Read tool name"
+    );
+    assert!(
+        claude_str.contains("Write"),
+        "Claude output should contain Write tool name"
+    );
+    assert!(
+        claude_str.contains("Bash"),
+        "Claude output should contain Bash tool name"
+    );
+    assert!(
+        claude_str.contains("I fixed the bug"),
+        "Claude output should contain final agent message"
+    );
+
+    // ---- Generate as Codex ----
+    let codex_writer = CodexSessionWriter::new("0.1.0".to_string());
+    let codex_content = codex_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Codex writer should succeed");
+
+    let codex_str = codex_content
+        .as_str()
+        .expect("Codex content should be UTF-8");
+    assert!(
+        !codex_content.is_empty(),
+        "Codex output should not be empty"
+    );
+
+    // Verify JSONL validity
+    for (i, line) in codex_str.lines().enumerate() {
+        let _: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("Codex JSONL line {} invalid: {}", i, e));
+    }
+
+    // Codex maps Bash -> local_shell_call, non-Bash -> function_call
+    assert!(
+        codex_str.contains("local_shell_call"),
+        "Codex output should contain local_shell_call for Bash tool"
+    );
+    // Read and Write should appear as function_call items
+    assert!(
+        codex_str.contains("function_call"),
+        "Codex output should contain function_call for Read/Write tools"
+    );
+    assert!(
+        codex_str.contains("I fixed the bug"),
+        "Codex output should contain final agent message"
+    );
+
+    // ---- Generate as OpenCode ----
+    let opencode_writer = OpenCodeSessionWriter::new();
+    let opencode_content = opencode_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("OpenCode writer should succeed");
+
+    let opencode_str = opencode_content
+        .as_str()
+        .expect("OpenCode content should be UTF-8");
+    assert!(
+        !opencode_content.is_empty(),
+        "OpenCode output should not be empty"
+    );
+
+    // Verify JSON validity
+    let opencode_parsed: serde_json::Value = serde_json::from_str(opencode_str)
+        .expect("OpenCode output should be valid JSON");
+    assert!(
+        opencode_parsed.is_object() || opencode_parsed.is_array(),
+        "OpenCode output should be structured JSON"
+    );
+
+    // Verify key content is preserved
+    assert!(
+        opencode_str.contains("I fixed the bug") || opencode_str.contains("fixed the bug"),
+        "OpenCode output should contain agent message content"
+    );
+
+    // ---- Generate as Goose ----
+    let goose_writer = GooseSessionWriter::new();
+    let goose_content = goose_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Goose writer should succeed");
+
+    let goose_str = goose_content
+        .as_str()
+        .expect("Goose content should be UTF-8");
+    assert!(
+        !goose_content.is_empty(),
+        "Goose output should not be empty"
+    );
+
+    // Verify JSONL validity
+    for (i, line) in goose_str.lines().enumerate() {
+        let _: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("Goose JSONL line {} invalid: {}", i, e));
+    }
+
+    // Verify key content is preserved
+    assert!(
+        goose_str.contains("I fixed the bug") || goose_str.contains("fixed the bug"),
+        "Goose output should contain agent message content"
+    );
+
+    tracing::info!(
+        "Cross-client conversion complete: Claude={} bytes, Codex={} bytes, OpenCode={} bytes, Goose={} bytes",
+        claude_content.len(),
+        codex_content.len(),
+        opencode_content.len(),
+        goose_content.len()
+    );
+}
+
+// ============================================================================
+// Test 3: session_roundtrip_parse_and_regenerate
+// ============================================================================
+
+/// Build a timeline, generate a Claude Code session file, parse it back using
+/// ClaudeCodeSessionWatcher's parse logic, and verify that the parsed events
+/// match the original timeline structure.
+///
+/// This tests the full roundtrip:
+///   ObservedEventTimeline -> session file -> parsed entries -> verify match
+#[test]
+fn session_roundtrip_parse_and_regenerate() {
+    init_tracing();
+
+    // Build a timeline with events that Claude Code actually serializes
+    // (it skips thinking, FileModification, TerminalCommand, UserMessage,
+    //  SessionInfo, SubAgentStart, SubAgentEnd)
+    let metadata = SessionMetadata::new(
+        "roundtrip-test-session".to_string(),
+        PathBuf::from("/workspace/roundtrip"),
+    )
+    .with_agent_version("2.0.15")
+    .with_model("claude-3-opus-20240229")
+    .with_git_branch("main");
+
+    let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+    // Event 1: Agent message (non-thinking) -> produces 1 assistant entry
+    timeline.push_event(ObservedEvent::new(
+        "rt-agent-1".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "I will read the file for you.".to_string(),
+            is_thinking: false,
+        },
+        0,
+    ));
+
+    // Event 2: Tool execution (Read) -> produces 2 entries (tool_use + tool_result)
+    timeline.push_event(ObservedEvent::new(
+        "rt-tool-read".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Read".to_string(),
+            args: serde_json::json!({"file_path": "/workspace/roundtrip/src/main.rs"}),
+            result: ToolResult::success("fn main() { println!(\"hello\"); }"),
+            duration_ms: 10,
+        },
+        100,
+    ));
+
+    // Event 3: Agent message (non-thinking) -> produces 1 assistant entry
+    timeline.push_event(ObservedEvent::new(
+        "rt-agent-2".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "The file contains a simple hello world program.".to_string(),
+            is_thinking: false,
+        },
+        200,
+    ));
+
+    // Event 4: Tool execution (Bash) -> produces 2 entries (tool_use + tool_result)
+    timeline.push_event(ObservedEvent::new(
+        "rt-tool-bash".to_string(),
+        ObservedEventKind::ToolExecution {
+            tool_name: "Bash".to_string(),
+            args: serde_json::json!({"command": "cargo test"}),
+            result: ToolResult::success("test result: ok. 1 passed"),
+            duration_ms: 1500,
+        },
+        300,
+    ));
+
+    // Event 5: Thinking message -> skipped by Claude writer
+    timeline.push_event(ObservedEvent::new(
+        "rt-thinking".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "All tests pass, I should report this.".to_string(),
+            is_thinking: true,
+        },
+        400,
+    ));
+
+    // Event 6: New event types -> all skipped by Claude writer
+    timeline.push_event(ObservedEvent::new(
+        "rt-user-msg".to_string(),
+        ObservedEventKind::UserMessage {
+            content: "Thanks!".to_string(),
+        },
+        500,
+    ));
+
+    timeline.push_event(ObservedEvent::new(
+        "rt-session-info".to_string(),
+        ObservedEventKind::SessionInfo {
+            session_id: "native-123".to_string(),
+            cwd: "/workspace/roundtrip".to_string(),
+            metadata: serde_json::json!({"version": "2.0.15"}),
+        },
+        600,
+    ));
+
+    timeline.push_event(ObservedEvent::new(
+        "rt-sub-start".to_string(),
+        ObservedEventKind::SubAgentStart {
+            sub_agent_id: "sub-001".to_string(),
+            description: "Check test coverage".to_string(),
+            trigger_tool_use_id: None,
+        },
+        700,
+    ));
+
+    timeline.push_event(ObservedEvent::new(
+        "rt-sub-end".to_string(),
+        ObservedEventKind::SubAgentEnd {
+            sub_agent_id: "sub-001".to_string(),
+            result: "Coverage is 85%".to_string(),
+        },
+        800,
+    ));
+
+    // Event 7: Final agent message -> produces 1 assistant entry
+    timeline.push_event(ObservedEvent::new(
+        "rt-agent-final".to_string(),
+        ObservedEventKind::AgentMessage {
+            content: "All tests pass. The program works correctly.".to_string(),
+            is_thinking: false,
+        },
+        900,
+    ));
+
+    // Step 1: Generate Claude Code session file
+    let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+    let content = writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session)
+        .expect("Failed to generate Claude Code session file");
+
+    assert!(!content.is_empty());
+    assert!(content.verify_checksum());
+
+    let content_str = content.as_str().expect("Content should be valid UTF-8");
+    let lines: Vec<&str> = content_str.lines().collect();
+
+    // Claude writer should produce:
+    // - 1 assistant entry for rt-agent-1
+    // - 2 entries for rt-tool-read (tool_use + tool_result)
+    // - 1 assistant entry for rt-agent-2
+    // - 2 entries for rt-tool-bash (tool_use + tool_result)
+    // - 0 for thinking message (skipped)
+    // - 0 for UserMessage (skipped)
+    // - 0 for SessionInfo (skipped)
+    // - 0 for SubAgentStart (skipped)
+    // - 0 for SubAgentEnd (skipped)
+    // - 1 assistant entry for rt-agent-final
+    // Total: 7 entries
+    assert_eq!(
+        lines.len(),
+        7,
+        "Claude writer should produce 7 entries (3 agent + 2*2 tool), got {}",
+        lines.len()
+    );
+
+    // Step 2: Parse each line and verify structure
+    // Use the ClaudeSessionEntry type directly (same as the watcher uses)
+    use ah_agents::claude_code::ClaudeSessionEntry;
+
+    let mut parsed_entries: Vec<ClaudeSessionEntry> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let entry: ClaudeSessionEntry = serde_json::from_str(line)
+            .unwrap_or_else(|e| panic!("Failed to parse entry at line {}: {}", i, e));
+        parsed_entries.push(entry);
+    }
+
+    // Step 3: Verify parsed entries match original timeline structure
+
+    // Entry 0: assistant message "I will read the file for you."
+    assert_eq!(parsed_entries[0].entry_type, "assistant");
+    assert_eq!(parsed_entries[0].message.role, "assistant");
+
+    // Entry 1: tool_use for "Read"
+    assert_eq!(parsed_entries[1].entry_type, "assistant");
+    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) = &parsed_entries[1].message.content
+    {
+        match &blocks[0] {
+            ah_agents::claude_code::ClaudeContentBlock::ToolUse { name, .. } => {
+                assert_eq!(name, "Read", "Tool name should be Read");
+            }
+            other => panic!("Expected ToolUse block, got {:?}", other),
+        }
+    } else {
+        panic!("Expected Blocks content for tool_use entry");
+    }
+
+    // Entry 2: tool_result for "Read"
+    assert_eq!(parsed_entries[2].entry_type, "user");
+    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) = &parsed_entries[2].message.content
+    {
+        match &blocks[0] {
+            ah_agents::claude_code::ClaudeContentBlock::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(!is_error, "Read result should not be an error");
+                assert!(
+                    content.contains("fn main()"),
+                    "Tool result should contain file content"
+                );
+            }
+            other => panic!("Expected ToolResult block, got {:?}", other),
+        }
+    } else {
+        panic!("Expected Blocks content for tool_result entry");
+    }
+
+    // Entry 3: assistant message "The file contains..."
+    assert_eq!(parsed_entries[3].entry_type, "assistant");
+
+    // Entry 4: tool_use for "Bash"
+    assert_eq!(parsed_entries[4].entry_type, "assistant");
+    if let ah_agents::claude_code::ClaudeContent::Blocks(blocks) = &parsed_entries[4].message.content
+    {
+        match &blocks[0] {
+            ah_agents::claude_code::ClaudeContentBlock::ToolUse { name, .. } => {
+                assert_eq!(name, "Bash", "Tool name should be Bash");
+            }
+            other => panic!("Expected ToolUse block, got {:?}", other),
+        }
+    } else {
+        panic!("Expected Blocks content for tool_use entry");
+    }
+
+    // Entry 5: tool_result for "Bash"
+    assert_eq!(parsed_entries[5].entry_type, "user");
+
+    // Entry 6: final assistant message "All tests pass..."
+    assert_eq!(parsed_entries[6].entry_type, "assistant");
+
+    // Verify UUID threading: each entry's parentUuid should point to the previous entry
+    assert!(
+        parsed_entries[0].parent_uuid.is_none(),
+        "First entry should have no parent UUID"
+    );
+    for i in 1..parsed_entries.len() {
+        assert_eq!(
+            parsed_entries[i].parent_uuid,
+            Some(parsed_entries[i - 1].uuid.clone()),
+            "Entry {} parentUuid should point to entry {}",
+            i,
+            i - 1
+        );
+    }
+
+    // Verify session metadata is consistent across all entries
+    for entry in &parsed_entries {
+        assert_eq!(entry.session_id, "roundtrip-test-session");
+        assert_eq!(entry.cwd, "/workspace/roundtrip");
+        assert_eq!(entry.version, "2.0.15");
+        assert_eq!(entry.git_branch, Some("main".to_string()));
+    }
+
+    tracing::info!(
+        "Roundtrip test passed: {} timeline events -> {} Claude entries, all verified",
+        timeline.len(),
+        parsed_entries.len()
+    );
+}
+
+// ============================================================================
+// Test 4: new_event_types_are_gracefully_skipped
+// ============================================================================
+
+/// Verify that a timeline containing ONLY the new event types (UserMessage,
+/// SessionInfo, SubAgentStart, SubAgentEnd) produces valid (possibly empty)
+/// output from each writer.
+///
+/// This ensures writers don't panic or return errors on the new variants even
+/// when there are no "traditional" events to serialize.
+#[test]
+fn new_event_types_only_produce_valid_output() {
+    init_tracing();
+
+    let metadata = SessionMetadata::new(
+        "new-events-only-session".to_string(),
+        PathBuf::from("/workspace/new-events"),
+    )
+    .with_git_branch("main");
+
+    let mut timeline = ObservedEventTimeline::new(AgentType::ClaudeCode, metadata);
+
+    timeline.push_event(ObservedEvent::new(
+        "only-user-msg".to_string(),
+        ObservedEventKind::UserMessage {
+            content: "Hello agent".to_string(),
+        },
+        0,
+    ));
+
+    timeline.push_event(ObservedEvent::new(
+        "only-session-info".to_string(),
+        ObservedEventKind::SessionInfo {
+            session_id: "sess-xyz".to_string(),
+            cwd: "/workspace".to_string(),
+            metadata: serde_json::json!({"version": "1.0"}),
+        },
+        100,
+    ));
+
+    timeline.push_event(ObservedEvent::new(
+        "only-sub-start".to_string(),
+        ObservedEventKind::SubAgentStart {
+            sub_agent_id: "sub-999".to_string(),
+            description: "A sub-task".to_string(),
+            trigger_tool_use_id: None,
+        },
+        200,
+    ));
+
+    timeline.push_event(ObservedEvent::new(
+        "only-sub-end".to_string(),
+        ObservedEventKind::SubAgentEnd {
+            sub_agent_id: "sub-999".to_string(),
+            result: "Done".to_string(),
+        },
+        300,
+    ));
+
+    // Claude Code: should produce empty content (all new events are skipped)
+    let claude_writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+    let claude_result = claude_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    assert!(
+        claude_result.is_ok(),
+        "Claude writer should not error on new-only events"
+    );
+    let claude_content = claude_result.unwrap();
+    assert!(
+        claude_content.is_empty(),
+        "Claude output should be empty when only new event types are present"
+    );
+
+    // Codex: should produce at least the session_meta header
+    let codex_writer = CodexSessionWriter::new("0.1.0".to_string());
+    let codex_result = codex_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    assert!(
+        codex_result.is_ok(),
+        "Codex writer should not error on new-only events"
+    );
+
+    // OpenCode: should succeed
+    let opencode_writer = OpenCodeSessionWriter::new();
+    let opencode_result = opencode_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    assert!(
+        opencode_result.is_ok(),
+        "OpenCode writer should not error on new-only events"
+    );
+
+    // Goose: should succeed
+    let goose_writer = GooseSessionWriter::new();
+    let goose_result = goose_writer
+        .generate_session_file(&timeline, timeline.len(), &timeline.session);
+    assert!(
+        goose_result.is_ok(),
+        "Goose writer should not error on new-only events"
+    );
+
+    tracing::info!("All writers handle new-event-types-only timelines gracefully");
+}
