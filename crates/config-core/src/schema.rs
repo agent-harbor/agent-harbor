@@ -35,6 +35,9 @@ pub struct SchemaRoot {
     /// See `specs/Public/Sandboxing/Local-Sandboxing-on-Linux.md` for details.
     pub sandbox: Option<ah_config_types::sandbox::SandboxConfig>,
 
+    /// Credentials management configuration.
+    pub credentials: Option<ah_config_types::credentials::CredentialsSection>,
+
     /// Collections stay at known top-level keys
     #[serde(default)]
     pub server: Vec<ah_config_types::server::Server>,

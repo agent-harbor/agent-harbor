@@ -21,7 +21,7 @@ pub mod types;
 pub mod validation;
 
 /// Re-export key types for convenience
-pub use config::{CredentialsConfig, SelectionStrategy};
+pub use config::{CredentialsConfig, FailoverMode, FailoverOverride, SelectionStrategy};
 pub use crypto::{
     KdfParams, KeyCache, decrypt_credential_data, derive_key_from_passphrase,
     encrypt_credential_data, generate_salt, rotate_account_key,

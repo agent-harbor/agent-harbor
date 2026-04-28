@@ -126,6 +126,7 @@ pub mod credentials;
 pub mod mcp_config;
 pub mod message_rewriter;
 pub mod message_router;
+pub mod native_failover;
 pub mod oauth_key_exchange;
 pub(crate) mod paths;
 pub mod pending_request;

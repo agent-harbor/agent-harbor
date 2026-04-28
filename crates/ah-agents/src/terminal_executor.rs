@@ -152,6 +152,9 @@ pub struct TerminalHandle {
     /// Working directory (if specified).
     pub cwd: Option<PathBuf>,
 
+    /// Child process id when the PTY backend exposes it.
+    pub process_id: Option<u32>,
+
     /// Whether the terminal is still running.
     /// This is updated by the executor when the command exits.
     running: Arc<Mutex<bool>>,
@@ -490,7 +493,7 @@ impl TerminalCommandExecutor {
         let cwd_clone = effective_cwd.clone();
 
         // Use a oneshot channel to signal when the recorder has started and socket is ready
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<Option<u32>>>();
 
         // Spawn PassthroughRecorder in a dedicated thread with its own runtime.
         // PassthroughRecorder uses non-Send types internally, so it cannot be spawned
@@ -530,6 +533,7 @@ impl TerminalCommandExecutor {
                 .await
                 {
                     Ok(mut recorder) => {
+                        let process_id = recorder.process_id();
                         // Verify the session socket is ready.
                         // On Unix, IpcListener creates a socket file on disk, so
                         // we verify it exists. On Windows, IpcListener creates a
@@ -568,10 +572,11 @@ impl TerminalCommandExecutor {
                         if socket_ready {
                             info!(
                                 execution_id = %exec_id_clone,
+                                process_id = ?process_id,
                                 command = %full_cmd_clone,
                                 "Terminal execution started successfully"
                             );
-                            let _ = ready_tx.send(Ok(()));
+                            let _ = ready_tx.send(Ok(process_id));
                         } else {
                             let _ = ready_tx
                                 .send(Err(anyhow::anyhow!("Session socket file not created")));
@@ -635,13 +640,13 @@ impl TerminalCommandExecutor {
         });
 
         // Wait for the recorder to start and socket to be created (with async timeout)
-        let recorder_ready = tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        let process_id = tokio::time::timeout(Duration::from_secs(5), ready_rx)
             .await
             .context("Timeout waiting for terminal recorder to start")?
             .context("Terminal recorder startup channel closed")?;
 
         // Check if recorder started successfully
-        recorder_ready.context("Terminal recorder failed to start")?;
+        let process_id = process_id.context("Terminal recorder failed to start")?;
 
         // Create terminal handle
         let handle = TerminalHandle {
@@ -649,6 +654,7 @@ impl TerminalCommandExecutor {
             session_socket_path: session_socket_path.clone(),
             command: full_command,
             cwd: effective_cwd,
+            process_id,
             running,
             exit_status,
             output_stats,
@@ -797,6 +803,7 @@ mod tests {
             session_socket_path: PathBuf::from("/tmp/test.sock"),
             command: "echo test".to_string(),
             cwd: None,
+            process_id: Some(12345),
             running: running.clone(),
             exit_status: Arc::new(Mutex::new(None)),
             output_stats: Arc::new(Mutex::new(None)),
@@ -849,6 +856,11 @@ mod tests {
         );
 
         // Get exit status
+        let handle = executor.get_terminal(&execution_id).await.unwrap();
+        assert!(
+            handle.process_id.is_some(),
+            "child process id should be captured for supervised native agents"
+        );
         let exit_status = executor.get_exit_status(&execution_id).await;
         assert!(exit_status.is_some(), "Exit status should be captured");
         let status = exit_status.unwrap();

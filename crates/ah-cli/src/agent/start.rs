@@ -16,6 +16,7 @@ use uuid;
 use anyhow::Context;
 use reqwest::Client;
 
+use super::native_supervisor::{NativeCliSupervisor, supports_native_restart_failover};
 use ah_devcontainer::bootstrap::{BootstrapConfig, bootstrap_access_point};
 use ah_devcontainer::config::DevcontainerConfig;
 use ah_devcontainer::manager::DevcontainerManager;
@@ -31,6 +32,7 @@ use crate::tui::FsSnapshotsType;
 use ah_agents::{AgentExecutor, AgentLaunchConfig, mcp_config::load_mcp_config_file};
 use ah_config_types::sandbox::SandboxConfig;
 use ah_core::agent_executor::ah_full_path;
+use ah_credentials::FailoverMode;
 use ah_domain_types::AcpLaunchCommand;
 use ah_domain_types::starting_point::StartingPointMode;
 use ah_domain_types::{
@@ -909,6 +911,22 @@ impl AgentStartArgs {
             return result;
         }
 
+        if self.should_use_native_restart_failover(agent_software, &resolved_credentials)? {
+            let result = self
+                .run_native_restart_failover(
+                    agent_software,
+                    agent,
+                    config,
+                    &resolved_credentials,
+                    prepared_workspace.as_ref(),
+                )
+                .await;
+            if let Some(workspace) = prepared_workspace {
+                cleanup_prepared_workspace(&workspace);
+            }
+            return result;
+        }
+
         // Execute the agent (replace current process)
         if self.sandbox {
             tracing::info!("Sandbox mode enabled, preparing sandboxed execution");
@@ -1487,7 +1505,12 @@ impl AgentStartArgs {
         agent_software: AgentSoftware,
         resolved_credentials: &ResolvedCredentials,
     ) -> anyhow::Result<AgentLaunchConfig> {
-        let home_dir = self.build_home_dir(agent_software)?;
+        let home_dir = match resolved_credentials {
+            ResolvedCredentials::Account(account) => {
+                self.build_account_home_dir(agent_software, &account.name)?
+            }
+            ResolvedCredentials::EnvironmentFallback => self.build_home_dir(agent_software)?,
+        };
         let mut config = AgentLaunchConfig::new(&home_dir);
 
         // Set prompt if provided
@@ -1734,17 +1757,15 @@ impl AgentStartArgs {
 
     /// Load the credentials configuration from the system.
     fn load_credentials_config(&self) -> anyhow::Result<ah_credentials::CredentialsConfig> {
-        // Use AH_HOME or default config directory
-        let base_config_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
-            dirs::config_dir().unwrap_or_else(|| PathBuf::from("/tmp")).join("agent-harbor")
-        });
+        let repo_path = self.cwd.as_ref().and_then(|path| path.to_str());
+        let config = crate::config::load_config(repo_path, None, None)
+            .context("Failed to load Agent Harbor configuration")?;
 
-        // Try to load from config-core resolved config if available,
-        // otherwise use default configuration
-        let config =
-            ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir);
-
-        Ok(config)
+        ah_credentials::CredentialsConfig::from_resolved_config(
+            &config.resolved_json,
+            crate::config::base_config_dir(&config.paths),
+        )
+        .context("Invalid credentials configuration")
     }
 
     /// Copy credentials from the registry to the agent's home directory.
@@ -1826,6 +1847,118 @@ impl AgentStartArgs {
         Ok(())
     }
 
+    fn should_use_native_restart_failover(
+        &self,
+        agent_software: AgentSoftware,
+        resolved_credentials: &ResolvedCredentials,
+    ) -> anyhow::Result<bool> {
+        if !matches!(resolved_credentials, ResolvedCredentials::Account(_)) {
+            return Ok(false);
+        }
+
+        if !supports_native_restart_failover(
+            agent_software,
+            self.agent_ui_style,
+            self.output_format,
+            self.non_interactive,
+            self.sandbox,
+            self.llm_api_proxy_url.as_deref(),
+        ) {
+            return Ok(false);
+        }
+
+        let credentials_config = self.load_credentials_config()?;
+        Ok(credentials_config
+            .effective_failover_mode(agent_software.cli_arg(), "oauth_subscription")
+            == FailoverMode::NativeRestart)
+    }
+
+    async fn run_native_restart_failover(
+        &self,
+        agent_software: AgentSoftware,
+        agent: Box<dyn AgentExecutor>,
+        config: AgentLaunchConfig,
+        resolved_credentials: &ResolvedCredentials,
+        _prepared_workspace: Option<&ah_fs_snapshots_traits::PreparedWorkspace>,
+    ) -> anyhow::Result<()> {
+        use ah_agents::native_failover::{
+            NativeFailoverAccount, NativeFailoverEvent, run_native_restart_failover,
+        };
+        use ah_credentials::{AccountRegistry, AccountStatus};
+
+        let ResolvedCredentials::Account(initial_account) = resolved_credentials else {
+            return Ok(());
+        };
+        let native_agent = super::native_supervisor::native_failover_agent(agent_software)
+            .ok_or_else(|| {
+                anyhow::anyhow!("{} does not support native failover", agent_software)
+            })?;
+        let credentials_config = self.load_credentials_config()?;
+        let registry = AccountRegistry::new(credentials_config);
+        registry.load().await.context("Failed to load credential registry")?;
+
+        let active_accounts: Vec<_> = registry
+            .accounts_for_agent(&agent_software)
+            .await
+            .into_iter()
+            .filter(|account| account.status == AccountStatus::Active)
+            .collect();
+
+        let mut failover_accounts = Vec::with_capacity(active_accounts.len());
+        for account in &active_accounts {
+            let home = self.build_account_home_dir(agent_software, &account.name)?;
+            self.copy_registry_credentials(account, &home).await?;
+            failover_accounts.push(NativeFailoverAccount {
+                label: account.name.clone(),
+                agent: native_agent,
+                home,
+                exhausted: false,
+            });
+        }
+
+        let initial_home = self.build_account_home_dir(agent_software, &initial_account.name)?;
+        let initial = NativeFailoverAccount {
+            label: initial_account.name.clone(),
+            agent: native_agent,
+            home: initial_home,
+            exhausted: false,
+        };
+
+        let mut supervisor = NativeCliSupervisor::new(agent_software, agent, config, true)?;
+        let run =
+            run_native_restart_failover(native_agent, initial, failover_accounts, &mut supervisor)
+                .await
+                .map_err(native_failover_error_to_anyhow)?;
+
+        for event in &run.events {
+            match event {
+                NativeFailoverEvent::UsageLimitDetected { account } => {
+                    tracing::warn!(
+                        account = %account,
+                        "usage limit detected; restarting native agent with next credential"
+                    );
+                }
+                NativeFailoverEvent::Restarting {
+                    from_account,
+                    to_account,
+                } => {
+                    tracing::info!(
+                        from_account = %from_account,
+                        to_account = %to_account,
+                        "native credential failover restarting agent"
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        if run.exit_code == 0 {
+            Ok(())
+        } else {
+            std::process::exit(run.exit_code);
+        }
+    }
+
     /// Build the home directory path for the agent
     fn build_home_dir(&self, agent_software: AgentSoftware) -> anyhow::Result<PathBuf> {
         let base_dir = std::env::var("AH_HOME").map(PathBuf::from).unwrap_or_else(|_| {
@@ -1844,6 +1977,22 @@ impl AgentStartArgs {
         };
 
         Ok(base_dir.join("agents").join(agent_name))
+    }
+
+    /// Build the isolated native HOME for one stored account.
+    ///
+    /// Native restart failover needs separate HOME directories per account so
+    /// the exhausted account's session transcript can be copied into the next
+    /// account's native state without overwriting credentials in-place.
+    fn build_account_home_dir(
+        &self,
+        agent_software: AgentSoftware,
+        account_name: &str,
+    ) -> anyhow::Result<PathBuf> {
+        Ok(self
+            .build_home_dir(agent_software)?
+            .join("accounts")
+            .join(sanitize_account_home_component(account_name)?))
     }
 
     /// Run an ACP agent with task manager socket forwarding.
@@ -3668,10 +3817,63 @@ fn scan_for_shim(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+fn sanitize_account_home_component(account_name: &str) -> anyhow::Result<String> {
+    let trimmed = account_name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        anyhow::bail!("Credential account name cannot be used as a native HOME component");
+    }
+
+    let mut sanitized = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            sanitized.push(ch);
+        } else {
+            sanitized.push('_');
+        }
+    }
+
+    if sanitized == "." || sanitized == ".." || sanitized.is_empty() {
+        anyhow::bail!("Credential account name cannot be used as a native HOME component");
+    }
+
+    Ok(sanitized)
+}
+
+fn native_failover_error_to_anyhow(
+    error: ah_agents::native_failover::NativeFailoverExhaustedOrRecoverable,
+) -> anyhow::Error {
+    match error {
+        ah_agents::native_failover::NativeFailoverExhaustedOrRecoverable::Exhausted(error) => {
+            anyhow::anyhow!(
+                "native credential failover exhausted for '{}'; attempted accounts: {}; available same-agent accounts: {}",
+                error.exhausted_account,
+                error.attempted_accounts.join(", "),
+                error.available_same_agent_accounts.join(", ")
+            )
+        }
+        ah_agents::native_failover::NativeFailoverExhaustedOrRecoverable::Recoverable(error) => {
+            anyhow::anyhow!(
+                "native credential failover could not resume from '{}' to '{}'; transplant failed: {}; prompt-injection fallback failed: {}; preserved paths: {}",
+                error.exhausted_account,
+                error.next_account,
+                error.transplant_error,
+                error.prompt_injection_error,
+                error
+                    .preserved_paths
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::Parser;
+    use serial_test::serial;
 
     /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.
     #[test]
@@ -3722,6 +3924,115 @@ mod tests {
         let launch = config.acp_stdio_command.expect("command parsed");
         assert_eq!(launch.binary, PathBuf::from("/tmp/acp-agent"));
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
+    }
+
+    #[test]
+    #[serial]
+    fn native_failover_account_homes_are_isolated_and_sanitized() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let previous_ah_home = std::env::var_os("AH_HOME");
+        std::env::set_var("AH_HOME", temp_dir.path());
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "claude",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+        let home = wrapper
+            .args
+            .build_account_home_dir(AgentSoftware::Claude, "work/account:one")
+            .unwrap();
+
+        assert_eq!(
+            home,
+            temp_dir.path().join("agents/claude/accounts/work_account_one")
+        );
+        assert!(sanitize_account_home_component("../escape").unwrap().contains("_"));
+        assert!(sanitize_account_home_component("..").is_err());
+        assert!(sanitize_account_home_component("   ").is_err());
+
+        if let Some(value) = previous_ah_home {
+            std::env::set_var("AH_HOME", value);
+        } else {
+            std::env::remove_var("AH_HOME");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn agent_start_loads_credentials_failover_mode_from_config() {
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp_dir.path().join("config.toml"),
+            r#"
+[credentials]
+failover-mode = "proxy-switch"
+
+[[credentials.failover-overrides]]
+agent = "codex"
+auth-mode = "oauth_subscription"
+mode = "proxy-switch"
+acknowledge-subscription-proxy-risk = true
+"#,
+        )
+        .unwrap();
+        let previous_ah_home = std::env::var_os("AH_HOME");
+        std::env::set_var("AH_HOME", temp_dir.path());
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--prompt",
+            "test",
+            "--non-interactive",
+        ]);
+        let config = wrapper.args.load_credentials_config().unwrap();
+
+        assert_eq!(
+            config.effective_failover_mode("codex", "oauth_subscription"),
+            ah_credentials::FailoverMode::ProxySwitch
+        );
+
+        if let Some(value) = previous_ah_home {
+            std::env::set_var("AH_HOME", value);
+        } else {
+            std::env::remove_var("AH_HOME");
+        }
+    }
+
+    #[test]
+    fn native_resume_args_use_first_party_continue_modes() {
+        use super::super::native_supervisor::native_resume_args;
+
+        assert_eq!(
+            native_resume_args(AgentSoftware::Claude, "sid-1", None).unwrap(),
+            ["--resume".to_string(), "sid-1".to_string()]
+        );
+        assert_eq!(
+            native_resume_args(AgentSoftware::Codex, "sid-2", Some("continue")).unwrap(),
+            [
+                "resume".to_string(),
+                "sid-2".to_string(),
+                "continue".to_string()
+            ]
+        );
+        assert!(native_resume_args(AgentSoftware::Gemini, "sid-3", None).is_none());
     }
 
     /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.

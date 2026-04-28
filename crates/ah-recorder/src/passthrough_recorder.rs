@@ -495,6 +495,7 @@ pub struct PassthroughRecorder {
     config: PassthroughRecorderConfig,
     session_socket: Option<SessionSocket>,
     pty_source: Option<PtySource>,
+    process_id: Option<u32>,
     inject_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     resize_rx: mpsc::UnboundedReceiver<(u16, u16)>,
     running: Arc<AtomicBool>,
@@ -546,8 +547,9 @@ impl PassthroughRecorder {
         let (mut recorder, rx) =
             PtyRecorder::spawn(&config.command, &config.args, pty_config.clone())
                 .context("Failed to spawn command in PTY")?;
+        let process_id = recorder.process_id();
 
-        info!("Command spawned in PTY");
+        info!(process_id = ?process_id, "Command spawned in PTY");
 
         // Create AHR writer (only if output file is specified)
         let writer = if let Some(ref path) = config.out_file {
@@ -577,10 +579,16 @@ impl PassthroughRecorder {
             config,
             session_socket,
             pty_source: Some(PtySource::Spawned(recording_session)),
+            process_id,
             inject_rx,
             resize_rx,
             running,
         })
+    }
+
+    /// Return the spawned process id when this recorder launched the command.
+    pub fn process_id(&self) -> Option<u32> {
+        self.process_id
     }
 
     /// Create a passthrough recorder from an externally-provided PTY master.
@@ -633,6 +641,7 @@ impl PassthroughRecorder {
             config,
             session_socket,
             pty_source: Some(PtySource::External { reader, writer }),
+            process_id: None,
             inject_rx,
             resize_rx,
             running,
@@ -1161,6 +1170,7 @@ mod tests {
             config,
             session_socket: Some(session_socket),
             pty_source: Some(PtySource::External { reader, writer }),
+            process_id: None,
             inject_rx,
             resize_rx,
             running,

@@ -63,6 +63,8 @@ pub struct PtyRecorder {
     master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
     /// Child process handle
     child: Box<dyn Child + Send + Sync>,
+    /// Child process id when the PTY backend exposes it.
+    child_pid: Option<u32>,
     /// Configuration
     config: PtyRecorderConfig,
     /// Event sender
@@ -141,10 +143,12 @@ impl PtyRecorder {
             .slave
             .spawn_command(cmd_builder)
             .context("Failed to spawn command in PTY")?;
+        let child_pid = child.process_id();
 
         debug!(
             cmd = cmd,
             args = ?args,
+            child_pid = ?child_pid,
             cols = config.cols,
             rows = config.rows,
             "Spawned command in PTY"
@@ -161,12 +165,18 @@ impl PtyRecorder {
         let recorder = Self {
             master,
             child,
+            child_pid,
             config,
             tx,
             writer,
         };
 
         Ok((recorder, rx))
+    }
+
+    /// Return the spawned child process id when the PTY backend provides one.
+    pub fn process_id(&self) -> Option<u32> {
+        self.child_pid
     }
 
     /// Start capturing PTY output in a background thread
