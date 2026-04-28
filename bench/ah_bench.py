@@ -1447,9 +1447,13 @@ def main() -> None:
             fs_key = _CONFIG_FS_ROOTS.get(config.name, "default")
             if fs_key not in warmed_dirs:
                 repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
-                repo_dir = clone_project(project, repo_dir_for_config.parent)
-                warm_project(project, repo_dir, args.warmup_level)
-                warmed_dirs[fs_key] = repo_dir
+                try:
+                    repo_dir = clone_project(project, repo_dir_for_config.parent)
+                    warm_project(project, repo_dir, args.warmup_level)
+                    warmed_dirs[fs_key] = repo_dir
+                except subprocess.CalledProcessError:
+                    print(f"  Config: {config.name} — SKIPPED (clone failed, likely insufficient space on test filesystem)")
+                    continue
             else:
                 repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
 
@@ -1511,9 +1515,12 @@ def main() -> None:
                         )
                         if repo_dir_for_config:
                             repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
-                            repo_dir = clone_project(project, repo_dir_for_config.parent)
-                            warm_project(project, repo_dir, args.warmup_level)
-                            warmed_dirs[fs_key] = repo_dir
+                            try:
+                                repo_dir = clone_project(project, repo_dir_for_config.parent)
+                                warm_project(project, repo_dir, args.warmup_level)
+                                warmed_dirs[fs_key] = repo_dir
+                            except subprocess.CalledProcessError:
+                                print(f"  Agent {config.name}: clone failed (insufficient space?), skipping")
 
                 request_log = logs_dir / f"{project_name}-agent-requests.jsonl"
 
