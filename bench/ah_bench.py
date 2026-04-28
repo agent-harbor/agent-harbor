@@ -223,7 +223,7 @@ def find_binary(name: str, override: str | None = None) -> Path | None:
 
     which = shutil.which(name)
     if which:
-        return Path(which)
+        return Path(which).resolve()
     return None
 
 
@@ -299,6 +299,26 @@ def measure_dir_size(path: Path) -> int | None:
 # ---------------------------------------------------------------------------
 # Workspace integrity check
 # ---------------------------------------------------------------------------
+
+def verify_snapshot_cleanup(ah_binary: Path, repo_dir: Path, config_name: str) -> str | None:
+    """Verify no leaked snapshots/branches remain after cleanup.
+
+    Returns None if clean, or a description of leaked resources.
+    """
+    # Check for leaked AgentFS branches.
+    try:
+        result = subprocess.run(
+            [str(ah_binary), "agent", "fs", "branch", "list", "--json"],
+            capture_output=True, text=True, timeout=10, cwd=str(repo_dir),
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            branches = json.loads(result.stdout)
+            if isinstance(branches, list) and len(branches) > 0:
+                return f"leaked {len(branches)} AgentFS branch(es) after {config_name}"
+    except (subprocess.TimeoutExpired, json.JSONDecodeError, FileNotFoundError):
+        pass  # Not all providers support branch listing.
+    return None
+
 
 def check_workspace_clean(repo_dir: Path) -> str | None:
     """Verify the original workspace has no modifications after a sandbox run."""
@@ -591,6 +611,15 @@ def run_ah_sandbox(
             if workspace_dirty:
                 print(f"\n    WARNING: {workspace_dirty}", file=sys.stderr)
 
+        # Verify snapshot cleanup (no leaked branches/snapshots).
+        snapshot_leak = verify_snapshot_cleanup(ah_binary, repo_dir, config.name)
+        if snapshot_leak:
+            print(f"\n    WARNING: {snapshot_leak}", file=sys.stderr)
+            if workspace_dirty:
+                workspace_dirty += f"; {snapshot_leak}"
+            else:
+                workspace_dirty = snapshot_leak
+
         return RunResult(
             config_name=config.name,
             project_name=project.name,
@@ -830,6 +859,9 @@ def run_agent_ah(
 
     env = os.environ.copy()
     env["RUST_LOG"] = "warn,ah::sandbox::phases=info"
+    # Ensure no stale LLM env vars from vanilla runs interfere.
+    for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY"]:
+        env.pop(key, None)
     if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
         socket = _find_daemon_socket(ah_binary)
         if socket:
@@ -1538,8 +1570,15 @@ def main() -> None:
         configs_data = all_results[project_name]
         vanilla_agg = aggregate_runs(configs_data.get("vanilla", []))
         vanilla_median = vanilla_agg.get("median_ms")
+        agent_vanilla_agg = aggregate_runs(configs_data.get("agent-vanilla", []))
+        agent_vanilla_median = agent_vanilla_agg.get("median_ms")
 
-        for config_name in ["in-place", "vanilla", "ah-in-place", "ah-git", "ah-agentfs-fuse", "ah-agentfs-interpose", "ah-zfs", "ah-btrfs"]:
+        for config_name in [
+            "in-place", "vanilla", "ah-in-place", "ah-git",
+            "ah-agentfs-fuse", "ah-agentfs-interpose", "ah-zfs", "ah-btrfs",
+            "agent-vanilla", "agent-ah-in-place", "agent-ah-git",
+            "agent-ah-agentfs-fuse", "agent-ah-agentfs-interpose", "agent-ah-zfs",
+        ]:
             if config_name not in configs_data:
                 continue
             runs = configs_data[config_name]
@@ -1552,8 +1591,14 @@ def main() -> None:
             disk = aggregate_disk(runs)
 
             ratio_str = ""
-            if vanilla_median and config_name not in ("vanilla", "in-place"):
-                ratio_str = f"{median / vanilla_median:.2f}x"
+            if config_name.startswith("agent-"):
+                baseline = agent_vanilla_median
+                is_baseline = config_name == "agent-vanilla"
+            else:
+                baseline = vanilla_median
+                is_baseline = config_name in ("vanilla", "in-place")
+            if baseline and not is_baseline:
+                ratio_str = f"{median / baseline:.2f}x"
 
             disk_str = _format_bytes(disk) if disk else "--"
 

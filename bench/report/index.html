@@ -283,6 +283,7 @@
         const container = document.getElementById('results-container');
         const projects = data.projects || {};
         const CONFIG_ORDER = [
+          // Sandbox benchmarks
           'in-place',
           'vanilla',
           'ah-in-place',
@@ -291,10 +292,19 @@
           'ah-agentfs-interpose',
           'ah-zfs',
           'ah-btrfs',
+          // Agent benchmarks
+          'agent-vanilla',
+          'agent-ah-in-place',
+          'agent-ah-git',
+          'agent-ah-agentfs-fuse',
+          'agent-ah-agentfs-interpose',
+          'agent-ah-zfs',
+          'agent-ah-btrfs',
         ];
 
         for (const [projectName, configs] of Object.entries(projects).sort()) {
           const vanillaMedian = configs.vanilla?.aggregate?.median_ms;
+          const agentVanillaMedian = configs['agent-vanilla']?.aggregate?.median_ms;
           let maxMedian = 0;
           for (const cfg of Object.values(configs)) {
             const m = cfg.aggregate?.median_ms;
@@ -311,13 +321,15 @@
             const phases = cfg.phases || {};
             const disk = cfg.disk_usage_bytes;
 
-            const isVanilla = configName === 'vanilla';
+            const isVanilla = configName === 'vanilla' || configName === 'agent-vanilla';
             const isInPlace = configName === 'in-place';
             let ratioStr = '--',
               ratioClass = 'ratio-baseline';
 
-            if (!isVanilla && !isInPlace && vanillaMedian) {
-              const ratio = median / vanillaMedian;
+            // Use agent-vanilla as baseline for agent configs, vanilla for sandbox configs.
+            const baselineMedian = configName.startsWith('agent-') ? agentVanillaMedian : vanillaMedian;
+            if (!isVanilla && !isInPlace && baselineMedian) {
+              const ratio = median / baselineMedian;
               ratioStr = ratio.toFixed(2) + 'x';
               if (ratio <= 1.05) ratioClass = 'ratio-good';
               else if (ratio <= 1.2) ratioClass = 'ratio-ok';
