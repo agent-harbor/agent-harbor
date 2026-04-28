@@ -333,6 +333,36 @@ def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
     return dest
 
 
+def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
+    """Pre-spawn the AgentFS interpose daemon for a repo.
+
+    The interpose daemon is launched by the ah-fs-snapshots-daemon
+    supervisor. Pre-spawning it avoids a ~500ms cold-start penalty
+    on the first benchmark run.
+    """
+    daemonctl = find_binary("ah-fs-snapshots-daemonctl")
+    if not daemonctl:
+        return
+
+    socket = _find_daemon_socket(ah_binary)
+    if not socket:
+        return
+
+    try:
+        cmd = [str(daemonctl)]
+        cmd += ["--socket-path", socket]
+        cmd += ["interpose", "mount", "--repo-root", str(repo_dir)]
+        result = subprocess.run(
+            cmd, capture_output=True, text=True, timeout=15,
+        )
+        if result.returncode == 0:
+            print(f"  Pre-spawned interpose daemon for {repo_dir.name}")
+        else:
+            print(f"  Interpose pre-spawn failed (non-critical): {result.stderr[:100]}")
+    except (subprocess.TimeoutExpired, Exception) as e:
+        print(f"  Interpose pre-spawn failed (non-critical): {e}")
+
+
 def warm_project(project: ProjectDef, repo_dir: Path) -> None:
     """Warm deps and build cache in the base repo."""
     if project.setup_command:
@@ -1023,6 +1053,10 @@ def main() -> None:
                     return run_vanilla(project, repo_dir, work_dir, idx)
                 else:
                     return run_ah_sandbox(project, repo_dir, config, ah_binary)
+
+            # Pre-spawn interpose daemon to avoid cold-start penalty.
+            if config.fs_snapshots == "agentfs-interpose":
+                warm_interpose_daemon(repo_dir, ah_binary)
 
             # Warmup runs.
             for i in range(args.warmup):
