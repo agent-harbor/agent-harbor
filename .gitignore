@@ -252,3 +252,7 @@ screenshots/
 # E2E test dumps and recorded agent requests
 tests/unified-e2e/dumps/
 tests/e2e-tests/acp-client-runs-scenario/agent-requests/
+
+# Benchmark output files
+bench-results*.json
+bench-results*.html

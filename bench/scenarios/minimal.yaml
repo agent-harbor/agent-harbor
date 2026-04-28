@@ -1,0 +1,14 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Minimal scenario for sandbox-only benchmarks.
+# The mock LLM server is not exercised in sandbox benchmarks — this file
+# exists as a placeholder for future full-agent E2E benchmarks.
+
+name: minimal_bench
+initialPrompt: Run tests
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Running the test suite now.
+            relativeTime: 100

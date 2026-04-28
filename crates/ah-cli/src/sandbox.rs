@@ -488,6 +488,13 @@ impl SandboxRunArgs {
         config: Option<&SandboxConfig>,
     ) -> Result<()> {
         let fs_snapshots = fs_snapshots.unwrap_or(FsSnapshotsType::Auto);
+        let phase_clock = std::time::Instant::now();
+        tracing::info!(
+            target: "ah::sandbox::phases",
+            phase = "start",
+            elapsed_ms = 0u64,
+            "Sandbox run starting"
+        );
 
         // Build effective configuration by merging CLI args with config file settings
         let effective_config = self.build_effective_config(config);
@@ -590,6 +597,15 @@ impl SandboxRunArgs {
         )
         .await
         .context("Failed to prepare writable workspace with any provider")?;
+
+        tracing::info!(
+            target: "ah::sandbox::phases",
+            phase = "workspace_ready",
+            elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+            provider = ?prepared_workspace.provider,
+            working_copy = ?prepared_workspace.working_copy,
+            "Sandbox workspace prepared"
+        );
 
         // Log telemetry about provider selection
         tracing::info!(
@@ -732,7 +748,29 @@ impl SandboxRunArgs {
                 allow_containers,
             });
 
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "sandbox_ready",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Sandbox namespace configured"
+            );
+
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "command_start",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Executing command in sandbox"
+            );
+
             let exec_result = sandbox.exec_process().await;
+
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "command_end",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                success = exec_result.is_ok(),
+                "Command execution finished"
+            );
 
             if let Err(err) = sandbox.stop() {
                 tracing::warn!(error = %err, "Sandbox stop cleanup encountered an error");
@@ -748,6 +786,13 @@ impl SandboxRunArgs {
                 });
 
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "cleanup_done",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Sandbox cleanup completed"
+            );
 
             outcome
         };
@@ -1188,6 +1233,18 @@ impl SandboxRunArgs {
             // No daemon needed since no root privileges are required.
             // Approach 1 (chroot-based): Prefer daemon-launched trampoline (root) when available;
             // fall back to in-process launcher.
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "sandbox_ready",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "macOS sandbox configured"
+            );
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "command_start",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Executing command in sandbox"
+            );
             let result = if use_approach_2 {
                 tracing::info!("Approach 2: Using local launcher directly (no daemon needed)");
                 launch_in_sandbox(fallback_launcher_config)
@@ -1233,7 +1290,23 @@ impl SandboxRunArgs {
                 }
             };
 
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "command_end",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                success = result.is_ok(),
+                "Command execution finished"
+            );
+
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "cleanup_done",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Sandbox cleanup completed"
+            );
+
             result
         };
 
@@ -1253,11 +1326,39 @@ impl SandboxRunArgs {
                 "Running command inside Windows Job Object sandbox"
             );
 
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "sandbox_ready",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Windows Job Object sandbox configured"
+            );
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "command_start",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Executing command in sandbox"
+            );
+
             let exit_code =
                 ah_sandbox_windows::run_in_job_object(&command, &sandbox_working_dir, &env_vars)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "command_end",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                success = exit_code == 0,
+                "Command execution finished"
+            );
+
             cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+
+            tracing::info!(
+                target: "ah::sandbox::phases",
+                phase = "cleanup_done",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Sandbox cleanup completed"
+            );
 
             if exit_code == 0 {
                 tracing::info!("Windows sandbox command completed successfully");

@@ -1,0 +1,134 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: Express.js (Node.js, interpreted, heavy node_modules)
+#
+# Simulates an agent that reads Express source, adds a small utility,
+# writes a test, and runs the test suite.  Designed to exercise:
+# node_modules duplication in worktrees, npm install overhead.
+
+name: express_bench
+initialPrompt: Add a sanitizePath utility to Express that strips query strings
+
+timeline:
+  # 1. Read the main module
+  - llmResponse:
+      - think:
+          - content: Let me examine Express's utility structure.
+            relativeTime: 500
+      - assistant:
+          - content: Examining the Express codebase.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: lib/utils.js
+      result: File read successfully
+      status: ok
+
+  # 2. Read the test structure
+  - llmResponse:
+      - think:
+          - content: Let me look at how tests are structured.
+            relativeTime: 300
+      - assistant:
+          - content: Checking test structure.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && ls test/ | head -20
+      result: "app.options.js\napp.request.js\napp.response.js\napp.route.js\napp.router.js"
+      status: ok
+
+  # 3. Add a utility function
+  - llmResponse:
+      - think:
+          - content: I'll add a sanitizePath function to lib/utils.js.
+            relativeTime: 400
+      - assistant:
+          - content: Adding the sanitizePath utility.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && node -e "
+          const fs = require('fs');
+          let content = fs.readFileSync('lib/utils.js', 'utf8');
+          content += \`
+
+          /**
+           * Strip query string and hash from a URL path.
+           * @param {string} path
+           * @return {string}
+           */
+          exports.sanitizePath = function sanitizePath(path) {
+            if (!path) return '/';
+            var qIdx = path.indexOf('?');
+            var hIdx = path.indexOf('#');
+            var end = Math.min(
+              qIdx >= 0 ? qIdx : path.length,
+              hIdx >= 0 ? hIdx : path.length
+            );
+            return path.substring(0, end) || '/';
+          };
+          \`;
+          fs.writeFileSync('lib/utils.js', content);
+          console.log('Function added');
+          "
+      result: Function added
+      status: ok
+
+  - agentEdits:
+      path: lib/utils.js
+      linesAdded: 15
+      linesRemoved: 0
+
+  # 4. Run the existing test suite
+  - llmResponse:
+      - think:
+          - content: Let me run the test suite to check for regressions.
+            relativeTime: 300
+      - assistant:
+          - content: Running tests.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && npx mocha --reporter dot --exit test/ 2>&1 | tail -5
+      result: 'passing'
+      status: ok
+
+  # 5. Verify new function
+  - llmResponse:
+      - think:
+          - content: Tests pass. Let me verify the new function.
+            relativeTime: 300
+      - assistant:
+          - content: Verifying sanitizePath.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && node -e "
+          var utils = require('./lib/utils');
+          console.assert(utils.sanitizePath('/foo?bar=1') === '/foo');
+          console.assert(utils.sanitizePath('/foo#hash') === '/foo');
+          console.assert(utils.sanitizePath('') === '/');
+          console.log('All assertions passed');
+          "
+      result: All assertions passed
+      status: ok
+
+  # 6. Done
+  - llmResponse:
+      - assistant:
+          - content: Done. Added sanitizePath() to lib/utils.js. All existing tests pass.
+            relativeTime: 300

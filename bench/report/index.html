@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Agent Harbor Benchmark Results</title>
+    <style>
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --border: #30363d;
+        --text: #e6edf3;
+        --text-dim: #8b949e;
+        --accent: #58a6ff;
+        --green: #3fb950;
+        --yellow: #d29922;
+        --red: #f85149;
+        --orange: #db6d28;
+        --font-mono: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+        --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
+        --phase-workspace: #58a6ff;
+        --phase-deps: #d29922;
+        --phase-sandbox: #db6d28;
+        --phase-command: #3fb950;
+        --phase-cleanup: #8b949e;
+      }
+      * {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+      }
+      body {
+        background: var(--bg);
+        color: var(--text);
+        font-family: var(--font-sans);
+        font-size: 14px;
+        line-height: 1.5;
+        padding: 24px;
+        max-width: 1600px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 24px;
+        font-weight: 600;
+        margin-bottom: 8px;
+      }
+      .subtitle {
+        color: var(--text-dim);
+        font-size: 13px;
+        margin-bottom: 16px;
+      }
+
+      .meta {
+        display: flex;
+        gap: 16px;
+        margin-bottom: 16px;
+        flex-wrap: wrap;
+      }
+      .meta-item {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 10px 14px;
+        min-width: 140px;
+      }
+      .meta-label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        color: var(--text-dim);
+        margin-bottom: 2px;
+      }
+      .meta-value {
+        font-family: var(--font-mono);
+        font-size: 15px;
+        font-weight: 600;
+      }
+
+      .legend {
+        display: flex;
+        gap: 16px;
+        margin-bottom: 20px;
+        flex-wrap: wrap;
+        font-size: 12px;
+        color: var(--text-dim);
+      }
+      .legend-item {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+      }
+      .legend-swatch {
+        width: 12px;
+        height: 12px;
+        border-radius: 2px;
+        display: inline-block;
+      }
+
+      .project {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        margin-bottom: 20px;
+        overflow: hidden;
+      }
+      .project-header {
+        padding: 14px 18px;
+        border-bottom: 1px solid var(--border);
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .project-name {
+        font-size: 16px;
+        font-weight: 600;
+      }
+
+      table {
+        width: 100%;
+        border-collapse: collapse;
+        font-family: var(--font-mono);
+        font-size: 12px;
+      }
+      th {
+        text-align: left;
+        padding: 8px 12px;
+        font-size: 10px;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        color: var(--text-dim);
+        font-weight: 500;
+        border-bottom: 1px solid var(--border);
+        white-space: nowrap;
+      }
+      td {
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border);
+        white-space: nowrap;
+      }
+      tr:last-child td {
+        border-bottom: none;
+      }
+      tr:hover td {
+        background: rgba(88, 166, 255, 0.04);
+      }
+
+      .config-name {
+        font-weight: 500;
+      }
+      .vanilla-row .config-name {
+        color: var(--accent);
+      }
+      .inplace-row .config-name {
+        color: var(--text-dim);
+      }
+
+      .num {
+        text-align: right;
+      }
+      .ratio {
+        text-align: right;
+      }
+      .ratio-good {
+        color: var(--green);
+      }
+      .ratio-ok {
+        color: var(--yellow);
+      }
+      .ratio-bad {
+        color: var(--red);
+      }
+      .ratio-baseline {
+        color: var(--text-dim);
+      }
+
+      .bar-cell {
+        width: 30%;
+      }
+      .bar-container {
+        height: 18px;
+        background: rgba(255, 255, 255, 0.04);
+        border-radius: 3px;
+        display: flex;
+        overflow: hidden;
+      }
+      .bar-segment {
+        height: 100%;
+        min-width: 1px;
+        transition: width 0.3s ease;
+      }
+
+      .no-data {
+        color: var(--text-dim);
+        font-style: italic;
+        padding: 32px;
+        text-align: center;
+      }
+      .footer {
+        margin-top: 24px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border);
+        color: var(--text-dim);
+        font-size: 11px;
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Agent Harbor Benchmark Results</h1>
+    <div class="subtitle">
+      E2E performance: sandbox + AgentFS overhead vs vanilla git-worktree baseline
+    </div>
+
+    <div id="meta-container"></div>
+    <div class="legend" id="legend">
+      <div class="legend-item">
+        <span class="legend-swatch" style="background: var(--phase-workspace)"></span> Workspace
+      </div>
+      <div class="legend-item">
+        <span class="legend-swatch" style="background: var(--phase-deps)"></span> Deps
+      </div>
+      <div class="legend-item">
+        <span class="legend-swatch" style="background: var(--phase-sandbox)"></span> Sandbox
+      </div>
+      <div class="legend-item">
+        <span class="legend-swatch" style="background: var(--phase-command)"></span> Command
+      </div>
+      <div class="legend-item">
+        <span class="legend-swatch" style="background: var(--phase-cleanup)"></span> Cleanup
+      </div>
+    </div>
+    <div id="results-container"></div>
+
+    <div class="footer">Generated by <code>bench/ah_bench.py</code> &mdash; Agent Harbor</div>
+
+    <script>
+      /* BENCH_DATA_PLACEHOLDER */
+
+      (function () {
+        const data = window.BENCH_DATA;
+        if (!data) {
+          document.getElementById('results-container').innerHTML =
+            '<div class="no-data">No benchmark data. Run <code>python3 bench/ah_bench.py --html report.html</code></div>';
+          return;
+        }
+
+        const PHASE_COLORS = {
+          workspace_provision: 'var(--phase-workspace)',
+          dep_setup: 'var(--phase-deps)',
+          sandbox_setup: 'var(--phase-sandbox)',
+          command: 'var(--phase-command)',
+          cleanup: 'var(--phase-cleanup)',
+        };
+        const PHASE_ORDER = [
+          'workspace_provision',
+          'dep_setup',
+          'sandbox_setup',
+          'command',
+          'cleanup',
+        ];
+
+        function fmtMs(v) {
+          return v != null ? v.toFixed(0) : '--';
+        }
+        function fmtBytes(b) {
+          if (b == null) return '--';
+          if (b >= 1073741824) return (b / 1073741824).toFixed(1) + ' GB';
+          if (b >= 1048576) return (b / 1048576).toFixed(1) + ' MB';
+          if (b >= 1024) return (b / 1024).toFixed(1) + ' KB';
+          return b + ' B';
+        }
+
+        // Metadata
+        const metaEl = document.getElementById('meta-container');
+        const p = data.platform || {};
+        metaEl.innerHTML = `<div class="meta">
+    <div class="meta-item"><div class="meta-label">Generated</div><div class="meta-value">${data.generated_at || '?'}</div></div>
+    <div class="meta-item"><div class="meta-label">Platform</div><div class="meta-value">${p.os || '?'} ${p.arch || ''}</div></div>
+    <div class="meta-item"><div class="meta-label">Kernel</div><div class="meta-value">${(p.release || '').substring(0, 24)}</div></div>
+  </div>`;
+
+        // Results
+        const container = document.getElementById('results-container');
+        const projects = data.projects || {};
+        const CONFIG_ORDER = [
+          'in-place',
+          'vanilla',
+          'ah-in-place',
+          'ah-git',
+          'ah-agentfs-fuse',
+          'ah-agentfs-interpose',
+          'ah-zfs',
+          'ah-btrfs',
+        ];
+
+        for (const [projectName, configs] of Object.entries(projects).sort()) {
+          const vanillaMedian = configs.vanilla?.aggregate?.median_ms;
+          let maxMedian = 0;
+          for (const cfg of Object.values(configs)) {
+            const m = cfg.aggregate?.median_ms;
+            if (m && m > maxMedian) maxMedian = m;
+          }
+
+          let rows = '';
+          for (const configName of CONFIG_ORDER) {
+            const cfg = configs[configName];
+            if (!cfg) continue;
+            const agg = cfg.aggregate || {};
+            const median = agg.median_ms;
+            if (median == null) continue;
+            const phases = cfg.phases || {};
+            const disk = cfg.disk_usage_bytes;
+
+            const isVanilla = configName === 'vanilla';
+            const isInPlace = configName === 'in-place';
+            let ratioStr = '--',
+              ratioClass = 'ratio-baseline';
+
+            if (!isVanilla && !isInPlace && vanillaMedian) {
+              const ratio = median / vanillaMedian;
+              ratioStr = ratio.toFixed(2) + 'x';
+              if (ratio <= 1.05) ratioClass = 'ratio-good';
+              else if (ratio <= 1.2) ratioClass = 'ratio-ok';
+              else ratioClass = 'ratio-bad';
+            }
+
+            // Stacked bar segments
+            let barSegments = '';
+            for (const phase of PHASE_ORDER) {
+              const ms = phases[phase] || 0;
+              const pct = maxMedian > 0 ? (ms / maxMedian) * 100 : 0;
+              if (pct > 0) {
+                barSegments += `<div class="bar-segment" style="width:${pct.toFixed(1)}%;background:${PHASE_COLORS[phase]}" title="${phase}: ${ms.toFixed(0)}ms"></div>`;
+              }
+            }
+            // If no phase data, show a solid bar
+            if (!barSegments && median > 0) {
+              const pct = maxMedian > 0 ? (median / maxMedian) * 100 : 0;
+              barSegments = `<div class="bar-segment" style="width:${pct.toFixed(1)}%;background:var(--phase-command)"></div>`;
+            }
+
+            const rowClass = isVanilla ? 'vanilla-row' : isInPlace ? 'inplace-row' : '';
+            rows += `<tr class="${rowClass}">
+        <td class="config-name">${configName}</td>
+        <td class="num">${fmtMs(median)}</td>
+        <td class="num">${fmtMs(phases.workspace_provision)}</td>
+        <td class="num">${fmtMs(phases.dep_setup)}</td>
+        <td class="num">${fmtMs(phases.sandbox_setup)}</td>
+        <td class="num">${fmtMs(phases.command)}</td>
+        <td class="num">${fmtMs(phases.cleanup)}</td>
+        <td class="num">${fmtBytes(disk)}</td>
+        <td class="ratio ${ratioClass}">${ratioStr}</td>
+        <td class="bar-cell"><div class="bar-container">${barSegments}</div></td>
+      </tr>`;
+          }
+
+          container.innerHTML += `<div class="project">
+      <div class="project-header"><span class="project-name">${projectName}</span></div>
+      <table><thead><tr>
+        <th>Config</th><th class="num">Total (ms)</th>
+        <th class="num">Workspace</th><th class="num">Deps</th>
+        <th class="num">Sandbox</th><th class="num">Command</th>
+        <th class="num">Cleanup</th><th class="num">Disk</th>
+        <th class="ratio">vs Vanilla</th><th class="bar-cell"></th>
+      </tr></thead><tbody>${rows}</tbody></table>
+    </div>`;
+        }
+      })();
+    </script>
+  </body>
+</html>

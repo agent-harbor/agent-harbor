@@ -1,0 +1,1086 @@
+#!/usr/bin/env python3
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Agent Harbor E2E Performance Benchmark.
+
+Measures the overhead that Agent Harbor (sandbox, AgentFS, session recording)
+adds on top of vanilla agent execution by driving ``ah agent sandbox`` with
+various filesystem providers and comparing against a plain git-worktree
+baseline.
+
+See ``specs/Public/Agent-Harbor-Benchmarks.md`` for the full specification.
+
+Usage::
+
+    python3 bench/ah_bench.py [OPTIONS]
+
+    Options:
+      --output PATH         JSON results file (default: bench-results.json)
+      --detailed-output P   Detailed JSON (default: bench-results-detailed.json)
+      --html PATH           Also generate an HTML report
+      --projects LIST       Comma-separated project names (default: all)
+      --configs LIST        Comma-separated config names (default: all available)
+      --runs N              Measured runs per config (default: 3)
+      --warmup N            Warmup runs per config (default: 1)
+      --keep-clones         Don't delete cloned repos after benchmarking
+      --ah-binary PATH      Path to the ``ah`` binary (default: auto-detect)
+      --proxy-binary PATH   Path to ``llm-api-proxy`` (default: auto-detect)
+      --repo-cache PATH     Directory to cache cloned repos (default: temp)
+"""
+
+from __future__ import annotations
+
+import argparse
+import atexit
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+BENCH_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(BENCH_DIR))
+
+from analyze import extract_phases_from_log, extract_timings  # noqa: E402
+
+REPO_ROOT = BENCH_DIR.parent
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+@dataclass
+class BenchConfig:
+    name: str
+    description: str
+    fs_snapshots: str | None  # None → vanilla or in-place
+    sandbox: bool = True
+    in_place: bool = False
+
+
+CONFIGS: list[BenchConfig] = [
+    BenchConfig(
+        name="in-place",
+        description="Run directly in base repo (no isolation)",
+        fs_snapshots=None, sandbox=False, in_place=True,
+    ),
+    BenchConfig(
+        name="vanilla",
+        description="Git worktree baseline (no Agent Harbor)",
+        fs_snapshots=None, sandbox=False,
+    ),
+    BenchConfig(
+        name="ah-in-place",
+        description="Agent Harbor sandbox, snapshots disabled",
+        fs_snapshots="disable",
+    ),
+    BenchConfig(
+        name="ah-git",
+        description="Agent Harbor sandbox, git shadow-commit provider",
+        fs_snapshots="git",
+    ),
+    BenchConfig(
+        name="ah-agentfs-fuse",
+        description="Agent Harbor sandbox, AgentFS FUSE overlay",
+        fs_snapshots="agentfs-fuse",
+    ),
+    BenchConfig(
+        name="ah-agentfs-interpose",
+        description="Agent Harbor sandbox, AgentFS interpose overlay",
+        fs_snapshots="agentfs-interpose",
+    ),
+    BenchConfig(
+        name="ah-zfs",
+        description="Agent Harbor sandbox, ZFS snapshots",
+        fs_snapshots="zfs",
+    ),
+    BenchConfig(
+        name="ah-btrfs",
+        description="Agent Harbor sandbox, Btrfs snapshots",
+        fs_snapshots="btrfs",
+    ),
+]
+
+IS_LINUX = platform.system() == "Linux"
+IS_MACOS = platform.system() == "Darwin"
+IS_WINDOWS = platform.system() == "Windows"
+
+
+@dataclass
+class ProjectDef:
+    name: str
+    repo_url: str
+    commit_sha: str
+    setup_command: str
+    test_command: str
+    worktree_setup_command: str
+    language: str
+    category: str
+    description: str
+
+
+def load_projects(catalog_path: Path) -> dict[str, ProjectDef]:
+    """Load project definitions from projects.toml."""
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        try:
+            import tomli as tomllib  # type: ignore[no-redef]
+        except ModuleNotFoundError:
+            return _parse_projects_toml_fallback(catalog_path)
+
+    with open(catalog_path, "rb") as fh:
+        data = tomllib.load(fh)
+
+    projects: dict[str, ProjectDef] = {}
+    for name, attrs in data.get("projects", {}).items():
+        projects[name] = ProjectDef(
+            name=name,
+            repo_url=attrs["repo_url"],
+            commit_sha=attrs["commit_sha"],
+            setup_command=attrs.get("setup_command", ""),
+            test_command=attrs["test_command"],
+            worktree_setup_command=attrs.get("worktree_setup_command", attrs.get("setup_command", "")),
+            language=attrs.get("language", "unknown"),
+            category=attrs.get("category", "unknown"),
+            description=attrs.get("description", ""),
+        )
+    return projects
+
+
+def _parse_projects_toml_fallback(catalog_path: Path) -> dict[str, ProjectDef]:
+    """Minimal TOML parser for the projects.toml subset we use."""
+    import re
+
+    text = catalog_path.read_text(encoding="utf-8")
+    projects: dict[str, ProjectDef] = {}
+    current_name: str | None = None
+    current_attrs: dict[str, str] = {}
+
+    def _flush() -> None:
+        if current_name and current_attrs:
+            projects[current_name] = ProjectDef(
+                name=current_name,
+                repo_url=current_attrs["repo_url"],
+                commit_sha=current_attrs["commit_sha"],
+                setup_command=current_attrs.get("setup_command", ""),
+                test_command=current_attrs["test_command"],
+                worktree_setup_command=current_attrs.get(
+                    "worktree_setup_command", current_attrs.get("setup_command", "")
+                ),
+                language=current_attrs.get("language", "unknown"),
+                category=current_attrs.get("category", "unknown"),
+                description=current_attrs.get("description", ""),
+            )
+
+    header_re = re.compile(r"^\[projects\.(\w+)\]")
+    kv_re = re.compile(r'^(\w+)\s*=\s*"((?:[^"\\]|\\.)*)"')
+
+    for line in text.splitlines():
+        line = line.strip()
+        m = header_re.match(line)
+        if m:
+            _flush()
+            current_name = m.group(1)
+            current_attrs = {}
+            continue
+        m = kv_re.match(line)
+        if m and current_name is not None:
+            current_attrs[m.group(1)] = m.group(2)
+    _flush()
+    return projects
+
+
+# ---------------------------------------------------------------------------
+# Binary resolution
+# ---------------------------------------------------------------------------
+
+def find_binary(name: str, override: str | None = None) -> Path | None:
+    """Find a binary in target/release, target/debug, or PATH."""
+    if override:
+        p = Path(override)
+        if p.exists():
+            return p
+        raise FileNotFoundError(f"Specified binary not found: {override}")
+
+    for profile in ("release", "debug"):
+        candidate = REPO_ROOT / "target" / profile / name
+        if candidate.exists() and os.access(str(candidate), os.X_OK):
+            return candidate.resolve()
+
+    which = shutil.which(name)
+    if which:
+        return Path(which)
+    return None
+
+
+_CARGO_PACKAGES = {"ah": "ah-cli", "llm-api-proxy": "llm-api-proxy"}
+_CARGO_FEATURES: dict[str, list[str]] = {"ah": ["agentfs"]}
+
+
+def ensure_binary(name: str, override: str | None = None) -> Path:
+    """Find or build a binary, returning its path."""
+    path = find_binary(name, override)
+    if path is not None:
+        return path
+
+    pkg = _CARGO_PACKAGES.get(name, name)
+    features = _CARGO_FEATURES.get(name, [])
+    print(f"  Building {name} (cargo build -p {pkg}) ...")
+    cmd = ["cargo", "build", "-p", pkg]
+    if features:
+        cmd += ["--features", ",".join(features)]
+    subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
+
+    path = find_binary(name)
+    if path is None:
+        raise FileNotFoundError(f"Binary '{name}' not found even after cargo build")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Data types
+# ---------------------------------------------------------------------------
+
+@dataclass
+class RunResult:
+    config_name: str
+    project_name: str
+    wall_clock_ms: float
+    exit_code: int
+    phases: dict[str, float]
+    disk_usage_bytes: int | None = None
+    timings: dict[str, Any] = field(default_factory=dict)
+    error: str | None = None
+    workspace_dirty: str | None = None
+
+
+# ---------------------------------------------------------------------------
+# Disk usage measurement
+# ---------------------------------------------------------------------------
+
+def measure_dir_size(path: Path) -> int | None:
+    """Measure directory size in bytes using du -sb."""
+    if not path.exists():
+        return None
+    try:
+        if IS_WINDOWS:
+            result = subprocess.run(
+                ["powershell", "-Command",
+                 f"(Get-ChildItem -Recurse '{path}' | Measure-Object -Property Length -Sum).Sum"],
+                capture_output=True, text=True, timeout=60,
+            )
+            return int(result.stdout.strip()) if result.returncode == 0 else None
+        else:
+            result = subprocess.run(
+                ["du", "-sb", str(path)],
+                capture_output=True, text=True, timeout=60,
+            )
+            if result.returncode == 0:
+                return int(result.stdout.split()[0])
+    except (subprocess.TimeoutExpired, ValueError, IndexError):
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Workspace integrity check
+# ---------------------------------------------------------------------------
+
+def check_workspace_clean(repo_dir: Path) -> str | None:
+    """Verify the original workspace has no modifications after a sandbox run."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_dir), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if result.returncode != 0:
+            return f"git status failed: {result.stderr.strip()}"
+        modified = result.stdout.strip()
+        if modified:
+            return f"workspace modified after sandbox run:\n{modified}"
+    except subprocess.TimeoutExpired:
+        return "git status timed out"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Project cloning
+# ---------------------------------------------------------------------------
+
+def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
+    """Clone (or reuse) a project repo at the pinned commit."""
+    dest = cache_dir / project.name
+    if dest.exists():
+        _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha, "--force"])
+        return dest
+
+    print(f"  Cloning {project.repo_url} @ {project.commit_sha} ...")
+    _run_quiet(["git", "clone", "--depth=50", project.repo_url, str(dest)])
+    try:
+        _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
+    except subprocess.CalledProcessError:
+        _run_quiet(["git", "-C", str(dest), "fetch", "--tags", "--depth=50"])
+        _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
+
+    return dest
+
+
+def warm_project(project: ProjectDef, repo_dir: Path) -> None:
+    """Warm deps and build cache in the base repo."""
+    if project.setup_command:
+        print(f"  Warming deps: {project.setup_command[:60]}...")
+        subprocess.run(
+            project.setup_command, shell=True, cwd=str(repo_dir),
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+
+    print(f"  Warming build: {project.test_command[:60]}...")
+    subprocess.run(
+        project.test_command, shell=True, cwd=str(repo_dir),
+        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=600,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Git worktree management
+# ---------------------------------------------------------------------------
+
+def create_vanilla_worktree(repo_dir: Path, work_dir: Path, index: int) -> Path:
+    wt_path = work_dir / f"vanilla-wt-{index}"
+    _run_quiet(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt_path)])
+    return wt_path
+
+
+def remove_vanilla_worktree(repo_dir: Path, wt_path: Path) -> None:
+    try:
+        _run_quiet(["git", "-C", str(repo_dir), "worktree", "remove", "--force", str(wt_path)])
+    except subprocess.CalledProcessError:
+        pass
+    try:
+        _run_quiet(["git", "-C", str(repo_dir), "worktree", "prune"])
+    except subprocess.CalledProcessError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Run functions
+# ---------------------------------------------------------------------------
+
+TIMEOUT_SEC = 600
+
+
+def run_in_place(
+    project: ProjectDef,
+    repo_dir: Path,
+) -> RunResult:
+    """Run the test command directly in the base repo — absolute baseline."""
+    spawn_ns = time.time_ns()
+    result = subprocess.run(
+        project.test_command, shell=True, cwd=str(repo_dir),
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        timeout=TIMEOUT_SEC,
+    )
+    wall_ns = time.time_ns() - spawn_ns
+    wall_ms = round(wall_ns / 1_000_000, 2)
+
+    return RunResult(
+        config_name="in-place",
+        project_name=project.name,
+        wall_clock_ms=wall_ms,
+        exit_code=result.returncode,
+        phases={"command": wall_ms},
+    )
+
+
+def run_vanilla(
+    project: ProjectDef,
+    repo_dir: Path,
+    work_dir: Path,
+    run_index: int,
+) -> RunResult:
+    """Run in a git worktree — traditional isolation baseline.
+
+    Timer wraps the FULL lifecycle: worktree creation, dep setup, test, cleanup.
+    """
+    wt_path: Path | None = None
+    phases: dict[str, float] = {}
+    spawn_ns = time.time_ns()
+
+    try:
+        # Phase 1: Workspace provisioning (git worktree add)
+        wt_path = create_vanilla_worktree(repo_dir, work_dir, run_index)
+        t1 = time.time_ns()
+        phases["workspace_provision"] = round((t1 - spawn_ns) / 1e6, 2)
+
+        # Phase 2: Dependency setup in worktree (the "worktree tax")
+        if project.worktree_setup_command:
+            subprocess.run(
+                project.worktree_setup_command, shell=True, cwd=str(wt_path),
+                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=TIMEOUT_SEC,
+            )
+        t2 = time.time_ns()
+        phases["dep_setup"] = round((t2 - t1) / 1e6, 2)
+
+        # No sandbox setup for vanilla.
+        phases["sandbox_setup"] = 0.0
+
+        # Phase 3: Command execution
+        result = subprocess.run(
+            project.test_command, shell=True, cwd=str(wt_path),
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=TIMEOUT_SEC,
+        )
+        t3 = time.time_ns()
+        phases["command"] = round((t3 - t2) / 1e6, 2)
+
+        # Measure disk usage before cleanup.
+        disk_usage = measure_dir_size(wt_path)
+
+        # Phase 4: Cleanup
+        remove_vanilla_worktree(repo_dir, wt_path)
+        wt_path = None  # prevent double-cleanup in finally
+        t4 = time.time_ns()
+        phases["cleanup"] = round((t4 - t3) / 1e6, 2)
+
+        wall_ms = round((t4 - spawn_ns) / 1e6, 2)
+        return RunResult(
+            config_name="vanilla",
+            project_name=project.name,
+            wall_clock_ms=wall_ms,
+            exit_code=result.returncode,
+            phases=phases,
+            disk_usage_bytes=disk_usage,
+        )
+
+    except subprocess.TimeoutExpired:
+        wall_ms = round((time.time_ns() - spawn_ns) / 1e6, 2)
+        return RunResult(
+            config_name="vanilla", project_name=project.name,
+            wall_clock_ms=wall_ms, exit_code=-1, phases=phases,
+            error=f"timeout after {TIMEOUT_SEC}s",
+        )
+    except Exception as e:
+        return RunResult(
+            config_name="vanilla", project_name=project.name,
+            wall_clock_ms=0, exit_code=-1, phases={}, error=str(e),
+        )
+    finally:
+        if wt_path and wt_path.exists():
+            remove_vanilla_worktree(repo_dir, wt_path)
+
+
+def run_ah_sandbox(
+    project: ProjectDef,
+    repo_dir: Path,
+    config: BenchConfig,
+    ah_binary: Path,
+) -> RunResult:
+    """Run through ``ah agent sandbox`` — capture stderr for phase extraction."""
+    assert config.fs_snapshots is not None
+
+    # ah-git creates a worktree (not CoW), so it needs dep setup like vanilla.
+    # CoW providers (zfs, agentfs-*) share the base deps automatically.
+    needs_dep_setup = config.fs_snapshots == "git" and project.worktree_setup_command
+    if needs_dep_setup:
+        full_cmd = f"{project.worktree_setup_command} && {project.test_command}"
+    else:
+        full_cmd = project.test_command
+
+    cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
+    cmd += ["--fs-snapshots", config.fs_snapshots]
+    cmd += ["--"]
+    cmd += ["sh", "-c", full_cmd]
+
+    env = os.environ.copy()
+    # Enable phase logging without verbose debug output.
+    env["RUST_LOG"] = "warn,ah::sandbox::phases=info"
+
+    # Ensure the daemon socket is discoverable for snapshot providers.
+    if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
+        socket = _find_daemon_socket(ah_binary)
+        if socket:
+            env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
+
+    try:
+        spawn_ns = time.time_ns()
+        result = subprocess.run(
+            cmd, cwd=str(repo_dir),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,  # Capture for phase extraction
+            env=env,
+            timeout=TIMEOUT_SEC,
+        )
+        wall_ns = time.time_ns() - spawn_ns
+
+        stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+        phases = extract_phases_from_log(stderr_text)
+
+        # Workspace integrity check for non-in-place modes.
+        workspace_dirty = None
+        if config.fs_snapshots != "disable":
+            workspace_dirty = check_workspace_clean(repo_dir)
+            if workspace_dirty:
+                print(f"\n    WARNING: {workspace_dirty}", file=sys.stderr)
+
+        return RunResult(
+            config_name=config.name,
+            project_name=project.name,
+            wall_clock_ms=round(wall_ns / 1e6, 2),
+            exit_code=result.returncode,
+            phases=phases,
+            workspace_dirty=workspace_dirty,
+        )
+
+    except subprocess.TimeoutExpired:
+        wall_ns = time.time_ns() - spawn_ns
+        return RunResult(
+            config_name=config.name, project_name=project.name,
+            wall_clock_ms=round(wall_ns / 1e6, 2), exit_code=-1, phases={},
+            error=f"timeout after {TIMEOUT_SEC}s",
+        )
+    except Exception as e:
+        return RunResult(
+            config_name=config.name, project_name=project.name,
+            wall_clock_ms=0, exit_code=-1, phases={}, error=str(e),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Results aggregation
+# ---------------------------------------------------------------------------
+
+def _median(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    s = sorted(values)
+    mid = len(s) // 2
+    return s[mid] if len(s) % 2 else (s[mid - 1] + s[mid]) / 2
+
+
+def aggregate_runs(runs: list[RunResult]) -> dict[str, Any]:
+    """Compute median wall-clock time from successful runs (no errors, exit code 0)."""
+    ok_runs = [r for r in runs if r.error is None and r.exit_code == 0]
+    wall_times = sorted(r.wall_clock_ms for r in ok_runs)
+    failed = len(runs) - len(ok_runs)
+    if not wall_times:
+        return {"median_ms": None, "min_ms": None, "max_ms": None, "runs": 0, "failed": failed, "total": len(runs)}
+
+    return {
+        "median_ms": round(_median(wall_times), 2),
+        "min_ms": wall_times[0],
+        "max_ms": wall_times[-1],
+        "runs": len(wall_times),
+        "failed": failed,
+        "total": len(runs),
+    }
+
+
+def aggregate_phases(runs: list[RunResult]) -> dict[str, float]:
+    """Compute median for each phase across runs."""
+    ok_runs = [r for r in runs if r.error is None and r.exit_code == 0 and r.phases]
+    if not ok_runs:
+        return {}
+
+    phase_names: set[str] = set()
+    for r in ok_runs:
+        phase_names.update(r.phases.keys())
+
+    result: dict[str, float] = {}
+    for name in sorted(phase_names):
+        values = sorted(r.phases.get(name, 0.0) for r in ok_runs)
+        result[name] = round(_median(values), 2)
+    return result
+
+
+def aggregate_disk(runs: list[RunResult]) -> int | None:
+    """Compute median disk usage across runs."""
+    values = sorted(r.disk_usage_bytes for r in runs if r.disk_usage_bytes is not None and r.exit_code == 0)
+    if not values:
+        return None
+    return int(_median([float(v) for v in values]))
+
+
+def build_benchmark_json(
+    all_results: dict[str, dict[str, list[RunResult]]],
+) -> list[dict[str, Any]]:
+    """Build ``customSmallerIsBetter`` JSON for github-action-benchmark."""
+    entries: list[dict[str, Any]] = []
+
+    for project_name, configs in sorted(all_results.items()):
+        vanilla_agg = aggregate_runs(configs.get("vanilla", []))
+        vanilla_median = vanilla_agg.get("median_ms")
+
+        for config_name, runs in sorted(configs.items()):
+            agg = aggregate_runs(runs)
+            median = agg.get("median_ms")
+            if median is None:
+                continue
+
+            ratio_str = ""
+            if vanilla_median and config_name != "vanilla" and config_name != "in-place":
+                ratio = median / vanilla_median
+                ratio_str = f" ({ratio:.2f}x vs vanilla)"
+
+            entries.append({
+                "name": f"{project_name} / {config_name} / wall_clock",
+                "unit": "ms",
+                "value": median,
+                "extra": f"{median:.0f} ms{ratio_str}",
+            })
+
+            # Per-phase entries.
+            phases = aggregate_phases(runs)
+            for phase_name, phase_ms in phases.items():
+                entries.append({
+                    "name": f"{project_name} / {config_name} / phase_{phase_name}",
+                    "unit": "ms",
+                    "value": phase_ms,
+                    "extra": f"{phase_ms:.0f} ms",
+                })
+
+            # Disk usage.
+            disk = aggregate_disk(runs)
+            if disk is not None:
+                entries.append({
+                    "name": f"{project_name} / {config_name} / disk_usage",
+                    "unit": "bytes",
+                    "value": disk,
+                    "extra": _format_bytes(disk),
+                })
+
+    return entries
+
+
+def build_detailed_json(
+    all_results: dict[str, dict[str, list[RunResult]]],
+) -> dict[str, Any]:
+    """Build a detailed results JSON with all timing and phase data."""
+    output: dict[str, Any] = {
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "platform": {
+            "os": platform.system(),
+            "arch": platform.machine(),
+            "release": platform.release(),
+        },
+        "projects": {},
+    }
+
+    for project_name, configs in sorted(all_results.items()):
+        project_data: dict[str, Any] = {}
+        for config_name, runs in sorted(configs.items()):
+            agg = aggregate_runs(runs)
+            phases = aggregate_phases(runs)
+            disk = aggregate_disk(runs)
+
+            run_details = []
+            for r in runs:
+                entry: dict[str, Any] = {
+                    "wall_clock_ms": r.wall_clock_ms,
+                    "exit_code": r.exit_code,
+                    "error": r.error,
+                    "phases": r.phases,
+                    "disk_usage_bytes": r.disk_usage_bytes,
+                }
+                if r.workspace_dirty:
+                    entry["workspace_dirty"] = r.workspace_dirty
+                run_details.append(entry)
+
+            project_data[config_name] = {
+                "aggregate": agg,
+                "phases": phases,
+                "disk_usage_bytes": disk,
+                "runs": run_details,
+            }
+        output["projects"][project_name] = project_data
+
+    return output
+
+
+# ---------------------------------------------------------------------------
+# HTML report generation
+# ---------------------------------------------------------------------------
+
+def generate_html_report(
+    detailed_json: dict[str, Any],
+    benchmark_json: list[dict[str, Any]],
+    output_path: Path,
+) -> None:
+    """Generate a self-contained HTML report."""
+    template_path = BENCH_DIR / "report" / "index.html"
+    if template_path.exists():
+        template = template_path.read_text(encoding="utf-8")
+        html = template.replace(
+            "/* BENCH_DATA_PLACEHOLDER */",
+            f"window.BENCH_DATA = {json.dumps(detailed_json)};\n"
+            f"window.BENCH_SUMMARY = {json.dumps(benchmark_json)};",
+        )
+    else:
+        html = (
+            f"<!DOCTYPE html><html><head><title>Agent Harbor Benchmarks</title></head>"
+            f"<body><pre>{json.dumps(detailed_json, indent=2)}</pre></body></html>"
+        )
+    output_path.write_text(html, encoding="utf-8")
+    print(f"HTML report: {output_path}")
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _run_quiet(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+
+
+# Map each config to the test filesystem root it needs.
+# None means any filesystem works (no special requirement).
+_CONFIG_FS_ROOTS: dict[str, str | None] = {
+    "in-place": None,
+    "vanilla": None,
+    "ah-in-place": None,
+    "ah-git": None,
+    "ah-zfs": "zfs",
+    "ah-btrfs": "btrfs",
+    "ah-agentfs-fuse": "fuse",
+    "ah-agentfs-interpose": "fuse",  # interpose uses the same FUSE mount
+}
+
+
+def _detect_test_fs_roots() -> dict[str, Path]:
+    """Detect available test filesystem roots."""
+    roots: dict[str, Path] = {}
+
+    # ZFS test dataset
+    for zfs_path in [Path("/AH_test_zfs/test_dataset"), Path("/Volumes/AH_test_zfs/test_dataset")]:
+        if zfs_path.is_dir():
+            roots["zfs"] = zfs_path
+            break
+
+    # Btrfs test subvolume
+    btrfs_path = Path.home() / ".cache/agent-harbor/btrfs_mount/test_subvol"
+    if btrfs_path.is_dir():
+        roots["btrfs"] = btrfs_path
+
+    # AgentFS FUSE mount
+    fuse_path = Path.home() / ".cache/agent-harbor/fuse_mount"
+    if fuse_path.is_dir() and (fuse_path / ".agentfs" / "control").exists():
+        roots["fuse"] = fuse_path
+
+    return roots
+
+
+def _is_config_available(config: BenchConfig) -> bool:
+    """Check whether a config can run on this platform."""
+    if config.fs_snapshots is None:
+        return True
+    if config.fs_snapshots in ("disable", "git"):
+        return True
+    if config.fs_snapshots == "zfs":
+        return IS_LINUX
+    if config.fs_snapshots == "btrfs":
+        return IS_LINUX
+    if config.fs_snapshots in ("agentfs-fuse", "agentfs-interpose"):
+        return IS_LINUX or IS_MACOS
+    return True
+
+
+def _get_repo_dir_for_config(
+    config: BenchConfig,
+    project: ProjectDef,
+    default_cache: Path,
+    test_fs_roots: dict[str, Path],
+    system_wide: bool,
+) -> Path | None:
+    """Determine where to clone the project for this config.
+
+    Returns None if the config requires a test filesystem that isn't available.
+    """
+    if system_wide:
+        return default_cache / project.name
+
+    fs_key = _CONFIG_FS_ROOTS.get(config.name)
+    if fs_key is None:
+        return default_cache / project.name
+
+    root = test_fs_roots.get(fs_key)
+    if root is None:
+        return None  # Test filesystem not available
+
+    return root / "bench-repos" / project.name
+
+
+_DAEMON_SOCKET_CACHE: str | None = None
+
+
+def _find_daemon_socket(ah_binary: Path) -> str | None:
+    """Discover the ah-fs-snapshots-daemon socket path."""
+    global _DAEMON_SOCKET_CACHE
+    if _DAEMON_SOCKET_CACHE is not None:
+        return _DAEMON_SOCKET_CACHE
+
+    # Try daemonctl first.
+    daemonctl = ah_binary.parent / "ah-fs-snapshots-daemonctl"
+    if not daemonctl.exists():
+        daemonctl_which = shutil.which("ah-fs-snapshots-daemonctl")
+        if daemonctl_which:
+            daemonctl = Path(daemonctl_which)
+
+    if daemonctl.exists():
+        try:
+            result = subprocess.run(
+                [str(daemonctl), "print-socket-path"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                path = result.stdout.strip()
+                if path and Path(path).exists():
+                    _DAEMON_SOCKET_CACHE = path
+                    return path
+        except (subprocess.TimeoutExpired, Exception):
+            pass
+
+    # Fallback: search common paths.
+    import glob
+    runtime = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    for pattern in [f"{runtime}/agentfsd/*/ah-fs-snapshots-daemon", f"{runtime}/agentfsd/ah-fs-snapshots-daemon"]:
+        for p in glob.glob(pattern):
+            if Path(p).exists():
+                _DAEMON_SOCKET_CACHE = p
+                return p
+
+    return None
+
+
+def _format_bytes(b: int) -> str:
+    for unit, div in [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)]:
+        if b >= div:
+            return f"{b / div:.1f} {unit}"
+    return f"{b} B"
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Agent Harbor E2E Performance Benchmark")
+    parser.add_argument("--output", default="bench-results.json")
+    parser.add_argument("--detailed-output", default="bench-results-detailed.json")
+    parser.add_argument("--html", default=None)
+    parser.add_argument("--projects", default=None, help="Comma-separated project names")
+    parser.add_argument("--configs", default=None, help="Comma-separated config names")
+    parser.add_argument("--runs", type=int, default=3, help="Measured runs per config")
+    parser.add_argument("--warmup", type=int, default=1, help="Warmup runs per config")
+    parser.add_argument("--keep-clones", action="store_true")
+    parser.add_argument("--ah-binary", default=None)
+    parser.add_argument("--proxy-binary", default=None)
+    parser.add_argument("--repo-cache", default=None)
+    parser.add_argument(
+        "--system-wide", action="store_true",
+        help="Use system-wide daemon and real filesystem (not test filesystems)",
+    )
+
+    args = parser.parse_args()
+
+    # Resolve binaries.
+    ah_binary = ensure_binary("ah", args.ah_binary)
+    print(f"ah binary: {ah_binary}")
+
+    # Load projects.
+    catalog_path = BENCH_DIR / "projects.toml"
+    all_projects = load_projects(catalog_path)
+
+    if args.projects:
+        selected = [n.strip() for n in args.projects.split(",")]
+        projects = {n: all_projects[n] for n in selected if n in all_projects}
+    else:
+        projects = all_projects
+
+    # Filter configs.
+    configs = [c for c in CONFIGS if _is_config_available(c)]
+    if args.configs:
+        selected_set = {n.strip() for n in args.configs.split(",")}
+        configs = [c for c in configs if c.name in selected_set]
+
+    # Detect test filesystem roots.
+    test_fs_roots = _detect_test_fs_roots() if not args.system_wide else {}
+    if not args.system_wide:
+        print(f"Test filesystems: {', '.join(f'{k}={v}' for k, v in test_fs_roots.items()) or 'none'}")
+
+    print(f"Projects: {list(projects.keys())}")
+    print(f"Configs: {[c.name for c in configs]}")
+    print(f"Runs: {args.runs} measured + {args.warmup} warmup")
+    print()
+
+    # Set up temp dirs.
+    tmp_root = Path(tempfile.mkdtemp(prefix="ah-bench-"))
+    repo_cache = Path(args.repo_cache) if args.repo_cache else tmp_root / "repos"
+    repo_cache.mkdir(parents=True, exist_ok=True)
+    work_dir = tmp_root / "work"
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    def cleanup() -> None:
+        if not args.keep_clones and tmp_root.exists():
+            shutil.rmtree(str(tmp_root), ignore_errors=True)
+    atexit.register(cleanup)
+
+    # Collect results.
+    all_results: dict[str, dict[str, list[RunResult]]] = {}
+
+    for project_name, project in projects.items():
+        print(f"=== Project: {project_name} ({project.category}) ===")
+
+        # Clone into default cache for warmup and non-FS configs.
+        default_repo_dir = clone_project(project, repo_cache)
+
+        # Warm the base repo: install deps + prime build cache.
+        warm_project(project, default_repo_dir)
+
+        all_results[project_name] = {}
+
+        # Track which test-FS repo dirs we've cloned + warmed.
+        warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
+
+        for config in configs:
+            # Determine the appropriate repo dir for this config.
+            repo_dir_for_config = _get_repo_dir_for_config(
+                config, project, repo_cache, test_fs_roots, args.system_wide,
+            )
+            if repo_dir_for_config is None:
+                print(f"  Config: {config.name} — SKIPPED (test filesystem not available)")
+                continue
+
+            # Clone + warm into the config-specific dir if needed.
+            fs_key = _CONFIG_FS_ROOTS.get(config.name, "default")
+            if fs_key not in warmed_dirs:
+                repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
+                repo_dir = clone_project(project, repo_dir_for_config.parent)
+                warm_project(project, repo_dir)
+                warmed_dirs[fs_key] = repo_dir
+            else:
+                repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
+
+            print(f"  Config: {config.name} (repo: {repo_dir})")
+            config_results: list[RunResult] = []
+            all_results[project_name][config.name] = config_results
+
+            def _do_run(idx: int) -> RunResult:
+                if config.in_place:
+                    return run_in_place(project, repo_dir)
+                elif config.fs_snapshots is None:
+                    return run_vanilla(project, repo_dir, work_dir, idx)
+                else:
+                    return run_ah_sandbox(project, repo_dir, config, ah_binary)
+
+            # Warmup runs.
+            for i in range(args.warmup):
+                print(f"    Warmup {i + 1}/{args.warmup} ...", end="", flush=True)
+                _do_run(i)
+                print(" done")
+
+            # Measured runs.
+            for i in range(args.runs):
+                print(f"    Run {i + 1}/{args.runs} ...", end="", flush=True)
+                result = _do_run(1000 + i)
+                config_results.append(result)
+                if result.error:
+                    status = f"ERR: {result.error}"
+                elif result.exit_code != 0:
+                    status = f"FAIL: exit={result.exit_code}"
+                else:
+                    status = "OK"
+                phases_str = ""
+                if result.phases:
+                    phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
+                print(f" {result.wall_clock_ms:.0f}ms ({status}){phases_str}")
+
+            agg = aggregate_runs(config_results)
+            failed = agg.get("failed", 0)
+            fail_str = f" ({failed} failed)" if failed else ""
+            print(f"    Median: {agg.get('median_ms', 'N/A')}ms{fail_str}")
+
+        print()
+
+    # Build output.
+    benchmark_json = build_benchmark_json(all_results)
+    detailed_json = build_detailed_json(all_results)
+
+    output_path = Path(args.output)
+    output_path.write_text(json.dumps(benchmark_json, indent=2) + "\n", encoding="utf-8")
+    print(f"Benchmark JSON: {output_path}")
+
+    detailed_path = Path(args.detailed_output)
+    detailed_path.write_text(json.dumps(detailed_json, indent=2) + "\n", encoding="utf-8")
+    print(f"Detailed JSON: {detailed_path}")
+
+    if args.html:
+        generate_html_report(detailed_json, benchmark_json, Path(args.html))
+
+    # Print summary table.
+    print("\n=== Summary ===\n")
+    header = f"{'Project':<12} {'Config':<22} {'Total':>8} {'WsProv':>8} {'Deps':>8} {'SbxSet':>8} {'Cmd':>8} {'Clean':>8} {'Disk':>10} {'vsVnl':>8}"
+    print(header)
+    print("-" * len(header))
+    for project_name in sorted(all_results):
+        configs_data = all_results[project_name]
+        vanilla_agg = aggregate_runs(configs_data.get("vanilla", []))
+        vanilla_median = vanilla_agg.get("median_ms")
+
+        for config_name in ["in-place", "vanilla", "ah-in-place", "ah-git", "ah-agentfs-fuse", "ah-agentfs-interpose", "ah-zfs", "ah-btrfs"]:
+            if config_name not in configs_data:
+                continue
+            runs = configs_data[config_name]
+            agg = aggregate_runs(runs)
+            median = agg.get("median_ms")
+            if median is None:
+                continue
+
+            phases = aggregate_phases(runs)
+            disk = aggregate_disk(runs)
+
+            ratio_str = ""
+            if vanilla_median and config_name not in ("vanilla", "in-place"):
+                ratio_str = f"{median / vanilla_median:.2f}x"
+
+            disk_str = _format_bytes(disk) if disk else "--"
+
+            print(
+                f"{project_name:<12} {config_name:<22} "
+                f"{median:>7.0f}ms "
+                f"{phases.get('workspace_provision', 0):>7.0f}ms "
+                f"{phases.get('dep_setup', 0):>7.0f}ms "
+                f"{phases.get('sandbox_setup', 0):>7.0f}ms "
+                f"{phases.get('command', 0):>7.0f}ms "
+                f"{phases.get('cleanup', 0):>7.0f}ms "
+                f"{disk_str:>10} "
+                f"{ratio_str:>8}"
+            )
+
+    # Report workspace integrity violations.
+    dirty_runs = []
+    for project_name, configs_data in all_results.items():
+        for config_name, runs in configs_data.items():
+            for r in runs:
+                if r.workspace_dirty:
+                    dirty_runs.append((project_name, config_name, r.workspace_dirty))
+
+    if dirty_runs:
+        print(f"\n=== WORKSPACE INTEGRITY FAILURES ({len(dirty_runs)}) ===\n")
+        for pn, cn, msg in dirty_runs:
+            print(f"  {pn} / {cn}: {msg}")
+        sys.exit(1)
+    else:
+        print("\nWorkspace integrity: OK (no original workspaces were modified)")
+
+
+if __name__ == "__main__":
+    main()

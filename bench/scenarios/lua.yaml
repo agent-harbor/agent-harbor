@@ -1,0 +1,115 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: Lua (C, standalone compiled, zero deps)
+#
+# Simulates an agent that examines the Lua source, makes a small change
+# to a string library function, rebuilds, and runs a quick verification.
+# Designed to exercise: pure sandbox overhead with minimal data, fast
+# C compilation.
+
+name: lua_bench
+initialPrompt: Examine the Lua string library and add a helper C function
+
+timeline:
+  # 1. Read the main Lua source structure
+  - llmResponse:
+      - think:
+          - content: Let me examine the Lua source tree to understand the string library.
+            relativeTime: 500
+      - assistant:
+          - content: Examining the Lua codebase.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && ls *.c *.h | head -30
+      result: "lapi.c\nlcode.c\nldebug.c\nldo.c\nlstring.c\nlstrlib.c\nlua.h"
+      status: ok
+
+  # 2. Read the string library
+  - llmResponse:
+      - think:
+          - content: lstrlib.c is the string library implementation. Let me read the beginning.
+            relativeTime: 300
+      - assistant:
+          - content: Reading lstrlib.c for context.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: lstrlib.c
+      result: File read successfully
+      status: ok
+
+  # 3. Read the Makefile
+  - llmResponse:
+      - think:
+          - content: Let me check the Makefile to understand the build.
+            relativeTime: 300
+      - assistant:
+          - content: Checking the build system.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: makefile
+      result: File read successfully
+      status: ok
+
+  # 4. Build Lua from source
+  - llmResponse:
+      - think:
+          - content: Let me compile Lua to verify the build works before making changes.
+            relativeTime: 300
+      - assistant:
+          - content: Building Lua.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && make -j$(nproc) 2>&1 | tail -5
+      result: 'gcc -o lua lua.o liblua.a -lm'
+      status: ok
+
+  # 5. Verify the build works
+  - llmResponse:
+      - think:
+          - content: Good, the build succeeded. Let me verify it runs.
+            relativeTime: 300
+      - assistant:
+          - content: Testing the build.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && ./lua -e "print('Hello from Lua ' .. _VERSION)"
+      result: 'Hello from Lua Lua 5.4'
+      status: ok
+
+  # 6. Run a more comprehensive test
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && ./lua -e "
+          -- Test string operations
+          assert(string.len('hello') == 5)
+          assert(string.upper('hello') == 'HELLO')
+          assert(string.rep('ab', 3) == 'ababab')
+          assert(string.find('hello world', 'world') == 7)
+          print('All string tests passed')
+          "
+      result: All string tests passed
+      status: ok
+
+  # 7. Done
+  - llmResponse:
+      - assistant:
+          - content: Lua builds and runs correctly. String library functions work as expected.
+            relativeTime: 300

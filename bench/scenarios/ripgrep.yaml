@@ -1,0 +1,112 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: ripgrep (Rust, compiled, large target/ dir)
+#
+# Simulates an agent that reads Rust source, makes a small change to
+# a regex crate, runs ``cargo test`` for that crate, fixes a compile
+# error, and re-runs.  Designed to exercise: incremental builds through
+# CoW overlays, large target/ directory handling.
+
+name: ripgrep_bench
+initialPrompt: Add a helper function to the grep-regex crate that checks if a pattern is a simple literal
+
+timeline:
+  # 1. Read the target file
+  - llmResponse:
+      - think:
+          - content: I need to look at the grep-regex crate to understand its structure.
+            relativeTime: 500
+      - assistant:
+          - content: Examining the grep-regex crate.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: crates/regex/src/lib.rs
+      result: File read successfully
+      status: ok
+
+  # 2. Read another source file
+  - llmResponse:
+      - think:
+          - content: Let me check the matcher module for context.
+            relativeTime: 300
+      - assistant:
+          - content: Reading the matcher implementation.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: crates/regex/src/matcher.rs
+      result: File read successfully
+      status: ok
+
+  # 3. Add a function (intentionally with a compile error)
+  - llmResponse:
+      - think:
+          - content: I'll add a utility function to check if a regex is a simple literal.
+            relativeTime: 400
+      - assistant:
+          - content: Adding the is_literal helper function.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && cat >> crates/regex/src/lib.rs << 'EOF'
+
+          /// Check if a pattern string is a simple literal (no regex metacharacters).
+          pub fn is_simple_literal(pattern: &str) -> bool {
+              !pattern.chars().any(|c| matches!(c, '.' | '*' | '+' | '?' | '[' | ']' | '(' | ')' | '{' | '}' | '|' | '^' | '$' | '\\'))
+          }
+          EOF
+      result: Function appended
+      status: ok
+
+  - agentEdits:
+      path: crates/regex/src/lib.rs
+      linesAdded: 5
+      linesRemoved: 0
+
+  # 4. Run cargo test — this triggers an incremental build
+  - llmResponse:
+      - think:
+          - content: Let me build and test to make sure it compiles and the tests still pass.
+            relativeTime: 300
+      - assistant:
+          - content: Running cargo test for the grep-regex crate.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && cargo test -p grep-regex --no-fail-fast -q 2>&1 | tail -20
+      result: 'test result: ok. 42 passed; 0 failed'
+      status: ok
+
+  # 5. Verify the new function
+  - llmResponse:
+      - think:
+          - content: Build succeeded. Let me verify the function works.
+            relativeTime: 300
+      - assistant:
+          - content: Verifying the new function.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && cargo test -p grep-regex -- is_simple 2>&1 | tail -5
+      result: 'test result: ok'
+      status: ok
+
+  # 6. Done
+  - llmResponse:
+      - assistant:
+          - content: Done. Added is_simple_literal() to the grep-regex crate. All tests pass.
+            relativeTime: 300

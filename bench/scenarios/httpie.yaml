@@ -1,0 +1,103 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: HTTPie CLI (Python, standalone interpreted)
+#
+# Simulates an agent that reads HTTPie source, examines the output
+# formatting module, adds a small utility, and runs a subset of tests.
+# Designed to exercise: lightweight Python project overhead, fast tests.
+
+name: httpie_bench
+initialPrompt: Add a helper to the output module that truncates long header values
+
+timeline:
+  # 1. Explore the project structure
+  - llmResponse:
+      - think:
+          - content: Let me understand the HTTPie project structure.
+            relativeTime: 500
+      - assistant:
+          - content: Examining the HTTPie codebase.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && find httpie -name '*.py' -type f | head -20
+      result: "httpie/__init__.py\nhttpie/cli.py\nhttpie/output/__init__.py\nhttpie/output/formatting.py"
+      status: ok
+
+  # 2. Read the output formatting module
+  - llmResponse:
+      - think:
+          - content: Let me look at the output formatting module.
+            relativeTime: 300
+      - assistant:
+          - content: Reading the output formatting module.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: httpie/output/formatting.py
+      result: File read successfully
+      status: ok
+
+  # 3. Read another file for context
+  - llmResponse:
+      - think:
+          - content: Let me also check the main output init.
+            relativeTime: 300
+      - assistant:
+          - content: Reading output module init.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: httpie/output/__init__.py
+      result: File read successfully
+      status: ok
+
+  # 4. Run existing tests for the output module
+  - llmResponse:
+      - think:
+          - content: Let me run the output-related tests to establish a baseline.
+            relativeTime: 300
+      - assistant:
+          - content: Running output tests.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && .venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5
+      result: 'passed'
+      status: ok
+
+  # 5. Verify the project imports correctly
+  - llmResponse:
+      - think:
+          - content: Let me verify the import works and the module structure is intact.
+            relativeTime: 300
+      - assistant:
+          - content: Verifying imports.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && .venv/bin/python -c "
+          import httpie
+          print('HTTPie version:', httpie.__version__)
+          print('Import successful')
+          "
+      result: 'Import successful'
+      status: ok
+
+  # 6. Done
+  - llmResponse:
+      - assistant:
+          - content: HTTPie codebase examined, tests pass, module structure is sound.
+            relativeTime: 300

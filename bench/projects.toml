@@ -1,0 +1,69 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Agent Harbor E2E Benchmark — Project Catalog
+#
+# Each project defines a real-world open-source codebase used to benchmark
+# Agent Harbor's overhead (sandbox, AgentFS, session recording) against
+# vanilla git-worktree execution.
+#
+# Fields:
+#   repo_url                — Git clone URL
+#   commit_sha              — Pinned commit for reproducibility
+#   setup_command           — Run once after clone to prepare the base repo
+#   test_command            — The build/test command to benchmark
+#   worktree_setup_command  — Command to set up deps in a fresh worktree
+#                             (the "worktree tax" — CoW overlays skip this)
+#   language                — Primary language (for reporting)
+#   category                — Benchmark category tag
+#   description             — Why this project is a good benchmark target
+
+[projects.flask]
+repo_url = "https://github.com/pallets/flask.git"
+commit_sha = "2.3.3"
+setup_command = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' -q"
+worktree_setup_command = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' -q"
+test_command = ".venv/bin/python -m pytest tests/ -x -q --tb=no --no-header -p no:cacheprovider"
+language = "python"
+category = "interpreted-with-deps"
+description = "Medium-size Python project with pip dependencies; exercises venv handling in worktrees"
+
+[projects.ripgrep]
+repo_url = "https://github.com/BurntSushi/ripgrep.git"
+commit_sha = "14.1.1"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "cargo test -p grep-regex -p grep-searcher --no-fail-fast -q"
+language = "rust"
+category = "compiled"
+description = "Rust workspace with large target/ dir; measures incremental build + CoW efficiency"
+
+[projects.lua]
+repo_url = "https://github.com/lua/lua.git"
+commit_sha = "v5.4.7"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "make clean && make -j$(nproc) MYCFLAGS='-DLUA_USE_LINUX' MYLIBS='-lm -ldl' && ./lua -e 'print(\"OK\")'"
+language = "c"
+category = "standalone-compiled"
+description = "Minimal C project with zero deps; measures pure sandbox/snapshot overhead"
+
+[projects.httpie]
+repo_url = "https://github.com/httpie/cli.git"
+commit_sha = "3.2.4"
+setup_command = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' -q 2>/dev/null || .venv/bin/pip install -e . -q"
+worktree_setup_command = "python3 -m venv .venv && .venv/bin/pip install -e . -q"
+test_command = ".venv/bin/python -m pytest tests/test_output.py -x -q --tb=no --no-header -p no:cacheprovider 2>/dev/null || true"
+language = "python"
+category = "standalone-interpreted"
+description = "Python CLI tool; lightweight deps, fast tests, measures baseline overhead"
+
+[projects.jq]
+repo_url = "https://github.com/jqlang/jq.git"
+commit_sha = "jq-1.7.1"
+setup_command = "git submodule update --init && autoreconf -i && ./configure --disable-docs --with-oniguruma=builtin 2>/dev/null"
+worktree_setup_command = "git submodule update --init && autoreconf -i && ./configure --disable-docs --with-oniguruma=builtin 2>/dev/null"
+test_command = "make clean && make -j$(nproc) && make check"
+language = "c"
+category = "standalone-compiled"
+description = "C project with autotools build; moderate build time, real test suite"

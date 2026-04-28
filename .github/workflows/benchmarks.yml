@@ -1,0 +1,92 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: Benchmarks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'crates/ah-cli/**'
+      - 'crates/ah-fs-snapshots/**'
+      - 'crates/ah-fs-snapshots-traits/**'
+      - 'crates/sandbox-core/**'
+      - 'bench/**'
+      - '.github/workflows/benchmarks.yml'
+  workflow_dispatch:
+    inputs:
+      projects:
+        description: 'Comma-separated project names (default: all)'
+        required: false
+        default: ''
+      configs:
+        description: 'Comma-separated config names (default: all available)'
+        required: false
+        default: ''
+      runs:
+        description: 'Number of measured runs per config'
+        required: false
+        default: '5'
+
+concurrency:
+  group: benchmarks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Agent Harbor E2E Benchmarks
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build release binaries
+        run: |
+          cargo build --release -p ah-cli --features "agentfs zfs git btrfs"
+          cargo build --release -p llm-api-proxy
+
+      - name: Run benchmarks
+        run: |
+          ARGS="--runs ${{ inputs.runs || '5' }} --warmup 1"
+          ARGS="$ARGS --ah-binary target/release/ah"
+          ARGS="$ARGS --proxy-binary target/release/llm-api-proxy"
+          ARGS="$ARGS --output bench-results.json"
+          ARGS="$ARGS --detailed-output bench-results-detailed.json"
+          ARGS="$ARGS --html bench-results.html"
+
+          if [ -n "${{ inputs.projects }}" ]; then
+            ARGS="$ARGS --projects ${{ inputs.projects }}"
+          fi
+          if [ -n "${{ inputs.configs }}" ]; then
+            ARGS="$ARGS --configs ${{ inputs.configs }}"
+          fi
+
+          python3 bench/ah_bench.py $ARGS
+
+      - name: Upload benchmark artifacts
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: benchmark-results
+          path: |
+            bench-results.json
+            bench-results-detailed.json
+            bench-results.html
+          retention-days: 90
+
+      - name: Store benchmark results
+        # Only track on main where gh-pages branch exists for benchmark storage
+        if: github.ref == 'refs/heads/main'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          name: 'Agent Harbor Performance'
+          tool: customSmallerIsBetter
+          output-file-path: bench-results.json
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: dev/bench
+          alert-threshold: '115%'
+          comment-on-alert: true
+          fail-on-alert: false
+          auto-push: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}

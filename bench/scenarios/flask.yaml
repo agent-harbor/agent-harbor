@@ -1,0 +1,126 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Benchmark scenario: Flask (Python, interpreted, dependency-heavy)
+#
+# Simulates an agent that explores the Flask codebase, reads a module,
+# adds a small helper function, writes a test, and runs the test suite.
+# Designed to exercise: venv/pip in worktrees, file reads/writes, pytest.
+
+name: flask_bench
+initialPrompt: Add a helper function to flask/helpers.py that normalizes URL paths
+
+timeline:
+  # 1. Agent thinks and reads the target file
+  - llmResponse:
+      - think:
+          - content: I need to add a URL path normalization helper to Flask. Let me look at the existing helpers module first.
+            relativeTime: 500
+      - assistant:
+          - content: I'll examine the current helpers module.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: src/flask/helpers.py
+      result: File read successfully
+      status: ok
+
+  # 2. Agent reads another file for context
+  - llmResponse:
+      - think:
+          - content: Let me also check the existing test structure.
+            relativeTime: 400
+      - assistant:
+          - content: Let me check the test structure.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: readFile
+      args:
+        path: tests/test_helpers.py
+      result: File read successfully
+      status: ok
+
+  # 3. Agent modifies the helpers module
+  - llmResponse:
+      - think:
+          - content: I'll add a normalize_path function that cleans up URL paths.
+            relativeTime: 300
+      - assistant:
+          - content: Adding the normalize_path function to flask/helpers.py.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && python3 -c "
+          with open('src/flask/helpers.py', 'a') as f:
+              f.write('''
+
+          def normalize_path(path):
+              \"\"\"Normalize a URL path by collapsing slashes and resolving dots.\"\"\"
+              import posixpath
+              if not path:
+                  return '/'
+              path = posixpath.normpath(path)
+              if not path.startswith('/'):
+                  path = '/' + path
+              return path
+          ''')
+          print('Function added')
+          "
+      result: Function added
+      status: ok
+
+  - agentEdits:
+      path: src/flask/helpers.py
+      linesAdded: 11
+      linesRemoved: 0
+
+  # 4. Agent runs existing tests to check for regressions
+  - llmResponse:
+      - think:
+          - content: Let me run the existing test suite to make sure I haven't broken anything.
+            relativeTime: 300
+      - assistant:
+          - content: Running the test suite.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: cd /workspace && .venv/bin/pytest tests/ -x -q --tb=short --no-header -p no:cacheprovider
+      result: All tests passed
+      status: ok
+
+  # 5. Agent verifies the new function works
+  - llmResponse:
+      - think:
+          - content: Tests pass. Let me verify the new function works correctly.
+            relativeTime: 300
+      - assistant:
+          - content: Verifying the new function.
+            relativeTime: 200
+
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        command: |
+          cd /workspace && .venv/bin/python -c "
+          from flask.helpers import normalize_path
+          assert normalize_path('//a///b') == '/a/b'
+          assert normalize_path('') == '/'
+          assert normalize_path('/a/./b/../c') == '/a/c'
+          print('All assertions passed')
+          "
+      result: All assertions passed
+      status: ok
+
+  # 6. Agent summarizes
+  - llmResponse:
+      - assistant:
+          - content: Done. Added normalize_path() to flask/helpers.py and verified it works correctly. All existing tests still pass.
+            relativeTime: 300
