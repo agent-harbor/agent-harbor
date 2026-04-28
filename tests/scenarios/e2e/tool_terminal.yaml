@@ -17,7 +17,7 @@ timeline:
   - sessionStart:
       sessionId: 'e2e-tool-terminal'
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: terminal-ls-1
       args:
         command: 'ls -la'

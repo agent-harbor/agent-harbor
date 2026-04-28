@@ -17,7 +17,7 @@ timeline:
   - sessionStart:
       sessionId: 'e2e-tool-failure'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-nonexistent-1
       args:
         file_path: 'nonexistent.txt'

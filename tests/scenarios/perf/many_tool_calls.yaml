@@ -44,7 +44,7 @@ timeline:
 
   # Tool 1: Create Button component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-button
       args:
         file_path: 'components/Button.tsx'
@@ -61,7 +61,7 @@ timeline:
 
   # Tool 2: Create Input component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-input
       args:
         file_path: 'components/Input.tsx'
@@ -79,7 +79,7 @@ timeline:
 
   # Tool 3: Create Card component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-card
       args:
         file_path: 'components/Card.tsx'
@@ -96,7 +96,7 @@ timeline:
 
   # Tool 4: Create Modal component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-modal
       args:
         file_path: 'components/Modal.tsx'
@@ -115,7 +115,7 @@ timeline:
 
   # Tool 5: Create Dropdown component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-dropdown
       args:
         file_path: 'components/Dropdown.tsx'
@@ -133,7 +133,7 @@ timeline:
 
   # Tool 6: Create Checkbox component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-checkbox
       args:
         file_path: 'components/Checkbox.tsx'
@@ -151,7 +151,7 @@ timeline:
 
   # Tool 7: Create Spinner component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-spinner
       args:
         file_path: 'components/Spinner.tsx'
@@ -167,7 +167,7 @@ timeline:
 
   # Tool 8: Create Alert component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-alert
       args:
         file_path: 'components/Alert.tsx'
@@ -184,7 +184,7 @@ timeline:
 
   # Tool 9: Create Badge component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-badge
       args:
         file_path: 'components/Badge.tsx'
@@ -201,7 +201,7 @@ timeline:
 
   # Tool 10: Create Tooltip component
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-tooltip
       args:
         file_path: 'components/Tooltip.tsx'
@@ -218,7 +218,7 @@ timeline:
 
   # Tool 11: Create index file
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-index
       args:
         file_path: 'components/index.ts'
@@ -238,7 +238,7 @@ timeline:
 
   # Tool 12: Create Button test
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-button-test
       args:
         file_path: 'components/__tests__/Button.test.tsx'
@@ -264,7 +264,7 @@ timeline:
 
   # Tool 13: Create Input test
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-input-test
       args:
         file_path: 'components/__tests__/Input.test.tsx'
@@ -290,7 +290,7 @@ timeline:
 
   # Tool 14: Create Card test
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-card-test
       args:
         file_path: 'components/__tests__/Card.test.tsx'
@@ -310,7 +310,7 @@ timeline:
 
   # Tool 15: Create package.json
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-package
       args:
         file_path: 'package.json'
@@ -334,7 +334,7 @@ timeline:
 
   # Tool 16: Create tsconfig.json
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-tsconfig
       args:
         file_path: 'tsconfig.json'
@@ -358,7 +358,7 @@ timeline:
 
   # Tool 17: Create jest.config.js
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-jest
       args:
         file_path: 'jest.config.js'
@@ -374,7 +374,7 @@ timeline:
 
   # Tool 18: Create README.md
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-readme
       args:
         file_path: 'README.md'
@@ -421,7 +421,7 @@ timeline:
 
   # Tool 19: Create .gitignore
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-gitignore
       args:
         file_path: '.gitignore'
@@ -435,7 +435,7 @@ timeline:
 
   # Tool 20: Create LICENSE
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-license
       args:
         file_path: 'LICENSE'
@@ -458,7 +458,7 @@ timeline:
 
   # Tool 21: Create CHANGELOG.md
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-changelog
       args:
         file_path: 'CHANGELOG.md'

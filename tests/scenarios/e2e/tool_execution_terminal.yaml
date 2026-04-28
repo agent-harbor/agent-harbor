@@ -29,7 +29,7 @@ timeline:
       sessionId: 'm4-terminal-exec'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: m4-terminal-echo
       args:
         command: 'echo "hello from terminal" > terminal-output.txt'

@@ -57,7 +57,7 @@ timeline:
 
   # Agent executes the deletion
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: delete-temp-1
       args:
         command: 'rm -rf temp/*.tmp'

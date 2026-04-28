@@ -22,7 +22,7 @@ timeline:
           - relativeTime: 100
             content: 'I will create the file test.txt for you.'
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-test-1
       args:
         file_path: 'test.txt'
@@ -50,7 +50,7 @@ timeline:
         - path: 'test.txt'
           expectedContent: 'Hello World'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-test-1
       args:
         file_path: 'test.txt'

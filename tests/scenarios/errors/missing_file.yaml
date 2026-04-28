@@ -44,7 +44,7 @@ timeline:
 
   # Tool call fails due to missing file
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-missing-1
       args:
         file_path: '/path/to/nonexistent/file.txt'
@@ -64,7 +64,7 @@ timeline:
             content: 'Let me verify the current directory instead.'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: pwd-1
       args:
         command: 'pwd'

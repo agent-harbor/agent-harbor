@@ -17,7 +17,7 @@ timeline:
   - sessionStart:
       sessionId: 'e2e-tool-write'
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-output-1
       args:
         file_path: 'output.txt'

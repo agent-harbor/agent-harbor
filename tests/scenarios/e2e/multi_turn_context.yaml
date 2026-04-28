@@ -22,7 +22,7 @@ timeline:
           - relativeTime: 100
             content: 'I will create a preferences file with your favorite color.'
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-prefs-1
       args:
         file_path: 'preferences.txt'
@@ -46,7 +46,7 @@ timeline:
           - relativeTime: 100
             content: 'I will create a math file with the answer.'
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-math-1
       args:
         file_path: 'math.txt'
@@ -74,7 +74,7 @@ timeline:
         - path: 'preferences.txt'
           expectedContent: 'favorite_color: blue'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-prefs-1
       args:
         file_path: 'preferences.txt'

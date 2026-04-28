@@ -21,7 +21,7 @@ timeline:
         - path: 'data.txt'
           expectedContent: 'Sample data content'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-data-1
       args:
         file_path: 'data.txt'

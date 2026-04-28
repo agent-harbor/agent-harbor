@@ -44,7 +44,7 @@ timeline:
 
   # Tool call fails due to permission error
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-protected-1
       args:
         file_path: '/etc/protected-file.conf'
@@ -65,7 +65,7 @@ timeline:
             content: 'Let me try writing to a user-writable location instead.'
 
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-userspace-1
       args:
         file_path: '/tmp/test-file.txt'

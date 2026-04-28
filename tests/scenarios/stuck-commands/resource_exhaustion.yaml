@@ -46,7 +46,7 @@ timeline:
           - relativeTime: 100
             content: "I'll acquire a connection from the pool."
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: resource-1
       args:
         command: 'stuck_resource'

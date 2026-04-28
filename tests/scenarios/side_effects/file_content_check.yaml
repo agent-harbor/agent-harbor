@@ -52,7 +52,7 @@ timeline:
 
   # Agent uses a tool to write the file
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       args:
         path: output.txt
         content: "Hello, World!\nThis is line 2.\nThis is line 3."

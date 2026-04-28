@@ -23,7 +23,7 @@ timeline:
         - path: 'test.txt'
           expectedContent: 'Test file content for cross-style translation'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-test-1
       args:
         file_path: 'test.txt'

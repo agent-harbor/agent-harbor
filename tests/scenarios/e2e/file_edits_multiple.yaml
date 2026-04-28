@@ -22,7 +22,7 @@ timeline:
         - path: 'config.json'
           expectedContent: '{"port": 8080, "debug": false, "host": "localhost"}'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-config-1
       args:
         file_path: 'config.json'
@@ -30,7 +30,7 @@ timeline:
       status: ok
   # First edit - change port
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-config-port
       args:
         file_path: 'config.json'
@@ -44,7 +44,7 @@ timeline:
       linesRemoved: 0
   # Second edit - enable debug
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-config-debug
       args:
         file_path: 'config.json'

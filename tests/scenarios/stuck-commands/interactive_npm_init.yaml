@@ -46,7 +46,7 @@ timeline:
           - relativeTime: 100
             content: "I'll initialize a new Node.js project with npm init."
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: npm-init-1
       args:
         command: 'stuck_npm_init'
@@ -112,7 +112,7 @@ timeline:
             content: |
               The anti-halting system caught my mistake - I should use `npm init -y` to avoid interactive prompts. Let me terminate this and try again.
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: kill-npm-init-1
       args:
         command: 'ah agent kill npm-init-1'
@@ -132,7 +132,7 @@ timeline:
           - relativeTime: 100
             content: 'Now let me use the correct non-interactive command.'
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: npm-init-correct
       args:
         command: 'npm init -y'

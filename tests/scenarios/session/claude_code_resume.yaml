@@ -52,7 +52,7 @@ timeline:
 
   # Tool execution (top-level event)
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       args:
         command: 'ls -la'
       result: |
@@ -102,7 +102,7 @@ timeline:
             content: "I'll read the contents of main.rs for you."
 
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       args:
         file_path: 'main.rs'
       result: |

@@ -53,7 +53,7 @@ timeline:
           - relativeTime: 100
             content: "I'll run the stuck_stdin command to demonstrate stdin blocking."
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: stuck-stdin-1
       args:
         command: 'stuck_stdin'
@@ -108,7 +108,7 @@ timeline:
             content: |
               The command is waiting for stdin input. Let me terminate it and use a non-interactive approach instead.
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: kill-stdin-1
       args:
         command: 'ah agent kill stuck-stdin-1'

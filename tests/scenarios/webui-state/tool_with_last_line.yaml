@@ -19,7 +19,7 @@ timeline:
 
   # Tool start — creates a new activity row
   - agentToolUse:
-      toolName: 'Bash'
+      toolName: runCmd
       toolCallId: 'bash-001'
       rawInput: { command: 'find . -name "*.ts" | wc -l' }
       args: { command: 'find . -name "*.ts" | wc -l' }

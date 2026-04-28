@@ -47,13 +47,13 @@ timeline:
 
   # Agent performs first tool use - Read
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       args:
         path: file1.txt
 
   # Agent performs second tool use - Edit
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       args:
         path: file2.txt
         content: 'Modified content'

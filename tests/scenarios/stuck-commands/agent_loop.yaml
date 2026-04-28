@@ -51,7 +51,7 @@ timeline:
             content: "I'll try to install the package."
   # First attempt - fails
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: agent-loop-1
       args:
         command: 'stuck_agent_loop'
@@ -72,7 +72,7 @@ timeline:
             content: 'Let me try again.'
   # Second attempt - same error
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: agent-loop-2
       args:
         command: 'stuck_agent_loop'
@@ -93,7 +93,7 @@ timeline:
             content: "That didn't work. Let me try once more."
   # Third attempt - loop detector kicks in
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: agent-loop-3
       args:
         command: 'stuck_agent_loop'

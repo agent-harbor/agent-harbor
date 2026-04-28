@@ -37,7 +37,7 @@ timeline:
       sessionId: 'm4-tracing-demo'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: simple-echo
       args:
         command: 'echo "Hello from M4 command tracing!"'
@@ -66,7 +66,7 @@ timeline:
         input: 'Run a bash script that spawns multiple child processes'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: spawn-children
       args:
         command: |
@@ -125,7 +125,7 @@ timeline:
         input: 'Run a shell pipeline with multiple stages'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: pipeline-demo
       args:
         command: 'echo -e "apple\nbanana\ncherry\ndate" | grep "a" | sort -r | head -2'
@@ -156,7 +156,7 @@ timeline:
         input: 'Run a Python script that spawns subprocesses'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: python-subprocess
       args:
         command: |
@@ -224,7 +224,7 @@ timeline:
         input: 'Demonstrate nested shell execution with subshells'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: nested-shells
       args:
         command: |
@@ -264,7 +264,7 @@ timeline:
         input: 'Run a command that has both successful and failed subcommands'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: mixed-results
       args:
         command: |
@@ -316,7 +316,7 @@ timeline:
         input: 'Generate and capture large output'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: large-output
       args:
         command: 'for i in $(seq 1 50); do echo "Line $i of output"; done'

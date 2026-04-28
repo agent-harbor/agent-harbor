@@ -29,7 +29,7 @@ timeline:
       sessionId: 'm4-file-write-exec'
 
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: m4-write-test-output
       args:
         file_path: 'test-output.txt'

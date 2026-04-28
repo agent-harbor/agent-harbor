@@ -47,7 +47,7 @@ timeline:
           - relativeTime: 100
             content: 'I will create a Button component for you.'
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-button-1
       args:
         file_path: 'Button.jsx'
@@ -87,7 +87,7 @@ timeline:
           - relativeTime: 100
             content: 'I will convert the Button component to TypeScript with proper types.'
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-button-ts
       args:
         file_path: 'Button.jsx'

@@ -58,7 +58,7 @@ timeline:
             content: 'I will create a fibonacci function for you.'
 
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-fib-1
       args:
         file_path: 'fibonacci.py'

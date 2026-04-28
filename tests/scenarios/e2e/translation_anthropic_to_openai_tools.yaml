@@ -23,7 +23,7 @@ timeline:
         - path: 'sample.txt'
           expectedContent: 'Sample content for translation testing'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-sample-1
       args:
         file_path: 'sample.txt'

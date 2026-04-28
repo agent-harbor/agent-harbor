@@ -51,7 +51,7 @@ timeline:
   # - Proper error propagation
   # - System recovery after tool errors
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: invalid-read-1
       args:
         # Missing required 'file_path' argument
@@ -73,7 +73,7 @@ timeline:
             content: 'Let me try to write a file.'
 
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: invalid-write-1
       args:
         # Invalid: file_path is a number instead of string
@@ -95,7 +95,7 @@ timeline:
             content: 'Now let me demonstrate a valid tool call.'
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: valid-bash-1
       args:
         command: 'echo "Error handling test complete"'

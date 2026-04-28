@@ -35,7 +35,7 @@ timeline:
           expectedContent: 'Test content for file read verification'
 
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: m4-read-test-input
       args:
         file_path: 'test-input.txt'

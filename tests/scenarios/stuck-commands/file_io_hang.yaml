@@ -47,7 +47,7 @@ timeline:
           - relativeTime: 100
             content: "I'll read from the data pipeline."
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: fifo-1
       args:
         command: 'stuck_fifo'

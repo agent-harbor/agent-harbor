@@ -42,7 +42,7 @@ timeline:
             content: 'I will create a configuration file for you.'
 
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       toolCallId: write-config-1
       args:
         file_path: 'config.json'
@@ -73,7 +73,7 @@ timeline:
             content: 'I will read the configuration file.'
 
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-config-1
       args:
         file_path: 'config.json'
@@ -103,7 +103,7 @@ timeline:
             content: 'I will update the environment setting to production.'
 
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-config-1
       args:
         file_path: 'config.json'
@@ -130,7 +130,7 @@ timeline:
             content: 'I will add database and cache configuration settings.'
 
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-config-2
       args:
         file_path: 'config.json'
@@ -167,7 +167,7 @@ timeline:
             content: 'Let me read the final configuration.'
 
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-config-2
       args:
         file_path: 'config.json'

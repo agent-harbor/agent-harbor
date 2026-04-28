@@ -21,7 +21,7 @@ timeline:
         - path: 'config.json'
           expectedContent: '{"key": "value", "enabled": true}'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-config-1
       args:
         file_path: 'config.json'

@@ -49,7 +49,7 @@ timeline:
 
   # Shell command execution
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       args:
         command: 'git status'
       result: |
@@ -99,7 +99,7 @@ timeline:
             content: "I'll show you the diff for src/lib.rs."
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       args:
         command: 'git diff src/lib.rs'
       result: |

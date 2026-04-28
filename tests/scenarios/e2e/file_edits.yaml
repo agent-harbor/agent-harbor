@@ -22,7 +22,7 @@ timeline:
         - path: 'hello.py'
           expectedContent: 'print("Hello, World!")'
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-hello-1
       args:
         file_path: 'hello.py'
@@ -30,7 +30,7 @@ timeline:
       status: ok
   # Agent uses Edit tool to replace the string
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-hello-1
       args:
         file_path: 'hello.py'

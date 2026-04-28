@@ -13,7 +13,7 @@ timeline:
               being captured during recording.
             relativeTime: 500
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       args:
         path: main.py
         text: "def greet(name):\n    return f\"Hello, {name}!\"\n\nif __name__ == \"\
@@ -26,7 +26,7 @@ timeline:
               IPC.
             relativeTime: 300
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       args:
         path: test_main.py
         text: "import main\n\ndef test_greet():\n    assert main.greet(\"Alice\") ==\
@@ -39,7 +39,7 @@ timeline:
           - content: Created test_main.py. Another snapshot should have been captured.
             relativeTime: 400
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       args:
         path: main.py
         text: "\ndef farewell(name):\n    return f\"Goodbye, {name}!\"\n"
@@ -51,7 +51,7 @@ timeline:
               recording.
             relativeTime: 300
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       args:
         path: main.py
         old_str: print(greet("World"))

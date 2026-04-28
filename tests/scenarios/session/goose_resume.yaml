@@ -49,7 +49,7 @@ timeline:
 
   # File creation
   - agentToolUse:
-      toolName: Write
+      toolName: writeFile
       args:
         file_path: 'hello.py'
         content: |
@@ -99,7 +99,7 @@ timeline:
             content: "I'll run the hello.py file to show you the output."
 
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       args:
         command: 'python hello.py'
       result: 'Hello, World!'

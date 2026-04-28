@@ -33,7 +33,7 @@ timeline:
 
   # Row 2: tool start
   - agentToolUse:
-      toolName: 'ReadFile'
+      toolName: readFile
       toolCallId: 'read-001'
       rawInput: { path: 'src/main.ts' }
       args: { path: 'src/main.ts' }

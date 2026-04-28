@@ -25,7 +25,7 @@ timeline:
                 result = transform(data)
                 return result
   - agentToolUse:
-      toolName: Read
+      toolName: readFile
       toolCallId: read-utils-1
       args:
         file_path: 'utils.py'
@@ -50,7 +50,7 @@ timeline:
             linesRemoved: 1
   # Actual tool use to perform the edit
   - agentToolUse:
-      toolName: Edit
+      toolName: editFile
       toolCallId: edit-utils-error
       args:
         file_path: 'utils.py'

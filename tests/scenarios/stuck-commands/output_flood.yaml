@@ -48,7 +48,7 @@ timeline:
           - relativeTime: 100
             content: "I'll list all the files."
   - agentToolUse:
-      toolName: Bash
+      toolName: runCmd
       toolCallId: output-flood-1
       args:
         command: 'stuck_output_flood'
