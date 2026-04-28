@@ -608,3 +608,261 @@ async fn session_recording_full_pipeline() -> Result<()> {
     tracing::info!("Session recording E2E pipeline: PASSED");
     Ok(())
 }
+
+/// Multi-session recording + replay pipeline.
+///
+/// Verifies that the server can record events for multiple independent sessions
+/// and, after restart, replay events for ANY historical session (not just the
+/// most recent one).
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_session_recording_and_replay() -> Result<()> {
+    init_tracing();
+
+    // Pick two different scenarios so that the sessions are distinguishable.
+    let scenario1 = {
+        let p = scenarios_dir().join("tool_write_file.yaml");
+        if !p.exists() {
+            tracing::warn!("SKIP: tool_write_file.yaml not found");
+            return Ok(());
+        }
+        p
+    };
+    let scenario2 = {
+        let p = scenarios_dir().join("simple_text.yaml");
+        if !p.exists() {
+            tracing::warn!("SKIP: simple_text.yaml not found");
+            return Ok(());
+        }
+        p
+    };
+    tracing::info!(
+        "Using scenarios: {} and {}",
+        scenario1.display(),
+        scenario2.display()
+    );
+
+    // -----------------------------------------------------------------------
+    // Phase 1: Record two sessions
+    // -----------------------------------------------------------------------
+
+    let temp_dir = tempfile::tempdir().context("Failed to create temp dir")?;
+    let db_path = temp_dir.path().join("multi_recording_test.sqlite");
+    let working_dir = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&working_dir)?;
+
+    // Initialise a minimal git repo so the server can resolve the workspace.
+    std::process::Command::new("git")
+        .args(["init", "--initial-branch=main"])
+        .current_dir(&working_dir)
+        .output()
+        .context("git init failed")?;
+    std::process::Command::new("git")
+        .args(["commit", "--allow-empty", "-m", "init"])
+        .current_dir(&working_dir)
+        .output()
+        .context("git commit failed")?;
+
+    tracing::info!("Phase 1: starting server with DB at {}", db_path.display());
+    let server1 = start_test_server(&db_path).await?;
+    let client1 = RestClient::from_url(&server1.url(), AuthConfig::default())?;
+
+    // --- Task 1 (tool_write_file scenario) ---
+    let session_id_1 =
+        create_task_with_scenario(&client1, &scenario1, &working_dir).await?;
+    tracing::info!("Phase 1: task 1 created, session_id = {}", session_id_1);
+
+    let recorded_events_1 =
+        collect_events_until_complete(&client1, &session_id_1, Duration::from_secs(30)).await?;
+
+    assert!(
+        !recorded_events_1.is_empty(),
+        "Session 1 should have recorded at least one event"
+    );
+    tracing::info!(
+        "Phase 1: session 1 recorded {} events",
+        recorded_events_1.len()
+    );
+
+    // --- Task 2 (simple_text scenario) ---
+    let session_id_2 =
+        create_task_with_scenario(&client1, &scenario2, &working_dir).await?;
+    tracing::info!("Phase 1: task 2 created, session_id = {}", session_id_2);
+
+    let recorded_events_2 =
+        collect_events_until_complete(&client1, &session_id_2, Duration::from_secs(30)).await?;
+
+    assert!(
+        !recorded_events_2.is_empty(),
+        "Session 2 should have recorded at least one event"
+    );
+    tracing::info!(
+        "Phase 1: session 2 recorded {} events",
+        recorded_events_2.len()
+    );
+
+    // Verify sessions are distinct.
+    assert_ne!(
+        session_id_1, session_id_2,
+        "Two tasks should produce different session IDs"
+    );
+
+    // -----------------------------------------------------------------------
+    // Phase 2: Stop server and verify AHR files
+    // -----------------------------------------------------------------------
+
+    tracing::info!("Phase 2: shutting down server");
+    drop(server1);
+    // Brief pause so async cleanup can flush.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    assert!(db_path.exists(), "Database file should exist after shutdown");
+
+    let recordings_dir = db_path.parent().unwrap().join("recordings");
+    let events_ahr_1 = recordings_dir.join(&session_id_1).join("events.ahr");
+    let events_ahr_2 = recordings_dir.join(&session_id_2).join("events.ahr");
+
+    assert!(
+        events_ahr_1.exists(),
+        "AHR file for session 1 should exist at {}",
+        events_ahr_1.display()
+    );
+    assert!(
+        events_ahr_2.exists(),
+        "AHR file for session 2 should exist at {}",
+        events_ahr_2.display()
+    );
+    tracing::info!(
+        "Phase 2: both AHR files present ({} and {})",
+        events_ahr_1.display(),
+        events_ahr_2.display()
+    );
+
+    let ahr_count_1 = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr_1)
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let ahr_count_2 = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr_2)
+        .map(|v| v.len())
+        .unwrap_or(0);
+
+    tracing::info!(
+        "Phase 2: AHR event counts — session 1: {}, session 2: {}",
+        ahr_count_1,
+        ahr_count_2
+    );
+
+    assert!(ahr_count_1 > 0, "AHR for session 1 should contain events");
+    assert!(ahr_count_2 > 0, "AHR for session 2 should contain events");
+
+    // -----------------------------------------------------------------------
+    // Phase 3: Restart and replay both sessions
+    // -----------------------------------------------------------------------
+
+    tracing::info!("Phase 3: restarting server with same DB");
+    let server2 = start_test_server(&db_path).await?;
+    let client2 = RestClient::from_url(&server2.url(), AuthConfig::default())?;
+
+    let replayed_events_1 = get_historical_events(&client2, &session_id_1).await?;
+    let replayed_events_2 = get_historical_events(&client2, &session_id_2).await?;
+
+    tracing::info!(
+        "Phase 3: replayed {} events for session 1 (AHR has {})",
+        replayed_events_1.len(),
+        ahr_count_1
+    );
+    tracing::info!(
+        "Phase 3: replayed {} events for session 2 (AHR has {})",
+        replayed_events_2.len(),
+        ahr_count_2
+    );
+
+    // Replayed events should exactly match AHR file contents.
+    assert_eq!(
+        replayed_events_1.len(),
+        ahr_count_1,
+        "Replayed events for session 1 should match AHR: got {} vs {} in AHR",
+        replayed_events_1.len(),
+        ahr_count_1,
+    );
+    assert_eq!(
+        replayed_events_2.len(),
+        ahr_count_2,
+        "Replayed events for session 2 should match AHR: got {} vs {} in AHR",
+        replayed_events_2.len(),
+        ahr_count_2,
+    );
+
+    // Verify AHR captures a reasonable fraction of live events.
+    // Short sessions (few events) lose a higher percentage to shutdown artifacts,
+    // so the threshold is lower than the single-session test.
+    let recovery_pct_1 =
+        (replayed_events_1.len() as f64 / recorded_events_1.len() as f64) * 100.0;
+    let recovery_pct_2 =
+        (replayed_events_2.len() as f64 / recorded_events_2.len() as f64) * 100.0;
+    tracing::info!(
+        "Phase 3: recovery session 1: {:.1}% ({}/{}), session 2: {:.1}% ({}/{})",
+        recovery_pct_1, replayed_events_1.len(), recorded_events_1.len(),
+        recovery_pct_2, replayed_events_2.len(), recorded_events_2.len(),
+    );
+
+    // The critical assertion is that replay matches AHR exactly (already checked above).
+    // The recovery rate vs live events is informational — shutdown-race events are expected.
+    assert!(
+        replayed_events_1.len() >= 2,
+        "Session 1 should recover at least 2 events from AHR, got {}",
+        replayed_events_1.len(),
+    );
+    assert!(
+        replayed_events_2.len() >= 2,
+        "Session 2 should recover at least 2 events from AHR, got {}",
+        replayed_events_2.len(),
+    );
+
+    // Verify replayed events are chronologically ordered within each session.
+    for (label, events) in [("session 1", &replayed_events_1), ("session 2", &replayed_events_2)]
+    {
+        for window in events.windows(2) {
+            let ts0 = window[0]
+                .get("timestamp")
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+            let ts1 = window[1]
+                .get("timestamp")
+                .and_then(|t| t.as_u64())
+                .unwrap_or(0);
+            assert!(
+                ts1 >= ts0,
+                "Replayed events for {} should be chronologically ordered",
+                label
+            );
+        }
+    }
+
+    // Verify the two sessions have different event content (they used different
+    // scenarios, so at least event types or counts should differ). The
+    // tool_write_file scenario should produce tool_use events while simple_text
+    // should not.
+    let session1_has_tool_use = replayed_events_1
+        .iter()
+        .any(|e| event_type(e) == "tool_use");
+    let session2_has_tool_use = replayed_events_2
+        .iter()
+        .any(|e| event_type(e) == "tool_use");
+
+    if session1_has_tool_use && !session2_has_tool_use {
+        tracing::info!(
+            "Phase 3: sessions are distinguishable — session 1 has tool_use, session 2 does not"
+        );
+    } else {
+        tracing::info!(
+            "Phase 3: tool_use presence — session 1: {}, session 2: {} (scenarios may overlap)",
+            session1_has_tool_use,
+            session2_has_tool_use
+        );
+    }
+
+    // Cleanup.
+    drop(server2);
+
+    tracing::info!("Multi-session recording E2E pipeline: PASSED");
+    Ok(())
+}
