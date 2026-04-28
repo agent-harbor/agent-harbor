@@ -940,10 +940,9 @@ impl RestTaskHarness {
                     Some(TestEvent::Text { content, ts })
                 }
             }
-            // Plan, turn complete, and LLM request events
+            // Plan and turn complete events
             SessionEvent::Plan { .. } => None,
             SessionEvent::TurnComplete { .. } => None,
-            SessionEvent::LlmRequest { .. } => None,
         }
     }
 }

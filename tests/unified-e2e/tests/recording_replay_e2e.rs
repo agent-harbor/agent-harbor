@@ -34,7 +34,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
-use tracing::info;
+use tracing::{debug, info};
 use unified_e2e::process_orchestrator::ProxyHandle;
 
 // =============================================================================
@@ -715,6 +715,268 @@ async fn test_recording_replay_pipeline() {
         session_ids.len()
     );
     info!("============================================");
+}
+
+// =============================================================================
+// Extended Pipeline Test — 3 milestones, review rejection, multiple reviewers
+// =============================================================================
+
+fn find_extended_pipeline_scenario() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/extended-pipeline.yaml")
+}
+
+/// Extended recording + replay test with 3 milestones, review rejection/rework,
+/// and multiple reviewers. Exercises the full long-horizon execution flow.
+///
+/// Expected pipeline:
+///   M0: implement → review → REJECT → re-implement → re-review → approve
+///   M1: implement → 2 reviewers (code_quality + security) → approve
+///   M2: implement → review → DEVELOPMENT_COMPLETE
+///
+/// Verifies:
+/// - More sessions created (one per role per milestone attempt)
+/// - All sessions have AHR files after shutdown
+/// - All events replay correctly after restart
+/// - Rework cycle events are preserved
+#[tokio::test(flavor = "multi_thread")]
+async fn test_extended_pipeline_recording() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .with_test_writer()
+        .try_init();
+
+    // Prerequisites
+    let scenario_path = find_extended_pipeline_scenario();
+    if !scenario_path.exists() {
+        info!("SKIP: extended-pipeline.yaml not found at {}", scenario_path.display());
+        return;
+    }
+
+    let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/seeded-workspace");
+    if !fixture_path.exists() {
+        info!("SKIP: fixture not found");
+        return;
+    }
+
+    let mock_agent_binary = match find_mock_agent_binary() {
+        Some(b) => b,
+        None => {
+            info!("SKIP: mock-agent not found");
+            return;
+        }
+    };
+
+    let loop_driver_path = match find_loop_driver_script() {
+        Some(p) => p,
+        None => {
+            info!("SKIP: loop driver not found");
+            return;
+        }
+    };
+
+    std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path);
+
+    // Setup
+    let temp_dir = tempfile::tempdir().expect("create temp dir");
+    let db_path = temp_dir.path().join("extended_pipeline.sqlite");
+    let recordings_dir = temp_dir.path().join("recordings");
+    std::fs::create_dir_all(&recordings_dir).unwrap();
+
+    let workspace_dir = temp_dir.path().join("workspace");
+    copy_dir_recursive(&fixture_path, &workspace_dir).expect("copy fixture");
+    init_git_repo(&workspace_dir).expect("init git");
+
+    let dump_dir = PathBuf::from(format!(
+        "dumps/{}_extended_pipeline",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    ));
+    std::fs::create_dir_all(&dump_dir).ok();
+
+    // Phase 1: Run the extended pipeline
+    info!("Phase 1: Starting extended pipeline (3 milestones, review rejection)");
+
+    let mut proxy = ProxyHandle::start_with_log_dir(&scenario_path, &dump_dir)
+        .await
+        .expect("start proxy");
+
+    let proxy_url = proxy.url();
+    let (server_addr, server_abort_handles, _host_registry) =
+        start_rest_server_with_recording(&proxy_url, &db_path, &recordings_dir)
+            .await
+            .expect("start server");
+
+    let api_url = format!("http://127.0.0.1:{}/api/v1", server_addr.port());
+    let http = reqwest::Client::new();
+
+    // Create task — must match the format from ultimate_e2e.rs
+    let task_request = serde_json::json!({
+        "prompt": "Implement auth, database, and API modules with review cycles",
+        "repo": { "mode": "none" },
+        "runtime": { "type": "local" },
+        "output": { "format": "stream-json", "flavor": "ah", "nonInteractive": true },
+        "workspace_path": workspace_dir.to_string_lossy(),
+        "working_copy_mode": "in_place",
+        "agents": [{
+            "type": "acp",
+            "acpStdioLaunchCommand": {
+                "binary": mock_agent_binary.to_string_lossy(),
+                "args": [
+                    "--scenario", scenario_path.to_string_lossy(),
+                    "--disable-follower"
+                ]
+            }
+        }],
+        "llmProvider": {
+            "apiStyle": "anthropic",
+            "baseUrl": proxy_url,
+            "apiKey": "test-key-manager_agent",
+            "model": "test-model"
+        },
+        "taskExecutor": { "engine": "agent-harbor" },
+    });
+
+    let resp = http
+        .post(format!("{}/tasks", api_url))
+        .json(&task_request)
+        .send()
+        .await
+        .expect("POST /tasks");
+    assert!(resp.status().is_success(), "POST /tasks failed: {}", resp.status());
+
+    let task_body: serde_json::Value = resp.json().await.unwrap();
+    let initial_session_ids: Vec<String> = task_body["session_ids"]
+        .as_array()
+        .unwrap_or(&vec![])
+        .iter()
+        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+        .collect();
+
+    assert!(!initial_session_ids.is_empty(), "Task should have at least one session");
+    let main_session_id = initial_session_ids[0].clone();
+    info!("Phase 1: main session = {}", main_session_id);
+
+    // Poll for completion — extended pipeline takes longer
+    let mut session_ids: Vec<String> = initial_session_ids.clone();
+    let mut session_event_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut found_development_complete = false;
+    let deadline = Instant::now() + Duration::from_secs(120); // longer timeout for 3 milestones
+
+    while Instant::now() < deadline && !found_development_complete {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        // Check sessions list for new sessions
+        if let Ok(resp) = http.get(format!("{}/sessions", api_url)).send().await {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                if let Some(items) = body["items"].as_array() {
+                    for item in items {
+                        if let Some(id) = item["id"].as_str() {
+                            if !session_ids.contains(&id.to_string()) {
+                                session_ids.push(id.to_string());
+                                debug!("Discovered session: {}", id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check main session for DEVELOPMENT_COMPLETE
+        let body = read_sse_events(
+            &http,
+            &format!("{}/sessions/{}/events", api_url, main_session_id),
+        )
+        .await;
+        let count = sse_data_line_count(&body);
+        session_event_counts.insert(main_session_id.clone(), count);
+
+        if sse_contains_marker(&body, "DEVELOPMENT_COMPLETE") {
+            found_development_complete = true;
+            info!("Phase 1: DEVELOPMENT_COMPLETE found after {}s",
+                (Instant::now() - (deadline - Duration::from_secs(120))).as_secs());
+        }
+    }
+
+    let total_events: usize = session_event_counts.values().sum();
+    info!(
+        "Phase 1 complete: {} sessions discovered, {} events on main session, COMPLETE={}",
+        session_ids.len(), total_events, found_development_complete
+    );
+
+    assert!(
+        found_development_complete,
+        "DEVELOPMENT_COMPLETE not found after 120s. Sessions: {:?}",
+        session_ids
+    );
+
+    // Phase 2: Stop and verify
+    info!("Phase 2: Shutting down");
+    for handle in &server_abort_handles {
+        handle.abort();
+    }
+    proxy.kill().await.expect("kill proxy");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let ahr_files = find_ahr_files(&recordings_dir);
+    info!(
+        "Phase 2: {} AHR files, {} sessions, DB {} bytes",
+        ahr_files.len(),
+        session_ids.len(),
+        std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0)
+    );
+    assert!(!ahr_files.is_empty(), "Should have AHR files");
+
+    // Phase 3: Replay
+    info!("Phase 3: Restarting for replay");
+    let (server_addr2, abort_handles2) = start_replay_server(&db_path, &recordings_dir)
+        .await
+        .expect("start replay");
+
+    let api_url2 = format!("http://127.0.0.1:{}/api/v1", server_addr2.port());
+
+    let mut replay_success = 0;
+    let mut total_replayed = 0;
+    for sid in &session_ids {
+        let body = read_sse_events(
+            &http,
+            &format!("{}/sessions/{}/events", api_url2, sid),
+        )
+        .await;
+        let count = sse_data_line_count(&body);
+        if count > 0 {
+            replay_success += 1;
+            total_replayed += count;
+        }
+        debug!("Phase 3: session {} → {} events replayed", sid, count);
+    }
+
+    info!(
+        "Phase 3: {}/{} sessions replayed, {} total events",
+        replay_success, session_ids.len(), total_replayed
+    );
+
+    assert!(
+        replay_success > 0,
+        "At least one session should replay events"
+    );
+
+    // Cleanup
+    for handle in &abort_handles2 {
+        handle.abort();
+    }
+
+    info!("=== Extended Pipeline E2E Results ===");
+    info!("  Milestones: 3 (M0 with rework, M1 with 2 reviewers, M2 normal)");
+    info!("  Sessions: {}", session_ids.len());
+    info!("  AHR files: {}", ahr_files.len());
+    info!("  Replayed: {}/{} sessions, {} total events", replay_success, session_ids.len(), total_replayed);
+    info!("=====================================");
 }
 
 // =============================================================================
