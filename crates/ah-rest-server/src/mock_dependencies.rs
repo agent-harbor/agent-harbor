@@ -265,6 +265,7 @@ impl MockServerDependencies {
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
             server_port: None,
+            ahr_event_writers: None,
         };
 
         Ok(Self {
@@ -1449,6 +1450,7 @@ impl RealAgentDependencies {
                 crate::fleet_assignment::DynamicHostRegistry::with_standard_hosts(),
             ),
             server_port: None,
+            ahr_event_writers: None,
         };
 
         Ok(Self {

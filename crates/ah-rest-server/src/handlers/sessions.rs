@@ -12,6 +12,7 @@
 //! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
+use crate::ahr_events;
 use crate::error::ServerError;
 use crate::handlers::tasks::validate_workspace_path;
 use crate::state::AppState;
@@ -439,7 +440,34 @@ pub async fn stream_session_events(
     // Sessions created via the REST endpoint (child sessions) may not have a
     // broadcaster registered, but their events are still stored in the session
     // event list by push_event().
-    let history = state.session_store.get_session_events(&session_id).await?;
+    let mut history = state.session_store.get_session_events(&session_id).await?;
+
+    // If no in-memory events and we have a recordings dir, try reconstructing
+    // from the AHR events file (historic session replay).
+    if history.is_empty() {
+        if let Some(ref recordings_dir) = state.config.recordings_dir {
+            let events_path = ahr_events::events_ahr_path(recordings_dir, &session_id);
+            match ahr_events::reconstruct_session_events(&events_path) {
+                Ok(ahr_history) if !ahr_history.is_empty() => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        event_count = ahr_history.len(),
+                        "SSE: reconstructed events from AHR file"
+                    );
+                    history = ahr_history;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %e,
+                        "SSE: failed to reconstruct events from AHR"
+                    );
+                }
+            }
+        }
+    }
+
     let history_stream = stream::iter(history.into_iter().map(session_event_to_sse));
 
     let stream: SessionSseStream =
@@ -632,7 +660,16 @@ pub async fn export_conversation(
     md.push_str("\n---\n\n");
 
     // Serialize events into markdown sections
-    if let Ok(events) = state.session_store.get_session_events(&session_id).await {
+    if let Ok(mut events) = state.session_store.get_session_events(&session_id).await {
+        // Fall back to AHR reconstruction for historic sessions
+        if events.is_empty() {
+            if let Some(ref recordings_dir) = state.config.recordings_dir {
+                let events_path = ahr_events::events_ahr_path(recordings_dir, &session_id);
+                if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
+                    events = ahr_events;
+                }
+            }
+        }
         for event in &events {
             match event {
                 SessionEvent::UserInput(input) => {

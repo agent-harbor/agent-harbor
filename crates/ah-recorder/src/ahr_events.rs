@@ -23,6 +23,13 @@ pub enum AhrEvent {
     Resize { ts_ns: u64, cols: u16, rows: u16 },
     /// Filesystem snapshot record
     Snapshot(AhrSnapshot),
+    /// Agent event record (tool executions, thoughts, status changes, etc.)
+    AgentEvent {
+        ts_ns: u64,
+        event_idx: u32,
+        event_kind_tag: u8,
+        payload: Vec<u8>,
+    },
 }
 
 /// A snapshot event from an AHR file

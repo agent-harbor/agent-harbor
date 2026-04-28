@@ -10,6 +10,7 @@
 //!
 //! Configuration is loaded in that order, with later sources overriding earlier ones.
 
+use ah_core::EventStoragePolicy;
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, path::PathBuf};
 
@@ -134,6 +135,20 @@ pub struct ServerConfig {
 
     /// Platform feature configuration for commercial/hosted deployments.
     pub platform: PlatformConfig,
+
+    /// Event storage policy controlling how session events are persisted.
+    ///
+    /// - `AhrOnly`: Events in AHR files only (minimal storage)
+    /// - `SqliteIndexed`: Lightweight SQLite index + AHR (default, good balance)
+    /// - `Hybrid`: Full events in both SQLite and AHR (fastest reads)
+    pub event_storage_policy: EventStoragePolicy,
+
+    /// Directory where session recordings are stored.
+    ///
+    /// Each session gets a subdirectory: `{recordings_dir}/{session_id}/`
+    /// containing `recording.ahr` (PTY output) and `events.ahr` (session events).
+    /// When `None`, AHR event writing is disabled.
+    pub recordings_dir: Option<PathBuf>,
 }
 
 /// Execution environment configuration
@@ -215,6 +230,8 @@ impl Default for ServerConfig {
             enable_webui: false,
             deployment_mode,
             platform: PlatformConfig::default(),
+            event_storage_policy: EventStoragePolicy::default(),
+            recordings_dir: None,
         }
     }
 }
@@ -448,6 +465,12 @@ pub struct TomlServerConfig {
     /// - SQLite -> single_user
     /// - PostgreSQL -> multi_tenant
     pub deployment_mode: Option<String>,
+
+    /// Event storage policy: "ahr_only", "sqlite_indexed", or "hybrid"
+    pub event_storage_policy: Option<String>,
+
+    /// Directory where session recordings are stored
+    pub recordings_dir: Option<String>,
 }
 
 /// Execution section of TOML config
@@ -568,6 +591,18 @@ impl ServerConfig {
             // Re-detect deployment mode if database_path changed
             config.deployment_mode =
                 DeploymentMode::from_database_url(&format!("sqlite:{}", config.database_path));
+        }
+
+        // Merge event storage policy
+        if let Some(policy_str) = &toml.server.event_storage_policy {
+            if let Ok(policy) = policy_str.parse::<EventStoragePolicy>() {
+                config.event_storage_policy = policy;
+            }
+        }
+
+        // Merge recordings directory
+        if let Some(ref dir) = toml.server.recordings_dir {
+            config.recordings_dir = Some(PathBuf::from(dir));
         }
 
         // Merge execution config
