@@ -2142,7 +2142,7 @@ webui-mock-server:
 # Uses a PID file so multiple worktrees each get their own instance
 # on a dynamically allocated port. Re-running the command when
 # Storybook is already alive just opens the browser.
-webui-storybook:
+webui-storybook: webui-build-libs
     #!/usr/bin/env bash
     set -euo pipefail
     pidfile="{{root-dir}}/.storybook.pid"
