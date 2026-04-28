@@ -286,6 +286,7 @@ function convertLlmRequestEvent(event: LlmRequestEvent): ActivityCard {
       inputTokens: event.inputTokens,
       outputTokens: event.outputTokens,
       isSessionTied: event.isSessionTied,
+      rawTimestamp: event.timestamp,
     },
   };
 }

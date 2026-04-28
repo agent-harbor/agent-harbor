@@ -1169,6 +1169,54 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 | `session_completed`  | Final status     | Session finished      |
 | `feedback_requested` | Feedback details | Agent requests input  |
 | `feedback_responded` | Response summary | User submits response |
+| `llm_request`        | LLM call details | LLM API call captured |
+
+#### LLM Request Viewer
+
+When request capturing is enabled (`--capture-all-llm-requests`), the Task
+Details activity feed shows LLM API requests made by the agent. Requests are
+classified as:
+
+- **Session-tied**: Part of the conversation flow (contains tool results,
+  matches the main system prompt, high message count). These are the requests
+  that directly produce session file entries.
+- **Auxiliary**: One-off requests the agent makes for internal purposes
+  (summarization, context compression, title generation, deciding how to
+  process a message). These do NOT produce session file entries.
+
+**Display rules**:
+- Session-tied requests render as normal activity cards with model, token
+  counts, response summary, and tool-call indicators.
+- Auxiliary requests render as a **single compact inline row** (not a full
+  card) showing only the model name and token count. This minimizes visual
+  noise in the activity feed.
+- Clicking an auxiliary request opens a **detail modal** showing the full
+  request: model, message count, token breakdown (input/output), whether
+  tool calls were present, and the complete response summary.
+- The user can toggle auxiliary request visibility with a filter control.
+
+**SSE event**: `llm_request` with fields `model`, `messageCount`,
+`responseSummary`, `hasToolCalls`, `inputTokens`, `outputTokens`,
+`isSessionTied`, `timestamp`.
+
+#### Sub-Agent Activity Navigation
+
+The Task Details activity feed supports drilling into sub-agent activity:
+
+- By default, the timeline shows the **top-level agent's** activity. Events
+  from sub-agents appear as summary cards (SubAgentActivityCard) showing
+  the sub-agent ID and a brief description.
+- Each SubAgentActivityCard has a **"View sub-agent activity"** button.
+  Clicking it switches the timeline to show that sub-agent's events.
+- A **breadcrumb bar** at the top of the timeline shows the navigation
+  path: `Top-level Agent > Sub-Agent-1 > Sub-Agent-1a`. Clicking any
+  breadcrumb navigates back to that level.
+- Sub-agents can run **in parallel**. The parent timeline shows all active
+  sub-agent cards in chronological order. Each can be drilled into
+  independently.
+- The SSE event model supports this via the recursive `SubAgent` event
+  wrapper: sub-agent events are nested inside a `SubAgent` envelope that
+  carries `subAgentId` and `parentSessionId`.
 
 ### Tech Notes (non-binding)
 

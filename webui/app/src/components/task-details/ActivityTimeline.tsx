@@ -369,6 +369,7 @@ function renderCardContent(
       const inputTokens = (content['inputTokens'] as number) ?? 0;
       const outputTokens = (content['outputTokens'] as number) ?? 0;
       const isSessionTied = (content['isSessionTied'] as boolean) ?? true;
+      const rawTimestamp = content['rawTimestamp'] as number | undefined;
 
       const llmProps: import('./cards/LlmRequestCard').LlmRequestCardProps = {
         model,
@@ -380,6 +381,7 @@ function renderCardContent(
         isSessionTied,
         timestamp,
       };
+      if (rawTimestamp !== undefined) llmProps.rawTimestamp = rawTimestamp;
       if (isDimmed) llmProps.isDimmed = isDimmed;
 
       return <LlmRequestCard {...llmProps} />;

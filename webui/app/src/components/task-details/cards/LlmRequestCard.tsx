@@ -4,11 +4,19 @@
  *
  * LlmRequestCard -- Activity card for LLM API request events.
  *
- * Shows model, token counts, response summary. Visual distinction between
- * session-tied (normal style) and auxiliary (muted/collapsed) requests.
+ * Has two rendering modes driven by the LlmRequestVM:
+ *
+ * **Card mode** (session-tied requests): Full ActivityCard with model badge,
+ * token counts, response summary, and tool-call indicator.
+ *
+ * **Inline mode** (auxiliary requests): Compact single-line row that is NOT
+ * wrapped in ActivityCard. Clicking opens the LlmRequestDetailModal.
  */
-import { Show, type JSX } from 'solid-js';
+import { createSignal, Show, type JSX } from 'solid-js';
+import { LlmRequestVM } from '~/viewmodel/llm-request-vm';
+import type { LlmRequestEvent } from '~/lib/api';
 import { ActivityCard } from '../ActivityCard';
+import { LlmRequestDetailModal } from '../LlmRequestDetailModal';
 
 // =============================================================================
 // Types
@@ -16,6 +24,9 @@ import { ActivityCard } from '../ActivityCard';
 
 /**
  * Props for the LlmRequestCard component.
+ *
+ * Accepts the raw LlmRequestEvent content plus display metadata.
+ * The component constructs an LlmRequestVM internally.
  */
 export interface LlmRequestCardProps {
   /** LLM model name (e.g. "claude-opus-4-20250514") */
@@ -34,6 +45,8 @@ export interface LlmRequestCardProps {
   isSessionTied: boolean;
   /** Timestamp string for display */
   timestamp: string;
+  /** Raw numeric timestamp from the event (epoch ms) */
+  rawTimestamp?: number;
   /** Whether the card is dimmed (after fork point) */
   isDimmed?: boolean;
 }
@@ -45,48 +58,111 @@ export interface LlmRequestCardProps {
 /**
  * Activity card for LLM API request events.
  *
- * Renders model badge, token counts, optional tool-call indicator, and
- * response summary. Auxiliary (non-session-tied) requests are visually
- * muted to keep focus on the main conversation flow.
+ * Renders in two modes based on `isSessionTied`:
+ * - **Card mode**: Full activity card with model badge, tokens, response summary.
+ * - **Inline mode**: Compact single-line row for auxiliary requests.
+ *
+ * Both modes can open a detail modal on click.
  */
 export function LlmRequestCard(props: LlmRequestCardProps): JSX.Element {
-  const totalTokens = () => props.inputTokens + props.outputTokens;
-  const title = () => {
-    const prefix = props.isSessionTied ? 'LLM Request' : 'Auxiliary Request';
-    return `${prefix} \u2192 ${props.model} (${totalTokens().toLocaleString()} tokens)`;
-  };
+  const [isModalOpen, setIsModalOpen] = createSignal(false);
 
-  return (
-    <ActivityCard
-      type="llm-request"
-      title={title()}
-      timestamp={props.timestamp}
-      isDimmed={props.isDimmed ?? false}
-    >
-      <div
-        class={`space-y-2 ${props.isSessionTied ? '' : 'opacity-60'}`}
-        data-testid="llm-request-card"
-      >
-        <div class="flex items-center gap-3 text-xs">
-          <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">
-            {props.model}
-          </span>
-          <span class="text-gray-500">
-            {props.inputTokens.toLocaleString()} in / {props.outputTokens.toLocaleString()} out
-          </span>
-          <Show when={props.hasToolCalls}>
-            <span class="text-blue-400 bg-blue-400/10 px-1.5 py-0.5 rounded">tool calls</span>
-          </Show>
-          <Show when={!props.isSessionTied}>
-            <span class="text-gray-500 bg-gray-500/10 px-1.5 py-0.5 rounded italic">
-              auxiliary
-            </span>
+  // Build the event object for the VM
+  const event = (): LlmRequestEvent => ({
+    type: 'llm_request' as const,
+    model: props.model,
+    messageCount: props.messageCount,
+    responseSummary: props.responseSummary,
+    hasToolCalls: props.hasToolCalls,
+    inputTokens: props.inputTokens,
+    outputTokens: props.outputTokens,
+    isSessionTied: props.isSessionTied,
+    timestamp: props.rawTimestamp ?? Date.now(),
+  });
+
+  const vm = () => new LlmRequestVM(event());
+
+  // -------------------------------------------------------------------------
+  // Inline mode (auxiliary requests)
+  // -------------------------------------------------------------------------
+
+  if (!props.isSessionTied) {
+    return (
+      <>
+        <div
+          class="flex items-center gap-2 px-3 py-1 text-xs text-gray-500 hover:text-gray-400 hover:bg-white/5 cursor-pointer rounded transition-colors"
+          onClick={() => setIsModalOpen(true)}
+          data-testid="llm-request-inline"
+        >
+          <span class="text-purple-400/60">{'\u25CF'}</span>
+          <span class="font-mono">{vm().inlineLabel}</span>
+          <Show when={vm().hasToolCalls}>
+            <span class="text-blue-400/60">tools</span>
           </Show>
         </div>
-        <Show when={props.responseSummary}>
-          <p class="text-sm text-gray-400 line-clamp-2">{props.responseSummary}</p>
+
+        <Show when={isModalOpen()}>
+          <LlmRequestDetailModal
+            model={props.model}
+            messageCount={props.messageCount}
+            responseSummary={props.responseSummary}
+            hasToolCalls={props.hasToolCalls}
+            inputTokens={props.inputTokens}
+            outputTokens={props.outputTokens}
+            isSessionTied={props.isSessionTied}
+            timestamp={props.timestamp}
+            onClose={() => setIsModalOpen(false)}
+          />
         </Show>
-      </div>
-    </ActivityCard>
+      </>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // Card mode (session-tied requests)
+  // -------------------------------------------------------------------------
+
+  return (
+    <>
+      <ActivityCard
+        type="llm-request"
+        title={vm().title}
+        timestamp={props.timestamp}
+        isDimmed={props.isDimmed ?? false}
+      >
+        <div
+          class="space-y-2 cursor-pointer"
+          onClick={() => setIsModalOpen(true)}
+          data-testid="llm-request-card"
+        >
+          <div class="flex items-center gap-3 text-xs">
+            <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">
+              {vm().shortModel}
+            </span>
+            <span class="text-gray-500">{vm().tokenSummary}</span>
+            <Show when={vm().hasToolCalls}>
+              <span class="text-blue-400 bg-blue-400/10 px-1.5 py-0.5 rounded">tool calls</span>
+            </Show>
+          </div>
+          <Show when={vm().responseSummary}>
+            <p class="text-sm text-gray-400 line-clamp-2">{vm().responseSummary}</p>
+          </Show>
+        </div>
+      </ActivityCard>
+
+      <Show when={isModalOpen()}>
+        <LlmRequestDetailModal
+          model={props.model}
+          messageCount={props.messageCount}
+          responseSummary={props.responseSummary}
+          hasToolCalls={props.hasToolCalls}
+          inputTokens={props.inputTokens}
+          outputTokens={props.outputTokens}
+          isSessionTied={props.isSessionTied}
+          timestamp={props.timestamp}
+          onClose={() => setIsModalOpen(false)}
+        />
+      </Show>
+    </>
   );
 }
