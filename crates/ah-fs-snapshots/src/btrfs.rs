@@ -208,13 +208,21 @@ impl FsSnapshotProvider for BtrfsProvider {
                     notes: vec![format!("Using Btrfs subvolume: {}", subvolume)],
                     metadata: HashMap::new(),
                 },
-                Err(_) => ProviderCapabilities {
-                    kind: self.kind(),
-                    score: 0,
-                    supports_cow_overlay: false,
-                    notes: vec!["Path is not in a Btrfs subvolume".to_string()],
-                    metadata: HashMap::new(),
-                },
+                Err(_) => {
+                    // The path IS on a Btrfs filesystem but we can't verify the
+                    // subvolume (likely because `btrfs subvolume show` requires root).
+                    // Return a positive score since the daemon handles privileged
+                    // operations — actual workspace prep will work via the daemon.
+                    ProviderCapabilities {
+                        kind: self.kind(),
+                        score: 75,
+                        supports_cow_overlay: true,
+                        notes: vec![
+                            "Path is on Btrfs filesystem (subvolume verification skipped — requires root)".to_string(),
+                        ],
+                        metadata: HashMap::new(),
+                    }
+                }
             },
             Ok(fs_type) => ProviderCapabilities {
                 kind: self.kind(),

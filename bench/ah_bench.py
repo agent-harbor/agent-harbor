@@ -578,7 +578,7 @@ def run_ah_sandbox(
 
     env = os.environ.copy()
     # Enable phase logging without verbose debug output.
-    env["RUST_LOG"] = "warn,ah::sandbox::phases=info"
+    env["RUST_LOG"] = "warn,ah::sandbox::phases=info,ah::agent::phases=info"
 
     # Ensure the daemon socket is discoverable for snapshot providers.
     if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
@@ -870,7 +870,7 @@ def run_agent_ah(
         cmd.append(project.initial_prompt)
 
     env = os.environ.copy()
-    env["RUST_LOG"] = "warn,ah::sandbox::phases=info"
+    env["RUST_LOG"] = "warn,ah::sandbox::phases=info,ah::agent::phases=info"
     # Ensure no stale LLM env vars from vanilla runs interfere.
     for key in ["ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY"]:
         env.pop(key, None)

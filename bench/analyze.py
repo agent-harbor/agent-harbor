@@ -191,7 +191,7 @@ def extract_phases_from_log(stderr: str) -> dict[str, float]:
     for line in stderr.splitlines():
         # Strip ANSI codes so the regex can match structured fields.
         clean = ansi_re.sub("", line)
-        if "ah::sandbox::phases" not in clean:
+        if "ah::sandbox::phases" not in clean and "ah::agent::phases" not in clean:
             continue
         m = phase_re.search(clean)
         if m:

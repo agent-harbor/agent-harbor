@@ -714,12 +714,28 @@ impl AgentStartArgs {
             && !self.sandbox
             && !socket_from_recorder_env;
 
+        let phase_clock = std::time::Instant::now();
+        tracing::info!(
+            target: "ah::agent::phases",
+            phase = "start",
+            elapsed_ms = 0u64,
+            "Agent run starting"
+        );
+
         // Prepare isolated workspace if not in-place mode
         let prepared_workspace = if self.working_copy != WorkingCopyMode::InPlace {
             self.prepare_isolated_workspace().await?
         } else {
             None
         };
+
+        tracing::info!(
+            target: "ah::agent::phases",
+            phase = "workspace_ready",
+            elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+            provider = ?prepared_workspace.as_ref().map(|w| format!("{:?}", w.provider)),
+            "Agent workspace prepared"
+        );
 
         // Handle LLM API proxy configuration
         let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
@@ -786,6 +802,13 @@ impl AgentStartArgs {
             }
         }
 
+        tracing::info!(
+            target: "ah::agent::phases",
+            phase = "command_start",
+            elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+            "Agent execution starting"
+        );
+
         // If ACP with socket forwarding, use the special path
         if is_acp_with_socket {
             tracing::info!("Using ACP socket forwarding path");
@@ -805,6 +828,15 @@ impl AgentStartArgs {
 
             let result =
                 self.run_acp_with_socket_forwarding(config, prepared_workspace.as_ref()).await;
+
+            tracing::info!(
+                target: "ah::agent::phases",
+                phase = "command_end",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                success = result.is_ok(),
+                "Agent execution finished"
+            );
+
             if let Err(ref e) = result {
                 tracing::error!("ACP socket forwarding failed: {:?}", e);
             }
@@ -866,6 +898,13 @@ impl AgentStartArgs {
             } else {
                 tracing::debug!("No prepared workspace to clean up (in-place mode)");
             }
+
+            tracing::info!(
+                target: "ah::agent::phases",
+                phase = "cleanup_done",
+                elapsed_ms = phase_clock.elapsed().as_millis() as u64,
+                "Agent cleanup completed"
+            );
 
             return result;
         }
