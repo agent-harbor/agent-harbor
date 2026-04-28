@@ -48,8 +48,10 @@ import {
   isTurnCompleteEvent,
   isStatusEvent,
   isLlmRequestEvent,
+  isSubAgentEvent,
 } from '~/lib/api';
 import { ActivityTimelineVM, type ActivityCard } from '~/viewmodel/activity-timeline-vm';
+import { SubAgentCardVM } from '~/viewmodel/sub-agent-card-vm';
 
 // =============================================================================
 // Types
@@ -372,6 +374,9 @@ export function useActivityTimeline(
     },
   });
 
+  // Sub-agent VM map: accumulates inner events per sub-agent
+  const subAgentVMs = new Map<string, SubAgentCardVM>();
+
   // Reactive signals
   const [isLoading, setIsLoading] = createSignal(true);
   const [error, setError] = createSignal<Error | null>(null);
@@ -413,6 +418,40 @@ export function useActivityTimeline(
       // Status events might indicate session completion/failure
       // which could be used to update UI state
       triggerUpdate();
+      return;
+    }
+
+    // Handle sub-agent events: accumulate inner events per sub-agent,
+    // then create/update a single card per sub-agent ID.
+    if (isSubAgentEvent(event)) {
+      let vm = subAgentVMs.get(event.subAgentId);
+      if (!vm) {
+        vm = new SubAgentCardVM(event.subAgentId, event.parentSessionId);
+        subAgentVMs.set(event.subAgentId, vm);
+      }
+      vm.addEvent(event.innerEvent);
+
+      const subAgentCard: ActivityCard = {
+        id: `sub-agent-${event.subAgentId}`,
+        type: 'sub-agent',
+        timestamp: new Date(event.timestamp),
+        content: {
+          subAgentId: vm.subAgentId,
+          parentSessionId: vm.parentSessionId,
+          latestActivity: vm.latestActivity,
+          activityLines: vm.activityLines,
+          status: vm.status,
+          eventCount: vm.eventCount,
+          isActive: vm.isActive,
+        },
+      };
+
+      // Update in-place if already exists, otherwise add new
+      if (!timelineVM.updateCard(subAgentCard)) {
+        timelineVM.addCard(subAgentCard);
+      }
+      triggerUpdate();
+      resetConnectionCheck();
       return;
     }
 

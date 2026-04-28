@@ -71,6 +71,7 @@ import { TaskCompletedCard } from './cards/TaskCompletedCard';
 import { PlanCard, type PlanEntry, type PlanEntryPriority } from './cards/PlanCard';
 import { LlmRequestCard } from './cards/LlmRequestCard';
 import { HeroCardVM } from '~/viewmodel/hero-card-vm';
+import { SubAgentActivityCard } from './HarnessActivityCards';
 
 // =============================================================================
 // Types
@@ -214,6 +215,11 @@ function getCardSummary(card: ActivityCardType): string {
       const inputTokens = (content['inputTokens'] as number) ?? 0;
       const outputTokens = (content['outputTokens'] as number) ?? 0;
       return `${model} (${(inputTokens + outputTokens).toLocaleString()} tokens)`;
+    }
+    case 'sub-agent': {
+      const latestActivity = (content['latestActivity'] as string) ?? '';
+      const subAgentId = (content['subAgentId'] as string) ?? '';
+      return latestActivity || `Sub-agent ${subAgentId}`;
     }
     default:
       return 'Activity';
@@ -385,6 +391,35 @@ function renderCardContent(
       if (isDimmed) llmProps.isDimmed = isDimmed;
 
       return <LlmRequestCard {...llmProps} />;
+    }
+
+    case 'sub-agent': {
+      const subAgentId = (content['subAgentId'] as string) ?? '';
+      const parentSessionId = (content['parentSessionId'] as string) ?? '';
+      const latestActivity = (content['latestActivity'] as string) ?? '';
+      const activityLines = content['activityLines'] as string[] | undefined;
+      const status = content['status'] as
+        | 'spawned'
+        | 'running'
+        | 'completed'
+        | 'failed'
+        | undefined;
+      const eventCount = content['eventCount'] as number | undefined;
+      const isActive = content['isActive'] as boolean | undefined;
+
+      const subAgentProps: import('./HarnessActivityCards').SubAgentActivityCardProps = {
+        subAgentId,
+        parentSessionId,
+        latestActivity,
+        timestamp,
+      };
+      if (activityLines !== undefined) subAgentProps.activityLines = activityLines;
+      if (status !== undefined) subAgentProps.status = status;
+      if (eventCount !== undefined) subAgentProps.eventCount = eventCount;
+      if (isActive !== undefined) subAgentProps.isActive = isActive;
+      if (isDimmed) subAgentProps.isDimmed = isDimmed;
+
+      return <SubAgentActivityCard {...subAgentProps} />;
     }
 
     default:
@@ -1059,6 +1094,11 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
           const model = (content['model'] as string) ?? '';
           const summary = (content['responseSummary'] as string) ?? '';
           return `${model} ${summary}`;
+        }
+        case 'sub-agent': {
+          const subAgentId = (content['subAgentId'] as string) ?? '';
+          const latestActivity = (content['latestActivity'] as string) ?? '';
+          return `${subAgentId} ${latestActivity}`;
         }
         default:
           return JSON.stringify(content);

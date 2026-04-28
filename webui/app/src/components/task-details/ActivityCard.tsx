@@ -209,7 +209,7 @@ export const ActivityCard: ParentComponent<ActivityCardProps> = props => {
             fallback={
               <>
                 <span
-                  class={`text-[10px] font-bold uppercase tracking-wider ${accentColor().split(' ')[0]}`}
+                  class={`text-[10px] font-bold uppercase tracking-wider whitespace-nowrap flex-shrink-0 ${accentColor().split(' ')[0]}`}
                 >
                   {icon()} {props.type}
                 </span>

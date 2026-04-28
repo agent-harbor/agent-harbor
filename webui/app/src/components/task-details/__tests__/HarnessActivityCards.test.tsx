@@ -26,13 +26,12 @@ describe('SubAgentActivityCard', () => {
     cleanup();
   });
 
-  it('renders sub-agent identity and inner event', () => {
+  it('renders sub-agent identity and latest activity', () => {
     render(() => (
       <SubAgentActivityCard
         subAgentId="sess-child-1"
         parentSessionId="sess-parent-0"
-        innerEventType="tool_use"
-        innerEventSummary="running tests"
+        latestActivity="running tests"
         timestamp="10:30:00"
       />
     ));
@@ -42,35 +41,33 @@ describe('SubAgentActivityCard', () => {
     expect(card.textContent).toContain('sess-child-1');
   });
 
-  it('shows inner event type and summary', () => {
+  it('shows latest activity summary', () => {
     render(() => (
       <SubAgentActivityCard
         subAgentId="sess-child-2"
         parentSessionId="sess-parent-0"
-        innerEventType="tool_use"
-        innerEventSummary="running tests"
+        latestActivity="running tests"
         timestamp="10:31:00"
       />
     ));
 
     const card = screen.getByTestId('sub-agent-card');
-    expect(card.textContent).toContain('tool_use');
     expect(card.textContent).toContain('running tests');
   });
 
-  it('shows parent session ID', () => {
+  it('shows event count when provided', () => {
     render(() => (
       <SubAgentActivityCard
         subAgentId="sess-child-3"
         parentSessionId="sess-parent-abc"
-        innerEventType="thinking"
-        innerEventSummary="analyzing code"
+        latestActivity="analyzing code"
+        eventCount={5}
         timestamp="10:32:00"
       />
     ));
 
     const card = screen.getByTestId('sub-agent-card');
-    expect(card.textContent).toContain('sess-parent-abc');
+    expect(card.textContent).toContain('5 events');
   });
 
   it('renders with correct card type attribute', () => {
@@ -78,8 +75,7 @@ describe('SubAgentActivityCard', () => {
       <SubAgentActivityCard
         subAgentId="sess-child-4"
         parentSessionId="sess-parent-0"
-        innerEventType="file_edit"
-        innerEventSummary="modified README"
+        latestActivity="modified README"
         timestamp="10:33:00"
       />
     ));
@@ -93,8 +89,7 @@ describe('SubAgentActivityCard', () => {
       <SubAgentActivityCard
         subAgentId="sess-child-5"
         parentSessionId="sess-parent-0"
-        innerEventType="tool_use"
-        innerEventSummary="summary"
+        latestActivity="summary"
         timestamp="10:34:00"
         isDimmed={true}
       />
@@ -109,14 +104,30 @@ describe('SubAgentActivityCard', () => {
       <SubAgentActivityCard
         subAgentId="sess-child-6"
         parentSessionId="sess-parent-0"
-        innerEventType="tool_use"
-        innerEventSummary="summary"
+        latestActivity="summary"
         timestamp="14:05:22"
       />
     ));
 
     const timestamp = screen.getByTestId('card-timestamp');
     expect(timestamp.textContent).toBe('14:05:22');
+  });
+
+  it('renders status dot for running status', () => {
+    render(() => (
+      <SubAgentActivityCard
+        subAgentId="sess-child-7"
+        parentSessionId="sess-parent-0"
+        latestActivity="working"
+        status="running"
+        timestamp="10:35:00"
+      />
+    ));
+
+    const card = screen.getByTestId('sub-agent-card');
+    // Should have a green status dot
+    const statusDot = card.querySelector('[aria-label="Status: running"]');
+    expect(statusDot).toBeTruthy();
   });
 });
 

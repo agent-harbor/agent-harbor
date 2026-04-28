@@ -6,8 +6,9 @@
  *
  * Has two rendering modes driven by the LlmRequestVM:
  *
- * **Card mode** (session-tied requests): Full ActivityCard with model badge,
- * token counts, response summary, and tool-call indicator.
+ * **Card mode** (session-tied requests): Compact bordered card with model badge,
+ * token counts, tool-call indicator, and truncated response summary. Not wrapped
+ * in ActivityCard -- uses a custom 2-row layout for density.
  *
  * **Inline mode** (auxiliary requests): Compact single-line row that is NOT
  * wrapped in ActivityCard. Clicking opens the LlmRequestDetailModal.
@@ -15,7 +16,6 @@
 import { createSignal, Show, type JSX } from 'solid-js';
 import { LlmRequestVM } from '~/viewmodel/llm-request-vm';
 import type { LlmRequestEvent } from '~/lib/api';
-import { ActivityCard } from '../ActivityCard';
 import { LlmRequestDetailModal } from '../LlmRequestDetailModal';
 
 // =============================================================================
@@ -90,7 +90,7 @@ export function LlmRequestCard(props: LlmRequestCardProps): JSX.Element {
     return (
       <>
         <div
-          class="flex items-center gap-2 px-3 py-1 text-xs text-gray-500 hover:text-gray-400 hover:bg-white/5 cursor-pointer rounded transition-colors"
+          class="flex items-center gap-2 px-3 py-1 text-xs text-gray-500 hover:text-gray-400 hover:bg-white/5 border border-bdr-subtle rounded bg-surface-overlay/30 cursor-pointer transition-colors"
           onClick={() => setIsModalOpen(true)}
           data-testid="llm-request-inline"
         >
@@ -119,36 +119,30 @@ export function LlmRequestCard(props: LlmRequestCardProps): JSX.Element {
   }
 
   // -------------------------------------------------------------------------
-  // Card mode (session-tied requests)
+  // Card mode (session-tied requests) — compact 2-row layout
   // -------------------------------------------------------------------------
 
   return (
     <>
-      <ActivityCard
-        type="llm-request"
-        title={vm().title}
-        timestamp={props.timestamp}
-        isDimmed={props.isDimmed ?? false}
+      <div
+        class={`border border-bdr rounded-lg px-3 py-2 bg-surface-overlay cursor-pointer hover:bg-surface-hover/40 transition-colors duration-150 ${props.isDimmed ? 'opacity-50 grayscale-[30%]' : ''}`}
+        onClick={() => setIsModalOpen(true)}
+        data-testid="llm-request-card"
       >
-        <div
-          class="space-y-2 cursor-pointer"
-          onClick={() => setIsModalOpen(true)}
-          data-testid="llm-request-card"
-        >
-          <div class="flex items-center gap-3 text-xs">
-            <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">
-              {vm().shortModel}
-            </span>
-            <span class="text-gray-500">{vm().tokenSummary}</span>
-            <Show when={vm().hasToolCalls}>
-              <span class="text-blue-400 bg-blue-400/10 px-1.5 py-0.5 rounded">tool calls</span>
-            </Show>
-          </div>
-          <Show when={vm().responseSummary}>
-            <p class="text-sm text-gray-400 line-clamp-2">{vm().responseSummary}</p>
+        <div class="flex items-center gap-2 text-xs">
+          <span class="text-purple-400">{'\uD83D\uDD2E'}</span>
+          <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">{vm().shortModel}</span>
+          <span class="text-text-ghost">{vm().tokenSummary}</span>
+          <Show when={vm().hasToolCalls}>
+            <span class="text-blue-400/80 bg-blue-400/10 px-1 py-0.5 rounded text-[10px]">tools</span>
           </Show>
+          <span class="flex-1" />
+          <span class="text-text-ghost text-[10px]">{props.timestamp}</span>
         </div>
-      </ActivityCard>
+        <Show when={vm().responseSummary}>
+          <p class="text-xs text-text-secondary mt-1 line-clamp-1">{vm().responseSummary}</p>
+        </Show>
+      </div>
 
       <Show when={isModalOpen()}>
         <LlmRequestDetailModal

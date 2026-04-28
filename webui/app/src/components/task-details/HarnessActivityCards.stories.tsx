@@ -64,8 +64,9 @@ export const SubAgentSpawned: SubAgentStory = {
     <SubAgentActivityCard
       subAgentId="sess-child-001"
       parentSessionId="sess-main-000"
-      innerEventType="spawned"
-      innerEventSummary="Implement authentication module"
+      latestActivity="Implement authentication module"
+      status="spawned"
+      eventCount={0}
       timestamp="10:23:15"
     />
   ),
@@ -79,8 +80,9 @@ export const SubAgentRunning: SubAgentStory = {
     <SubAgentActivityCard
       subAgentId="sess-child-001"
       parentSessionId="sess-main-000"
-      innerEventType="tool_use"
-      innerEventSummary="Running npm test -- --coverage"
+      latestActivity="Using: npm test -- --coverage"
+      status="running"
+      eventCount={5}
       timestamp="10:24:30"
     />
   ),
@@ -94,8 +96,9 @@ export const SubAgentCompleted: SubAgentStory = {
     <SubAgentActivityCard
       subAgentId="sess-child-001"
       parentSessionId="sess-main-000"
-      innerEventType="completed"
-      innerEventSummary="All 42 tests passing, auth module ready"
+      latestActivity="Status: completed"
+      status="completed"
+      eventCount={42}
       timestamp="10:26:00"
     />
   ),
@@ -109,8 +112,9 @@ export const SubAgentFailed: SubAgentStory = {
     <SubAgentActivityCard
       subAgentId="sess-child-002"
       parentSessionId="sess-main-000"
-      innerEventType="failed"
-      innerEventSummary="Build error: missing dependency @auth/core"
+      latestActivity="Status: failed"
+      status="failed"
+      eventCount={12}
       timestamp="10:27:15"
     />
   ),
@@ -125,8 +129,9 @@ export const SubAgentWithDrillDown: SubAgentStory = {
     <SubAgentActivityCard
       subAgentId="sess-child-003"
       parentSessionId="sess-main-000"
-      innerEventType="tool_use"
-      innerEventSummary="Running integration tests for API module"
+      latestActivity="Using: integration tests for API module"
+      status="running"
+      eventCount={8}
       timestamp="10:28:00"
       onDrillDown={id => console.log('Drill down to sub-agent:', id)}
     />
@@ -143,28 +148,49 @@ export const ParallelSubAgents: SubAgentStory = {
       <SubAgentActivityCard
         subAgentId="sess-auth-001"
         parentSessionId="sess-main-000"
-        innerEventType="tool_use"
-        innerEventSummary="Writing src/auth/oauth2.ts"
+        latestActivity="Editing: src/auth/oauth2.ts"
+        status="running"
+        eventCount={15}
         timestamp="10:23:00"
         onDrillDown={id => console.log('Drill down to sub-agent:', id)}
       />
       <SubAgentActivityCard
         subAgentId="sess-api-002"
         parentSessionId="sess-main-000"
-        innerEventType="spawned"
-        innerEventSummary="Implement REST API endpoints"
+        latestActivity="Starting..."
+        status="spawned"
+        eventCount={0}
         timestamp="10:23:05"
         onDrillDown={id => console.log('Drill down to sub-agent:', id)}
       />
       <SubAgentActivityCard
         subAgentId="sess-ui-003"
         parentSessionId="sess-main-000"
-        innerEventType="completed"
-        innerEventSummary="Dashboard component ready, all 18 tests passing"
+        latestActivity="Status: completed"
+        status="completed"
+        eventCount={18}
         timestamp="10:25:00"
         onDrillDown={id => console.log('Drill down to sub-agent:', id)}
       />
     </div>
+  ),
+};
+
+/**
+ * Dimmed sub-agent card (after fork point).
+ */
+export const SubAgentDimmed: SubAgentStory = {
+  render: () => (
+    <SubAgentActivityCard
+      subAgentId="sess-child-004"
+      parentSessionId="sess-main-000"
+      latestActivity="Using: test writer"
+      status="running"
+      eventCount={3}
+      timestamp="10:20:00"
+      isDimmed={true}
+      onDrillDown={(id) => console.log('Drill down to sub-agent:', id)}
+    />
   ),
 };
 
@@ -359,22 +385,25 @@ export const CombinedTimeline: StoryObj = {
       <SubAgentActivityCard
         subAgentId="sess-auth-001"
         parentSessionId="sess-main-000"
-        innerEventType="spawned"
-        innerEventSummary="Implement OAuth2 authentication"
+        latestActivity="Starting..."
+        status="spawned"
+        eventCount={0}
         timestamp="10:21:05"
       />
       <SubAgentActivityCard
         subAgentId="sess-api-002"
         parentSessionId="sess-main-000"
-        innerEventType="spawned"
-        innerEventSummary="Implement REST API endpoints"
+        latestActivity="Starting..."
+        status="spawned"
+        eventCount={0}
         timestamp="10:21:06"
       />
       <SubAgentActivityCard
         subAgentId="sess-auth-001"
         parentSessionId="sess-main-000"
-        innerEventType="tool_use"
-        innerEventSummary="Writing src/auth/oauth2.ts"
+        latestActivity="Editing: src/auth/oauth2.ts"
+        status="running"
+        eventCount={15}
         timestamp="10:23:00"
       />
       <OrchestrationActivityCard
@@ -392,8 +421,9 @@ export const CombinedTimeline: StoryObj = {
       <SubAgentActivityCard
         subAgentId="sess-auth-001"
         parentSessionId="sess-main-000"
-        innerEventType="completed"
-        innerEventSummary="All auth tests passing"
+        latestActivity="Status: completed"
+        status="completed"
+        eventCount={30}
         timestamp="10:30:05"
       />
       <OrchestrationActivityCard
