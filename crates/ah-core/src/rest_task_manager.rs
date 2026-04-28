@@ -428,6 +428,16 @@ where
                     ts: datetime_ts,
                 }
             }
+            ah_rest_api_contract::SessionEvent::LlmRequest(event) => SessionEvent::LlmRequest {
+                model: String::from_utf8_lossy(&event.model).to_string(),
+                message_count: event.message_count,
+                response_summary: String::from_utf8_lossy(&event.response_summary).to_string(),
+                has_tool_calls: event.has_tool_calls,
+                input_tokens: event.input_tokens,
+                output_tokens: event.output_tokens,
+                is_session_tied: event.is_session_tied,
+                ts: datetime_ts,
+            },
         }
     }
 }

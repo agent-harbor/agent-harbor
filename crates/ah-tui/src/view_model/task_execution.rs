@@ -2257,6 +2257,10 @@ pub fn process_activity_event(
         SessionEvent::TurnComplete { .. } => {
             // These events could be displayed as status indicators in the future
         }
+        // LLM request events are not displayed as activity rows yet
+        SessionEvent::LlmRequest { .. } => {
+            // TODO: render as LlmRequestCard in future milestone
+        }
     };
 
     // Keep only the most recent N events

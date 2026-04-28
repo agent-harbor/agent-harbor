@@ -101,6 +101,13 @@ pub fn session_event_to_notification(
             bytes_to_string(&evt.kind),
             evt.description.as_ref().map(|d| bytes_to_string(d)).unwrap_or_default()
         )),
+        ApiSessionEvent::LlmRequest(evt) => agent_chunk(&format!(
+            "[llm_request] {} ({}/{} tokens, session_tied={})",
+            bytes_to_string(&evt.model),
+            evt.input_tokens,
+            evt.output_tokens,
+            evt.is_session_tied,
+        )),
     };
 
     SessionNotification {
@@ -544,6 +551,32 @@ pub fn task_event_to_notification(
                 "timestamp": ts.timestamp_millis(),
             }),
         ),
+        CoreSessionEvent::LlmRequest {
+            model,
+            message_count,
+            response_summary,
+            has_tool_calls,
+            input_tokens,
+            output_tokens,
+            is_session_tied,
+            ts,
+        } => (
+            agent_chunk(&format!(
+                "[llm_request] {} ({}/{} tokens, session_tied={})",
+                model, input_tokens, output_tokens, is_session_tied
+            )),
+            json!({
+                "type": "llm_request",
+                "model": model,
+                "messageCount": message_count,
+                "responseSummary": response_summary,
+                "hasToolCalls": has_tool_calls,
+                "inputTokens": input_tokens,
+                "outputTokens": output_tokens,
+                "isSessionTied": is_session_tied,
+                "timestamp": ts.timestamp_millis(),
+            }),
+        ),
     };
 
     SessionNotification {
@@ -943,6 +976,17 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "targetSessionId": evt.target_session_id.as_ref().map(|t| bytes_to_string(t)),
             "description": evt.description.as_ref().map(|d| bytes_to_string(d)),
             "payload": evt.payload.as_ref().map(|p| bytes_to_string(p)),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::LlmRequest(evt) => json!({
+            "type": "llm_request",
+            "model": bytes_to_string(&evt.model),
+            "messageCount": evt.message_count,
+            "responseSummary": bytes_to_string(&evt.response_summary),
+            "hasToolCalls": evt.has_tool_calls,
+            "inputTokens": evt.input_tokens,
+            "outputTokens": evt.output_tokens,
+            "isSessionTied": evt.is_session_tied,
             "timestamp": evt.timestamp,
         }),
     }

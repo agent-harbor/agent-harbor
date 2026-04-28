@@ -374,6 +374,25 @@ impl AgentStatusArgs {
                     .unwrap_or_default();
                 println!("[{}] ORCHESTRATION {}: {}", timestamp, kind, desc);
             }
+            SessionEvent::LlmRequest(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                let model = String::from_utf8_lossy(&e.model);
+                let tied = if e.is_session_tied {
+                    "session"
+                } else {
+                    "auxiliary"
+                };
+                println!(
+                    "[{}] LLM_REQUEST {} [{}] (in={}, out={}, msgs={}, tools={})",
+                    timestamp,
+                    model,
+                    tied,
+                    e.input_tokens,
+                    e.output_tokens,
+                    e.message_count,
+                    e.has_tool_calls
+                );
+            }
         }
     }
 }

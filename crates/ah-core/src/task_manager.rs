@@ -1296,6 +1296,30 @@ pub enum SessionEvent {
         pty_byte_offset: u64,
         ts: DateTime<Utc>,
     },
+    /// LLM API request/response captured by the tracking proxy.
+    ///
+    /// Emitted when --capture-all-llm-requests is enabled. Classified as either
+    /// "session-tied" (part of the conversation flow) or "auxiliary" (one-off
+    /// requests like summarization, context compression, etc.)
+    LlmRequest {
+        /// Model used for this request
+        model: String,
+        /// Number of messages in the request
+        message_count: u32,
+        /// Summary of the response (first 500 chars)
+        response_summary: String,
+        /// Whether the response included tool calls
+        has_tool_calls: bool,
+        /// Input token count
+        input_tokens: u64,
+        /// Output token count
+        output_tokens: u64,
+        /// Whether this request is tied to the main session conversation
+        /// (contains tool_results, matches main system prompt) vs an auxiliary
+        /// request (summarization, context compression, etc.)
+        is_session_tied: bool,
+        ts: DateTime<Utc>,
+    },
 }
 
 /// Abstract trait for task launching functionality

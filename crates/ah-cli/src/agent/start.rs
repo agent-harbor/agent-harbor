@@ -3121,6 +3121,27 @@ fn task_event_to_session_event(
             *output_tokens,
             ts.timestamp_millis() as u64,
         )),
+        CoreSessionEvent::LlmRequest {
+            model,
+            message_count,
+            response_summary,
+            has_tool_calls,
+            input_tokens,
+            output_tokens,
+            is_session_tied,
+            ts,
+        } => Some(ApiSessionEvent::LlmRequest(
+            ah_rest_api_contract::types::SessionLlmRequestEvent {
+                model: model.clone().into_bytes(),
+                message_count: *message_count,
+                response_summary: response_summary.clone().into_bytes(),
+                has_tool_calls: *has_tool_calls,
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                is_session_tied: *is_session_tied,
+                timestamp: ts.timestamp_millis() as u64,
+            },
+        )),
     }
 }
 

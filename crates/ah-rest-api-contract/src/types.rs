@@ -1259,6 +1259,28 @@ pub struct SessionDelegationEvent {
     pub timestamp: u64,
 }
 
+/// LLM API request event — captured when request tracking is enabled
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionLlmRequestEvent {
+    pub model: Vec<u8>,
+    #[serde(rename = "messageCount")]
+    pub message_count: u32,
+    #[serde(rename = "responseSummary")]
+    pub response_summary: Vec<u8>,
+    #[serde(rename = "hasToolCalls")]
+    pub has_tool_calls: bool,
+    #[serde(rename = "inputTokens")]
+    pub input_tokens: u64,
+    #[serde(rename = "outputTokens")]
+    pub output_tokens: u64,
+    #[serde(rename = "isSessionTied")]
+    pub is_session_tied: bool,
+    pub timestamp: u64,
+}
+
 /// Manager orchestration event
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -1319,6 +1341,8 @@ pub enum SessionEvent {
     Delegation(SessionDelegationEvent),
     /// Manager orchestration event
     Orchestration(SessionOrchestrationEvent),
+    /// LLM API request/response captured by the tracking proxy
+    LlmRequest(SessionLlmRequestEvent),
 }
 
 /// Text fragments that represent either the full diff or truncated head/tail sections.
@@ -1355,6 +1379,7 @@ impl SessionEvent {
             SessionEvent::SubAgent(event) => event.timestamp,
             SessionEvent::Delegation(event) => event.timestamp,
             SessionEvent::Orchestration(event) => event.timestamp,
+            SessionEvent::LlmRequest(event) => event.timestamp,
         }
     }
 

@@ -646,6 +646,19 @@ fn task_event_to_agent_events(task_event: SessionEvent) -> Vec<AgentEvent> {
                 description.as_deref().unwrap_or("")
             ),
         }],
+        SessionEvent::LlmRequest {
+            model,
+            input_tokens,
+            output_tokens,
+            is_session_tied,
+            ..
+        } => vec![AgentEvent::Log {
+            level: "info".into(),
+            message: format!(
+                "[llm_request] {} ({}/{} tokens, session_tied={})",
+                model, input_tokens, output_tokens, is_session_tied
+            ),
+        }],
     }
 }
 

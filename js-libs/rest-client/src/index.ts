@@ -92,6 +92,7 @@ export type {
   SubAgentEvent,
   DelegationEvent,
   OrchestrationEvent,
+  LlmRequestEvent,
   OutputMetrics,
   PipelineStage,
   SessionEventHandler,
@@ -289,4 +290,5 @@ export {
   isSubAgentEvent,
   isDelegationEvent,
   isOrchestrationEvent,
+  isLlmRequestEvent,
 } from './types.js';

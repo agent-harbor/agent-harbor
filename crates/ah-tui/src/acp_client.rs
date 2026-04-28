@@ -472,6 +472,16 @@ fn format_task_event_as_text(event: &CoreSessionEvent) -> Option<String> {
             "[turn_complete] {} ({}/{} tokens)",
             stop_reason, input_tokens, output_tokens
         )),
+        CoreSessionEvent::LlmRequest {
+            model,
+            input_tokens,
+            output_tokens,
+            is_session_tied,
+            ..
+        } => Some(format!(
+            "[llm_request] {} ({}/{} tokens, session_tied={})",
+            model, input_tokens, output_tokens, is_session_tied
+        )),
     }
 }
 
@@ -959,8 +969,10 @@ fn task_event_to_activity_row(
             };
             Some(AgentActivityRow::AgentThought { thought: formatted })
         }
-        // Plan and turn complete events don't map to activity rows currently
-        CoreSessionEvent::Plan { .. } | CoreSessionEvent::TurnComplete { .. } => None,
+        // Plan, turn complete, and LLM request events don't map to activity rows currently
+        CoreSessionEvent::Plan { .. }
+        | CoreSessionEvent::TurnComplete { .. }
+        | CoreSessionEvent::LlmRequest { .. } => None,
     }
 }
 
@@ -1126,6 +1138,27 @@ fn task_event_to_session_event(
             *input_tokens,
             *output_tokens,
             ts.timestamp_millis() as u64,
+        )),
+        CoreSessionEvent::LlmRequest {
+            model,
+            message_count,
+            response_summary,
+            has_tool_calls,
+            input_tokens,
+            output_tokens,
+            is_session_tied,
+            ts,
+        } => Some(SessionEvent::LlmRequest(
+            ah_rest_api_contract::types::SessionLlmRequestEvent {
+                model: model.clone().into_bytes(),
+                message_count: *message_count,
+                response_summary: response_summary.clone().into_bytes(),
+                has_tool_calls: *has_tool_calls,
+                input_tokens: *input_tokens,
+                output_tokens: *output_tokens,
+                is_session_tied: *is_session_tied,
+                timestamp: ts.timestamp_millis() as u64,
+            },
         )),
     }
 }

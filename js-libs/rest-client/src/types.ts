@@ -597,6 +597,19 @@ export interface OrchestrationEvent {
   timestamp: number;
 }
 
+/** LLM API request event -- captured when request tracking is enabled */
+export interface LlmRequestEvent {
+  type: 'llm_request';
+  model: string;
+  messageCount: number;
+  responseSummary: string;
+  hasToolCalls: boolean;
+  inputTokens: number;
+  outputTokens: number;
+  isSessionTied: boolean;
+  timestamp: number;
+}
+
 /**
  * Discriminated union for all session event types.
  *
@@ -619,7 +632,8 @@ export type SessionEvent =
   | SessionErrorEvent
   | SubAgentEvent
   | DelegationEvent
-  | OrchestrationEvent;
+  | OrchestrationEvent
+  | LlmRequestEvent;
 
 /**
  * Event indicating a session status change.
@@ -983,6 +997,12 @@ export const isDelegationEvent = (e: SessionEvent): e is DelegationEvent => e.ty
  */
 export const isOrchestrationEvent = (e: SessionEvent): e is OrchestrationEvent =>
   e.type === 'orchestration';
+
+/**
+ * Type guard for LlmRequestEvent.
+ */
+export const isLlmRequestEvent = (e: SessionEvent): e is LlmRequestEvent =>
+  e.type === 'llm_request';
 
 // =============================================================================
 // Log Types
