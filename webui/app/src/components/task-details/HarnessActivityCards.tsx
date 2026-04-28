@@ -33,10 +33,16 @@ export interface SubAgentActivityCardProps {
   subAgentId: string;
   /** Parent session that spawned this sub-agent */
   parentSessionId: string;
-  /** Type of the inner event being relayed */
-  innerEventType: string;
-  /** Brief summary of the inner event */
-  innerEventSummary: string;
+  /** Latest activity summary (from VM) */
+  latestActivity: string;
+  /** Activity lines for display (like dashboard task cards) */
+  activityLines?: string[];
+  /** Sub-agent status */
+  status?: 'spawned' | 'running' | 'completed' | 'failed';
+  /** Number of events received */
+  eventCount?: number;
+  /** Whether sub-agent is still active */
+  isActive?: boolean;
   /** Timestamp string for display */
   timestamp: string;
   /** Whether the card is dimmed (after fork point) */
@@ -46,14 +52,24 @@ export interface SubAgentActivityCardProps {
 }
 
 /**
+ * Status dot color mapping for sub-agent status.
+ */
+const STATUS_DOT_COLORS: Record<string, string> = {
+  spawned: 'bg-yellow-400',
+  running: 'bg-green-400',
+  completed: 'bg-gray-400',
+  failed: 'bg-red-400',
+};
+
+/**
  * Activity card for sub-agent lifecycle events.
  *
- * Shows the sub-agent identity, current status, and a preview of the inner
- * event being relayed from the child session.
+ * Shows the sub-agent identity, current status badge, latest activity,
+ * and event count. Accumulates state from the SubAgentCardVM.
  */
 export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Element {
-  const title = () =>
-    `[Sub-Agent ${props.subAgentId}] ${props.innerEventType}: ${props.innerEventSummary}`;
+  const title = () => `Sub-Agent: ${props.latestActivity}`;
+  const statusDotColor = () => STATUS_DOT_COLORS[props.status ?? 'spawned'] ?? 'bg-gray-400';
 
   return (
     <ActivityCard
@@ -62,29 +78,25 @@ export function SubAgentActivityCard(props: SubAgentActivityCardProps): JSX.Elem
       timestamp={props.timestamp}
       isDimmed={props.isDimmed ?? false}
     >
-      <div class="space-y-2" data-testid="sub-agent-card">
-        <div class="flex items-center gap-2">
-          <span class="text-xs font-mono text-indigo-400 bg-indigo-400/10 px-1.5 py-0.5 rounded">
-            {props.subAgentId}
-          </span>
-          <span class="text-xs text-gray-500">from</span>
-          <span class="text-xs font-mono text-gray-400">{props.parentSessionId}</span>
-        </div>
-        <div class="text-sm text-gray-300">
-          <span class="text-indigo-300 font-medium">{props.innerEventType}</span>
-          <Show when={props.innerEventSummary}>
-            <span class="text-gray-500 mx-1.5">:</span>
-            <span>{props.innerEventSummary}</span>
+      <div class="space-y-1.5" data-testid="sub-agent-card">
+        <div class="flex items-center gap-2 text-xs">
+          <span class={`inline-block w-1.5 h-1.5 rounded-full ${statusDotColor()}`} />
+          <span class="font-mono text-indigo-400/80 text-[10px]">{props.subAgentId}</span>
+          <Show when={props.eventCount && props.eventCount > 0}>
+            <span class="text-text-ghost">{'\u00B7'}</span>
+            <span class="text-text-ghost">{props.eventCount} events</span>
           </Show>
         </div>
         <Show when={props.onDrillDown}>
           <button
-            class="text-xs text-indigo-400 hover:text-indigo-300 mt-2 flex items-center gap-1"
+            class="mt-2 flex items-center gap-1.5 text-xs font-medium text-indigo-400 hover:text-indigo-300 bg-indigo-400/10 hover:bg-indigo-400/20 px-2 py-1 rounded transition-colors"
             onClick={() => props.onDrillDown?.(props.subAgentId)}
             data-testid="sub-agent-drill-down"
           >
-            <span>{'\u2192'}</span>
-            <span>View sub-agent activity</span>
+            <span>View activity</span>
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+            </svg>
           </button>
         </Show>
       </div>

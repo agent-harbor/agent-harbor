@@ -18,6 +18,7 @@
  * - Empty summary
  * - Dimmed state (after fork point)
  * - Short model names (various formats)
+ * - Compact card comparison (session-tied vs inline side-by-side)
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -249,6 +250,57 @@ export const ShortModelNames: Story = {
         outputTokens={2200}
         isSessionTied={true}
         timestamp="10:33:45"
+      />
+    </div>
+  ),
+};
+
+/**
+ * Compact card comparison — session-tied cards stacked with an inline auxiliary.
+ * Demonstrates the density of the new 2-row card layout.
+ */
+export const CompactCardComparison: Story = {
+  render: () => (
+    <div class="space-y-2">
+      <LlmRequestCard
+        model="claude-opus-4-20250514"
+        messageCount={12}
+        responseSummary="Analyzing the codebase and implementing the auth module with OAuth2 support."
+        hasToolCalls={true}
+        inputTokens={8432}
+        outputTokens={1256}
+        isSessionTied={true}
+        timestamp="10:23:15"
+      />
+      <LlmRequestCard
+        model="claude-haiku-3-20250514"
+        messageCount={2}
+        responseSummary="Summarized file contents."
+        hasToolCalls={false}
+        inputTokens={1500}
+        outputTokens={320}
+        isSessionTied={false}
+        timestamp="10:23:45"
+      />
+      <LlmRequestCard
+        model="claude-sonnet-4-20250514"
+        messageCount={8}
+        responseSummary="Refactored the validation logic into shared middleware across all API handlers."
+        hasToolCalls={true}
+        inputTokens={5200}
+        outputTokens={2100}
+        isSessionTied={true}
+        timestamp="10:24:30"
+      />
+      <LlmRequestCard
+        model="claude-opus-4-20250514"
+        messageCount={3}
+        responseSummary=""
+        hasToolCalls={false}
+        inputTokens={2400}
+        outputTokens={150}
+        isSessionTied={true}
+        timestamp="10:25:00"
       />
     </div>
   ),
