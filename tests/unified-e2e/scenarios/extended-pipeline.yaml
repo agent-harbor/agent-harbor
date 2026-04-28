@@ -1,0 +1,683 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Extended pipeline scenario for the LLM API Proxy.
+#
+# Drives 6 roles through a 3-milestone loop with review rejection on M0:
+#   Phase 1:  Manager Agent selects PLANNING strategy
+#   Phase 2:  Implementation (M0) — auth module
+#   Phase 3:  Coordinator (M0) — selects code_quality reviewer
+#   Phase 4:  Reviewer (M0) — finds issues, recommends fixes
+#   Phase 5:  Supervisor (M0) — CONTINUE_DEVELOPMENT (fix issues)
+#   Phase 6:  Implementation (M0, attempt 2) — applies fixes
+#   Phase 7:  Coordinator (M0, attempt 2) — selects code_quality reviewer
+#   Phase 8:  Reviewer (M0, attempt 2) — approves
+#   Phase 9:  Supervisor (M0) — CONTINUE_DEVELOPMENT (move to M1)
+#   Phase 10: Implementation (M1) — database module
+#   Phase 11: Coordinator (M1) — selects code_quality + security reviewers
+#   Phase 12: Reviewer code_quality (M1) — approves
+#   Phase 13: Reviewer security (M1) — approves
+#   Phase 14: Supervisor (M1) — CONTINUE_DEVELOPMENT (move to M2)
+#   Phase 15: Implementation (M2) — API endpoints
+#   Phase 16: Coordinator (M2) — selects code_quality reviewer
+#   Phase 17: Reviewer (M2) — approves
+#   Phase 18: Supervisor (M2) — DEVELOPMENT_COMPLETE
+#
+# Role matching uses API key pattern (test-key-<role>) or initial prompt content.
+
+name: extended-pipeline
+tags: ['e2e', 'unified', 'extended', '3-milestone', 'review-rejection']
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    manager_agent:
+      llmApiStyle: anthropic
+    implementation:
+      llmApiStyle: anthropic
+    coordinator:
+      llmApiStyle: anthropic
+    reviewer_code_quality:
+      llmApiStyle: anthropic
+    reviewer_security:
+      llmApiStyle: anthropic
+    supervisor:
+      llmApiStyle: anthropic
+
+timeline:
+  # =============================================================
+  # Phase 1: Manager Agent — Strategy Selection
+  # =============================================================
+
+  - role: manager_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Analyzed workspace. Feature.milestones.org defines three milestones:
+              M0 (Auth Module), M1 (Database Module), M2 (API Endpoints).
+              This is a multi-milestone backend initiative requiring sequential delivery.
+
+              Strategy: PLANNING
+              Reasoning: 3-milestone initiative requiring implementation, review, and approval for each.
+  - role: manager_agent
+    complete: true
+
+  # =============================================================
+  # Phase 2: Implementation Agent — M0 (Auth Module)
+  # =============================================================
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Starting M0 (Auth Module). Deliverables: src/auth.py with authenticate()
+              and authorize() functions, plus tests. Implementing now.
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'src/auth.py'
+        content: |
+          """Auth module — M0 deliverable."""
+
+
+          def authenticate(token: str) -> bool:
+              """Validate an authentication token."""
+              return len(token) > 0
+
+
+          def authorize(user_id: str, resource: str) -> bool:
+              """Check if user has access to the resource."""
+              return user_id != "" and resource != ""
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'tests/test_auth.py'
+        content: |
+          """Tests for the auth module."""
+          from src.auth import authenticate, authorize
+
+
+          def test_authenticate_valid():
+              assert authenticate("valid-token") is True
+
+
+          def test_authorize_valid():
+              assert authorize("user-1", "/api/data") is True
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Files created. Running tests.
+
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      args:
+        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_auth.py -v'
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Tests pass. M0 auth module ready for review:
+              - src/auth.py: authenticate() and authorize() implemented
+              - tests/test_auth.py: 2 test cases passing
+  - role: implementation
+    complete: true
+
+  # =============================================================
+  # Phase 3: Coordinator Agent — M0 Review Assignment
+  # =============================================================
+
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M0 changes: src/auth.py (new, 12 lines) and tests/test_auth.py (new, 10 lines).
+              Auth module needs code quality review to verify correctness.
+
+              Outcome: request_reviews
+              Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "New auth module needs quality review"}]
+  - role: coordinator
+    complete: true
+
+  # =============================================================
+  # Phase 4: Code Quality Reviewer — M0 Review (REJECTION)
+  # =============================================================
+
+  - role: reviewer_code_quality
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Code review for M0 (Auth Module):
+
+              src/auth.py:
+              - authenticate() has no error handling for None/invalid token types
+              - authorize() lacks proper permission checks — returns True for any non-empty input
+              - Missing error handling for malformed tokens
+
+              tests/test_auth.py:
+              - No negative test cases (invalid token, empty user, None inputs)
+              - Missing edge case coverage
+
+              Verdict: needs_fixes
+              Fixes: ["Add error handling for None/invalid token types in authenticate()", "Add negative test cases for invalid inputs"]
+              Blocking issues: ["Missing error handling in authenticate() could cause runtime crashes"]
+              Comments: The core structure is good but missing error handling is a blocking concern.
+  - role: reviewer_code_quality
+    complete: true
+
+  # =============================================================
+  # Phase 5: Supervisor Agent — M0 Decision (Rework)
+  # =============================================================
+
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M0 (Auth Module) review result: needs_fixes.
+              Reviewer identified missing error handling in authenticate() that could
+              cause runtime crashes. This must be addressed before proceeding.
+
+              Decision: CONTINUE_DEVELOPMENT
+              Reasoning: Fix the missing error handling in authenticate() and add
+              negative test cases as recommended by the reviewer. Then re-submit for review.
+  - role: supervisor
+    complete: true
+
+  # =============================================================
+  # Phase 6: Implementation Agent — M0 (Attempt 2, Fixes)
+  # =============================================================
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Addressing reviewer feedback: adding error handling for None/invalid
+              token types in authenticate() and negative test cases.
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'src/auth.py'
+        content: |
+          """Auth module — M0 deliverable."""
+
+
+          def authenticate(token: str) -> bool:
+              """Validate an authentication token."""
+              if token is None or not isinstance(token, str):
+                  raise ValueError("Token must be a non-null string")
+              return len(token) > 0
+
+
+          def authorize(user_id: str, resource: str) -> bool:
+              """Check if user has access to the resource."""
+              if not user_id or not resource:
+                  return False
+              return True
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'tests/test_auth.py'
+        content: |
+          """Tests for the auth module."""
+          import pytest
+          from src.auth import authenticate, authorize
+
+
+          def test_authenticate_valid():
+              assert authenticate("valid-token") is True
+
+
+          def test_authenticate_empty():
+              assert authenticate("") is False
+
+
+          def test_authenticate_none():
+              with pytest.raises(ValueError):
+                  authenticate(None)
+
+
+          def test_authorize_valid():
+              assert authorize("user-1", "/api/data") is True
+
+
+          def test_authorize_empty_user():
+              assert authorize("", "/api/data") is False
+
+
+          def test_authorize_empty_resource():
+              assert authorize("user-1", "") is False
+
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      args:
+        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_auth.py -v'
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Fixes applied. Error handling added to authenticate(), negative tests added.
+              All 6 tests pass. Re-submitting for review.
+  - role: implementation
+    complete: true
+
+  # =============================================================
+  # Phase 7: Coordinator Agent — M0 Review Assignment (Attempt 2)
+  # =============================================================
+
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M0 rework: src/auth.py updated with error handling, tests/test_auth.py
+              expanded from 2 to 6 test cases. Re-assigning for code quality review.
+
+              Outcome: request_reviews
+              Reviewers: [{"type": "code_quality", "priority": "high", "reason": "Rework after rejection — verify fixes"}]
+  - role: coordinator
+    complete: true
+
+  # =============================================================
+  # Phase 8: Code Quality Reviewer — M0 Review (Attempt 2, APPROVAL)
+  # =============================================================
+
+  - role: reviewer_code_quality
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Re-review for M0 (Auth Module):
+
+              src/auth.py:
+              - ValueError raised for None tokens — addresses previous concern
+              - authorize() now properly returns False for empty inputs
+              - Error handling is correct and complete
+
+              tests/test_auth.py:
+              - 6 test cases covering valid, empty, and None inputs
+              - pytest.raises used correctly for exception testing
+
+              Verdict: approved
+              Fixes: []
+              Blocking issues: []
+              Comments: All previous concerns addressed. Error handling is solid.
+  - role: reviewer_code_quality
+    complete: true
+
+  # =============================================================
+  # Phase 9: Supervisor Agent — M0 Decision (Advance to M1)
+  # =============================================================
+
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M0 (Auth Module) re-review: approved. Error handling fixes verified.
+              Advancing to M1 (Database Module).
+
+              Decision: CONTINUE_DEVELOPMENT
+              Reasoning: M0 approved after rework. Next milestone: M1 (Database Module).
+  - role: supervisor
+    complete: true
+
+  # =============================================================
+  # Phase 10: Implementation Agent — M1 (Database Module)
+  # =============================================================
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Starting M1 (Database Module). Deliverables: src/database.py with
+              connect() and query() functions, plus tests.
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'src/database.py'
+        content: |
+          """Database module — M1 deliverable."""
+
+
+          class Database:
+              """Simple database connection wrapper."""
+
+              def __init__(self, connection_string: str):
+                  if not connection_string:
+                      raise ValueError("Connection string required")
+                  self.connection_string = connection_string
+                  self.connected = False
+
+              def connect(self) -> bool:
+                  """Establish database connection."""
+                  self.connected = True
+                  return True
+
+              def query(self, sql: str) -> list:
+                  """Execute a SQL query."""
+                  if not self.connected:
+                      raise RuntimeError("Not connected")
+                  if not sql or not isinstance(sql, str):
+                      raise ValueError("Invalid query")
+                  return []
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'tests/test_database.py'
+        content: |
+          """Tests for the database module."""
+          import pytest
+          from src.database import Database
+
+
+          def test_connect():
+              db = Database("sqlite:///test.db")
+              assert db.connect() is True
+
+
+          def test_query_without_connect():
+              db = Database("sqlite:///test.db")
+              with pytest.raises(RuntimeError):
+                  db.query("SELECT 1")
+
+
+          def test_query_valid():
+              db = Database("sqlite:///test.db")
+              db.connect()
+              result = db.query("SELECT 1")
+              assert isinstance(result, list)
+
+
+          def test_empty_connection_string():
+              with pytest.raises(ValueError):
+                  Database("")
+
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      args:
+        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_database.py -v'
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M1 complete. Database module with connect() and query(), 4 tests passing.
+              Ready for review.
+  - role: implementation
+    complete: true
+
+  # =============================================================
+  # Phase 11: Coordinator Agent — M1 Review Assignment (Two Reviewers)
+  # =============================================================
+
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M1 changes: src/database.py (new, Database class with connect/query)
+              and tests/test_database.py (4 tests). Database code needs both code
+              quality and security review due to SQL handling.
+
+              Outcome: request_reviews
+              Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "New database module"}, {"type": "security", "priority": "high", "reason": "SQL query handling requires security audit"}]
+  - role: coordinator
+    complete: true
+
+  # =============================================================
+  # Phase 12: Code Quality Reviewer — M1 Review
+  # =============================================================
+
+  - role: reviewer_code_quality
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Code review for M1 (Database Module):
+
+              src/database.py:
+              - Clean class structure with proper __init__ validation
+              - Error handling for unconnected queries and invalid SQL
+              - Type hints present
+
+              tests/test_database.py:
+              - 4 tests covering connect, query, error paths
+              - Good use of pytest.raises
+
+              Verdict: approved
+              Fixes: []
+              Blocking issues: []
+              Comments: Well-structured module with proper error handling.
+  - role: reviewer_code_quality
+    complete: true
+
+  # =============================================================
+  # Phase 13: Security Reviewer — M1 Review
+  # =============================================================
+
+  - role: reviewer_security
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Security review for M1 (Database Module):
+
+              src/database.py:
+              - query() accepts raw SQL strings — acceptable for this abstraction layer
+              - Connection string validation present (rejects empty strings)
+              - No credential leakage in error messages
+              - No SQL injection risk at this abstraction level
+
+              Verdict: approved
+              Fixes: []
+              Blocking issues: []
+              Comments: Security posture is acceptable. SQL parameterization should
+              be enforced at the application layer above this module.
+  - role: reviewer_security
+    complete: true
+
+  # =============================================================
+  # Phase 14: Supervisor Agent — M1 Decision (Advance to M2)
+  # =============================================================
+
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M1 (Database Module): approved by both code_quality and security reviewers.
+              Advancing to M2 (API Endpoints).
+
+              Decision: CONTINUE_DEVELOPMENT
+              Reasoning: M1 approved by all reviewers. Next milestone: M2 (API Endpoints).
+  - role: supervisor
+    complete: true
+
+  # =============================================================
+  # Phase 15: Implementation Agent — M2 (API Endpoints)
+  # =============================================================
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Starting M2 (API Endpoints). Deliverables: src/api.py with route
+              handlers using the auth and database modules, plus tests.
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'src/api.py'
+        content: |
+          """API endpoints module — M2 deliverable."""
+          from src.auth import authenticate, authorize
+          from src.database import Database
+
+
+          def handle_request(token: str, user_id: str, resource: str) -> dict:
+              """Process an authenticated API request."""
+              if not authenticate(token):
+                  return {"status": 401, "error": "Unauthorized"}
+              if not authorize(user_id, resource):
+                  return {"status": 403, "error": "Forbidden"}
+              return {"status": 200, "data": resource}
+
+
+          def health_check() -> dict:
+              """Return API health status."""
+              return {"status": 200, "healthy": True}
+
+  - role: implementation
+    agentToolUse:
+      toolName: writeFile
+      args:
+        path: 'tests/test_api.py'
+        content: |
+          """Tests for the API endpoints module."""
+          from src.api import handle_request, health_check
+
+
+          def test_handle_request_valid():
+              result = handle_request("valid-token", "user-1", "/data")
+              assert result["status"] == 200
+
+
+          def test_handle_request_invalid_token():
+              result = handle_request("", "user-1", "/data")
+              assert result["status"] == 401
+
+
+          def test_handle_request_unauthorized():
+              result = handle_request("valid-token", "", "/data")
+              assert result["status"] == 403
+
+
+          def test_health_check():
+              result = health_check()
+              assert result["healthy"] is True
+
+  - role: implementation
+    agentToolUse:
+      toolName: runCmd
+      args:
+        cmd: 'ah agent followers run --repo . --fence --all -- python -m pytest tests/test_api.py -v'
+
+  - role: implementation
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M2 complete. API endpoints with auth integration, 4 tests passing.
+              Ready for review.
+  - role: implementation
+    complete: true
+
+  # =============================================================
+  # Phase 16: Coordinator Agent — M2 Review Assignment
+  # =============================================================
+
+  - role: coordinator
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              M2 changes: src/api.py (new, route handlers integrating auth and database).
+              Standard code quality review is sufficient.
+
+              Outcome: request_reviews
+              Reviewers: [{"type": "code_quality", "priority": "normal", "reason": "API endpoint integration review"}]
+  - role: coordinator
+    complete: true
+
+  # =============================================================
+  # Phase 17: Code Quality Reviewer — M2 Review
+  # =============================================================
+
+  - role: reviewer_code_quality
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Code review for M2 (API Endpoints):
+
+              src/api.py:
+              - Clean integration of auth module (authenticate + authorize)
+              - Proper HTTP status codes (401, 403, 200)
+              - health_check endpoint is simple and correct
+
+              tests/test_api.py:
+              - 4 tests covering valid, invalid token, unauthorized, and health check
+              - Good coverage of error paths
+
+              Verdict: approved
+              Fixes: []
+              Blocking issues: []
+              Comments: Clean integration layer. All three modules work together correctly.
+  - role: reviewer_code_quality
+    complete: true
+
+  # =============================================================
+  # Phase 18: Supervisor Agent — Final Decision (DEVELOPMENT_COMPLETE)
+  # =============================================================
+
+  - role: supervisor
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Final status for the Auth-Database-API initiative:
+
+              M0 (Auth Module): completed, approved after rework
+              - src/auth.py: authenticate() and authorize() with error handling
+              - tests/test_auth.py: 6 tests passing
+
+              M1 (Database Module): completed, approved by code_quality + security
+              - src/database.py: Database class with connect() and query()
+              - tests/test_database.py: 4 tests passing
+
+              M2 (API Endpoints): completed, approved
+              - src/api.py: handle_request() and health_check() integrating auth
+              - tests/test_api.py: 4 tests passing
+
+              All 3 milestones complete. All reviews approved. No blocking issues.
+
+              Decision: DEVELOPMENT_COMPLETE
+              Reasoning: All milestones (M0, M1, M2) implemented, reviewed, and approved.
+              M0 required one rework cycle for error handling. Initiative is complete.
+  - role: supervisor
+    complete: true
+
+expect:
+  exitCode: 0
