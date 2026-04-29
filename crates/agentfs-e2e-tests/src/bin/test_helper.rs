@@ -230,6 +230,7 @@ fn handle_unix_command(command: &str, test_args: &[String]) -> bool {
         "mmap-rw-ops" => special::test_mmap_rw_ops(test_args),
         "link-perm-error-ops" => special::test_link_perm_error_ops(test_args),
         "symlink-target-ops" => special::test_symlink_target_ops(test_args),
+        "symlink-parent-traversal-ops" => special::test_symlink_parent_traversal_ops(test_args),
         "chdir-getcwd-ops" => special::test_chdir_getcwd_ops(test_args),
         "enotdir-matrix-ops" => special::test_enotdir_matrix_ops(test_args),
         "enametoolong-matrix-ops" => special::test_enametoolong_matrix_ops(test_args),
