@@ -27,6 +27,7 @@ export type SSEEventType =
   | 'thinking'
   | 'tool_execution'
   | 'file_edit'
+  | 'session'
   | 'error'
   | 'open'
   | 'close';
