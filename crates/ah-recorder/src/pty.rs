@@ -5,6 +5,7 @@
 //
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
+use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 use crate::format::{RecData, RecResize, RecSnapshot, Record};
 use crate::writer::{AhrWriter, now_ns};
 use anyhow::{Context, Result};
@@ -590,6 +591,10 @@ pub struct RecordingSession {
     writer: Option<Arc<Mutex<AhrWriter>>>,
     /// Terminal state tracker (unified with display state)
     recording_terminal_state: Option<std::rc::Rc<std::cell::RefCell<crate::TerminalState>>>,
+    /// Event fusion buffer for correlating snapshots with session events.
+    /// When present, snapshot notifications are routed through the buffer
+    /// for correlation with session watcher events before being written.
+    fusion_buffer: Option<EventFusionBuffer>,
 }
 
 impl RecordingSession {
@@ -627,6 +632,7 @@ impl RecordingSession {
             rx,
             writer: writer_arc,
             recording_terminal_state,
+            fusion_buffer: None,
         };
         debug!(
             "RecordingSession created with PTY writer: {:?}",
@@ -638,6 +644,84 @@ impl RecordingSession {
     /// Get the current global byte offset from the AHR writer
     pub fn current_byte_offset(&self) -> u64 {
         self.writer.as_ref().map(|w| w.lock().unwrap().global_byte_off()).unwrap_or(0)
+    }
+
+    /// Enable the event fusion buffer with the given configuration.
+    ///
+    /// When enabled, snapshot notifications are routed through the fusion buffer
+    /// for correlation with session watcher events. This produces richer AHR
+    /// records that link snapshots to the agent events that triggered them.
+    pub fn enable_fusion_buffer(&mut self, config: FusionConfig) {
+        debug!("Enabling event fusion buffer");
+        self.fusion_buffer = Some(EventFusionBuffer::new(config));
+    }
+
+    /// Feed a session event into the fusion buffer from an external source
+    /// (e.g., the session watcher in ah-agents).
+    ///
+    /// Returns records to write to the AHR file if correlation completes.
+    /// The caller is responsible for writing these records.
+    pub fn feed_session_event(
+        &mut self,
+        tool_use_id: Option<&str>,
+        event_kind_tag: u8,
+        payload: Vec<u8>,
+        expects_snapshot: bool,
+    ) -> Result<()> {
+        if let Some(ref mut buf) = self.fusion_buffer {
+            let output = buf.register_session_event(
+                tool_use_id,
+                event_kind_tag,
+                payload,
+                expects_snapshot,
+            );
+            self.write_fusion_output(output)?;
+        }
+        Ok(())
+    }
+
+    /// Register an expected event from the LLM proxy in the fusion buffer.
+    pub fn register_expected_event(
+        &mut self,
+        tool_use_id: &str,
+        tool_name: &str,
+        event_index: u32,
+    ) {
+        if let Some(ref mut buf) = self.fusion_buffer {
+            buf.register_expected_event(tool_use_id, tool_name, event_index);
+        }
+    }
+
+    /// Flush timed-out pending items from the fusion buffer.
+    ///
+    /// Should be called periodically (e.g., every second) to ensure events
+    /// that have been waiting too long for their counterpart are emitted.
+    pub fn flush_fusion_timed_out(&mut self) -> Result<()> {
+        if let Some(ref mut buf) = self.fusion_buffer {
+            let output = buf.flush_timed_out();
+            self.write_fusion_output(output)?;
+        }
+        Ok(())
+    }
+
+    /// Flush all remaining items from the fusion buffer (called at session end).
+    pub fn flush_fusion_all(&mut self) -> Result<()> {
+        if let Some(ref mut buf) = self.fusion_buffer {
+            let output = buf.flush_all();
+            self.write_fusion_output(output)?;
+        }
+        Ok(())
+    }
+
+    /// Write all records from a FusionOutput to the AHR writer.
+    fn write_fusion_output(&self, output: FusionOutput) -> Result<()> {
+        if output.is_empty() {
+            return Ok(());
+        }
+        for record in output.records {
+            self.append_record(record)?;
+        }
+        Ok(())
     }
 
     /// Append a record to the AHR writer
