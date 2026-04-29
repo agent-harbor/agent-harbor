@@ -610,6 +610,15 @@ def run_ah_sandbox(
         # Parse disk usage from the AH_BENCH_DU marker in stdout.
         disk_usage = _parse_du_marker(stdout_text)
 
+        # Show error details for failed runs.
+        if result.returncode != 0:
+            import re
+            ansi = re.compile(r'\x1b\[[0-9;]*m')
+            err_lines = [l for l in stderr_text.splitlines()
+                         if "error" in l.lower() or "fail" in l.lower() or "not available" in l.lower()]
+            for line in err_lines[-3:]:
+                print(f"\n    {ansi.sub('', line).strip()}", file=sys.stderr)
+
         # Workspace integrity check for non-in-place modes.
         workspace_dirty = None
         if config.fs_snapshots != "disable":
@@ -754,6 +763,18 @@ def run_custom_script(
         stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
         phases = extract_phases_from_log(stderr_text)
         disk_usage = _parse_du_marker(stdout_text)
+
+        # Show error details for failed runs.
+        if result.returncode != 0:
+            # Extract the most relevant error lines from stderr.
+            err_lines = [l for l in stderr_text.splitlines()
+                         if "error" in l.lower() or "fail" in l.lower() or "not available" in l.lower()]
+            if err_lines:
+                # Strip ANSI codes for readability.
+                import re
+                ansi = re.compile(r'\x1b\[[0-9;]*m')
+                for line in err_lines[-3:]:
+                    print(f"      {ansi.sub('', line).strip()}", file=sys.stderr)
 
         workspace_dirty = None
         if config.fs_snapshots != "disable":
