@@ -36,13 +36,13 @@ server:
 
 timeline:
   # =============================================================
-  # Phase 1: Manager Agent (Start-Up Agent) selects strategy
+  # Phase 1: Manager Agent selects strategy and launches loop driver
   # =============================================================
   #
-  # The loop driver creates the first session with a startup prompt.
-  # The Manager Agent explores the workspace, reads memory and the
-  # milestone file, then selects the PLANNING strategy for the
-  # 2-milestone initiative.
+  # The manager agent analyzes the workspace, decides on the PLANNING
+  # strategy, and launches the loop driver via a shell command. The
+  # loop driver then creates implementation/coordinator/reviewer/
+  # supervisor sessions for each milestone.
 
   - role: manager_agent
     llmResponse:
@@ -57,31 +57,30 @@ timeline:
               - The current milestone is M0 with status: planned
 
               This is a multi-milestone initiative requiring sequential implementation
-              with review cycles. I recommend the PLANNING strategy to handle both
-              milestones through the full loop.
+              with review cycles. I'll start the loop driver with the PLANNING strategy.
 
-              I'll write my decision to the startup_decision.json file.
-
-  # Manager agent writes the startup decision file that the loop driver reads
+  # Manager agent launches the loop driver
   - role: manager_agent
     agentToolUse:
-      toolName: writeFile
-      toolCallId: startup-decision-write
+      toolName: runCmd
+      toolCallId: start-loop-driver
       args:
-        path: '.ah/startup_decision.json'
-        content: |
-          {
-            "strategy": "PLANNING",
-            "reasoning": "Multi-milestone initiative with 2 milestones (M0, M1) requiring sequential implementation, code review, and supervisor approval for each.",
-            "planningHints": {
-              "suggestedMilestones": [
-                "M0: Greeting Module - Create src/greeting.py with greet() function and tests",
-                "M1: Farewell Module - Create src/farewell.py with farewell() function and tests"
-              ],
-              "estimatedComplexity": "moderate"
-            }
-          }
-      result: 'File written: .ah/startup_decision.json'
+        cmd: 'node $AH_LOOP_DRIVER_SCRIPT run --strategy PLANNING --prompt "Implement the features described in Feature.milestones.org"'
+        description: 'Start the loop driver with PLANNING strategy'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: stdout
+            timeMs: 500
+            content: |
+              Loop Driver Configuration:
+                Strategy: PLANNING
+                Prompt: Implement the features described in Feature.milestones.org
+              Starting loop driver...
+          - type: completion
+            timeMs: 30000
+            exitCode: 0
+      result: 'Loop driver completed successfully'
       status: ok
 
   - role: manager_agent
@@ -89,7 +88,8 @@ timeline:
       - assistant:
           - relativeTime: 50
             content: |
-              Strategy decision written. Proceeding with PLANNING strategy.
+              The loop driver has completed the PLANNING strategy. All milestones
+              have been implemented and reviewed successfully.
 
   - role: manager_agent
     complete: true
