@@ -121,6 +121,12 @@ pub struct SessionFileEvent {
 
     /// Agent type that produced this entry
     pub agent_type: AgentType,
+
+    /// Sub-agent ID if this event originates from a sub-agent conversation.
+    /// Set to the tool_use_id of the Task/dispatch call that spawned the sub-agent.
+    /// Used to wrap these events in SubAgent SSE envelopes for the UI.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub_agent_id: Option<String>,
 }
 
 impl SessionFileEvent {
@@ -138,12 +144,19 @@ impl SessionFileEvent {
             file_offset,
             detected_at: Utc::now(),
             agent_type,
+            sub_agent_id: None,
         }
     }
 
     /// Add raw JSON content for debugging.
     pub fn with_raw_json(mut self, raw_json: String) -> Self {
         self.raw_json = Some(raw_json);
+        self
+    }
+
+    /// Mark this event as originating from a sub-agent conversation.
+    pub fn with_sub_agent_id(mut self, sub_agent_id: String) -> Self {
+        self.sub_agent_id = Some(sub_agent_id);
         self
     }
 

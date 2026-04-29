@@ -132,6 +132,26 @@ impl ClaudeCodeSessionWatcher {
             SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::ClaudeCode);
         event.raw_json = Some(json_line.to_string());
 
+        // Detect sub-agent activity: entries with isSidechain=true are from
+        // sub-agent conversations spawned by the Task tool. Tag them with the
+        // sub-agent ID derived from the entry's uuid lineage.
+        if entry.is_sidechain {
+            // The sub-agent ID is the parentUuid of the sidechain branch.
+            // This links the sub-agent events back to the Task tool_use that spawned them.
+            if let Some(ref parent) = entry.parent_uuid {
+                event.sub_agent_id = Some(parent.clone());
+            }
+        }
+
+        // Also detect Task tool_use entries — these mark the START of a sub-agent.
+        if let SessionEntryType::ToolUse { ref tool_name, ref tool_id, .. } = event.entry_type {
+            if tool_name == "Task" {
+                if let Some(id) = tool_id {
+                    event.sub_agent_id = Some(id.clone());
+                }
+            }
+        }
+
         Ok(event)
     }
 
