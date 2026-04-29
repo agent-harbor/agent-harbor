@@ -412,11 +412,14 @@ def warm_project(project: ProjectDef, repo_dir: Path, level: str = "full") -> No
         return
 
     print(f"  Warming build: {project.test_command[:60]}...")
-    subprocess.run(
-        project.test_command, shell=True, cwd=str(repo_dir),
-        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        timeout=600,
-    )
+    try:
+        subprocess.run(
+            project.test_command, shell=True, cwd=str(repo_dir),
+            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=1200,  # 20 minutes for large projects (CPython, rustc)
+        )
+    except subprocess.TimeoutExpired:
+        print(f"  WARNING: warmup build timed out (20min limit), continuing anyway")
 
 
 # ---------------------------------------------------------------------------
