@@ -651,6 +651,134 @@ def run_ah_sandbox(
 
 
 # ---------------------------------------------------------------------------
+# Custom script execution
+# ---------------------------------------------------------------------------
+
+
+def run_custom_script(
+    script_path: Path,
+    repo_dir: Path,
+    config: BenchConfig,
+    ah_binary: Path,
+    work_dir: Path,
+) -> RunResult:
+    """Run a custom user script in a project repo via ah agent sandbox.
+
+    For vanilla config, creates a git worktree and runs the script there.
+    For AH configs, runs through ``ah agent sandbox --fs-snapshots <provider>``.
+    The script receives the project repo as its working directory.
+    """
+    script_abs = script_path.resolve()
+
+    if config.in_place:
+        # Run directly in the repo.
+        spawn_ns = time.time_ns()
+        result = subprocess.run(
+            ["bash", str(script_abs)], cwd=str(repo_dir),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=TIMEOUT_SEC,
+        )
+        wall_ns = time.time_ns() - spawn_ns
+        return RunResult(
+            config_name="in-place", project_name=repo_dir.name,
+            wall_clock_ms=round(wall_ns / 1e6, 2),
+            exit_code=result.returncode,
+            phases={"command": round(wall_ns / 1e6, 2)},
+        )
+
+    if config.fs_snapshots is None:
+        # Vanilla: git worktree.
+        wt_path = None
+        phases: dict[str, float] = {}
+        spawn_ns = time.time_ns()
+        try:
+            wt_path = create_vanilla_worktree(repo_dir, work_dir, time.time_ns() % 100000)
+            t1 = time.time_ns()
+            phases["workspace_provision"] = round((t1 - spawn_ns) / 1e6, 2)
+
+            result = subprocess.run(
+                ["bash", str(script_abs)], cwd=str(wt_path),
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                timeout=TIMEOUT_SEC,
+            )
+            t2 = time.time_ns()
+            phases["command"] = round((t2 - t1) / 1e6, 2)
+
+            disk_usage = measure_dir_size(wt_path)
+
+            remove_vanilla_worktree(repo_dir, wt_path)
+            wt_path = None
+            t3 = time.time_ns()
+            phases["cleanup"] = round((t3 - t2) / 1e6, 2)
+
+            return RunResult(
+                config_name="vanilla", project_name=repo_dir.name,
+                wall_clock_ms=round((t3 - spawn_ns) / 1e6, 2),
+                exit_code=result.returncode, phases=phases,
+                disk_usage_bytes=disk_usage,
+            )
+        except Exception as e:
+            return RunResult(
+                config_name="vanilla", project_name=repo_dir.name,
+                wall_clock_ms=round((time.time_ns() - spawn_ns) / 1e6, 2),
+                exit_code=-1, phases=phases, error=str(e),
+            )
+        finally:
+            if wt_path and wt_path.exists():
+                remove_vanilla_worktree(repo_dir, wt_path)
+
+    # AH sandbox.
+    assert config.fs_snapshots is not None
+    cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
+    cmd += ["--fs-snapshots", config.fs_snapshots]
+    cmd += ["--"]
+    cmd += ["bash", str(script_abs)]
+
+    env = os.environ.copy()
+    env["RUST_LOG"] = "warn,ah::sandbox::phases=info,ah::agent::phases=info"
+    if "AH_FS_SNAPSHOTS_DAEMON_SOCKET" not in env:
+        socket = _find_daemon_socket(ah_binary)
+        if socket:
+            env["AH_FS_SNAPSHOTS_DAEMON_SOCKET"] = socket
+
+    try:
+        spawn_ns = time.time_ns()
+        result = subprocess.run(
+            cmd, cwd=str(repo_dir),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, timeout=TIMEOUT_SEC,
+        )
+        wall_ns = time.time_ns() - spawn_ns
+
+        stderr_text = result.stderr.decode(errors="replace") if result.stderr else ""
+        stdout_text = result.stdout.decode(errors="replace") if result.stdout else ""
+        phases = extract_phases_from_log(stderr_text)
+        disk_usage = _parse_du_marker(stdout_text)
+
+        workspace_dirty = None
+        if config.fs_snapshots != "disable":
+            workspace_dirty = check_workspace_clean(repo_dir)
+
+        return RunResult(
+            config_name=config.name, project_name=repo_dir.name,
+            wall_clock_ms=round(wall_ns / 1e6, 2),
+            exit_code=result.returncode, phases=phases,
+            disk_usage_bytes=disk_usage, workspace_dirty=workspace_dirty,
+        )
+    except subprocess.TimeoutExpired:
+        return RunResult(
+            config_name=config.name, project_name=repo_dir.name,
+            wall_clock_ms=round((time.time_ns() - spawn_ns) / 1e6, 2),
+            exit_code=-1, phases={}, error=f"timeout after {TIMEOUT_SEC}s",
+        )
+    except Exception as e:
+        return RunResult(
+            config_name=config.name, project_name=repo_dir.name,
+            wall_clock_ms=0, exit_code=-1, phases={}, error=str(e),
+        )
+
+
+# ---------------------------------------------------------------------------
 # Mock LLM server management
 # ---------------------------------------------------------------------------
 
@@ -1322,6 +1450,30 @@ def _parse_du_marker(stdout: str) -> int | None:
     return None
 
 
+def _find_main_checkout_cache() -> Path:
+    """Find the repo cache in the main git checkout.
+
+    In a worktree, resolves to the main checkout's resources/bench-repos/.
+    This ensures all worktrees share the same downloaded repos.
+    """
+    try:
+        # git rev-parse --git-common-dir gives the shared .git dir
+        # (same for main checkout and worktrees).
+        result = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "rev-parse", "--git-common-dir"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            common_git = Path(result.stdout.strip())
+            if not common_git.is_absolute():
+                common_git = (REPO_ROOT / common_git).resolve()
+            main_root = common_git.parent
+            return main_root / "resources" / "bench-repos"
+    except (subprocess.TimeoutExpired, Exception):
+        pass
+    return REPO_ROOT / "resources" / "bench-repos"
+
+
 def _format_bytes(b: int) -> str:
     for unit, div in [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10)]:
         if b >= div:
@@ -1367,6 +1519,12 @@ def main() -> None:
         "--tier", default=None, choices=["ci", "report", "full"],
         help="Run projects up to this tier: ci (fast ~2min), report (medium ~10min), full (all ~60+min)",
     )
+    parser.add_argument(
+        "--run-script", default=None, metavar="SCRIPT",
+        help="Run a custom script in each project repo via ah agent sandbox. "
+             "The script receives the project repo as cwd. Use with --projects "
+             "to select which repo. Reports timing and disk usage per config.",
+    )
 
     args = parser.parse_args()
 
@@ -1408,8 +1566,14 @@ def main() -> None:
 
     # Set up temp dirs.
     tmp_root = Path(tempfile.mkdtemp(prefix="ah-bench-"))
-    repo_cache = Path(args.repo_cache) if args.repo_cache else tmp_root / "repos"
+    # Repo cache: default to resources/bench-repos/ in the main checkout.
+    # This persists across runs and is shared with worktrees.
+    if args.repo_cache:
+        repo_cache = Path(args.repo_cache)
+    else:
+        repo_cache = _find_main_checkout_cache()
     repo_cache.mkdir(parents=True, exist_ok=True)
+    print(f"Repo cache: {repo_cache}")
     work_dir = tmp_root / "work"
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1426,6 +1590,60 @@ def main() -> None:
 
     logs_dir = tmp_root / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- Custom script mode ---
+    if args.run_script:
+        script_path = Path(args.run_script)
+        if not script_path.exists():
+            print(f"Error: script not found: {script_path}", file=sys.stderr)
+            sys.exit(1)
+
+        print(f"Custom script: {script_path}")
+        print()
+
+        for project_name, project in projects.items():
+            print(f"=== Project: {project_name} ({project.category}) ===")
+            default_repo_dir = clone_project(project, repo_cache)
+            warm_project(project, default_repo_dir, args.warmup_level)
+
+            warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
+
+            for config in configs:
+                repo_dir_for_config = _get_repo_dir_for_config(
+                    config, project, repo_cache, test_fs_roots, args.system_wide,
+                )
+                if repo_dir_for_config is None:
+                    print(f"  {config.name}: SKIPPED (test filesystem not available)")
+                    continue
+
+                fs_key = _CONFIG_FS_ROOTS.get(config.name, "default")
+                if fs_key not in warmed_dirs:
+                    repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        repo_dir = clone_project(project, repo_dir_for_config.parent)
+                        warm_project(project, repo_dir, args.warmup_level)
+                        warmed_dirs[fs_key] = repo_dir
+                    except subprocess.CalledProcessError:
+                        print(f"  {config.name}: SKIPPED (clone failed)")
+                        continue
+                else:
+                    repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
+
+                result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir)
+
+                status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
+                disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
+                phases_str = ""
+                if result.phases:
+                    phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
+                print(f"  {config.name:<22} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
+
+                if result.workspace_dirty:
+                    print(f"    WARNING: {result.workspace_dirty}", file=sys.stderr)
+
+            print()
+
+        return
 
     # Collect results.
     all_results: dict[str, dict[str, list[RunResult]]] = {}
