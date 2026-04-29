@@ -3,31 +3,33 @@
 
 //! Agent Session Capture Matrix E2E Tests
 //!
-//! This test matrix drives each supported third-party agent binary through a
-//! scenario via the LlmMockServer and verifies that session events are correctly
-//! captured, including sub-agent activity.
+//! This test matrix drives mock-agent through each supported agent's scenario
+//! via the REST server's task executor path (POST /api/v1/tasks), verifying
+//! that the full event pipeline is exercised and AHR files are written.
 //!
-//! For each agent (Claude Code, Codex, OpenCode, Goose):
-//! 1. Skip if the agent binary is not available
-//! 2. Start the LlmMockServer with the agent's scenario file
-//! 3. Start the REST server with `recordings_dir` configured
-//! 4. Launch the real agent binary pointing at the LlmMockServer for LLM calls
-//! 5. Wait for agent completion
-//! 6. Verify:
-//!    a. Native session file was produced
-//!    b. Events AHR file exists
-//!    c. Events can be reconstructed from AHR
+//! For each agent scenario (Claude Code, Codex, OpenCode):
+//! 1. Start a REST server with `recordings_dir` configured
+//! 2. Create a task via POST /api/v1/tasks with mock-agent replaying the scenario
+//! 3. Collect SSE events until the session completes
+//! 4. Verify:
+//!    a. AHR file exists and is non-empty
+//!    b. Events can be reconstructed from AHR
+//!    c. AHR event count is close to SSE event count
 //!    d. Paginated history endpoint returns events
-//!    e. (Claude Code only) Sub-agent events are tagged with sub_agent_id
+//!    e. Specific event types are present (tool_use, thought/log, etc.)
 
-use acp_client_runs_scenario::agent_types::AgentType;
-use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use acp_client_runs_scenario::port_allocator::allocate_port;
+use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
+    RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
+};
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_client::RestClient;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::Server;
 use anyhow::{Context, Result};
-use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
+use futures::StreamExt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -37,31 +39,18 @@ use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
 // Configuration
 // ---------------------------------------------------------------------------
 
-/// Configuration for a single agent test in the matrix.
+/// Configuration for a single agent scenario test in the matrix.
 struct AgentTestConfig {
     /// Human-readable name for logging.
     name: &'static str,
-    /// Binary to invoke (must be on PATH).
-    binary: &'static str,
-    /// Scenario file path relative to the crate's `scenarios/` directory.
+    /// Scenario file path relative to the crate's `scenarios/session_format/` directory.
     scenario: &'static str,
-    /// Environment variable name the agent reads for the LLM base URL.
-    llm_env_var: &'static str,
-    /// Environment variable name the agent reads for the API key.
-    api_key_env_var: &'static str,
-    /// Value to set for the API key env var.
-    api_key_value: &'static str,
-    /// Whether the agent expects `/v1` appended to the base URL.
-    ///
-    /// Some agents (OpenAI-style) expect the base URL to end without `/v1`
-    /// and will append it themselves. Others (Anthropic-style) use the URL
-    /// as-is.
-    llm_url_needs_v1: bool,
-    /// Extra command-line arguments to pass to the agent binary.
-    extra_args: Vec<&'static str>,
-    /// The API style this agent uses ("anthropic" or "openai"), used to
-    /// configure the proxy's agent-type flag.
-    agent_type: AgentType,
+    /// Minimum number of tool_use events expected.
+    min_tool_use_events: usize,
+    /// Whether the scenario includes thought/log events.
+    expect_thought_events: bool,
+    /// Minimum total events expected from the scenario.
+    min_total_events: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -69,7 +58,7 @@ struct AgentTestConfig {
 // ---------------------------------------------------------------------------
 
 /// Initialize tracing (idempotent).
-fn init() {
+fn init_tracing() {
     let _ = FmtSubscriber::builder()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -80,21 +69,30 @@ fn init() {
 
 /// Get the path to scenario files within this crate.
 fn scenarios_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/session_format")
 }
 
-/// Recursively find files matching any of the given extensions under `dir`.
-fn find_files_with_extensions(dir: &Path, extensions: &[&str]) -> Vec<PathBuf> {
+/// Locate the mock-agent binary (target/debug or on PATH).
+fn find_mock_agent_binary() -> Option<PathBuf> {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent()?.parent()?.parent()?;
+    let debug_bin = repo_root.join("target/debug/mock-agent");
+    if debug_bin.exists() {
+        return Some(debug_bin);
+    }
+    which::which("mock-agent").ok()
+}
+
+/// Recursively find all `.ahr` files under a directory.
+fn find_ahr_files(dir: &Path) -> Vec<PathBuf> {
     let mut results = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                results.extend(find_files_with_extensions(&path, extensions));
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if extensions.contains(&ext) {
-                    results.push(path);
-                }
+                results.extend(find_ahr_files(&path));
+            } else if path.extension().and_then(|e| e.to_str()) == Some("ahr") {
+                results.push(path);
             }
         }
     }
@@ -121,10 +119,8 @@ impl Drop for TestServerHandle {
     }
 }
 
-/// Start a REST server backed by the given SQLite database file.
-///
-/// Uses port 0 for dynamic allocation. Returns a handle that, when dropped,
-/// shuts the server down by aborting all background tasks.
+/// Start a REST server backed by the given SQLite database file with
+/// recordings_dir configured for AHR file output.
 async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<TestServerHandle> {
     std::fs::create_dir_all(recordings_dir).ok();
 
@@ -168,456 +164,463 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 /// Initialize a minimal git repo in the given directory.
 fn init_git_repo(dir: &Path) -> Result<()> {
     std::process::Command::new("git")
-        .args(["init"])
+        .args(["init", "--initial-branch=main"])
         .current_dir(dir)
         .output()
         .context("git init failed")?;
     std::process::Command::new("git")
-        .args(["config", "user.email", "test@test.com"])
-        .current_dir(dir)
-        .output()
-        .context("git config email failed")?;
-    std::process::Command::new("git")
-        .args(["config", "user.name", "Test"])
-        .current_dir(dir)
-        .output()
-        .context("git config name failed")?;
-    std::process::Command::new("git")
-        .args(["commit", "--allow-empty", "-m", "init"])
+        .args([
+            "-c",
+            "user.email=test@e2e.test",
+            "-c",
+            "user.name=E2E Test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ])
         .current_dir(dir)
         .output()
         .context("git commit failed")?;
     Ok(())
 }
 
+/// Create a task via the REST API with mock-agent replaying the given scenario.
+/// Returns the first session ID.
+async fn create_task_with_scenario(
+    client: &RestClient,
+    scenario_path: &Path,
+    mock_agent_binary: &Path,
+    working_dir: &Path,
+) -> Result<String> {
+    let launch_cmd = AcpLaunchCommand {
+        binary: mock_agent_binary.to_path_buf(),
+        args: vec![
+            "--disable-follower".to_string(),
+            "--scenario".to_string(),
+            scenario_path.to_string_lossy().to_string(),
+        ],
+    };
+
+    let agent = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Acp,
+            version: "test".to_string(),
+        },
+        model: "test-model".to_string(),
+        count: 1,
+        settings: Default::default(),
+        display_name: Some("Session Capture Matrix Agent".to_string()),
+        acp_stdio_launch_command: Some(launch_cmd),
+    };
+
+    let request = CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: "Test session capture".to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(working_dir.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        agents: vec![agent],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None, // Native executor (default) -- launches agent directly
+        labels: Default::default(),
+        webhooks: vec![],
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    };
+
+    let response = client
+        .create_task(&request)
+        .await
+        .context("Failed to create task")?;
+
+    response
+        .session_ids
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No session IDs returned from create_task"))
+}
+
+/// Collect events from the SSE stream until a terminal status event is seen
+/// or a timeout is reached. Returns `serde_json::Value` representations.
+async fn collect_events_until_complete(
+    client: &RestClient,
+    session_id: &str,
+    timeout: Duration,
+) -> Result<Vec<serde_json::Value>> {
+    let mut stream = client
+        .stream_session_events(session_id)
+        .await
+        .context("Failed to open SSE stream")?;
+
+    let mut events: Vec<serde_json::Value> = Vec::new();
+    let grace = Duration::from_millis(500);
+    let mut terminal_seen = false;
+
+    loop {
+        let current_timeout = if terminal_seen { grace } else { timeout };
+        match tokio::time::timeout(current_timeout, stream.next()).await {
+            Ok(Some(Ok(api_event))) => {
+                let value = serde_json::to_value(&api_event)
+                    .context("Failed to serialize SessionEvent to Value")?;
+                tracing::debug!("SSE event: {}", value);
+
+                let is_terminal = matches!(
+                    &api_event,
+                    ApiSessionEvent::Status(s) if matches!(
+                        s.status,
+                        SessionStatus::Completed
+                            | SessionStatus::Failed
+                            | SessionStatus::Cancelled
+                    )
+                );
+
+                events.push(value);
+
+                if is_terminal {
+                    tracing::info!("Terminal status seen after {} events", events.len());
+                    terminal_seen = true;
+                }
+            }
+            Ok(Some(Err(e))) => {
+                tracing::warn!("SSE error: {}", e);
+                break;
+            }
+            Ok(None) => {
+                tracing::info!("SSE stream closed after {} events", events.len());
+                break;
+            }
+            Err(_) => {
+                if terminal_seen {
+                    tracing::debug!("Grace period expired, finishing collection");
+                } else {
+                    tracing::warn!("Timeout waiting for events ({:?})", timeout);
+                }
+                break;
+            }
+        }
+    }
+
+    Ok(events)
+}
+
+/// Extract the `"type"` tag from a serialized `SessionEvent` Value.
+fn event_type(v: &serde_json::Value) -> &str {
+    v.get("type").and_then(|t| t.as_str()).unwrap_or("unknown")
+}
+
 // ---------------------------------------------------------------------------
 // Core test logic
 // ---------------------------------------------------------------------------
 
-/// Run the session capture test for a single agent configuration.
+/// Run the session capture test for a single agent scenario configuration.
 ///
 /// This function:
-/// 1. Starts the LlmMockServer proxy with the agent's scenario
-/// 2. Starts a REST server with recordings_dir configured
-/// 3. Launches the real agent binary
-/// 4. Waits for agent completion
-/// 5. Verifies session capture artifacts (AHR files, history endpoint)
+/// 1. Starts a REST server with recordings_dir configured
+/// 2. Creates a task via POST /api/v1/tasks with mock-agent replaying the scenario
+/// 3. Collects SSE events until session completes
+/// 4. Verifies AHR files, event counts, and event types
+/// 5. Verifies paginated history endpoint
 async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
-    init();
+    init_tracing();
     tracing::info!("Test: agent_session_capture_{}", config.name);
 
     let scenario_path = scenarios_dir().join(config.scenario);
-    skip_if_path_missing!(
-        &scenario_path,
-        &format!(
-            "Session format scenario file not found: {}",
-            config.scenario
-        )
-    );
+    if !scenario_path.exists() {
+        tracing::warn!(
+            "SKIP: Scenario file not found: {}",
+            scenario_path.display()
+        );
+        return Ok(());
+    }
+
+    let mock_agent_binary = match find_mock_agent_binary() {
+        Some(b) => b,
+        None => {
+            tracing::warn!("SKIP: mock-agent binary not found (cargo build -p mock-agent)");
+            return Ok(());
+        }
+    };
 
     let temp_dir = tempfile::tempdir()?;
     let working_dir = temp_dir.path().join("workspace");
     std::fs::create_dir_all(&working_dir)?;
-
-    // Initialize a git repo in the working directory (agents often require it)
     init_git_repo(&working_dir)?;
 
     let recordings_dir = temp_dir.path().join("recordings");
     let db_path = temp_dir.path().join("session_capture.sqlite");
 
-    // --- Phase 1: Start LlmMockServer proxy ---
-
-    let proxy_port = allocate_port().await?;
-    tracing::info!(
-        "[{}] Allocated proxy port {}",
-        config.name,
-        proxy_port
-    );
-
-    let mut orchestrator = TestOrchestrator::new()
-        .with_working_dir(temp_dir.path())
-        .with_spawn_timeout(Duration::from_secs(60))
-        .with_health_check_timeout(Duration::from_secs(10));
-
-    let proxy = orchestrator
-        .spawn_proxy_for_agent(&scenario_path, proxy_port, config.agent_type, None)
-        .await?;
-
-    tracing::info!(
-        "[{}] Proxy started on port {} (PID: {})",
-        config.name,
-        proxy.port(),
-        proxy.pid()
-    );
-
-    // --- Phase 2: Start REST server with recordings_dir ---
+    // --- Phase 1: Start REST server with recordings_dir ---
 
     let server = start_test_server(&db_path, &recordings_dir).await?;
     let api_url = server.url();
     tracing::info!("[{}] REST server started at {}", config.name, api_url);
 
-    // --- Phase 3: Launch agent binary ---
+    let client = RestClient::from_url(&api_url, AuthConfig::default())?;
 
-    let llm_url = if config.llm_url_needs_v1 {
-        format!("http://localhost:{}/v1", proxy.port())
-    } else {
-        format!("http://localhost:{}", proxy.port())
-    };
+    // --- Phase 2: Create task via POST /api/v1/tasks ---
 
-    let mut cmd = tokio::process::Command::new(config.binary);
-    for arg in &config.extra_args {
-        cmd.arg(arg);
+    let session_id = create_task_with_scenario(
+        &client,
+        &scenario_path,
+        &mock_agent_binary,
+        &working_dir,
+    )
+    .await?;
+    tracing::info!(
+        "[{}] Task created, session_id = {}",
+        config.name,
+        session_id
+    );
+
+    // --- Phase 3: Collect SSE events until session completes ---
+
+    let events = collect_events_until_complete(
+        &client,
+        &session_id,
+        Duration::from_secs(60),
+    )
+    .await?;
+
+    // Log event type breakdown
+    let mut type_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    for ev in &events {
+        *type_counts.entry(event_type(ev)).or_default() += 1;
     }
-    cmd.env(config.llm_env_var, &llm_url)
-        .env(config.api_key_env_var, config.api_key_value)
-        .env("HOME", temp_dir.path())
-        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-        .current_dir(&working_dir)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    tracing::info!(
+        "[{}] Collected {} SSE events: {:?}",
+        config.name,
+        events.len(),
+        type_counts
+    );
 
-    match cmd.spawn() {
-        Ok(mut child) => {
-            let pid = child.id().unwrap_or(0);
-            tracing::info!("[{}] Agent spawned (PID: {})", config.name, pid);
+    // --- Phase 4: Verify event counts and types ---
 
-            // Wait for completion with timeout
-            match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
-                Ok(Ok(status)) => {
-                    tracing::info!(
-                        "[{}] Agent completed with status: {}",
-                        config.name,
-                        status
-                    );
-                }
-                Ok(Err(e)) => {
-                    tracing::warn!("[{}] Agent wait error: {}", config.name, e);
-                }
-                Err(_) => {
-                    tracing::warn!(
-                        "[{}] Agent did not complete within 120s timeout",
-                        config.name
-                    );
-                    let _ = child.kill().await;
-                }
-            }
+    assert!(
+        events.len() >= config.min_total_events,
+        "[{}] Expected at least {} total events, got {}. Types: {:?}",
+        config.name,
+        config.min_total_events,
+        events.len(),
+        type_counts
+    );
 
-            // --- Phase 4: Verify native session file ---
+    let tool_use_count = type_counts.get("tool_use").copied().unwrap_or(0);
+    assert!(
+        tool_use_count >= config.min_tool_use_events,
+        "[{}] Expected at least {} tool_use events, got {}. Types: {:?}",
+        config.name,
+        config.min_tool_use_events,
+        tool_use_count,
+        type_counts
+    );
 
-            let session_files = find_native_session_files(temp_dir.path(), config.agent_type);
-            if session_files.is_empty() {
-                tracing::warn!(
-                    "[{}] No native session files found. Agent may not write session \
-                     files in headless/print mode.",
-                    config.name
-                );
-            } else {
+    if config.expect_thought_events {
+        let thought_count = type_counts.get("thought").copied().unwrap_or(0)
+            + type_counts.get("log").copied().unwrap_or(0);
+        assert!(
+            thought_count >= 1,
+            "[{}] Expected at least 1 thought/log event, got {}. Types: {:?}",
+            config.name,
+            thought_count,
+            type_counts
+        );
+    }
+
+    // --- Phase 5: Verify AHR files ---
+
+    // Give the server a moment to flush AHR writes.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let ahr_files = find_ahr_files(&recordings_dir);
+    tracing::info!(
+        "[{}] Found {} AHR file(s) in recordings_dir",
+        config.name,
+        ahr_files.len()
+    );
+
+    assert!(
+        !ahr_files.is_empty(),
+        "[{}] Expected at least one AHR file in {}",
+        config.name,
+        recordings_dir.display()
+    );
+
+    // Check the per-session AHR file specifically
+    let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+    if events_ahr.exists() {
+        let ahr_size = std::fs::metadata(&events_ahr)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert!(
+            ahr_size > 0,
+            "[{}] AHR file exists but is empty: {}",
+            config.name,
+            events_ahr.display()
+        );
+
+        match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
+            Ok(ahr_events) => {
                 tracing::info!(
-                    "[{}] Found {} native session file(s)",
+                    "[{}] AHR has {} events (SSE had {})",
                     config.name,
-                    session_files.len()
+                    ahr_events.len(),
+                    events.len()
                 );
+
+                // AHR event count should be at least 85% of SSE event count.
+                // Some events (like initial status) may not be persisted to AHR.
+                let min_expected = (events.len() as f64 * 0.85) as usize;
+                if min_expected > 0 {
+                    assert!(
+                        ahr_events.len() >= min_expected.saturating_sub(1),
+                        "[{}] AHR event count ({}) should be >= 85% of SSE event count ({}). \
+                         Min expected: {}",
+                        config.name,
+                        ahr_events.len(),
+                        events.len(),
+                        min_expected
+                    );
+                }
             }
+            Err(e) => {
+                tracing::warn!(
+                    "[{}] Failed to reconstruct AHR events: {}",
+                    config.name,
+                    e
+                );
+                // Don't fail the test on AHR reconstruction errors -- the file
+                // may use a format version we don't fully handle yet.
+            }
+        }
+    } else {
+        tracing::info!(
+            "[{}] No per-session AHR file at {} (checking generic AHR files)",
+            config.name,
+            events_ahr.display()
+        );
+    }
 
-            // --- Phase 5: Verify AHR events and history endpoint ---
+    // --- Phase 6: Verify paginated history endpoint ---
 
-            // Look for AHR events files in the recordings directory.
-            // In the real pipeline, the REST server's session executor writes these.
-            // Since we launched the agent directly (not via REST task creation), AHR
-            // files may not be present -- this is expected. We verify the infrastructure
-            // is in place and check if any files were produced.
-            let ahr_files = find_files_with_extensions(&recordings_dir, &["ahr"]);
-            tracing::info!(
-                "[{}] Found {} AHR file(s) in recordings_dir",
-                config.name,
-                ahr_files.len()
+    let http = reqwest::Client::new();
+    let history_url = format!(
+        "{}/api/v1/sessions/{}/events/history?limit=50",
+        api_url, session_id
+    );
+
+    let resp = http
+        .get(&history_url)
+        .send()
+        .await
+        .context("Failed to query history endpoint")?;
+
+    if resp.status().is_success() {
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let history_count = body["events"]
+            .as_array()
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let total = body["total_count"].as_u64().unwrap_or(0);
+        tracing::info!(
+            "[{}] History endpoint: {} events (total: {})",
+            config.name,
+            history_count,
+            total
+        );
+
+        // History endpoint should return events if AHR file exists.
+        if events_ahr.exists() {
+            assert!(
+                history_count > 0,
+                "[{}] Paginated history endpoint returned 0 events but AHR file exists",
+                config.name
             );
-
-            for ahr_path in &ahr_files {
-                tracing::info!("[{}] AHR file: {}", config.name, ahr_path.display());
-                match ah_rest_server::ahr_events::reconstruct_session_events(ahr_path) {
-                    Ok(ahr_events) => {
-                        tracing::info!(
-                            "[{}] AHR has {} events",
-                            config.name,
-                            ahr_events.len()
-                        );
-                        assert!(
-                            ahr_events.len() >= 2,
-                            "[{}] Should have at least 2 events in AHR, got {}",
-                            config.name,
-                            ahr_events.len()
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "[{}] Failed to reconstruct AHR events: {}",
-                            config.name,
-                            e
-                        );
-                    }
-                }
-            }
-
-            // Test paginated history endpoint.
-            // Since sessions are created directly (not via REST), the history
-            // endpoint may return empty results. We verify the endpoint is
-            // reachable and returns a well-formed response.
-            let http_client = reqwest::Client::new();
-            // Try to find a session ID from AHR file names (directory names under recordings_dir)
-            let session_ids: Vec<String> = if recordings_dir.exists() {
-                std::fs::read_dir(&recordings_dir)
-                    .ok()
-                    .map(|entries| {
-                        entries
-                            .flatten()
-                            .filter(|e| e.path().is_dir())
-                            .filter_map(|e| e.file_name().into_string().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-
-            for session_id in &session_ids {
-                let history_url = format!(
-                    "{}/api/v1/sessions/{}/events/history?limit=50",
-                    api_url, session_id
-                );
-                match http_client.get(&history_url).send().await {
-                    Ok(resp) => {
-                        if resp.status().is_success() {
-                            let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                            let count = body["events"]
-                                .as_array()
-                                .map(|a| a.len())
-                                .unwrap_or(0);
-                            tracing::info!(
-                                "[{}] History endpoint returned {} events for session {}",
-                                config.name,
-                                count,
-                                session_id
-                            );
-                        } else {
-                            tracing::info!(
-                                "[{}] History endpoint returned status {} for session {}",
-                                config.name,
-                                resp.status(),
-                                session_id
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            "[{}] Failed to query history endpoint: {}",
-                            config.name,
-                            e
-                        );
-                    }
-                }
-            }
-
-            // --- Phase 6: Sub-agent verification (Claude Code only) ---
-
-            if config.name == "claude_code" {
-                // The claude_code_all_events.yaml may include a Task tool call which
-                // spawns a sub-agent. Check if any AHR events have sub_agent_id set.
-                for ahr_path in &ahr_files {
-                    if let Ok(ahr_events) =
-                        ah_rest_server::ahr_events::reconstruct_session_events(ahr_path)
-                    {
-                        let sub_agent_events: Vec<_> = ahr_events
-                            .iter()
-                            .filter(|evt| {
-                                let json = serde_json::to_value(evt).unwrap_or_default();
-                                json.get("sub_agent_id")
-                                    .and_then(|v| v.as_str())
-                                    .is_some()
-                            })
-                            .collect();
-
-                        if !sub_agent_events.is_empty() {
-                            tracing::info!(
-                                "[claude_code] Found {} events with sub_agent_id",
-                                sub_agent_events.len()
-                            );
-                        } else {
-                            tracing::info!(
-                                "[claude_code] No sub_agent_id events found (sub-agent \
-                                 scenario may not have been triggered)"
-                            );
-                        }
-                    }
-                }
-            }
         }
-        Err(e) => {
-            tracing::warn!("[{}] Failed to spawn agent: {}", config.name, e);
-        }
+    } else {
+        tracing::info!(
+            "[{}] History endpoint returned status {}",
+            config.name,
+            resp.status()
+        );
     }
 
     // --- Cleanup ---
 
     drop(server);
-    if let Err(e) = proxy.kill().await {
-        tracing::warn!("[{}] Failed to kill proxy: {}", config.name, e);
-    }
-    orchestrator.cleanup().await?;
-
     tracing::info!("[{}] Session capture test completed", config.name);
     Ok(())
-}
-
-/// Find native session files produced by the agent under the given root directory.
-fn find_native_session_files(root: &Path, agent_type: AgentType) -> Vec<PathBuf> {
-    match agent_type {
-        AgentType::ClaudeCode => {
-            // Claude Code writes to $HOME/.claude/projects/.../*.jsonl
-            let claude_dir = root.join(".claude");
-            if claude_dir.exists() {
-                find_files_with_extensions(&claude_dir, &["jsonl"])
-            } else {
-                Vec::new()
-            }
-        }
-        AgentType::Codex => {
-            // Codex writes to $HOME/.codex/sessions/YYYY/MM/DD/<id>.rollout.jsonl
-            let all_jsonl = find_files_with_extensions(root, &["jsonl"]);
-            all_jsonl
-                .into_iter()
-                .filter(|p| p.to_string_lossy().ends_with(".rollout.jsonl"))
-                .collect()
-        }
-        AgentType::OpenCode => {
-            // OpenCode 1.1.x writes to $HOME/.local/share/opencode/storage/session/...
-            let opencode_storage = root
-                .join(".local")
-                .join("share")
-                .join("opencode")
-                .join("storage")
-                .join("session");
-            if opencode_storage.exists() {
-                find_files_with_extensions(&opencode_storage, &["json"])
-            } else {
-                find_files_with_extensions(root, &["json"])
-            }
-        }
-        AgentType::Goose => {
-            // Goose writes session data to $HOME/.config/goose/sessions/ or similar
-            find_files_with_extensions(root, &["jsonl", "json"])
-        }
-        _ => Vec::new(),
-    }
 }
 
 // ============================================================================
 // Test Matrix: Individual Agent Tests
 // ============================================================================
 
-/// Session capture E2E test for Claude Code.
+/// Session capture E2E test for Claude Code scenario.
 ///
-/// Drives the real `claude` binary through `claude_code_all_events.yaml`,
-/// verifying session event capture including potential sub-agent activity.
+/// Drives mock-agent through `claude_code_all_events.yaml`, verifying the full
+/// recording pipeline including tool_use and thought events.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_claude_code() -> Result<()> {
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
-
     run_agent_session_capture(AgentTestConfig {
         name: "claude_code",
-        binary: "claude",
-        scenario: "session_format/claude_code_all_events.yaml",
-        llm_env_var: "ANTHROPIC_BASE_URL",
-        api_key_env_var: "ANTHROPIC_API_KEY",
-        api_key_value: "test-session-capture",
-        llm_url_needs_v1: false,
-        extra_args: vec![
-            "--print",
-            "--dangerously-skip-permissions",
-            "Create a file named test.txt with content hello",
-        ],
-        agent_type: AgentType::ClaudeCode,
+        scenario: "claude_code_all_events.yaml",
+        min_tool_use_events: 1,
+        expect_thought_events: true,
+        min_total_events: 5,
     })
     .await
 }
 
-/// Session capture E2E test for Codex.
+/// Session capture E2E test for Codex scenario.
 ///
-/// Drives the real `codex` binary through `codex_all_events.yaml`,
-/// verifying session event capture.
+/// Drives mock-agent through `codex_all_events.yaml`, verifying the full
+/// recording pipeline including tool_use events.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_codex() -> Result<()> {
-    skip_if_binary_unavailable!("codex", "Test requires Codex binary");
-
     run_agent_session_capture(AgentTestConfig {
         name: "codex",
-        binary: "codex",
-        scenario: "session_format/codex_all_events.yaml",
-        llm_env_var: "OPENAI_BASE_URL",
-        api_key_env_var: "CODEX_API_KEY",
-        api_key_value: "test-session-capture",
-        llm_url_needs_v1: false,
-        extra_args: vec![
-            "--full-auto",
-            "Create a file named test.txt with content hello",
-        ],
-        agent_type: AgentType::Codex,
+        scenario: "codex_all_events.yaml",
+        min_tool_use_events: 1,
+        expect_thought_events: false,
+        min_total_events: 5,
     })
     .await
 }
 
-/// Session capture E2E test for OpenCode.
+/// Session capture E2E test for OpenCode scenario.
 ///
-/// Drives the real `opencode` binary through `opencode_all_events.yaml`,
-/// verifying session event capture.
+/// Drives mock-agent through `opencode_all_events.yaml`, verifying the full
+/// recording pipeline including tool_use events.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_opencode() -> Result<()> {
-    skip_if_binary_unavailable!("opencode", "Test requires OpenCode binary");
-
     run_agent_session_capture(AgentTestConfig {
         name: "opencode",
-        binary: "opencode",
-        scenario: "session_format/opencode_all_events.yaml",
-        llm_env_var: "OPENAI_BASE_URL",
-        api_key_env_var: "OPENAI_API_KEY",
-        api_key_value: "test-session-capture",
-        llm_url_needs_v1: false,
-        extra_args: vec![
-            "--print",
-            "Create a file named test.txt with content hello",
-        ],
-        agent_type: AgentType::OpenCode,
-    })
-    .await
-}
-
-/// Session capture E2E test for Goose.
-///
-/// Drives the real `goose` binary through a scenario, verifying session
-/// event capture.
-///
-/// Note: There is no dedicated `goose_all_events.yaml` in `session_format/`
-/// yet, so this test uses the OpenCode scenario as a proxy (both use
-/// OpenAI-style API). When a Goose-specific scenario is added, update the
-/// `scenario` field accordingly.
-#[tokio::test(flavor = "multi_thread")]
-async fn agent_session_capture_goose() -> Result<()> {
-    skip_if_binary_unavailable!("goose", "Test requires Goose binary");
-
-    run_agent_session_capture(AgentTestConfig {
-        name: "goose",
-        binary: "goose",
-        scenario: "session_format/opencode_all_events.yaml",
-        llm_env_var: "OPENAI_HOST",
-        api_key_env_var: "OPENAI_API_KEY",
-        api_key_value: "test-session-capture",
-        llm_url_needs_v1: false,
-        extra_args: vec![
-            "run",
-            "--text",
-            "Create a file named test.txt with content hello",
-        ],
-        agent_type: AgentType::Goose,
+        scenario: "opencode_all_events.yaml",
+        min_tool_use_events: 1,
+        expect_thought_events: false,
+        min_total_events: 5,
     })
     .await
 }
