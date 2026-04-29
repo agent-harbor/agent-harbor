@@ -840,14 +840,33 @@ impl RecordingSession {
         Ok(())
     }
 
-    /// Process a snapshot event through the pipeline: AHR writer -> TerminalState
+    /// Process a snapshot event through the pipeline.
+    ///
+    /// When the fusion buffer is enabled, the snapshot is routed through it
+    /// for correlation with session file events before being written to AHR.
+    /// When disabled, the snapshot is written directly (legacy behavior).
+    ///
+    /// The `tool_use_id` parameter enables correlation when available — it's
+    /// extracted from the expected event that preceded this snapshot. When
+    /// `None`, the snapshot is written immediately without correlation.
     pub fn process_snapshot_event(
         &mut self,
         snapshot_id: u64,
         label: Option<&str>,
         ts_ns: u64,
     ) -> Result<()> {
-        // Get current byte offset from the session
+        self.process_snapshot_event_with_correlation(snapshot_id, label, ts_ns, None, SnapshotTriggerSource::Hook)
+    }
+
+    /// Process a snapshot event with optional tool_use_id for fusion correlation.
+    pub fn process_snapshot_event_with_correlation(
+        &mut self,
+        snapshot_id: u64,
+        label: Option<&str>,
+        ts_ns: u64,
+        tool_use_id: Option<&str>,
+        trigger_source: SnapshotTriggerSource,
+    ) -> Result<()> {
         let current_offset = self.current_byte_offset();
 
         // Update TerminalState with snapshot if available
@@ -861,10 +880,26 @@ impl RecordingSession {
             rts.borrow_mut().record_snapshot(snapshot);
         }
 
-        // Write snapshot record to AHR file (synchronously for strong guarantees)
-        // Note: We use new_without_events for backward compatibility with existing code paths
-        // that don't yet provide event indices. When event tracking is integrated,
-        // this should be updated to use RecSnapshot::new with proper event indices.
+        // Route through fusion buffer if enabled and we have a correlation key
+        if let (Some(ref mut buf), Some(tuid)) = (&mut self.fusion_buffer, tool_use_id) {
+            let output = buf.register_snapshot(
+                tuid,
+                snapshot_id,
+                current_offset,
+                trigger_source,
+            );
+            if !output.is_empty() {
+                for record in output.records {
+                    self.append_record_sync(record)?;
+                }
+                return Ok(());
+            }
+            // If fusion didn't produce output (waiting for session event),
+            // the snapshot will be written later when correlation completes
+            return Ok(());
+        }
+
+        // Direct write (no fusion buffer or no correlation key)
         let snapshot_record = RecSnapshot::new_without_events(
             ts_ns,
             snapshot_id,
