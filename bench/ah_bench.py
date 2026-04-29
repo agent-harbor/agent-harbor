@@ -360,6 +360,10 @@ def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
     dest = cache_dir / project.name
     if dest.exists():
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha, "--force"])
+        # Clean untracked files so the cached repo matches a fresh clone.
+        # Without this, leftover build artifacts from previous warmup runs
+        # make sandbox configs operate on more files than worktree configs.
+        _run_quiet(["git", "-C", str(dest), "clean", "-fdx"])
         return dest
 
     # On Btrfs, create a child subvolume for the project.
