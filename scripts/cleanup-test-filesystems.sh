@@ -10,20 +10,28 @@ source "$SCRIPT_DIR/test-filesystems-config.sh"
 
 echo "Cleaning up test filesystems..."
 
-# Clean up ZFS
+# Clean up ZFS — handle both native and file-backed modes.
 if command -v zfs >/dev/null 2>&1; then
+  # Clean up native dataset if it exists.
   if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
-    # Native dataset mode: destroy the AH_test_zfs dataset tree, keep the host pool.
     NATIVE_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
     if zfs list "$NATIVE_DATASET" >/dev/null 2>&1; then
       echo "Destroying native ZFS dataset $NATIVE_DATASET..."
       sudo zfs destroy -r "$NATIVE_DATASET" 2>/dev/null || true
     fi
-  elif zpool list "$ZFS_POOL" >/dev/null 2>&1; then
-    # File-backed pool mode: destroy the entire pool.
-    echo "Destroying ZFS pool $ZFS_POOL..."
+  fi
+
+  # Also clean up file-backed pool if it exists (leftover from old setup).
+  if zpool list "$ZFS_POOL" >/dev/null 2>&1; then
+    echo "Destroying file-backed ZFS pool $ZFS_POOL..."
     sudo zfs destroy -r "$ZFS_POOL" 2>/dev/null || true
     sudo zpool destroy "$ZFS_POOL" 2>/dev/null || true
+  fi
+
+  # Remove backing file if present.
+  if [ -f "$ZFS_FILE" ]; then
+    echo "Removing ZFS backing file..."
+    rm -f "$ZFS_FILE"
   fi
 fi
 
