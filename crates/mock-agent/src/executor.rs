@@ -34,6 +34,9 @@ pub struct ScenarioExecutor {
     scenario: Arc<Scenario>,
     elapsed_ms: u64,
     use_show_sandbox_follower: bool,
+    /// Role filter for multi-role scenarios. When set, only events
+    /// with matching role (or no role tag) are processed.
+    role: Option<String>,
 }
 
 /// ACP-oriented action derived from a scenario timeline.
@@ -164,6 +167,8 @@ pub struct ScenarioAgent {
     notifier: Mutex<Option<mpsc::UnboundedSender<SessionNotification>>>,
     client_conn: Mutex<Option<Arc<AgentSideConnection>>>,
     use_show_sandbox_follower: bool,
+    /// Role filter for multi-role scenarios.
+    role: Option<String>,
 }
 
 impl ScenarioAgent {
@@ -201,6 +206,7 @@ impl ScenarioAgent {
             notifier: Mutex::new(None),
             client_conn: Mutex::new(None),
             use_show_sandbox_follower,
+            role: None,
         })
     }
 
@@ -213,6 +219,27 @@ impl ScenarioAgent {
         mcp_servers_override: Option<serde_json::Value>,
         use_show_sandbox_follower: bool,
     ) -> Arc<Self> {
+        Self::new_multi_session_with_role(
+            scenario,
+            cap_override,
+            cwd_override,
+            mcp_servers_override,
+            use_show_sandbox_follower,
+            None,
+        )
+    }
+
+    /// Construct a multi-session capable agent from a scenario with a role filter.
+    /// When `role` is `Some`, only timeline events tagged with that role (or
+    /// untagged global events) are included in session playbooks.
+    pub fn new_multi_session_with_role(
+        scenario: Arc<Scenario>,
+        cap_override: Option<ah_scenario_format::AcpCapabilities>,
+        cwd_override: Option<std::path::PathBuf>,
+        mcp_servers_override: Option<serde_json::Value>,
+        use_show_sandbox_follower: bool,
+        role: Option<String>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             scenario: Some(scenario),
             cap_override,
@@ -222,6 +249,7 @@ impl ScenarioAgent {
             notifier: Mutex::new(None),
             client_conn: Mutex::new(None),
             use_show_sandbox_follower,
+            role,
         })
     }
 
@@ -231,6 +259,7 @@ impl ScenarioAgent {
         let scenario = self.scenario.as_ref()?;
         let mut executor = ScenarioExecutor::new(scenario.clone());
         executor.set_use_follower(self.use_show_sandbox_follower);
+        executor.set_role(self.role.clone());
         Some(executor.to_acp_transcript(
             Some(session_id),
             self.cap_override.clone(),
@@ -600,6 +629,7 @@ impl ScenarioExecutor {
             scenario,
             elapsed_ms: 0,
             use_show_sandbox_follower: true,
+            role: None,
         }
     }
 
@@ -608,9 +638,20 @@ impl ScenarioExecutor {
         self.use_show_sandbox_follower = enabled;
     }
 
+    /// Set the role filter for multi-role scenarios.
+    /// When set, only timeline events tagged with this role (or untagged events)
+    /// will be included in the playbook.
+    pub fn set_role(&mut self, role: Option<String>) {
+        self.role = role;
+    }
+
     /// Build an ACP playbook partitioned by sessionStart for loadSession flows.
+    /// When a role filter is set, only events tagged with that role (or untagged
+    /// global events) are included in the playbook.
     pub fn build_playbook(&self) -> AcpPlaybook {
-        let partition = self.scenario.partition_by_session_start();
+        let partition = self
+            .scenario
+            .partition_by_session_start_for_role(self.role.as_deref());
         let historical = schedule_events(&partition.historical);
         let live = schedule_events(&partition.live);
 
