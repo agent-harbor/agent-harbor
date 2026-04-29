@@ -27,6 +27,7 @@ use axum::{
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use futures::{Stream, StreamExt, stream};
+use serde::Deserialize;
 use serde_json::{self, json};
 use std::time::Duration;
 use std::{convert::Infallible, pin::Pin};
@@ -598,6 +599,79 @@ fn pty_to_sse(msg: TaskManagerMessage) -> Result<Event, Infallible> {
         }
         _ => Ok(Event::default().event("pty").data("{}")),
     }
+}
+
+#[derive(Deserialize)]
+pub struct EventHistoryQuery {
+    /// Maximum number of events to return (default 50, max 200)
+    #[serde(default = "default_history_limit")]
+    pub limit: usize,
+    /// Only return events before this timestamp (milliseconds since epoch)
+    pub before: Option<u64>,
+}
+
+fn default_history_limit() -> usize {
+    50
+}
+
+/// Get paginated session event history.
+///
+/// GET /api/v1/sessions/:id/events/history?limit=50&before=<timestamp_ms>
+///
+/// Returns the most recent events in reverse chronological order (newest first).
+/// Use the `before` cursor to paginate backwards through older events.
+pub async fn get_session_events_history(
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(query): Query<EventHistoryQuery>,
+) -> ServerResult<Json<serde_json::Value>> {
+    let limit = query.limit.min(200);
+
+    // Get all events for this session (from memory or AHR)
+    let mut all_events = state.session_store.get_session_events(&session_id).await?;
+
+    // AHR fallback for historic sessions
+    if all_events.is_empty() {
+        if let Some(ref recordings_dir) = state.config.recordings_dir {
+            let events_path = ahr_events::events_ahr_path(recordings_dir, &session_id);
+            if let Ok(ahr_events) = ahr_events::reconstruct_session_events(&events_path) {
+                all_events = ahr_events;
+            }
+        }
+    }
+
+    let total_count = all_events.len();
+
+    // Filter by before timestamp if specified
+    let filtered: Vec<_> = if let Some(before_ts) = query.before {
+        all_events
+            .into_iter()
+            .filter(|e| e.timestamp() < before_ts)
+            .collect()
+    } else {
+        all_events
+    };
+
+    // Take the last `limit` events (most recent)
+    let page_start = filtered.len().saturating_sub(limit);
+    let page = &filtered[page_start..];
+    let has_more = page_start > 0;
+
+    let oldest_timestamp = page.first().map(|e| e.timestamp()).unwrap_or(0);
+
+    // Serialize events in reverse chronological order (newest first)
+    let events_json: Vec<serde_json::Value> = page
+        .iter()
+        .rev()
+        .map(|e| serde_json::to_value(e).unwrap_or_default())
+        .collect();
+
+    Ok(Json(json!({
+        "events": events_json,
+        "has_more": has_more,
+        "oldest_timestamp": oldest_timestamp,
+        "total_count": total_count,
+    })))
 }
 
 async fn current_context_chars(
