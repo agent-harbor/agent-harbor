@@ -249,8 +249,8 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
 
     pkg = _CARGO_PACKAGES.get(name, name)
     features = _CARGO_FEATURES.get(name, [])
-    print(f"  Building {name} (cargo build -p {pkg}) ...")
-    cmd = ["cargo", "build", "-p", pkg]
+    print(f"  Building {name} (cargo build --release -p {pkg}) ...")
+    cmd = ["cargo", "build", "--release", "-p", pkg]
     if features:
         cmd += ["--features", ",".join(features)]
     subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
@@ -1918,6 +1918,14 @@ def main() -> None:
                             check=False, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, timeout=1200,
                         )
+
+                # Pre-spawn interpose daemon for repos that need it.
+                for config in script_configs:
+                    if config.fs_snapshots == "agentfs-interpose":
+                        fs_key = _fs_key_for_config(config) or "default"
+                        repo_dir = cloned_fs_dirs.get(fs_key)
+                        if repo_dir:
+                            warm_interpose_daemon(repo_dir, ah_binary)
 
                 for config in script_configs:
                     if not _is_config_available(config):
