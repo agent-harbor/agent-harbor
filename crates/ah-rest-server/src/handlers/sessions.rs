@@ -537,6 +537,23 @@ pub async fn stream_session_pty(
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive")))
 }
 
+/// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
+fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
+    history.iter().any(|event| {
+        if let SessionEvent::Status(ref status_event) = event {
+            matches!(
+                status_event.status,
+                SessionStatus::Completed
+                    | SessionStatus::Failed
+                    | SessionStatus::Cancelled
+                    | SessionStatus::Stopped
+            )
+        } else {
+            false
+        }
+    })
+}
+
 fn session_event_to_sse(event: SessionEvent) -> Result<Event, Infallible> {
     let payload = serde_json::to_string(&event).unwrap_or_else(|_| "{}".into());
     Ok(Event::default().event("session").data(payload))
