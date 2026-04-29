@@ -1,0 +1,901 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Event Fusion Buffer
+//!
+//! The core correlation engine that fuses events from multiple asynchronous
+//! sources (LLM proxy, command trace shim, session watcher) and produces
+//! correlated snapshot + session event records for writing to AHR files.
+//!
+//! # Architecture
+//!
+//! Events arrive from three sources in unpredictable order:
+//!
+//! 1. **LLM proxy** — `register_expected_event(tool_use_id, tool_name)` —
+//!    earliest signal that a tool call is coming.
+//! 2. **Shim / Hook** — `register_snapshot(tool_use_id, snapshot_id, pty_offset, source)` —
+//!    indicates a filesystem snapshot was taken.
+//! 3. **Session watcher** — `register_session_event(tool_use_id, kind_tag, payload)` —
+//!    the observed event content parsed from the agent's session file.
+//!
+//! When both a snapshot and a session event are available for the same
+//! `tool_use_id`, the buffer emits them together as a correlated pair
+//! (`RecSnapshot` + `RecAgentEvent`). Non-filesystem events (thinking,
+//! messages) are emitted immediately without waiting for snapshots.
+//!
+//! # Snapshot Trigger Policy
+//!
+//! - When `hooks_available` is true, only `Hook` triggers create snapshots.
+//!   `Shim` triggers are recorded for output capture but do not create snapshots.
+//! - When `hooks_available` is false, `Shim` triggers create snapshots.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use tracing::{debug, warn};
+
+use crate::format::{RecAgentEvent, RecSnapshot, Record, SNAPSHOT_NO_EXPECTED_EVENT};
+use crate::writer::now_ns;
+
+/// Source of a snapshot trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotTriggerSource {
+    /// Agent hook called `ah agent fs snapshot` (authoritative for hook-based agents).
+    Hook,
+    /// Command trace shim detected top-level process exit or file close.
+    Shim,
+}
+
+/// A pending snapshot waiting for session event correlation.
+#[derive(Debug)]
+struct PendingSnapshot {
+    snapshot_id: u64,
+    pty_byte_offset: u64,
+    #[allow(dead_code)]
+    trigger_source: SnapshotTriggerSource,
+    received_at: Instant,
+}
+
+/// A pending session event waiting for snapshot correlation.
+#[derive(Debug)]
+struct PendingSessionEvent {
+    event_kind_tag: u8,
+    payload: Vec<u8>,
+    #[allow(dead_code)]
+    tool_use_id: Option<String>,
+    /// Whether this event is expected to have a corresponding snapshot.
+    #[allow(dead_code)]
+    expects_snapshot: bool,
+    received_at: Instant,
+}
+
+/// Configuration for the [`EventFusionBuffer`].
+#[derive(Debug, Clone)]
+pub struct FusionConfig {
+    /// Maximum time to wait for the other side of a correlation before
+    /// flushing the available side alone.
+    pub correlation_timeout: Duration,
+    /// Path to the workspace root — only file edits within this path
+    /// trigger snapshots.
+    pub workspace_root: PathBuf,
+    /// Whether hooks are available (if true, shim signals don't trigger snapshots).
+    pub hooks_available: bool,
+}
+
+impl Default for FusionConfig {
+    fn default() -> Self {
+        Self {
+            correlation_timeout: Duration::from_secs(5),
+            workspace_root: PathBuf::from("."),
+            hooks_available: false,
+        }
+    }
+}
+
+/// Information about an expected event registered from the LLM proxy.
+#[derive(Debug)]
+struct ExpectedEventInfo {
+    tool_name: String,
+    event_index: u32,
+}
+
+/// Output from a flush operation — records to write to AHR.
+#[derive(Debug)]
+pub struct FusionOutput {
+    pub records: Vec<Record>,
+}
+
+impl FusionOutput {
+    fn empty() -> Self {
+        Self {
+            records: Vec::new(),
+        }
+    }
+
+    /// Returns true if this output contains no records.
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+/// Fuses events from multiple asynchronous sources into a correlated
+/// AHR event stream.
+///
+/// # Architecture
+///
+/// The buffer receives events from three sources:
+///
+/// 1. LLM proxy -> `register_expected_event(tool_use_id, tool_name)`
+/// 2. Shim/Hook -> `register_snapshot(tool_use_id, snapshot_id, pty_offset, source)`
+/// 3. Session watcher -> `register_session_event(tool_use_id, kind_tag, payload)`
+///
+/// When both a snapshot and session event are available for the same
+/// `tool_use_id`, the buffer writes both records to the AHR writer
+/// in a single flush. Events without filesystem side effects (thinking,
+/// messages) are written immediately.
+///
+/// # Snapshot Trigger Policy
+///
+/// - When `hooks_available` is true: only `Hook` triggers create snapshots.
+///   `Shim` triggers are recorded for output capture but don't create snapshots.
+/// - When `hooks_available` is false: `Shim` triggers create snapshots.
+/// - Only file modifications within `workspace_root` trigger snapshots.
+///
+/// # Ordering
+///
+/// The snapshot and session event may arrive in either order. The buffer
+/// holds whichever arrives first and flushes when the second arrives.
+/// A configurable timeout ensures events don't wait indefinitely.
+pub struct EventFusionBuffer {
+    config: FusionConfig,
+
+    /// Expected events from LLM proxy, keyed by tool_use_id.
+    expected_events: HashMap<String, ExpectedEventInfo>,
+
+    /// Pending snapshots waiting for their session event counterpart.
+    pending_snapshots: HashMap<String, PendingSnapshot>,
+
+    /// Pending session events waiting for their snapshot counterpart.
+    pending_session_events: HashMap<String, PendingSessionEvent>,
+
+    /// Next event index for RecAgentEvent records.
+    next_event_idx: u32,
+
+    /// Next snapshot ID for auto-triggered snapshots.
+    #[allow(dead_code)]
+    next_snapshot_id: u64,
+}
+
+impl EventFusionBuffer {
+    /// Create a new fusion buffer with the given configuration.
+    pub fn new(config: FusionConfig) -> Self {
+        Self {
+            config,
+            expected_events: HashMap::new(),
+            pending_snapshots: HashMap::new(),
+            pending_session_events: HashMap::new(),
+            next_event_idx: 0,
+            next_snapshot_id: 0,
+        }
+    }
+
+    /// Allocate the next event index.
+    fn allocate_event_idx(&mut self) -> u32 {
+        let idx = self.next_event_idx;
+        self.next_event_idx += 1;
+        idx
+    }
+
+    /// Register an expected event from the LLM proxy.
+    ///
+    /// Called when the proxy intercepts a `tool_use` block in an LLM response.
+    /// This is the earliest signal that a tool call is coming and allows us to
+    /// pre-allocate an event index for later correlation.
+    pub fn register_expected_event(
+        &mut self,
+        tool_use_id: &str,
+        tool_name: &str,
+        event_index: u32,
+    ) {
+        debug!(
+            tool_use_id,
+            tool_name, event_index, "Registering expected event from LLM proxy"
+        );
+        self.expected_events.insert(
+            tool_use_id.to_owned(),
+            ExpectedEventInfo {
+                tool_name: tool_name.to_owned(),
+                event_index,
+            },
+        );
+    }
+
+    /// Register a snapshot trigger from a hook or the command trace shim.
+    ///
+    /// Returns [`FusionOutput`] with records to write if correlation completes
+    /// (i.e., a pending session event was already waiting for this tool_use_id).
+    pub fn register_snapshot(
+        &mut self,
+        tool_use_id: &str,
+        snapshot_id: u64,
+        pty_byte_offset: u64,
+        source: SnapshotTriggerSource,
+    ) -> FusionOutput {
+        // When hooks are available, shim signals don't create snapshots.
+        if self.config.hooks_available && source == SnapshotTriggerSource::Shim {
+            debug!(
+                tool_use_id,
+                ?source,
+                "Ignoring shim snapshot trigger (hooks available)"
+            );
+            return FusionOutput::empty();
+        }
+
+        debug!(
+            tool_use_id,
+            snapshot_id, pty_byte_offset, ?source, "Registering snapshot"
+        );
+
+        // Check if a pending session event exists for this tool_use_id.
+        if let Some(pending_event) = self.pending_session_events.remove(tool_use_id) {
+            debug!(
+                tool_use_id,
+                "Snapshot arrived — matching pending session event found, flushing correlated pair"
+            );
+            return self.flush_correlated(tool_use_id, snapshot_id, pty_byte_offset, pending_event);
+        }
+
+        // No matching session event yet — buffer the snapshot.
+        self.pending_snapshots.insert(
+            tool_use_id.to_owned(),
+            PendingSnapshot {
+                snapshot_id,
+                pty_byte_offset,
+                trigger_source: source,
+                received_at: Instant::now(),
+            },
+        );
+
+        FusionOutput::empty()
+    }
+
+    /// Register a session file event from the session watcher.
+    ///
+    /// For tool executions (`expects_snapshot=true`), the event is buffered until
+    /// a matching snapshot arrives. For non-filesystem events (thinking, messages),
+    /// the event is written immediately.
+    ///
+    /// Returns [`FusionOutput`] with records to write.
+    pub fn register_session_event(
+        &mut self,
+        tool_use_id: Option<&str>,
+        event_kind_tag: u8,
+        payload: Vec<u8>,
+        expects_snapshot: bool,
+    ) -> FusionOutput {
+        // Non-filesystem events are emitted immediately.
+        if !expects_snapshot {
+            let event_idx = self.allocate_event_idx();
+            debug!(
+                ?tool_use_id,
+                event_kind_tag, event_idx, "Immediate flush for non-snapshot event"
+            );
+            let record = Record::AgentEvent(RecAgentEvent::new(
+                now_ns(),
+                event_idx,
+                event_kind_tag,
+                payload,
+            ));
+            return FusionOutput {
+                records: vec![record],
+            };
+        }
+
+        let tool_use_id = match tool_use_id {
+            Some(id) => id,
+            None => {
+                // A snapshot-expecting event without a tool_use_id cannot be
+                // correlated. Flush it immediately as best-effort.
+                warn!("Session event expects snapshot but has no tool_use_id; flushing immediately");
+                let event_idx = self.allocate_event_idx();
+                let record = Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    event_idx,
+                    event_kind_tag,
+                    payload,
+                ));
+                return FusionOutput {
+                    records: vec![record],
+                };
+            }
+        };
+
+        debug!(
+            tool_use_id,
+            event_kind_tag, "Registering session event (expects snapshot)"
+        );
+
+        // Check if a pending snapshot exists for this tool_use_id.
+        if let Some(pending_snap) = self.pending_snapshots.remove(tool_use_id) {
+            debug!(
+                tool_use_id,
+                "Session event arrived — matching pending snapshot found, flushing correlated pair"
+            );
+            let pending_event = PendingSessionEvent {
+                event_kind_tag,
+                payload,
+                tool_use_id: Some(tool_use_id.to_owned()),
+                expects_snapshot: true,
+                received_at: Instant::now(),
+            };
+            return self.flush_correlated(
+                tool_use_id,
+                pending_snap.snapshot_id,
+                pending_snap.pty_byte_offset,
+                pending_event,
+            );
+        }
+
+        // No matching snapshot yet — buffer the session event.
+        self.pending_session_events.insert(
+            tool_use_id.to_owned(),
+            PendingSessionEvent {
+                event_kind_tag,
+                payload,
+                tool_use_id: Some(tool_use_id.to_owned()),
+                expects_snapshot: true,
+                received_at: Instant::now(),
+            },
+        );
+
+        FusionOutput::empty()
+    }
+
+    /// Check for timed-out pending items and flush them.
+    ///
+    /// Should be called periodically (e.g., every second). Items that have been
+    /// waiting longer than [`FusionConfig::correlation_timeout`] are flushed
+    /// alone — a snapshot without its session event, or a session event without
+    /// its snapshot.
+    pub fn flush_timed_out(&mut self) -> FusionOutput {
+        let now = Instant::now();
+        let timeout = self.config.correlation_timeout;
+        let mut records = Vec::new();
+
+        // Collect timed-out snapshot keys.
+        let timed_out_snap_keys: Vec<String> = self
+            .pending_snapshots
+            .iter()
+            .filter(|(_, snap)| now.duration_since(snap.received_at) >= timeout)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for key in timed_out_snap_keys {
+            if let Some(snap) = self.pending_snapshots.remove(&key) {
+                warn!(
+                    tool_use_id = %key,
+                    snapshot_id = snap.snapshot_id,
+                    "Flushing timed-out snapshot without session event"
+                );
+                let expected_idx = self.lookup_expected_event_idx(&key);
+                let observed_idx = self.allocate_event_idx();
+                records.push(Record::Snapshot(RecSnapshot::new(
+                    now_ns(),
+                    snap.snapshot_id,
+                    snap.pty_byte_offset,
+                    expected_idx,
+                    observed_idx,
+                    format!("timeout-orphan-{}", key),
+                )));
+            }
+        }
+
+        // Collect timed-out session event keys.
+        let timed_out_event_keys: Vec<String> = self
+            .pending_session_events
+            .iter()
+            .filter(|(_, ev)| now.duration_since(ev.received_at) >= timeout)
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        for key in timed_out_event_keys {
+            if let Some(ev) = self.pending_session_events.remove(&key) {
+                warn!(
+                    tool_use_id = %key,
+                    event_kind_tag = ev.event_kind_tag,
+                    "Flushing timed-out session event without snapshot"
+                );
+                let event_idx = self.allocate_event_idx();
+                records.push(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    event_idx,
+                    ev.event_kind_tag,
+                    ev.payload,
+                )));
+            }
+        }
+
+        FusionOutput { records }
+    }
+
+    /// Flush all remaining pending items (called at session end).
+    ///
+    /// Every buffered snapshot and session event is emitted, regardless of
+    /// whether their counterpart arrived.
+    pub fn flush_all(&mut self) -> FusionOutput {
+        let mut records = Vec::new();
+
+        // Drain all pending snapshots.
+        let snap_keys: Vec<String> = self.pending_snapshots.keys().cloned().collect();
+        for key in snap_keys {
+            if let Some(snap) = self.pending_snapshots.remove(&key) {
+                debug!(
+                    tool_use_id = %key,
+                    snapshot_id = snap.snapshot_id,
+                    "Flushing remaining snapshot at session end"
+                );
+                let expected_idx = self.lookup_expected_event_idx(&key);
+                let observed_idx = self.allocate_event_idx();
+                records.push(Record::Snapshot(RecSnapshot::new(
+                    now_ns(),
+                    snap.snapshot_id,
+                    snap.pty_byte_offset,
+                    expected_idx,
+                    observed_idx,
+                    format!("session-end-{}", key),
+                )));
+            }
+        }
+
+        // Drain all pending session events.
+        let event_keys: Vec<String> = self.pending_session_events.keys().cloned().collect();
+        for key in event_keys {
+            if let Some(ev) = self.pending_session_events.remove(&key) {
+                debug!(
+                    tool_use_id = %key,
+                    event_kind_tag = ev.event_kind_tag,
+                    "Flushing remaining session event at session end"
+                );
+                let event_idx = self.allocate_event_idx();
+                records.push(Record::AgentEvent(RecAgentEvent::new(
+                    now_ns(),
+                    event_idx,
+                    ev.event_kind_tag,
+                    ev.payload,
+                )));
+            }
+        }
+
+        FusionOutput { records }
+    }
+
+    /// Look up the expected event index for a tool_use_id, if one was registered.
+    fn lookup_expected_event_idx(&self, tool_use_id: &str) -> Option<u32> {
+        self.expected_events
+            .get(tool_use_id)
+            .map(|info| info.event_index)
+    }
+
+    /// Produce correlated RecSnapshot + RecAgentEvent records for a matched pair.
+    fn flush_correlated(
+        &mut self,
+        tool_use_id: &str,
+        snapshot_id: u64,
+        pty_byte_offset: u64,
+        pending_event: PendingSessionEvent,
+    ) -> FusionOutput {
+        let ts = now_ns();
+        let expected_idx = self.lookup_expected_event_idx(tool_use_id);
+        let event_idx = self.allocate_event_idx();
+
+        let label = self
+            .expected_events
+            .get(tool_use_id)
+            .map(|info| info.tool_name.clone())
+            .unwrap_or_else(|| tool_use_id.to_owned());
+
+        let snapshot_record = Record::Snapshot(RecSnapshot::new(
+            ts,
+            snapshot_id,
+            pty_byte_offset,
+            expected_idx,
+            event_idx,
+            label,
+        ));
+
+        let event_record = Record::AgentEvent(RecAgentEvent::new(
+            ts,
+            event_idx,
+            pending_event.event_kind_tag,
+            pending_event.payload,
+        ));
+
+        FusionOutput {
+            records: vec![snapshot_record, event_record],
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::{
+        EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE,
+    };
+
+    fn default_config() -> FusionConfig {
+        FusionConfig {
+            correlation_timeout: Duration::from_millis(100),
+            ..FusionConfig::default()
+        }
+    }
+
+    /// Non-snapshot events (thinking, messages) are emitted immediately.
+    #[test]
+    fn test_immediate_flush_for_non_snapshot_events() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        let output = buf.register_session_event(
+            Some("msg-1"),
+            EVENT_TAG_AGENT_MESSAGE,
+            b"hello".to_vec(),
+            false,
+        );
+
+        assert_eq!(output.records.len(), 1);
+        match &output.records[0] {
+            Record::AgentEvent(ev) => {
+                assert_eq!(ev.event_kind_tag, EVENT_TAG_AGENT_MESSAGE);
+                assert_eq!(ev.payload, b"hello");
+                assert_eq!(ev.event_idx, 0);
+            }
+            other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+
+        // Second immediate event gets next index.
+        let output2 = buf.register_session_event(
+            None,
+            EVENT_TAG_USER_MESSAGE,
+            b"world".to_vec(),
+            false,
+        );
+        assert_eq!(output2.records.len(), 1);
+        match &output2.records[0] {
+            Record::AgentEvent(ev) => {
+                assert_eq!(ev.event_idx, 1);
+            }
+            other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
+    /// Correlated flush when snapshot arrives before session event.
+    #[test]
+    fn test_correlated_flush_snapshot_first() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        buf.register_expected_event("tool-1", "bash", 10);
+
+        // Snapshot arrives first — should be buffered.
+        let output = buf.register_snapshot("tool-1", 42, 1000, SnapshotTriggerSource::Hook);
+        assert!(output.records.is_empty());
+
+        // Session event arrives — should flush both.
+        let output = buf.register_session_event(
+            Some("tool-1"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"ls -la".to_vec(),
+            true,
+        );
+
+        assert_eq!(output.records.len(), 2);
+
+        // First record should be the snapshot.
+        match &output.records[0] {
+            Record::Snapshot(snap) => {
+                assert_eq!(snap.snapshot_id, 42);
+                assert_eq!(snap.anchor_byte, 1000);
+                assert_eq!(snap.expected_event_idx, 10);
+                assert_eq!(snap.label, "bash");
+            }
+            other => panic!("Expected Snapshot, got {:?}", other),
+        }
+
+        // Second record should be the agent event.
+        match &output.records[1] {
+            Record::AgentEvent(ev) => {
+                assert_eq!(ev.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+                assert_eq!(ev.payload, b"ls -la");
+            }
+            other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
+    /// Correlated flush when session event arrives before snapshot.
+    #[test]
+    fn test_correlated_flush_session_event_first() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        buf.register_expected_event("tool-2", "write_file", 5);
+
+        // Session event arrives first — should be buffered.
+        let output = buf.register_session_event(
+            Some("tool-2"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"write foo.txt".to_vec(),
+            true,
+        );
+        assert!(output.records.is_empty());
+
+        // Snapshot arrives — should flush both.
+        let output = buf.register_snapshot("tool-2", 99, 2000, SnapshotTriggerSource::Hook);
+
+        assert_eq!(output.records.len(), 2);
+
+        match &output.records[0] {
+            Record::Snapshot(snap) => {
+                assert_eq!(snap.snapshot_id, 99);
+                assert_eq!(snap.anchor_byte, 2000);
+                assert_eq!(snap.expected_event_idx, 5);
+                assert_eq!(snap.label, "write_file");
+            }
+            other => panic!("Expected Snapshot, got {:?}", other),
+        }
+
+        match &output.records[1] {
+            Record::AgentEvent(ev) => {
+                assert_eq!(ev.event_kind_tag, EVENT_TAG_TOOL_EXECUTION);
+                assert_eq!(ev.payload, b"write foo.txt");
+            }
+            other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
+    /// Timed-out pending items are flushed alone.
+    #[test]
+    fn test_timeout_flush_orphaned_items() {
+        let config = FusionConfig {
+            correlation_timeout: Duration::from_millis(10),
+            ..FusionConfig::default()
+        };
+        let mut buf = EventFusionBuffer::new(config);
+
+        // Register a snapshot with no matching session event.
+        let output = buf.register_snapshot("orphan-snap", 1, 500, SnapshotTriggerSource::Hook);
+        assert!(output.records.is_empty());
+
+        // Register a session event with no matching snapshot.
+        let output = buf.register_session_event(
+            Some("orphan-event"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"orphan".to_vec(),
+            true,
+        );
+        assert!(output.records.is_empty());
+
+        // Wait for timeout.
+        std::thread::sleep(Duration::from_millis(20));
+
+        let output = buf.flush_timed_out();
+        assert_eq!(output.records.len(), 2);
+
+        // Should have one snapshot and one agent event (order may vary due to HashMap).
+        let has_snapshot = output
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::Snapshot(_)));
+        let has_event = output
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::AgentEvent(_)));
+        assert!(has_snapshot, "Should contain orphaned snapshot");
+        assert!(has_event, "Should contain orphaned session event");
+    }
+
+    /// Shim signals are ignored when hooks are available.
+    #[test]
+    fn test_hook_priority_shim_ignored() {
+        let config = FusionConfig {
+            hooks_available: true,
+            ..default_config()
+        };
+        let mut buf = EventFusionBuffer::new(config);
+
+        // Shim snapshot should be ignored.
+        let output = buf.register_snapshot("tool-3", 10, 100, SnapshotTriggerSource::Shim);
+        assert!(output.records.is_empty());
+
+        // Session event should be buffered (no snapshot to match).
+        let output = buf.register_session_event(
+            Some("tool-3"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"data".to_vec(),
+            true,
+        );
+        assert!(output.records.is_empty());
+
+        // Hook snapshot should work.
+        let output = buf.register_snapshot("tool-3", 10, 100, SnapshotTriggerSource::Hook);
+        assert_eq!(output.records.len(), 2);
+    }
+
+    /// Shim signals create snapshots when hooks are NOT available.
+    #[test]
+    fn test_shim_creates_snapshot_without_hooks() {
+        let config = FusionConfig {
+            hooks_available: false,
+            ..default_config()
+        };
+        let mut buf = EventFusionBuffer::new(config);
+
+        // Session event first.
+        let output = buf.register_session_event(
+            Some("tool-4"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"cmd".to_vec(),
+            true,
+        );
+        assert!(output.records.is_empty());
+
+        // Shim snapshot should correlate.
+        let output = buf.register_snapshot("tool-4", 20, 300, SnapshotTriggerSource::Shim);
+        assert_eq!(output.records.len(), 2);
+    }
+
+    /// flush_all emits everything remaining at session end.
+    #[test]
+    fn test_flush_all_at_session_end() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        // Buffer a snapshot and a session event for different tool_use_ids.
+        buf.register_snapshot("snap-only", 1, 100, SnapshotTriggerSource::Hook);
+        buf.register_session_event(
+            Some("event-only"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"leftover".to_vec(),
+            true,
+        );
+
+        let output = buf.flush_all();
+        assert_eq!(output.records.len(), 2);
+
+        let has_snapshot = output
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::Snapshot(_)));
+        let has_event = output
+            .records
+            .iter()
+            .any(|r| matches!(r, Record::AgentEvent(_)));
+        assert!(has_snapshot);
+        assert!(has_event);
+
+        // After flush_all, buffers should be empty.
+        let output2 = buf.flush_all();
+        assert!(output2.records.is_empty());
+    }
+
+    /// Multiple pending events with different tool_use_ids correlate independently.
+    #[test]
+    fn test_multiple_independent_correlations() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        buf.register_expected_event("a", "bash", 0);
+        buf.register_expected_event("b", "write_file", 1);
+        buf.register_expected_event("c", "read_file", 2);
+
+        // Register snapshots for a and c.
+        buf.register_snapshot("a", 10, 100, SnapshotTriggerSource::Hook);
+        buf.register_snapshot("c", 30, 300, SnapshotTriggerSource::Hook);
+
+        // Register session event for b.
+        buf.register_session_event(
+            Some("b"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"write".to_vec(),
+            true,
+        );
+
+        // Now complete: session event for a (should flush a).
+        let output_a = buf.register_session_event(
+            Some("a"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"bash-cmd".to_vec(),
+            true,
+        );
+        assert_eq!(output_a.records.len(), 2);
+
+        // Complete: snapshot for b (should flush b).
+        let output_b = buf.register_snapshot("b", 20, 200, SnapshotTriggerSource::Hook);
+        assert_eq!(output_b.records.len(), 2);
+
+        // Complete: session event for c (should flush c).
+        let output_c = buf.register_session_event(
+            Some("c"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"read".to_vec(),
+            true,
+        );
+        assert_eq!(output_c.records.len(), 2);
+
+        // Nothing pending now.
+        let final_output = buf.flush_all();
+        assert!(final_output.records.is_empty());
+    }
+
+    /// Correlated pair without a prior expected event uses tool_use_id as label
+    /// and SNAPSHOT_NO_EXPECTED_EVENT as the expected index.
+    #[test]
+    fn test_correlated_without_expected_event() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        // No register_expected_event call.
+        buf.register_snapshot("unknown-tool", 50, 500, SnapshotTriggerSource::Hook);
+        let output = buf.register_session_event(
+            Some("unknown-tool"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"mystery".to_vec(),
+            true,
+        );
+
+        assert_eq!(output.records.len(), 2);
+        match &output.records[0] {
+            Record::Snapshot(snap) => {
+                assert_eq!(snap.expected_event_idx, SNAPSHOT_NO_EXPECTED_EVENT);
+                assert_eq!(snap.label, "unknown-tool");
+            }
+            other => panic!("Expected Snapshot, got {:?}", other),
+        }
+    }
+
+    /// Session event that expects a snapshot but has no tool_use_id is flushed immediately.
+    #[test]
+    fn test_snapshot_expecting_event_without_tool_use_id() {
+        let mut buf = EventFusionBuffer::new(default_config());
+
+        let output = buf.register_session_event(
+            None,
+            EVENT_TAG_TOOL_EXECUTION,
+            b"no-id".to_vec(),
+            true,
+        );
+
+        assert_eq!(output.records.len(), 1);
+        match &output.records[0] {
+            Record::AgentEvent(ev) => {
+                assert_eq!(ev.payload, b"no-id");
+            }
+            other => panic!("Expected AgentEvent, got {:?}", other),
+        }
+    }
+
+    /// Items that have not timed out are not flushed by flush_timed_out.
+    #[test]
+    fn test_non_timed_out_items_kept() {
+        let config = FusionConfig {
+            correlation_timeout: Duration::from_secs(60),
+            ..FusionConfig::default()
+        };
+        let mut buf = EventFusionBuffer::new(config);
+
+        buf.register_snapshot("pending", 1, 100, SnapshotTriggerSource::Hook);
+        buf.register_session_event(
+            Some("pending2"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"waiting".to_vec(),
+            true,
+        );
+
+        let output = buf.flush_timed_out();
+        assert!(output.records.is_empty(), "Nothing should have timed out");
+
+        // Items should still be available for correlation.
+        let output = buf.register_session_event(
+            Some("pending"),
+            EVENT_TAG_TOOL_EXECUTION,
+            b"matched".to_vec(),
+            true,
+        );
+        assert_eq!(output.records.len(), 2);
+    }
+}
