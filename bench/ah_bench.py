@@ -1298,11 +1298,10 @@ def _detect_test_fs_roots() -> dict[str, Path]:
     """
     roots: dict[str, Path] = {}
 
-    # ZFS test dataset
-    for zfs_path in [Path("/AH_test_zfs/test_dataset"), Path("/Volumes/AH_test_zfs/test_dataset")]:
-        if zfs_path.is_dir():
-            roots["zfs"] = zfs_path
-            break
+    # ZFS test dataset — find via zfs get mountpoint.
+    zfs_path = _find_zfs_test_dataset()
+    if zfs_path:
+        roots["zfs"] = zfs_path
 
     # Btrfs test subvolume
     btrfs_path = Path.home() / ".cache/agent-harbor/btrfs_mount/test_subvol"
@@ -1315,6 +1314,47 @@ def _detect_test_fs_roots() -> dict[str, Path]:
         roots["fuse"] = fuse_path
 
     return roots
+
+
+def _find_zfs_test_dataset() -> Path | None:
+    """Find the ZFS test dataset mount point.
+
+    Checks both native dataset (rpool/AH_test_zfs/test_dataset) and
+    file-backed pool (AH_test_zfs/test_dataset) via `zfs get mountpoint`.
+    """
+    if not shutil.which("zfs"):
+        return None
+
+    # Try candidate dataset names.
+    candidates = ["AH_test_zfs/test_dataset"]
+
+    # Check if there's a native dataset under the host pool.
+    try:
+        result = subprocess.run(
+            ["zfs", "list", "-H", "-o", "name"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            for line in result.stdout.splitlines():
+                if line.strip().endswith("/AH_test_zfs/test_dataset"):
+                    candidates.insert(0, line.strip())
+    except (subprocess.TimeoutExpired, Exception):
+        pass
+
+    for dataset in candidates:
+        try:
+            result = subprocess.run(
+                ["zfs", "get", "-H", "-o", "value", "mountpoint", dataset],
+                capture_output=True, text=True, timeout=5,
+            )
+            if result.returncode == 0:
+                mp = Path(result.stdout.strip())
+                if mp.is_dir():
+                    return mp
+        except (subprocess.TimeoutExpired, Exception):
+            continue
+
+    return None
 
 
 def _find_fuse_mount() -> Path | None:

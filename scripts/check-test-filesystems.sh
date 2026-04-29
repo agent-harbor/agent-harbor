@@ -29,36 +29,39 @@ echo "ZFS Status:"
 if command -v zfs >/dev/null 2>&1; then
   echo "  ✅ ZFS tools available"
 
-  if [ -f "$ZFS_FILE" ]; then
-    echo "  ✅ ZFS backing file exists ($(du -h "$ZFS_FILE" | cut -f1))"
+  # Determine which dataset to check.
+  if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
+    ZFS_TEST_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset"
+    echo "  ℹ️  Mode: native dataset (under $AH_ZFS_NATIVE_PARENT)"
   else
-    echo "  ❌ ZFS backing file missing"
+    ZFS_TEST_DATASET="$ZFS_POOL/test_dataset"
+    echo "  ℹ️  Mode: file-backed pool"
+    if [ -f "$ZFS_FILE" ]; then
+      echo "  ✅ ZFS backing file exists ($(du -h "$ZFS_FILE" | cut -f1))"
+    else
+      echo "  ❌ ZFS backing file missing"
+    fi
   fi
 
-  if zpool list "$ZFS_POOL" >/dev/null 2>&1; then
-    echo "  ✅ ZFS pool '$ZFS_POOL' exists"
+  if zfs list "$ZFS_TEST_DATASET" >/dev/null 2>&1; then
+    echo "  ✅ ZFS dataset '$ZFS_TEST_DATASET' exists"
 
-    # Check if dataset exists
-    if zfs list "$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
-      echo "  ✅ ZFS dataset '$ZFS_POOL/test_dataset' exists"
-
-      # Check mountpoint
-      MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_POOL/test_dataset")
-      if [ -d "$MOUNTPOINT" ]; then
-        echo "  ✅ Dataset mounted at $MOUNTPOINT"
-        # Report capacity
-        ZFS_USED=$(zfs get -H -o value used "$ZFS_POOL/test_dataset" 2>/dev/null || echo "?")
-        ZFS_AVAIL=$(zfs get -H -o value available "$ZFS_POOL/test_dataset" 2>/dev/null || echo "?")
-        ZFS_REFER=$(zfs get -H -o value referenced "$ZFS_POOL/test_dataset" 2>/dev/null || echo "?")
-        echo "  📊 Capacity: used=$ZFS_USED  available=$ZFS_AVAIL  referenced=$ZFS_REFER"
-      else
-        echo "  ❌ Dataset not mounted (expected at $MOUNTPOINT)"
-      fi
+    MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_TEST_DATASET")
+    if [ -d "$MOUNTPOINT" ]; then
+      echo "  ✅ Dataset mounted at $MOUNTPOINT"
+      ZFS_USED=$(zfs get -H -o value used "$ZFS_TEST_DATASET" 2>/dev/null || echo "?")
+      ZFS_AVAIL=$(zfs get -H -o value available "$ZFS_TEST_DATASET" 2>/dev/null || echo "?")
+      ZFS_REFER=$(zfs get -H -o value referenced "$ZFS_TEST_DATASET" 2>/dev/null || echo "?")
+      ZFS_QUOTA=$(zfs get -H -o value quota "${ZFS_TEST_DATASET%/*}" 2>/dev/null || echo "none")
+      echo "  📊 Capacity: used=$ZFS_USED  available=$ZFS_AVAIL  referenced=$ZFS_REFER  quota=$ZFS_QUOTA"
     else
-      echo "  ❌ ZFS dataset '$ZFS_POOL/test_dataset' missing"
+      echo "  ❌ Dataset not mounted (expected at $MOUNTPOINT)"
     fi
   else
-    echo "  ❌ ZFS pool '$ZFS_POOL' does not exist"
+    echo "  ❌ ZFS dataset '$ZFS_TEST_DATASET' missing"
+    if [ -z "${AH_ZFS_NATIVE_PARENT:-}" ] && ! zpool list "$ZFS_POOL" >/dev/null 2>&1; then
+      echo "  ❌ ZFS pool '$ZFS_POOL' does not exist"
+    fi
   fi
 else
   echo "  ❌ ZFS tools not available"
@@ -322,8 +325,12 @@ APFS_READY=false
 FSKIT_READY=false
 FSKIT_BUMP_READY=false
 
-if command -v zfs >/dev/null 2>&1 && zpool list "$ZFS_POOL" >/dev/null 2>&1 && zfs list "$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
-  ZFS_READY=true
+if command -v zfs >/dev/null 2>&1; then
+  if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
+    zfs list "$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset" >/dev/null 2>&1 && ZFS_READY=true
+  elif zpool list "$ZFS_POOL" >/dev/null 2>&1 && zfs list "$ZFS_POOL/test_dataset" >/dev/null 2>&1; then
+    ZFS_READY=true
+  fi
 fi
 
 if command -v mkfs.btrfs >/dev/null 2>&1 && [ -b "$BTRFS_LOOP" ] && mountpoint -q "$CACHE_DIR/btrfs_mount"; then

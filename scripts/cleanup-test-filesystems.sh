@@ -11,10 +11,20 @@ source "$SCRIPT_DIR/test-filesystems-config.sh"
 echo "Cleaning up test filesystems..."
 
 # Clean up ZFS
-if command -v zfs >/dev/null 2>&1 && zpool list "$ZFS_POOL" >/dev/null 2>&1; then
-  echo "Destroying ZFS pool..."
-  sudo zfs destroy -r "$ZFS_POOL" 2>/dev/null || true
-  sudo zpool destroy "$ZFS_POOL" 2>/dev/null || true
+if command -v zfs >/dev/null 2>&1; then
+  if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
+    # Native dataset mode: destroy the AH_test_zfs dataset tree, keep the host pool.
+    NATIVE_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
+    if zfs list "$NATIVE_DATASET" >/dev/null 2>&1; then
+      echo "Destroying native ZFS dataset $NATIVE_DATASET..."
+      sudo zfs destroy -r "$NATIVE_DATASET" 2>/dev/null || true
+    fi
+  elif zpool list "$ZFS_POOL" >/dev/null 2>&1; then
+    # File-backed pool mode: destroy the entire pool.
+    echo "Destroying ZFS pool $ZFS_POOL..."
+    sudo zfs destroy -r "$ZFS_POOL" 2>/dev/null || true
+    sudo zpool destroy "$ZFS_POOL" 2>/dev/null || true
+  fi
 fi
 
 # Clean up Btrfs
