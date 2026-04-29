@@ -1120,7 +1120,15 @@ export class PlanningStrategy implements ExecutionStrategy {
           settings: {
             model: config.model,
           },
-          ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
+          ...(config.acpAgentCmd
+            ? {
+                acpStdioLaunchCommand: (() => {
+                  const parsed = parseAcpCmd(config.acpAgentCmd);
+                  // Append --role for multi-role scenario filtering in mock-agent
+                  return { ...parsed, args: [...parsed.args, '--role', role] };
+                })(),
+              }
+            : {}),
         },
       ],
       workspace_path: config.workspace,

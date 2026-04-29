@@ -324,7 +324,12 @@ export class StartupAgent {
             model: this.config.model,
           },
           ...(this.config.acpAgentCmd
-            ? { acpStdioLaunchCommand: parseAcpCmd(this.config.acpAgentCmd) }
+            ? {
+                acpStdioLaunchCommand: (() => {
+                  const parsed = parseAcpCmd(this.config.acpAgentCmd);
+                  return { ...parsed, args: [...parsed.args, '--role', 'manager_agent'] };
+                })(),
+              }
             : {}),
         },
       ],

@@ -70,6 +70,12 @@ struct Args {
     #[arg(long)]
     disable_follower: bool,
 
+    /// Role filter for multi-role scenarios. Only timeline events tagged with
+    /// this role (or untagged global events) will be played back.
+    /// Falls back to `AH_SCENARIO_ROLE` environment variable if not specified.
+    #[arg(long)]
+    role: Option<String>,
+
     /// Grace period in milliseconds before exiting after IO completes.
     /// This allows terminal streaming tasks to complete. Set to 0 for immediate exit.
     /// Default: 10000 (10 seconds)
@@ -126,14 +132,25 @@ async fn main() -> anyhow::Result<()> {
     enforce_loadsession_capability(&scenario)?;
     let cap_override = build_capability_override(&args);
 
+    // Resolve role: CLI flag takes precedence, then env var.
+    let role = args
+        .role
+        .clone()
+        .or_else(|| std::env::var("AH_SCENARIO_ROLE").ok());
+
+    if let Some(ref r) = role {
+        tracing::info!(role = %r, "Using role filter for scenario playback");
+    }
+
     // Use multi-session capable agent for proper concurrent session support
     // This allows the access point to share a single agent process across multiple sessions
-    let agent = ScenarioAgent::new_multi_session(
+    let agent = ScenarioAgent::new_multi_session_with_role(
         scenario.clone(),
         cap_override,
         args.cwd.clone(),
         parsed_mcp_servers,
         !args.disable_follower,
+        role,
     );
 
     let grace_period_ms = args.grace_period_ms;
