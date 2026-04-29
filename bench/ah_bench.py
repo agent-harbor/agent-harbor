@@ -352,11 +352,18 @@ def check_workspace_clean(repo_dir: Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
-    """Clone (or reuse) a project repo at the pinned commit."""
+    """Clone (or reuse) a project repo at the pinned commit.
+
+    For Btrfs filesystems, creates a child subvolume so btrfs snapshots
+    work (btrfs can only snapshot subvolumes, not arbitrary dirs).
+    """
     dest = cache_dir / project.name
     if dest.exists():
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha, "--force"])
         return dest
+
+    # On Btrfs, create a child subvolume for the project.
+    _maybe_create_btrfs_subvolume(dest)
 
     print(f"  Cloning {project.repo_url} @ {project.commit_sha} ...")
     _run_quiet(["git", "clone", "--depth=50", project.repo_url, str(dest)])
@@ -367,6 +374,30 @@ def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
 
     return dest
+
+
+def _maybe_create_btrfs_subvolume(path: Path) -> None:
+    """If the parent dir is on Btrfs, create a child subvolume at path."""
+    parent = path.parent
+    if not parent.exists():
+        return
+    try:
+        result = subprocess.run(
+            ["stat", "-f", "-c", "%T", str(parent)],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0 or result.stdout.strip() != "btrfs":
+            return
+        # Create subvolume (requires btrfs tools).
+        if shutil.which("btrfs"):
+            subprocess.run(
+                ["btrfs", "subvolume", "create", str(path)],
+                check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            print(f"  Created Btrfs subvolume: {path.name}")
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError, Exception):
+        pass  # Not on Btrfs or subvolume creation failed; clone will work as regular dir.
 
 
 def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
