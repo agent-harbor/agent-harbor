@@ -903,6 +903,21 @@ impl TaskExecutor {
             );
         }
 
+        // Set AH_API_URL so subprocesses (e.g., loop driver launched by the agent)
+        // can find this REST server. The agent may spawn the loop driver as a shell
+        // command, and the loop driver needs to create sessions via the REST API.
+        if let Ok(port) = std::env::var("AH_SERVER_PORT") {
+            env_vars.push((
+                "AH_API_URL".to_string(),
+                format!("http://127.0.0.1:{}/api/v1", port),
+            ));
+        }
+
+        // Forward AH_LOOP_DRIVER_SCRIPT so the agent can launch the loop driver.
+        if let Ok(script) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
+            env_vars.push(("AH_LOOP_DRIVER_SCRIPT".to_string(), script));
+        }
+
         // Determine the agent type to use for spawning.
         // If an ACP launch command is specified, use the ACP agent type to enable
         // the ACP bridge for communication with the external agent.
