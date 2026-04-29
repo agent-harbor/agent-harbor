@@ -34,8 +34,8 @@ if command -v zfs >/dev/null 2>&1; then
 
   # Create backing file if it doesn't exist
   if [ ! -f "$ZFS_FILE" ]; then
-    echo "Creating 2GB ZFS backing file..."
-    sudo truncate -s 2G "$ZFS_FILE"
+    echo "Creating ${AH_TEST_FS_SIZE} ZFS backing file..."
+    sudo truncate -s "$AH_TEST_FS_SIZE" "$ZFS_FILE"
     sudo chown "$USER:$GID" "$ZFS_FILE"
   else
     echo "ZFS backing file already exists."
@@ -124,8 +124,8 @@ elif command -v mkfs.btrfs >/dev/null 2>&1; then
 
   # Create backing file if it doesn't exist
   if [ ! -f "$BTRFS_FILE" ]; then
-    echo "Creating 2GB Btrfs backing file..."
-    truncate -s 2G "$BTRFS_FILE"
+    echo "Creating ${AH_TEST_FS_SIZE} Btrfs backing file..."
+    truncate -s "$AH_TEST_FS_SIZE" "$BTRFS_FILE"
   else
     echo "Btrfs backing file already exists."
   fi
@@ -256,8 +256,8 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 
   # Create sparse APFS image if it doesn't exist
   if [ ! -f "$APFS_FILE" ]; then
-    echo "Creating 2GB APFS sparse image..."
-    hdiutil create -size 2g -type SPARSE -fs APFS -volname "$APFS_VOLNAME" "$APFS_FILE"
+    echo "Creating ${AH_TEST_FS_SIZE} APFS sparse image..."
+    hdiutil create -size "${AH_TEST_FS_SIZE,,}" -type SPARSE -fs APFS -volname "$APFS_VOLNAME" "$APFS_FILE"
   else
     echo "APFS sparse image already exists."
   fi

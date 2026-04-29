@@ -9,6 +9,10 @@
 # Cache directory for test filesystem backing files
 CACHE_DIR="$HOME/.cache/agent-harbor"
 
+# Backing file size for test filesystems (default: 8GB).
+# Increase if benchmarking large projects (CPython, rustc).
+AH_TEST_FS_SIZE="${AH_TEST_FS_SIZE:-8G}"
+
 # ZFS configuration
 ZFS_FILE="$CACHE_DIR/zfs_backing.img"
 ZFS_POOL="AH_test_zfs"
