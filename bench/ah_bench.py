@@ -1606,6 +1606,11 @@ def main() -> None:
              "(e.g. 'disable,git,zfs,agentfs-fuse'). "
              "Use 'all' for all available. Default: all.",
     )
+    parser.add_argument(
+        "--warmup-script", default=None, metavar="SCRIPT",
+        help="Custom warmup script to run in each repo before benchmarking. "
+             "Runs once per repo clone (not per config).",
+    )
 
     args = parser.parse_args()
 
@@ -1685,7 +1690,28 @@ def main() -> None:
             fs_arg=args.fs,
         )
 
+        # Resolve warmup script if provided.
+        warmup_script: Path | None = None
+        if args.warmup_script:
+            warmup_script = Path(args.warmup_script).resolve()
+            if not warmup_script.exists():
+                print(f"Error: warmup script not found: {warmup_script}", file=sys.stderr)
+                sys.exit(1)
+
+        # For --run-script, default warmup is "source-only" (no deps, no build)
+        # unless the user explicitly passes --warmup-level.
+        warmup_level = args.warmup_level
+        has_explicit_warmup = (
+            "--warmup-level" in sys.argv
+            or warmup_script is not None
+        )
+        if not has_explicit_warmup:
+            warmup_level = "source-only"
+
         print(f"Custom script: {script_path}")
+        if warmup_script:
+            print(f"Warmup script: {warmup_script}")
+        print(f"Warmup level: {warmup_level}")
         print(f"Test matrix: {[c.name for c in script_configs]}")
         print()
 
@@ -1694,7 +1720,16 @@ def main() -> None:
         for project_name, project in projects.items():
             print(f"=== Project: {project_name} ({project.category}) ===")
             default_repo_dir = clone_project(project, repo_cache)
-            warm_project(project, default_repo_dir, args.warmup_level)
+
+            # Apply warmup: project-level warmup + custom warmup script.
+            warm_project(project, default_repo_dir, warmup_level)
+            if warmup_script:
+                print(f"  Running warmup script: {warmup_script.name}")
+                subprocess.run(
+                    ["bash", str(warmup_script)], cwd=str(default_repo_dir),
+                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=1200,
+                )
 
             warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
 
@@ -1714,7 +1749,13 @@ def main() -> None:
                     repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                     try:
                         repo_dir = clone_project(project, repo_dir_for_config.parent)
-                        warm_project(project, repo_dir, args.warmup_level)
+                        warm_project(project, repo_dir, warmup_level)
+                        if warmup_script:
+                            subprocess.run(
+                                ["bash", str(warmup_script)], cwd=str(repo_dir),
+                                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                timeout=1200,
+                            )
                         warmed_dirs[fs_key] = repo_dir
                     except subprocess.CalledProcessError:
                         print(f"  {config.name:<30} SKIPPED (clone failed)")
