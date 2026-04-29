@@ -804,11 +804,11 @@ def run_custom_script(
 
     try:
         spawn_ns = time.time_ns()
-        # Stderr is always captured (for phase extraction + error reporting).
-        # Stdout is shown live when --show-output, otherwise captured for du marker.
+        # Sandbox: always capture both stdout (for du marker) and stderr (for phases).
+        # We print them after the run when --show-output.
         result = subprocess.run(
             cmd, cwd=str(repo_dir),
-            stdout=out, stderr=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=env, timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
@@ -818,10 +818,15 @@ def run_custom_script(
         phases = extract_phases_from_log(stderr_text)
         disk_usage = _parse_du_marker(stdout_text)
 
-        # Show stderr phase/error lines when --show-output.
-        if show_output and stderr_text:
+        # Show captured output when --show-output.
+        if show_output:
             import re
             ansi = re.compile(r'\x1b\[[0-9;]*m')
+            # Print stdout (minus the AH_BENCH_DU marker line).
+            for line in stdout_text.splitlines():
+                if not line.startswith("AH_BENCH_DU="):
+                    print(line)
+            # Print non-phase stderr lines.
             for line in stderr_text.splitlines():
                 clean = ansi.sub('', line).strip()
                 if clean and "ah::sandbox::phases" not in clean:
