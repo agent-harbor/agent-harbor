@@ -711,13 +711,14 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--full-auto");
         }
 
-        if let Some(snapshot_cmd) = &config.snapshot_cmd {
-            if self.supports_rollout_hook(needs_exec).await {
-                cmd.arg("--rollout-hook");
-                cmd.arg(crate::snapshot::build_snapshot_command(snapshot_cmd));
-            } else {
-                warn!("Codex CLI does not support --rollout-hook; skipping snapshot hook");
-            }
+        // Codex rollout hooks are disabled — they relied on a Codex patch
+        // (--rollout-hook flag) that we no longer maintain. Snapshots for
+        // Codex are now triggered by the command trace shim, which detects
+        // top-level tool execution completion at the syscall level.
+        //
+        // See: specs/Public/AHR-Event-Fusion.md § Snapshot Trigger Policy
+        if config.snapshot_cmd.is_some() {
+            debug!("Codex snapshot hooks disabled; using command trace shim instead");
         }
 
         // Add model specification
