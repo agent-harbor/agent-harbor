@@ -3031,6 +3031,22 @@ export interface UserPreferences {
 }
 
 /**
+ * Response from paginated session event history endpoint.
+ *
+ * Returned by `GET /api/v1/sessions/{id}/events/history`.
+ */
+export interface EventHistoryResponse {
+  /** Array of session events in reverse chronological order (newest first) */
+  events: SessionEvent[];
+  /** Whether there are older events available */
+  has_more: boolean;
+  /** Timestamp of the oldest event in this page (use as `before` cursor for next page) */
+  oldest_timestamp: number;
+  /** Total number of events for this session */
+  total_count: number;
+}
+
+/**
  * Returns the accumulated git diff for a task's workspace.
  */
 export interface TaskDiffResponse {

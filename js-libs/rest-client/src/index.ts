@@ -202,6 +202,8 @@ export type {
   FeatureEntry,
   FeatureStatusCounts,
   FeatureCatalogResponse,
+  // Event history types
+  EventHistoryResponse,
   // Task diff types
   TaskDiffResponse,
   // Conversation export types
