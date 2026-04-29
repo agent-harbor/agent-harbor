@@ -285,6 +285,7 @@ export class SSEClient {
       'thinking',
       'tool_execution',
       'file_edit',
+      'session',
     ];
 
     for (const eventType of eventTypes) {
@@ -309,10 +310,15 @@ export class SSEClient {
     try {
       const data = JSON.parse(event.data) as Record<string, unknown>;
 
+      // Use the type from the JSON payload if present (the server includes it),
+      // otherwise fall back to the SSE event name.
+      const payloadType = data['type'];
+      const resolvedType = (typeof payloadType === 'string' ? payloadType : eventType) as SessionEvent['type'];
+
       // Construct a SessionEvent with the type field
       const sessionEvent: SessionEvent = {
         ...data,
-        type: eventType as SessionEvent['type'],
+        type: resolvedType,
       } as SessionEvent;
 
       this.notifyEvent(sessionEvent);
