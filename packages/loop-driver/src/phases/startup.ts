@@ -571,10 +571,22 @@ export class StartupAgent {
     for (const event of events) {
       // Check log/thought/status events for content
       const ev = event as unknown as Record<string, unknown>;
+      // SSE events may serialize string fields as byte arrays (SSZ encoding).
+      // Decode them to text before pattern matching.
+      const decodeField = (val: unknown): string => {
+        if (typeof val === 'string') return val;
+        if (Array.isArray(val)) {
+          // Byte array → UTF-8 string
+          try {
+            return new TextDecoder().decode(new Uint8Array(val as number[]));
+          } catch { return ''; }
+        }
+        return val ? String(val) : '';
+      };
       const content =
-        (ev['message'] ? String(ev['message']) : '') ||
-        (ev['thought'] ? String(ev['thought']) : '') ||
-        (ev['content'] ? String(ev['content']) : '');
+        decodeField(ev['message']) ||
+        decodeField(ev['thought']) ||
+        decodeField(ev['content']);
 
       if (!content) continue;
 
