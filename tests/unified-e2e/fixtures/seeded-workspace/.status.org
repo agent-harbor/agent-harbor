@@ -1,0 +1,49 @@
+#+TITLE: Greeting and Farewell Feature Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Implement greeting module (M0)
+  :last_updated: 2026-04-07
+  :current_milestone: M0
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement greeting and farewell modules with tests
+  :related_specs: [[file:specs/Public/Feature-Spec.md][Feature-Spec.md]]
+  :END:
+
+  Implement the greeting and farewell features as described in the spec.
+
+* Milestones
+
+** M0: Greeting Module
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create src/greeting.py with greet() function
+    - [ ] Create tests/test_greeting.py
+    - [ ] Verify tests pass on all fleet machines
+
+*** Verification
+    - test_name: test_greet_function
+      description: greet("World") returns "Hello, World!"
+      status: pending
+
+** M1: Farewell Module
+   :PROPERTIES:
+   :status: planned
+   :END:
+
+*** Deliverables
+    - [ ] Create src/farewell.py with farewell() function
+    - [ ] Create tests/test_farewell.py
+    - [ ] Verify tests pass on all fleet machines
+
+*** Verification
+    - test_name: test_farewell_function
+      description: farewell("World") returns "Goodbye, World!"
+      status: pending
