@@ -254,6 +254,10 @@ impl Server {
                 get(handlers::sessions::stream_session_events),
             )
             .route(
+                "/sessions/:id/events/history",
+                get(handlers::sessions::get_session_events_history),
+            )
+            .route(
                 "/sessions/:id/pty",
                 get(handlers::sessions::stream_session_pty),
             )
