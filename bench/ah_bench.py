@@ -1765,50 +1765,51 @@ def main() -> None:
         for project_name, project in projects.items():
             print(f"=== Project: {project_name} ({project.category}) ===")
 
+            # Phase 1: Clone all needed repos upfront (into default cache
+            # and each test filesystem) so cloning output doesn't interleave
+            # with benchmark results.
+            print(f"  Preparing repos...")
+            default_repo_dir = clone_project(project, repo_cache)
+            cloned_fs_dirs: dict[str, Path] = {"default": default_repo_dir}
+            for config in script_configs:
+                if not _is_config_available(config):
+                    continue
+                fs_key = _fs_key_for_config(config) or "default"
+                if fs_key in cloned_fs_dirs:
+                    continue
+                repo_dir_for_config = _get_repo_dir_for_config(
+                    config, project, repo_cache, test_fs_roots, args.system_wide,
+                )
+                if repo_dir_for_config is None:
+                    continue
+                repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    cloned_fs_dirs[fs_key] = clone_project(project, repo_dir_for_config.parent)
+                except subprocess.CalledProcessError:
+                    print(f"  WARNING: clone into {fs_key} filesystem failed, skipping those configs")
+
+            # Phase 2: For each warmup variant, warm all clones then run configs.
             for warmup in warmup_variants:
                 print(f"  --- Warmup: {warmup.name} ---")
 
-                # Each warmup variant gets its own fresh clone so the warmup
-                # state doesn't leak between variants.
-                default_repo_dir = clone_project(project, repo_cache)
-                warm_project(project, default_repo_dir, warmup.level)
-                if warmup.script:
-                    print(f"    Running warmup script: {warmup.script.name}")
-                    subprocess.run(
-                        ["bash", str(warmup.script)], cwd=str(default_repo_dir),
-                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        timeout=1200,
-                    )
-
-                warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
+                # Warm each clone for this variant.
+                for fs_key, repo_dir in cloned_fs_dirs.items():
+                    warm_project(project, repo_dir, warmup.level)
+                    if warmup.script:
+                        subprocess.run(
+                            ["bash", str(warmup.script)], cwd=str(repo_dir),
+                            check=False, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=1200,
+                        )
 
                 for config in script_configs:
                     if not _is_config_available(config):
                         continue
 
-                    repo_dir_for_config = _get_repo_dir_for_config(
-                        config, project, repo_cache, test_fs_roots, args.system_wide,
-                    )
-                    if repo_dir_for_config is None:
-                        continue
-
                     fs_key = _fs_key_for_config(config) or "default"
-                    if fs_key not in warmed_dirs:
-                        repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            repo_dir = clone_project(project, repo_dir_for_config.parent)
-                            warm_project(project, repo_dir, warmup.level)
-                            if warmup.script:
-                                subprocess.run(
-                                    ["bash", str(warmup.script)], cwd=str(repo_dir),
-                                    check=False, stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL, timeout=1200,
-                                )
-                            warmed_dirs[fs_key] = repo_dir
-                        except subprocess.CalledProcessError:
-                            continue
-                    else:
-                        repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
+                    repo_dir = cloned_fs_dirs.get(fs_key)
+                    if repo_dir is None:
+                        continue
 
                     result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir)
                     key = f"{project_name}/{warmup.name}/{config.name}"
