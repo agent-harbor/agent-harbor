@@ -461,8 +461,9 @@ async fn test_recording_replay_pipeline() {
     }
 
     assert!(
-        !session_ids.is_empty(),
-        "No sessions created during Phase 1"
+        session_ids.len() >= 5,
+        "Expected at least 5 sessions (manager + planning + impl + coordinator + reviewer/supervisor), got {}",
+        session_ids.len()
     );
 
     assert!(
@@ -537,9 +538,11 @@ async fn test_recording_replay_pipeline() {
     );
 
     // Verify per-session AHR files.
+    let mut sessions_with_ahr = 0;
     for sid in &session_ids {
         let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
         if events_ahr.exists() {
+            sessions_with_ahr += 1;
             let ahr_size = std::fs::metadata(&events_ahr)
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -553,7 +556,7 @@ async fn test_recording_replay_pipeline() {
             match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
                 Ok(events) => {
                     info!(
-                        "Phase 2: session {} AHR contains {} events",
+                        "Phase 2: session {} has {} events in AHR",
                         sid,
                         events.len()
                     );
@@ -573,6 +576,8 @@ async fn test_recording_replay_pipeline() {
             );
         }
     }
+    info!("Phase 2: {}/{} sessions have AHR files", sessions_with_ahr, session_ids.len());
+    assert!(sessions_with_ahr >= 3, "At least 3 sessions should have AHR files, got {}", sessions_with_ahr);
 
     // =========================================================================
     // Phase 3: Restart server and replay events
@@ -654,8 +659,95 @@ async fn test_recording_replay_pipeline() {
     );
 
     info!(
-        "Phase 3 complete: {}/{} sessions replayed events successfully",
+        "Phase 3: {}/{} sessions replayed events successfully via SSE",
         replay_success_count,
+        session_ids.len()
+    );
+
+    // Test paginated history endpoint for each session.
+    let mut paginated_success = 0;
+    for sid in &session_ids {
+        let resp = http
+            .get(format!("{}/sessions/{}/events/history?limit=50", api_url2, sid))
+            .send()
+            .await;
+        if let Ok(resp) = resp {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    let event_count = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let total = body["total_count"].as_u64().unwrap_or(0);
+                    let has_more = body["has_more"].as_bool().unwrap_or(false);
+                    info!(
+                        "Phase 3: session {} via history endpoint: {} events (total: {}, has_more: {})",
+                        sid, event_count, total, has_more
+                    );
+                    if event_count > 0 {
+                        paginated_success += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    info!(
+        "Phase 3: {}/{} sessions returned events via paginated history endpoint",
+        paginated_success,
+        session_ids.len()
+    );
+
+    assert!(
+        paginated_success > 0,
+        "At least one session should return events via the paginated history endpoint"
+    );
+
+    // Test pagination cursor: get first page, then use oldest_timestamp to get next page.
+    if let Some(sid) = session_ids.first() {
+        if let Ok(resp) = http
+            .get(format!("{}/sessions/{}/events/history?limit=10", api_url2, sid))
+            .send()
+            .await
+        {
+            if let Ok(page1) = resp.json::<serde_json::Value>().await {
+                let page1_count = page1["events"].as_array().map(|a| a.len()).unwrap_or(0);
+
+                if page1["has_more"].as_bool().unwrap_or(false) {
+                    let cursor = page1["oldest_timestamp"].as_u64().unwrap_or(0);
+                    if let Ok(resp2) = http
+                        .get(format!(
+                            "{}/sessions/{}/events/history?limit=10&before={}",
+                            api_url2, sid, cursor
+                        ))
+                        .send()
+                        .await
+                    {
+                        if let Ok(page2) = resp2.json::<serde_json::Value>().await {
+                            let page2_count =
+                                page2["events"].as_array().map(|a| a.len()).unwrap_or(0);
+                            info!(
+                                "Phase 3: pagination test: page1={} events, page2={} events",
+                                page1_count, page2_count
+                            );
+                            assert!(
+                                page2_count > 0,
+                                "Second page should have events when has_more was true"
+                            );
+                        }
+                    }
+                } else {
+                    info!(
+                        "Phase 3: pagination cursor test skipped — session {} has {} events (no second page)",
+                        sid, page1_count
+                    );
+                }
+            }
+        }
+    }
+
+    info!(
+        "Phase 3 complete: {}/{} sessions replayed (SSE), {}/{} via paginated endpoint",
+        replay_success_count,
+        session_ids.len(),
+        paginated_success,
         session_ids.len()
     );
 
@@ -678,7 +770,9 @@ async fn test_recording_replay_pipeline() {
         "sessions": session_ids,
         "recorded_event_counts": recorded_counts,
         "ahr_files_found": ahr_files.len(),
+        "sessions_with_ahr": sessions_with_ahr,
         "replay_success_count": replay_success_count,
+        "paginated_success_count": paginated_success,
     });
     let _ = std::fs::write(
         dump_dir.join("recording-replay-evidence.json"),
@@ -705,13 +799,17 @@ async fn test_recording_replay_pipeline() {
         total_events
     );
     info!(
-        "  Phase 2 (Stop):   {} AHR files, DB {} bytes",
+        "  Phase 2 (Stop):   {} AHR files ({}/{} sessions), DB {} bytes",
         ahr_files.len(),
+        sessions_with_ahr,
+        session_ids.len(),
         db_size
     );
     info!(
-        "  Phase 3 (Replay): {}/{} sessions replayed successfully",
+        "  Phase 3 (Replay): {}/{} via SSE, {}/{} via paginated history",
         replay_success_count,
+        session_ids.len(),
+        paginated_success,
         session_ids.len()
     );
     info!("============================================");
