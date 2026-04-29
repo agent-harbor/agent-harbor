@@ -562,7 +562,7 @@ impl PassthroughRecorder {
 
         // Create recording session
         let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
-        let recording_session = RecordingSession::new(
+        let mut recording_session = RecordingSession::new(
             pty_writer,
             recorder_handle,
             child_killer,
@@ -570,6 +570,19 @@ impl PassthroughRecorder {
             writer,
             None, // No terminal state tracking
         );
+
+        // Enable event fusion buffer for snapshot/session-event correlation.
+        // The fusion buffer correlates snapshots with session file events via
+        // tool_use_id, enabling precise AHR timeline construction.
+        // See: specs/Public/AHR-Event-Fusion.md
+        let workspace_root = std::path::PathBuf::from(&config.command)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        recording_session.enable_fusion_buffer(crate::event_fusion::FusionConfig {
+            workspace_root,
+            ..Default::default()
+        });
 
         let running = Arc::new(AtomicBool::new(true));
 
@@ -767,6 +780,11 @@ impl PassthroughRecorder {
                     }
                 }
             }
+        }
+
+        // Flush any remaining items from the fusion buffer before finalizing
+        if let Err(e) = session.flush_fusion_all() {
+            warn!("Failed to flush fusion buffer: {}", e);
         }
 
         // Finalize recording
