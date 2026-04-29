@@ -1466,6 +1466,14 @@ def _parse_du_marker(stdout: str) -> int | None:
     return None
 
 
+@dataclass
+class WarmupVariant:
+    """A warmup configuration for the test matrix."""
+    name: str               # Display name (e.g. "none", "deps", "full", "my-setup.sh")
+    level: str              # Project warmup level: "source-only", "deps", "full"
+    script: Path | None     # Optional custom warmup script to run after project warmup
+
+
 _ALL_FS_PROVIDERS = ["disable", "git", "zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"]
 
 
@@ -1517,6 +1525,58 @@ def _build_script_matrix(
             ))
 
     return configs
+
+
+_WARMUP_LEVEL_MAP = {"none": "source-only", "deps": "deps", "full": "full"}
+
+
+def _build_warmup_matrix(args: argparse.Namespace) -> list[WarmupVariant]:
+    """Build the warmup variant list from --warmup-level and --warmup-script.
+
+    Rules:
+    - --warmup-level accepts comma-separated values (none, deps, full).
+      Each produces a variant.
+    - --warmup-script can be repeated. Each adds a variant that runs the
+      script after a "full" project warmup.
+    - When only --warmup-script is specified (no --warmup-level), the
+      "none" level is NOT included. To include it, pass
+      --warmup-level none explicitly.
+    - When neither is specified, a single "none" variant is used
+      (run-script default: pristine repo).
+    """
+    has_explicit_levels = "--warmup-level" in sys.argv
+    warmup_scripts = [Path(s).resolve() for s in (args.warmup_script or [])]
+
+    # Parse levels.
+    if has_explicit_levels:
+        level_names = [l.strip() for l in args.warmup_level.split(",")]
+    elif warmup_scripts:
+        # Scripts specified without levels: don't include "none".
+        level_names = []
+    else:
+        # Default for run-script: pristine repo.
+        level_names = ["none"]
+
+    variants: list[WarmupVariant] = []
+
+    for name in level_names:
+        level = _WARMUP_LEVEL_MAP.get(name, "source-only")
+        variants.append(WarmupVariant(name=name, level=level, script=None))
+
+    for script in warmup_scripts:
+        if not script.exists():
+            print(f"Error: warmup script not found: {script}", file=sys.stderr)
+            sys.exit(1)
+        variants.append(WarmupVariant(
+            name=script.stem,
+            level="full",
+            script=script,
+        ))
+
+    if not variants:
+        variants.append(WarmupVariant(name="none", level="source-only", script=None))
+
+    return variants
 
 
 def _find_main_checkout_cache() -> Path:
@@ -1577,8 +1637,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--warmup-level", default="full",
-        choices=["source-only", "deps", "full"],
-        help="Pre-warming level: source-only, deps (setup_command), full (deps+build)",
+        help="Pre-warming level(s), comma-separated: none, deps, full. "
+             "Multiple values create a warmup matrix. Default: full for "
+             "standard benchmarks, none for --run-script.",
     )
     parser.add_argument(
         "--agent", default="claude-code",
@@ -1607,9 +1668,10 @@ def main() -> None:
              "Use 'all' for all available. Default: all.",
     )
     parser.add_argument(
-        "--warmup-script", default=None, metavar="SCRIPT",
-        help="Custom warmup script to run in each repo before benchmarking. "
-             "Runs once per repo clone (not per config).",
+        "--warmup-script", action="append", default=[], metavar="SCRIPT",
+        help="Custom warmup script (repeatable). Each adds a warmup variant "
+             "to the matrix. When specified without --warmup-levels, the "
+             "'none' level is excluded — add '--warmup-levels none' to include it.",
     )
 
     args = parser.parse_args()
@@ -1679,115 +1741,99 @@ def main() -> None:
 
     # --- Custom script mode ---
     if args.run_script:
-        script_path = Path(args.run_script)
+        script_path = Path(args.run_script).resolve()
         if not script_path.exists():
             print(f"Error: script not found: {script_path}", file=sys.stderr)
             sys.exit(1)
 
-        # Build the test matrix from --sandbox and --fs flags.
+        # Build the config matrix from --sandbox and --fs flags.
         script_configs = _build_script_matrix(
             sandbox=args.sandbox or "both",
             fs_arg=args.fs,
         )
 
-        # Resolve warmup script if provided.
-        warmup_script: Path | None = None
-        if args.warmup_script:
-            warmup_script = Path(args.warmup_script).resolve()
-            if not warmup_script.exists():
-                print(f"Error: warmup script not found: {warmup_script}", file=sys.stderr)
-                sys.exit(1)
-
-        # For --run-script, default warmup is "source-only" (no deps, no build)
-        # unless the user explicitly passes --warmup-level.
-        warmup_level = args.warmup_level
-        has_explicit_warmup = (
-            "--warmup-level" in sys.argv
-            or warmup_script is not None
-        )
-        if not has_explicit_warmup:
-            warmup_level = "source-only"
+        # Build the warmup matrix.
+        warmup_variants = _build_warmup_matrix(args)
 
         print(f"Custom script: {script_path}")
-        if warmup_script:
-            print(f"Warmup script: {warmup_script}")
-        print(f"Warmup level: {warmup_level}")
-        print(f"Test matrix: {[c.name for c in script_configs]}")
+        print(f"Warmup matrix: {[w.name for w in warmup_variants]}")
+        print(f"Config matrix: {[c.name for c in script_configs]}")
         print()
 
-        all_script_results: dict[str, list[RunResult]] = {}
+        all_script_results: dict[str, RunResult] = {}
 
         for project_name, project in projects.items():
             print(f"=== Project: {project_name} ({project.category}) ===")
-            default_repo_dir = clone_project(project, repo_cache)
 
-            # Apply warmup: project-level warmup + custom warmup script.
-            warm_project(project, default_repo_dir, warmup_level)
-            if warmup_script:
-                print(f"  Running warmup script: {warmup_script.name}")
-                subprocess.run(
-                    ["bash", str(warmup_script)], cwd=str(default_repo_dir),
-                    check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    timeout=1200,
-                )
+            for warmup in warmup_variants:
+                print(f"  --- Warmup: {warmup.name} ---")
 
-            warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
+                # Each warmup variant gets its own fresh clone so the warmup
+                # state doesn't leak between variants.
+                default_repo_dir = clone_project(project, repo_cache)
+                warm_project(project, default_repo_dir, warmup.level)
+                if warmup.script:
+                    print(f"    Running warmup script: {warmup.script.name}")
+                    subprocess.run(
+                        ["bash", str(warmup.script)], cwd=str(default_repo_dir),
+                        check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=1200,
+                    )
 
-            for config in script_configs:
-                if not _is_config_available(config):
-                    continue
+                warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
 
-                repo_dir_for_config = _get_repo_dir_for_config(
-                    config, project, repo_cache, test_fs_roots, args.system_wide,
-                )
-                if repo_dir_for_config is None:
-                    print(f"  {config.name:<30} SKIPPED (test filesystem not available)")
-                    continue
-
-                fs_key = _fs_key_for_config(config) or "default"
-                if fs_key not in warmed_dirs:
-                    repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
-                    try:
-                        repo_dir = clone_project(project, repo_dir_for_config.parent)
-                        warm_project(project, repo_dir, warmup_level)
-                        if warmup_script:
-                            subprocess.run(
-                                ["bash", str(warmup_script)], cwd=str(repo_dir),
-                                check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                timeout=1200,
-                            )
-                        warmed_dirs[fs_key] = repo_dir
-                    except subprocess.CalledProcessError:
-                        print(f"  {config.name:<30} SKIPPED (clone failed)")
+                for config in script_configs:
+                    if not _is_config_available(config):
                         continue
-                else:
-                    repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
 
-                result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir)
-                key = f"{project_name}/{config.name}"
-                all_script_results.setdefault(key, []).append(result)
+                    repo_dir_for_config = _get_repo_dir_for_config(
+                        config, project, repo_cache, test_fs_roots, args.system_wide,
+                    )
+                    if repo_dir_for_config is None:
+                        continue
 
-                status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
-                disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
-                phases_str = ""
-                if result.phases:
-                    phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
-                print(f"  {config.name:<30} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
+                    fs_key = _fs_key_for_config(config) or "default"
+                    if fs_key not in warmed_dirs:
+                        repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            repo_dir = clone_project(project, repo_dir_for_config.parent)
+                            warm_project(project, repo_dir, warmup.level)
+                            if warmup.script:
+                                subprocess.run(
+                                    ["bash", str(warmup.script)], cwd=str(repo_dir),
+                                    check=False, stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL, timeout=1200,
+                                )
+                            warmed_dirs[fs_key] = repo_dir
+                        except subprocess.CalledProcessError:
+                            continue
+                    else:
+                        repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
 
-                if result.workspace_dirty:
-                    print(f"    WARNING: {result.workspace_dirty}", file=sys.stderr)
+                    result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir)
+                    key = f"{project_name}/{warmup.name}/{config.name}"
+                    all_script_results[key] = result
+
+                    status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
+                    disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
+                    phases_str = ""
+                    if result.phases:
+                        phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
+                    print(f"    {config.name:<28} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
+
+                    if result.workspace_dirty:
+                        print(f"      WARNING: {result.workspace_dirty}", file=sys.stderr)
 
             print()
 
         # Print summary table.
         print("=== Results ===\n")
-        print(f"{'Config':<30} {'Time':>10} {'Disk':>12} {'Status':>8}")
-        print("-" * 62)
-        for key, results in sorted(all_script_results.items()):
-            r = results[0]
+        print(f"{'Project/Warmup/Config':<50} {'Time':>10} {'Disk':>12} {'Status':>8}")
+        print("-" * 82)
+        for key, r in sorted(all_script_results.items()):
             status = "OK" if r.exit_code == 0 else f"FAIL({r.exit_code})"
             disk_str = _format_bytes(r.disk_usage_bytes) if r.disk_usage_bytes else "--"
-            print(f"{key:<30} {r.wall_clock_ms:>9.0f}ms {disk_str:>12} {status:>8}")
+            print(f"{key:<50} {r.wall_clock_ms:>9.0f}ms {disk_str:>12} {status:>8}")
 
         return
 
