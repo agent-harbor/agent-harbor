@@ -46,6 +46,11 @@ if command -v zfs >/dev/null 2>&1; then
       MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_POOL/test_dataset")
       if [ -d "$MOUNTPOINT" ]; then
         echo "  ✅ Dataset mounted at $MOUNTPOINT"
+        # Report capacity
+        ZFS_USED=$(zfs get -H -o value used "$ZFS_POOL/test_dataset" 2>/dev/null || echo "?")
+        ZFS_AVAIL=$(zfs get -H -o value available "$ZFS_POOL/test_dataset" 2>/dev/null || echo "?")
+        ZFS_REFER=$(zfs get -H -o value referenced "$ZFS_POOL/test_dataset" 2>/dev/null || echo "?")
+        echo "  📊 Capacity: used=$ZFS_USED  available=$ZFS_AVAIL  referenced=$ZFS_REFER"
       else
         echo "  ❌ Dataset not mounted (expected at $MOUNTPOINT)"
       fi
@@ -81,6 +86,15 @@ if command -v mkfs.btrfs >/dev/null 2>&1; then
 
       if [ -d "$CACHE_DIR/btrfs_mount/test_subvol" ]; then
         echo "  ✅ Test subvolume exists at $CACHE_DIR/btrfs_mount/test_subvol"
+        # Report capacity
+        BTRFS_DF=$(df -h "$CACHE_DIR/btrfs_mount/test_subvol" 2>/dev/null | tail -1 || true)
+        if [ -n "$BTRFS_DF" ]; then
+          BTRFS_SIZE=$(echo "$BTRFS_DF" | awk '{print $2}')
+          BTRFS_USED=$(echo "$BTRFS_DF" | awk '{print $3}')
+          BTRFS_AVAIL=$(echo "$BTRFS_DF" | awk '{print $4}')
+          BTRFS_PCT=$(echo "$BTRFS_DF" | awk '{print $5}')
+          echo "  📊 Capacity: size=$BTRFS_SIZE  used=$BTRFS_USED  available=$BTRFS_AVAIL  ($BTRFS_PCT)"
+        fi
       else
         echo "  ❌ Test subvolume missing"
       fi
@@ -131,6 +145,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       else
         echo "  ❌ Mount point is not writable"
       fi
+      # Report capacity
+      APFS_DF=$(df -h "/Volumes/$APFS_VOLNAME" 2>/dev/null | tail -1 || true)
+      if [ -n "$APFS_DF" ]; then
+        APFS_SIZE=$(echo "$APFS_DF" | awk '{print $2}')
+        APFS_USED=$(echo "$APFS_DF" | awk '{print $3}')
+        APFS_AVAIL=$(echo "$APFS_DF" | awk '{print $4}')
+        echo "  📊 Capacity: size=$APFS_SIZE  used=$APFS_USED  available=$APFS_AVAIL"
+      fi
     else
       echo "  ❌ APFS volume not mounted at expected location /Volumes/$APFS_VOLNAME"
     fi
@@ -167,6 +189,14 @@ if mount | grep -q "$FUSE_MOUNT_POINT"; then
     echo "  ✅ Control file accessible"
   else
     echo "  ❌ Control file not accessible"
+  fi
+  # Report capacity (FUSE uses tmpfs backstore by default)
+  FUSE_DF=$(df -h "$FUSE_MOUNT_POINT" 2>/dev/null | tail -1 || true)
+  if [ -n "$FUSE_DF" ]; then
+    FUSE_SIZE=$(echo "$FUSE_DF" | awk '{print $2}')
+    FUSE_USED=$(echo "$FUSE_DF" | awk '{print $3}')
+    FUSE_AVAIL=$(echo "$FUSE_DF" | awk '{print $4}')
+    echo "  📊 Capacity: size=$FUSE_SIZE  used=$FUSE_USED  available=$FUSE_AVAIL"
   fi
 else
   echo "  ❌ FUSE filesystem not mounted"
@@ -222,6 +252,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     else
       echo "  ⚠️  Unexpected filesystem type"
     fi
+    # Report capacity
+    FSKIT_DF=$(df -h "$FSKIT_MOUNT_POINT" 2>/dev/null | tail -1 || true)
+    if [ -n "$FSKIT_DF" ]; then
+      FSKIT_SIZE=$(echo "$FSKIT_DF" | awk '{print $2}')
+      FSKIT_USED=$(echo "$FSKIT_DF" | awk '{print $3}')
+      FSKIT_AVAIL=$(echo "$FSKIT_DF" | awk '{print $4}')
+      echo "  📊 Capacity: size=$FSKIT_SIZE  used=$FSKIT_USED  available=$FSKIT_AVAIL"
+    fi
   else
     echo "  ❌ FSKit filesystem not mounted"
   fi
@@ -258,6 +296,14 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
       echo "  ✅ BumpAllocator mount point is writable"
     else
       echo "  ❌ BumpAllocator mount point is not writable"
+    fi
+    # Report capacity
+    BUMP_DF=$(df -h "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null | tail -1 || true)
+    if [ -n "$BUMP_DF" ]; then
+      BUMP_SIZE=$(echo "$BUMP_DF" | awk '{print $2}')
+      BUMP_USED=$(echo "$BUMP_DF" | awk '{print $3}')
+      BUMP_AVAIL=$(echo "$BUMP_DF" | awk '{print $4}')
+      echo "  📊 Capacity: size=$BUMP_SIZE  used=$BUMP_USED  available=$BUMP_AVAIL"
     fi
   else
     echo "  ❌ BumpAllocator filesystem not mounted"
