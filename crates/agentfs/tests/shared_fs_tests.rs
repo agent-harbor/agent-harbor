@@ -701,6 +701,10 @@ fs_test!(test_rmdir_error_ops, "rmdir-error-ops");
 fs_test!(test_mmap_rw_ops, "mmap-rw-ops");
 fs_test!(test_link_perm_error_ops, "link-perm-error-ops");
 fs_test!(test_symlink_target_ops, "symlink-target-ops");
+fs_test!(
+    test_symlink_parent_traversal_ops,
+    "symlink-parent-traversal-ops"
+);
 fs_test!(test_chdir_getcwd_ops, "chdir-getcwd-ops");
 fs_test!(test_enotdir_matrix_ops, "enotdir-matrix-ops");
 fs_test!(test_enametoolong_matrix_ops, "enametoolong-matrix-ops");

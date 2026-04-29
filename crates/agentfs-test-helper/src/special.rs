@@ -20572,6 +20572,159 @@ pub fn test_symlink_target_ops(args: &[String]) {
     println!("All symlink target operations tests completed successfully!");
 }
 
+/// Test symlinks with parent-directory (..) traversal in the target path.
+///
+/// POSIX symlink targets are opaque strings resolved at access time.
+/// Parent-dir components are common in real projects (e.g., CPython uses
+/// `../../Lib/_colorize.py`). This test ensures they work correctly.
+pub fn test_symlink_parent_traversal_ops(args: &[String]) {
+    let test_dir = &args[0];
+    println!(
+        "Testing symlink parent-traversal operations in directory: {}",
+        test_dir
+    );
+
+    unsafe {
+        // Set up: create a nested directory with a target file.
+        let parent_dir = format!("{}/sympt_parent", test_dir);
+        let child_dir = format!("{}/sympt_parent/child", test_dir);
+        let target_file = format!("{}/sympt_parent/target.txt", test_dir);
+
+        let c_parent = std::ffi::CString::new(parent_dir.as_str()).unwrap();
+        let c_child = std::ffi::CString::new(child_dir.as_str()).unwrap();
+        let c_target = std::ffi::CString::new(target_file.as_str()).unwrap();
+
+        libc::mkdir(c_parent.as_ptr(), 0o755);
+        libc::mkdir(c_child.as_ptr(), 0o755);
+
+        let fd = libc::open(
+            c_target.as_ptr(),
+            libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+            0o644,
+        );
+        assert!(fd >= 0, "Failed to create target file");
+        let content = b"parent traversal target";
+        libc::write(fd, content.as_ptr() as *const libc::c_void, content.len());
+        libc::close(fd);
+
+        // Test 1: Simple ../target.txt symlink.
+        println!("Test 1: Symlink with ../target.txt ...");
+        {
+            let link_path = format!("{}/sympt_parent/child/link1.txt", test_dir);
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+            let c_rel_target = std::ffi::CString::new("../target.txt").unwrap();
+
+            let result = libc::symlink(c_rel_target.as_ptr(), c_link.as_ptr());
+            if result < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!("Test 1 FAILED: symlink with ../target.txt failed: {}", err);
+                std::process::exit(1);
+            }
+
+            // Verify readlink returns the correct target.
+            let mut buf = [0u8; 256];
+            let len =
+                libc::readlink(c_link.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len());
+            assert!(len > 0, "readlink failed");
+            let target_str = std::str::from_utf8(&buf[..len as usize]).unwrap();
+            assert_eq!(target_str, "../target.txt", "readlink mismatch");
+
+            // Verify reading through the symlink works.
+            let fd2 = libc::open(c_link.as_ptr(), libc::O_RDONLY, 0);
+            assert!(fd2 >= 0, "Failed to open through ../target.txt symlink");
+            let mut read_buf = [0u8; 64];
+            let n = libc::read(fd2, read_buf.as_mut_ptr() as *mut _, read_buf.len());
+            assert!(n > 0, "Failed to read through symlink");
+            assert_eq!(&read_buf[..n as usize], content);
+            libc::close(fd2);
+
+            println!("Test 1 PASSED");
+        }
+
+        // Test 2: Double parent traversal ../../ (deeply nested).
+        println!("Test 2: Symlink with ../../target.txt ...");
+        {
+            let grandchild_dir = format!("{}/sympt_parent/child/grandchild", test_dir);
+            let c_grandchild = std::ffi::CString::new(grandchild_dir.as_str()).unwrap();
+            libc::mkdir(c_grandchild.as_ptr(), 0o755);
+
+            let link_path =
+                format!("{}/sympt_parent/child/grandchild/link2.txt", test_dir);
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+            let c_rel_target = std::ffi::CString::new("../../target.txt").unwrap();
+
+            let result = libc::symlink(c_rel_target.as_ptr(), c_link.as_ptr());
+            if result < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 2 FAILED: symlink with ../../target.txt failed: {}",
+                    err
+                );
+                std::process::exit(1);
+            }
+
+            // Verify reading through the double-traversal symlink.
+            let fd3 = libc::open(c_link.as_ptr(), libc::O_RDONLY, 0);
+            assert!(fd3 >= 0, "Failed to open through ../../target.txt symlink");
+            let mut read_buf = [0u8; 64];
+            let n = libc::read(fd3, read_buf.as_mut_ptr() as *mut _, read_buf.len());
+            assert!(n > 0, "Failed to read through symlink");
+            assert_eq!(&read_buf[..n as usize], content);
+            libc::close(fd3);
+
+            println!("Test 2 PASSED");
+        }
+
+        // Test 3: Dangling symlink with .. (target doesn't exist — creation should still succeed).
+        println!("Test 3: Dangling symlink with ../nonexistent ...");
+        {
+            let link_path = format!("{}/sympt_parent/child/link3.txt", test_dir);
+            let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
+            let c_rel_target = std::ffi::CString::new("../nonexistent.txt").unwrap();
+
+            let result = libc::symlink(c_rel_target.as_ptr(), c_link.as_ptr());
+            if result < 0 {
+                let err = std::io::Error::last_os_error();
+                eprintln!(
+                    "Test 3 FAILED: dangling symlink with .. failed: {}",
+                    err
+                );
+                std::process::exit(1);
+            }
+
+            // lstat should succeed (symlink exists).
+            let mut lstat_buf: libc::stat = std::mem::zeroed();
+            assert!(
+                libc::lstat(c_link.as_ptr(), &mut lstat_buf) == 0,
+                "lstat on dangling .. symlink failed"
+            );
+            assert_eq!(
+                lstat_buf.st_mode & libc::S_IFMT,
+                libc::S_IFLNK,
+                "not a symlink"
+            );
+
+            // stat should fail with ENOENT (target doesn't exist).
+            let mut stat_buf: libc::stat = std::mem::zeroed();
+            assert!(
+                libc::stat(c_link.as_ptr(), &mut stat_buf) < 0,
+                "stat on dangling symlink should fail"
+            );
+            let err = std::io::Error::last_os_error();
+            assert_eq!(
+                err.raw_os_error(),
+                Some(libc::ENOENT),
+                "expected ENOENT, got: {}",
+                err
+            );
+
+            println!("Test 3 PASSED");
+        }
+
+        println!("All symlink parent-traversal tests completed successfully!");
+    }
+}
+
 /// Test chdir/fchdir/getcwd operations (pjdfstest: not directly, but important POSIX path resolution)
 pub fn test_chdir_getcwd_ops(args: &[String]) {
     let test_dir = &args[0];
