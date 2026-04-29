@@ -39,28 +39,37 @@ if command -v zfs >/dev/null 2>&1; then
     ZFS_DATASET="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset"
     ZFS_PARENT="$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
 
+    # Mountpoint for the test dataset.
+    ZFS_NATIVE_MOUNT="/$AH_ZFS_NATIVE_PARENT/$ZFS_POOL"
+
     # Create parent dataset if needed.
     if ! zfs list "$ZFS_PARENT" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_PARENT..."
-      sudo zfs create -p "$ZFS_PARENT"
+      sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
     fi
 
     # Create test_dataset if needed.
     if ! zfs list "$ZFS_DATASET" >/dev/null 2>&1; then
       echo "Creating dataset $ZFS_DATASET..."
-      sudo zfs create "$ZFS_DATASET"
+      sudo zfs create -o mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
       # Set a quota to prevent unbounded growth.
       sudo zfs set quota="$AH_TEST_FS_SIZE" "$ZFS_PARENT"
       sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_DATASET"
-      MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_DATASET")
-      sudo chown -R "$USER:$GID" "$MOUNTPOINT"
-      echo "Native ZFS dataset created at $MOUNTPOINT (quota: $AH_TEST_FS_SIZE)."
+      sudo chown -R "$USER:$GID" "$ZFS_NATIVE_MOUNT/test_dataset"
+      echo "Native ZFS dataset created at $ZFS_NATIVE_MOUNT/test_dataset (quota: $AH_TEST_FS_SIZE)."
     else
       echo "Native ZFS dataset $ZFS_DATASET already exists."
+      # Fix mountpoint if it's 'none' (e.g., from a previous failed setup).
+      MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_DATASET")
+      if [ "$MOUNTPOINT" = "none" ] || [ "$MOUNTPOINT" = "-" ]; then
+        echo "Fixing missing mountpoint..."
+        sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT/test_dataset" "$ZFS_DATASET"
+        sudo zfs set mountpoint="$ZFS_NATIVE_MOUNT" "$ZFS_PARENT"
+        MOUNTPOINT="$ZFS_NATIVE_MOUNT/test_dataset"
+      fi
       # Ensure permissions.
       if ! zfs allow "$ZFS_DATASET" 2>/dev/null | grep -q "user $USER"; then
         sudo zfs allow "$USER" snapshot,create,destroy,mount,mountpoint "$ZFS_DATASET"
-        MOUNTPOINT=$(zfs get -H -o value mountpoint "$ZFS_DATASET")
         sudo chown -R "$USER:$GID" "$MOUNTPOINT"
       fi
     fi
