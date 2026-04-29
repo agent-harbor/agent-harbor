@@ -743,6 +743,14 @@ impl PassthroughRecorder {
                             // Track output stats for Data events and capture to buffer
                             if let PtyEvent::Data(ref data) = pty_event {
                                 stats.process_data(data);
+                                if let Some(response) = terminal_auto_response_for_output(data) {
+                                    if let Err(error) = session.write_input(&response) {
+                                        debug!(
+                                            error = %error,
+                                            "Failed to write terminal auto-response to PTY"
+                                        );
+                                    }
+                                }
                                 // Append to output buffer if provided
                                 if let Some(ref buf) = self.config.output_buffer {
                                     if let Ok(mut buf_guard) = buf.lock() {
@@ -853,6 +861,16 @@ impl PassthroughRecorder {
                         Ok(n) => {
                             let data = read_buf[..n].to_vec();
                             trace!(bytes = n, "Read from external PTY");
+                            if let Some(response) = terminal_auto_response_for_output(&data) {
+                                let mut w = writer.lock().await;
+                                if let Err(error) = w.write_all(&response).await {
+                                    debug!(
+                                        error = %error,
+                                        "Failed to write terminal auto-response to external PTY"
+                                    );
+                                }
+                                let _ = w.flush().await;
+                            }
 
                             // Track output stats and capture to buffer
                             stats.process_data(&data);
@@ -891,6 +909,64 @@ impl PassthroughRecorder {
     pub fn shutdown(&self) {
         info!("Shutdown requested");
         self.running.store(false, Ordering::SeqCst);
+    }
+}
+
+fn terminal_auto_response_for_output(data: &[u8]) -> Option<Vec<u8>> {
+    // Native TUIs probe the terminal during startup. When AH supervises a nested
+    // TUI, those probes can be emitted before a follower terminal has connected
+    // to the session socket. Answer the common probes inside the supervised PTY
+    // so the child process does not block waiting for the user's outer terminal.
+    let mut response = Vec::new();
+    let mut keyboard_flags = None;
+    let mut index = 0;
+
+    while index < data.len() {
+        if !data[index..].starts_with(b"\x1b[") {
+            index += 1;
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[6n") {
+            response.extend_from_slice(b"\x1b[1;1R");
+            index += b"\x1b[6n".len();
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[c") {
+            response.extend_from_slice(b"\x1b[?62;22;52c");
+            index += b"\x1b[c".len();
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[?u") {
+            let flags = keyboard_flags.unwrap_or(0);
+            response.extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+            index += b"\x1b[?u".len();
+            continue;
+        }
+
+        if data[index..].starts_with(b"\x1b[>") {
+            let mut cursor = index + b"\x1b[>".len();
+            let start = cursor;
+            while cursor < data.len() && data[cursor].is_ascii_digit() {
+                cursor += 1;
+            }
+            if cursor > start && data.get(cursor) == Some(&b'u') {
+                keyboard_flags =
+                    std::str::from_utf8(&data[start..cursor]).ok().and_then(|raw| raw.parse().ok());
+                index = cursor + 1;
+                continue;
+            }
+        }
+
+        index += 1;
+    }
+
+    if response.is_empty() {
+        None
+    } else {
+        Some(response)
     }
 }
 
@@ -965,6 +1041,23 @@ mod tests {
         stats.process_data(b"");
         assert_eq!(stats.total_output_bytes, 0);
         assert_eq!(stats.total_lines, 0);
+    }
+
+    #[test]
+    fn terminal_auto_response_answers_cursor_position_query() {
+        assert_eq!(
+            terminal_auto_response_for_output(b"before\x1b[6nafter"),
+            Some(b"\x1b[1;1R".to_vec())
+        );
+        assert_eq!(terminal_auto_response_for_output(b"plain output"), None);
+    }
+
+    #[test]
+    fn terminal_auto_response_answers_codex_startup_probe_burst() {
+        assert_eq!(
+            terminal_auto_response_for_output(b"\x1b[>7u\x1b[6n\x1b[?u\x1b[c"),
+            Some(b"\x1b[1;1R\x1b[?7u\x1b[?62;22;52c".to_vec())
+        );
     }
 
     #[cfg(unix)]

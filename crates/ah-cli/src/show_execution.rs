@@ -207,14 +207,28 @@ fn is_terminal_report_csi(sequence: &[u8]) -> bool {
     match final_byte {
         // Primary/secondary device attributes.
         b'c' => body.starts_with(b"?") || body.starts_with(b">"),
+        // Kitty keyboard protocol status reports, for example ESC[?7u.
+        b'u' => body.starts_with(b"?"),
+        // Focus in/out reports emitted when focus tracking is enabled.
+        b'I' | b'O' => body.is_empty(),
         // DECRPM mode reports, for example ESC[?2026;2$y.
         b'y' => body.contains(&b'$'),
-        // Cursor position reports, for example ESC[12;40R.
-        b'R' => body.iter().all(|byte| byte.is_ascii_digit() || *byte == b';'),
+        // Cursor position reports, for example ESC[12;40R. The recorder answers
+        // cursor-position queries inside the supervised PTY, so outer-terminal
+        // replies are auto-responses rather than user input.
+        b'R' => is_cursor_position_report(sequence),
         // Device status reports, for example ESC[0n.
         b'n' => body.iter().all(|byte| byte.is_ascii_digit() || *byte == b';'),
         _ => false,
     }
+}
+
+fn is_cursor_position_report(sequence: &[u8]) -> bool {
+    if !sequence.starts_with(b"\x1b[") || sequence.last() != Some(&b'R') {
+        return false;
+    }
+    let body = &sequence[2..sequence.len().saturating_sub(1)];
+    body.iter().all(|byte| byte.is_ascii_digit() || *byte == b';')
 }
 
 struct RawModeGuard {

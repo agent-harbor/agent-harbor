@@ -692,7 +692,7 @@ impl AgentExecutor for CodexAgent {
         }
 
         // Add model specification
-        let mut model = config.model.as_deref().unwrap_or("gpt-5.2-codex");
+        let mut model = config.model.as_deref().unwrap_or("gpt-5.5");
         model = model.strip_prefix("openai/").unwrap_or(model);
         model = match model {
             // Back-compat: older Agent Harbor versions used this alias. Newer Codex

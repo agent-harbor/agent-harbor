@@ -1646,7 +1646,7 @@ impl AgentStartArgs {
                 self.codex_model
                     .clone()
                     .or_else(|| self.model.clone())
-                    .unwrap_or_else(|| "gpt-5.1-codex".to_string())
+                    .unwrap_or_else(|| "gpt-5.5".to_string())
             }
             AgentSoftware::Claude => {
                 // claude-model takes precedence over model
@@ -1911,6 +1911,16 @@ impl AgentStartArgs {
             return Ok(false);
         }
 
+        if agent_software == AgentSoftware::Codex
+            && self.prompt.as_ref().is_none_or(|prompt| prompt.trim().is_empty())
+            && !self.non_interactive
+        {
+            tracing::debug!(
+                "Skipping native restart failover for interactive Codex; direct terminal exec required"
+            );
+            return Ok(false);
+        }
+
         if !supports_native_restart_failover(
             agent_software,
             self.agent_ui_style,
@@ -1940,6 +1950,7 @@ impl AgentStartArgs {
             NativeFailoverAccount, NativeFailoverEvent, run_native_restart_failover,
         };
         use ah_credentials::{AccountRegistry, AccountStatus};
+        use chrono::Utc;
 
         let ResolvedCredentials::Account(initial_account) = resolved_credentials else {
             return Ok(());
@@ -1985,6 +1996,35 @@ impl AgentStartArgs {
                 .await
                 .map_err(native_failover_error_to_anyhow)?;
 
+        if agent_software == AgentSoftware::Codex {
+            for (account_name, telemetry) in supervisor.codex_rate_limit_telemetry() {
+                if let Some(mut account) =
+                    registry.find_account_by_name_and_agent(account_name, &agent_software).await
+                {
+                    account.telemetry.rate_limits = Self::codex_rate_limit_info(telemetry);
+                    if let Some(plan_type) = &telemetry.plan_type {
+                        account.telemetry.plan_tier = Some(plan_type.clone());
+                    }
+                    account.telemetry.last_verified = Some(Utc::now());
+                    account.telemetry.last_verify_result =
+                        Some(ah_credentials::VerifyResult::Success);
+                    account.telemetry.consecutive_failures = 0;
+                    account.telemetry.next_verify_after = None;
+                    account.telemetry.verify_notes =
+                        Some("Updated from Codex native runtime telemetry".to_string());
+                    registry
+                        .remove_account_by_name_and_agent(&account.name, &account.agent)
+                        .await
+                        .context("Failed to update Codex account telemetry")?;
+                    registry
+                        .add_account(account)
+                        .await
+                        .context("Failed to update Codex account telemetry")?;
+                }
+            }
+            registry.save().await.context("Failed to save Codex account telemetry")?;
+        }
+
         for event in &run.events {
             match event {
                 NativeFailoverEvent::UsageLimitDetected { account } => {
@@ -2012,6 +2052,20 @@ impl AgentStartArgs {
         } else {
             std::process::exit(run.exit_code);
         }
+    }
+
+    fn codex_rate_limit_info(
+        telemetry: &ah_agents::native_failover::CodexRateLimitTelemetry,
+    ) -> Option<ah_credentials::RateLimitInfo> {
+        use chrono::{TimeZone, Utc};
+
+        let window = telemetry.primary.as_ref().or(telemetry.secondary.as_ref())?;
+        Some(ah_credentials::RateLimitInfo {
+            requests_limit: None,
+            requests_remaining: None,
+            reset_at: window.resets_at.and_then(|value| Utc.timestamp_opt(value, 0).single()),
+            usage_percent: Some(window.used_percent.clamp(0.0, 100.0).round() as u8),
+        })
     }
 
     /// Build the home directory path for the agent

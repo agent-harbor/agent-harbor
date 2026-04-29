@@ -10,7 +10,7 @@ use ah_agents::{
     cursor::CursorAgent,
 };
 use ah_credentials::{
-    AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig,
+    AccountRegistry, AccountStatus, AgentSoftware, CredentialsConfig, HealthCheckOptions,
     storage::{
         cleanup_temp_dirs, credential_file_path, read_account_credentials,
         write_account_credentials,
@@ -556,32 +556,71 @@ async fn verify_account(
         .await
         .ok_or_else(|| anyhow::anyhow!("Account '{}' not found", identifier))?;
 
-    let data = read_account_credentials(config, &account, passphrase).await?;
-    // A simple verification: ensure we can parse JSON and bump last_used/status.
-    if data.is_object() {
-        account.status = AccountStatus::Active;
-        account.last_used = Utc::now();
-        registry.remove_account(&account.name).await?;
-        registry.add_account(account.clone()).await?;
-        registry.save().await?;
+    let result = ah_credentials::check_account_health(
+        config,
+        &mut account,
+        &HealthCheckOptions {
+            account_filter: Vec::new(),
+            agent_filter: Vec::new(),
+            force: true,
+            skip_api_probe: false,
+            passphrase: passphrase.map(str::to_string),
+        },
+    )
+    .await;
 
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&json!({
-                    "account": account.name,
-                    "status": "active"
-                }))?
-            );
-        } else {
-            println!("{} verified successfully", account.name.as_str().green());
-        }
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "Credential payload for '{}' is not valid JSON object",
-            account.name
+    if result.error.is_none() {
+        account.last_used = Utc::now();
+    }
+    registry.remove_account_by_name_and_agent(&account.name, &account.agent).await?;
+    registry.add_account(account.clone()).await?;
+    registry.save().await?;
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "account": account.name,
+                "status": format!("{:?}", account.status).to_lowercase(),
+                "telemetry": account.telemetry,
+                "error": result.error,
+            }))?
         );
+        if let Some(error) = result.error {
+            anyhow::bail!(
+                "Credential verification failed for '{}': {}",
+                account.name,
+                error
+            );
+        }
+    } else if let Some(error) = result.error {
+        anyhow::bail!(
+            "Credential verification failed for '{}': {}",
+            account.name,
+            error
+        );
+    } else {
+        println!("{} verified successfully", account.name.as_str().green());
+        print_credential_telemetry(&account.telemetry);
+    }
+
+    Ok(())
+}
+
+fn print_credential_telemetry(telemetry: &ah_credentials::HealthTelemetry) {
+    if let Some(plan_tier) = &telemetry.plan_tier {
+        println!("  Plan: {}", plan_tier);
+    }
+    if let Some(expires_at) = telemetry.expires_at {
+        println!("  Token expires: {}", expires_at.to_rfc3339());
+    }
+    if let Some(rate_limits) = &telemetry.rate_limits {
+        if let Some(usage_percent) = rate_limits.usage_percent {
+            println!("  Usage: {}%", usage_percent);
+        }
+        if let Some(reset_at) = rate_limits.reset_at {
+            println!("  Resets: {}", reset_at.to_rfc3339());
+        }
     }
 }
 

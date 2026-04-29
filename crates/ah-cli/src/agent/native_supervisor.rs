@@ -4,11 +4,11 @@
 //! CLI supervisor for restart-based credential failover.
 
 use ah_agents::native_failover::{
-    NativeAgentAttemptResult, NativeAgentLauncher, NativeFailoverAccount, NativeFailoverAgent,
-    NativeFailoverEvent, NativeSessionState, ResumeFailoverDecision, classify_claude_usage_limit,
-    claude_native_session_state, codex_native_session_state, discover_claude_session_by_pid,
-    discover_codex_session_from_open_files, infer_native_resume_session_id,
-    latest_codex_rate_limit_telemetry,
+    CodexRateLimitTelemetry, NativeAgentAttemptResult, NativeAgentLauncher, NativeFailoverAccount,
+    NativeFailoverAgent, NativeFailoverEvent, NativeSessionState, ResumeFailoverDecision,
+    classify_claude_usage_limit, claude_native_session_state, codex_native_session_state,
+    discover_claude_session_by_pid, discover_codex_session_from_open_files,
+    infer_native_resume_session_id, latest_codex_rate_limit_telemetry,
 };
 use ah_agents::terminal_executor::{TerminalCommandExecutor, TerminalExecConfig};
 use ah_agents::{AgentExecutor, AgentLaunchConfig};
@@ -150,6 +150,7 @@ pub struct NativeCliSupervisor {
     base_config: AgentLaunchConfig,
     terminal_config: TerminalExecConfig,
     stream_to_terminal: bool,
+    codex_rate_limit_telemetry: Vec<(String, CodexRateLimitTelemetry)>,
 }
 
 impl NativeCliSupervisor {
@@ -171,19 +172,24 @@ impl NativeCliSupervisor {
                 session_socket_dir: ah_agents::default_session_socket_dir(),
                 sandbox_config: None,
                 default_cwd: Some(base_config.working_dir.clone()),
-                // Native full-screen TUIs emit cursor positioning and redraw
-                // frames. Replaying backlog frames into the outer terminal after
-                // follower connection corrupts the visible screen, while the
-                // independent output buffer still captures all bytes for limit
-                // detection and diagnostics.
-                output_byte_limit: Some(0),
+                // Keep enough session backlog for the follower to receive the
+                // initial full-screen frame even when the native agent paints it
+                // before the follower task has attached. Terminal auto-responses
+                // are filtered at the follower boundary, so this can be non-zero
+                // without replaying Ghostty/device reports as prompt text.
+                output_byte_limit: Some(256 * 1024),
                 session_socket_grace_period: Duration::from_secs(5),
                 pty_cols,
                 pty_rows,
             },
             base_config,
             stream_to_terminal,
+            codex_rate_limit_telemetry: Vec::new(),
         })
+    }
+
+    pub fn codex_rate_limit_telemetry(&self) -> &[(String, CodexRateLimitTelemetry)] {
+        &self.codex_rate_limit_telemetry
     }
 
     async fn prepare_attempt_command(
@@ -243,7 +249,7 @@ impl NativeCliSupervisor {
     }
 
     async fn run_prepared_command(
-        &self,
+        &mut self,
         account: &NativeFailoverAccount,
         command: PreparedNativeCommand,
     ) -> Result<NativeAgentAttemptResult> {
@@ -319,13 +325,22 @@ impl NativeCliSupervisor {
             .unwrap_or(1);
         terminal_executor.release(&execution_id).await;
 
+        let codex_telemetry = if self.native_agent == NativeFailoverAgent::Codex {
+            self.latest_codex_telemetry(account, discovered_state.as_ref()).await?
+        } else {
+            None
+        };
+        if let Some(telemetry) = codex_telemetry.clone() {
+            self.codex_rate_limit_telemetry.push((account.label.clone(), telemetry));
+        }
+
         let usage_limited = match self.native_agent {
             NativeFailoverAgent::Claude => {
                 live_usage_limited || classify_claude_usage_limit(&output).is_some()
             }
-            NativeFailoverAgent::Codex => {
-                self.codex_telemetry_exhausted(discovered_state.as_ref()).await?
-            }
+            NativeFailoverAgent::Codex => codex_telemetry.as_ref().is_some_and(|telemetry| {
+                telemetry.is_exhausted(CODEX_EXHAUSTION_THRESHOLD_PERCENT)
+            }),
         };
 
         if usage_limited {
@@ -387,14 +402,21 @@ impl NativeCliSupervisor {
         }
     }
 
-    async fn codex_telemetry_exhausted(&self, state: Option<&NativeSessionState>) -> Result<bool> {
+    async fn latest_codex_telemetry(
+        &self,
+        account: &NativeFailoverAccount,
+        state: Option<&NativeSessionState>,
+    ) -> Result<Option<CodexRateLimitTelemetry>> {
         let Some(state) = state else {
-            return Ok(false);
+            debug!(
+                account = %account.label,
+                "Codex session state unavailable; no runtime rate-limit telemetry captured"
+            );
+            return Ok(None);
         };
-        let telemetry = latest_codex_rate_limit_telemetry(&state.transcript).await?;
-        Ok(telemetry
-            .as_ref()
-            .is_some_and(|telemetry| telemetry.is_exhausted(CODEX_EXHAUSTION_THRESHOLD_PERCENT)))
+        latest_codex_rate_limit_telemetry(&state.transcript)
+            .await
+            .map_err(anyhow::Error::new)
     }
 }
 
