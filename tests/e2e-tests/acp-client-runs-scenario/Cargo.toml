@@ -372,6 +372,11 @@ path = "tests/session_completeness_e2e.rs"
 harness = true
 
 [[test]]
+name = "agent_session_capture_matrix"
+path = "tests/agent_session_capture_matrix.rs"
+harness = true
+
+[[test]]
 name = "session_format_scenarios"
 path = "tests/session_format_scenarios.rs"
 harness = true
