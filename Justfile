@@ -5473,13 +5473,21 @@ computer-use-linux-substrate:
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}
 
-# Run Agent Harbor E2E performance benchmarks
+# Run CI-tier benchmarks (~2 min): lua, synthetic-read, synthetic-write
+bench-ah-ci *args:
+    python3 bench/ah_bench.py --tier ci --mode sandbox {{args}}
+
+# Run report-tier benchmarks (~10 min): ci + httpie, flask
+bench-ah-report *args:
+    python3 bench/ah_bench.py --tier report --mode sandbox --html bench-results.html {{args}}
+
+# Run full benchmarks (~60+ min): all projects including cpython, rustc
+bench-ah-full *args:
+    python3 bench/ah_bench.py --tier full --mode sandbox --html bench-results.html {{args}}
+
+# Run benchmarks with custom options (pass any flags after --)
 bench-ah *args:
     python3 bench/ah_bench.py {{args}}
-
-# Run benchmarks and generate HTML report
-bench-ah-report *args:
-    python3 bench/ah_bench.py --html bench-results.html {{args}}
 
 # Free disk space by cleaning build artifacts
 free-disk-space:

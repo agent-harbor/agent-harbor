@@ -126,6 +126,7 @@ class ProjectDef:
     description: str
     scenario_file: str = ""
     initial_prompt: str = ""
+    tier: str = "full"  # ci, report, or full
 
 
 def load_projects(catalog_path: Path) -> dict[str, ProjectDef]:
@@ -155,6 +156,7 @@ def load_projects(catalog_path: Path) -> dict[str, ProjectDef]:
             description=attrs.get("description", ""),
             scenario_file=attrs.get("scenario_file", ""),
             initial_prompt=attrs.get("initial_prompt", ""),
+            tier=attrs.get("tier", "full"),
         )
     return projects
 
@@ -184,6 +186,7 @@ def _parse_projects_toml_fallback(catalog_path: Path) -> dict[str, ProjectDef]:
                 description=current_attrs.get("description", ""),
                 scenario_file=current_attrs.get("scenario_file", ""),
                 initial_prompt=current_attrs.get("initial_prompt", ""),
+                tier=current_attrs.get("tier", "full"),
             )
 
     header_re = re.compile(r"^\[projects\.(\w+)\]")
@@ -1360,6 +1363,10 @@ def main() -> None:
         "--agent", default="claude-code",
         help="Agent to benchmark in agent mode (claude-code, codex, opencode)",
     )
+    parser.add_argument(
+        "--tier", default=None, choices=["ci", "report", "full"],
+        help="Run projects up to this tier: ci (fast ~2min), report (medium ~10min), full (all ~60+min)",
+    )
 
     args = parser.parse_args()
 
@@ -1376,6 +1383,12 @@ def main() -> None:
         projects = {n: all_projects[n] for n in selected if n in all_projects}
     else:
         projects = all_projects
+
+    # Filter by tier (cumulative: ci < report < full).
+    if args.tier:
+        tier_levels = {"ci": {"ci"}, "report": {"ci", "report"}, "full": {"ci", "report", "full"}}
+        allowed_tiers = tier_levels.get(args.tier, {"ci", "report", "full"})
+        projects = {n: p for n, p in projects.items() if p.tier in allowed_tiers}
 
     # Filter configs.
     configs = [c for c in CONFIGS if _is_config_available(c)]

@@ -16,11 +16,16 @@
 #                             (the "worktree tax" — CoW overlays skip this)
 #   scenario_file           — Scenario YAML for agent benchmark mode
 #   initial_prompt          — Prompt for the agent in agent mode
+#   tier                    — Benchmark tier: ci, report, or full
+#                             ci:     fast projects, run on every CI push (~2 min)
+#                             report: medium projects, run on report request (~10 min)
+#                             full:   large projects, run on explicit request (~60+ min)
 #   language                — Primary language (for reporting)
 #   category                — Benchmark category tag
 #   description             — Why this project is a good benchmark target
 
 [projects.flask]
+tier = "report"
 repo_url = "https://github.com/pallets/flask.git"
 commit_sha = "2.3.3"
 setup_command = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' -q"
@@ -31,6 +36,7 @@ category = "interpreted-with-deps"
 description = "Medium-size Python project with pip dependencies; exercises venv handling in worktrees"
 
 [projects.ripgrep]
+tier = "full"
 repo_url = "https://github.com/BurntSushi/ripgrep.git"
 commit_sha = "14.1.1"
 setup_command = ""
@@ -41,6 +47,7 @@ category = "compiled"
 description = "Rust workspace with large target/ dir; measures incremental build + CoW efficiency"
 
 [projects.lua]
+tier = "ci"
 repo_url = "https://github.com/lua/lua.git"
 commit_sha = "v5.4.7"
 setup_command = ""
@@ -53,6 +60,7 @@ category = "standalone-compiled"
 description = "Minimal C project with zero deps; measures pure sandbox/snapshot overhead"
 
 [projects.httpie]
+tier = "report"
 repo_url = "https://github.com/httpie/cli.git"
 commit_sha = "3.2.4"
 setup_command = "python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' -q 2>/dev/null || .venv/bin/pip install -e . -q"
@@ -65,6 +73,7 @@ category = "standalone-interpreted"
 description = "Python CLI tool; lightweight deps, fast tests, measures baseline overhead"
 
 [projects.cpython]
+tier = "full"
 repo_url = "https://github.com/python/cpython.git"
 commit_sha = "v3.12.4"
 setup_command = ""
@@ -77,6 +86,7 @@ category = "large-compiled"
 description = "Large C project (~4000 files); tests git worktree add time at scale"
 
 [projects.rustc]
+tier = "full"
 repo_url = "https://github.com/rust-lang/rust.git"
 commit_sha = "1.79.0"
 setup_command = ""
@@ -89,6 +99,7 @@ category = "large-compiled"
 description = "Very large Rust project (~30k files); tests git worktree add at scale and CoW savings on large trees"
 
 [projects.synthetic-write]
+tier = "ci"
 repo_url = "https://github.com/python/cpython.git"
 commit_sha = "v3.12.4"
 setup_command = ""
@@ -101,6 +112,7 @@ category = "synthetic"
 description = "Synthetic write test: cp -r a large directory tree; measures CoW write amplification"
 
 [projects.synthetic-read]
+tier = "ci"
 repo_url = "https://github.com/python/cpython.git"
 commit_sha = "v3.12.4"
 setup_command = ""
@@ -113,6 +125,7 @@ category = "synthetic"
 description = "Synthetic read test: grep across ~2000 Python files; measures AgentFS read throughput"
 
 [projects.jq]
+tier = "full"
 repo_url = "https://github.com/jqlang/jq.git"
 commit_sha = "jq-1.7.1"
 setup_command = "git submodule update --init && autoreconf -i && ./configure --disable-docs --with-oniguruma=builtin 2>/dev/null"
