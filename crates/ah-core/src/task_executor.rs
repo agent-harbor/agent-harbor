@@ -177,16 +177,6 @@ pub struct ExecutorConfig {
     /// tests to inject the mock-agent.
     pub acp_agent_cmd: Option<String>,
 
-    /// Skip the startup phase in the loop driver. When true, the loop driver
-    /// will not run the Start-Up Agent and will use a pre-computed decision
-    /// or the forced strategy instead.
-    pub skip_startup: bool,
-
-    /// Pre-computed startup decision as a JSON string. When `skip_startup` is
-    /// true and this is set, the JSON is written to a temp file and passed to
-    /// the loop driver via `--startup-decision <path>`.
-    pub startup_decision_json: Option<String>,
-
     /// Parent session ID for event fan-out. When set, the loop driver / manager
     /// harness passes this to all sub-session creation requests so child events
     /// are automatically broadcast to the parent session.
@@ -217,8 +207,6 @@ pub struct ExecutorConfigBuilder {
     mcp_config_path: Option<PathBuf>,
     llm_provider: Option<LlmProviderConfig>,
     acp_agent_cmd: Option<String>,
-    skip_startup: bool,
-    startup_decision_json: Option<String>,
     parent_session_id: Option<String>,
     env_vars: Vec<(String, String)>,
 }
@@ -295,18 +283,6 @@ impl ExecutorConfigBuilder {
         self
     }
 
-    /// Skip the startup phase in the loop driver.
-    pub fn skip_startup(mut self, skip: bool) -> Self {
-        self.skip_startup = skip;
-        self
-    }
-
-    /// Set pre-computed startup decision JSON.
-    pub fn startup_decision_json(mut self, json: String) -> Self {
-        self.startup_decision_json = Some(json);
-        self
-    }
-
     /// Set the parent session ID for event fan-out.
     pub fn parent_session_id(mut self, id: String) -> Self {
         self.parent_session_id = Some(id);
@@ -353,8 +329,6 @@ impl ExecutorConfigBuilder {
             mcp_config_path: self.mcp_config_path,
             llm_provider: self.llm_provider,
             acp_agent_cmd: self.acp_agent_cmd,
-            skip_startup: self.skip_startup,
-            startup_decision_json: self.startup_decision_json,
             parent_session_id: self.parent_session_id,
             env_vars: self.env_vars,
         })
@@ -800,33 +774,6 @@ impl TaskExecutor for AgentHarborExecutor {
         // Add ACP agent command if specified
         if let Some(ref acp_cmd) = config.acp_agent_cmd {
             cmd.arg("--acp-agent-cmd").arg(acp_cmd);
-        }
-
-        // Add --skip-startup flag and startup decision file if specified
-        if config.skip_startup {
-            cmd.arg("--skip-startup");
-
-            if let Some(ref decision_json) = config.startup_decision_json {
-                // Write the decision JSON to a temp file and pass its path
-                let temp_dir = std::env::temp_dir();
-                let decision_path =
-                    temp_dir.join(format!("ah-startup-decision-{}.json", std::process::id()));
-                std::fs::write(&decision_path, decision_json).map_err(|e| {
-                    TaskExecutorError::Io(std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "Failed to write startup decision to {}: {}",
-                            decision_path.display(),
-                            e
-                        ),
-                    ))
-                })?;
-                cmd.arg("--startup-decision").arg(&decision_path);
-                debug!(
-                    "AgentHarborExecutor: wrote startup decision to {}",
-                    decision_path.display()
-                );
-            }
         }
 
         // Add parent session ID for event fan-out
