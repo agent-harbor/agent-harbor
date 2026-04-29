@@ -14,8 +14,27 @@ CACHE_DIR="$HOME/.cache/agent-harbor"
 AH_TEST_FS_SIZE="${AH_TEST_FS_SIZE:-8G}"
 
 # ZFS configuration
+#
+# Two modes:
+#   1. Native dataset: When the host filesystem is ZFS, create a child dataset
+#      under the host pool (fast, real disk performance, no file backing).
+#      Set AH_ZFS_NATIVE_PARENT to the parent dataset (e.g., "rpool").
+#
+#   2. File-backed pool: Create a separate ZFS pool backed by an image file
+#      (works on any filesystem, but slower due to file-backed I/O).
+#
+# The native mode is preferred and auto-detected when /home is on ZFS.
 ZFS_FILE="$CACHE_DIR/zfs_backing.img"
 ZFS_POOL="AH_test_zfs"
+# Auto-detect native ZFS: check if /home is on a ZFS pool.
+if [ -z "${AH_ZFS_NATIVE_PARENT:-}" ]; then
+  _host_zfs_dataset=$(df --output=source /home 2>/dev/null | tail -1)
+  if command -v zfs >/dev/null 2>&1 && zfs list "$_host_zfs_dataset" >/dev/null 2>&1; then
+    # Extract the pool name (first path component of the dataset).
+    AH_ZFS_NATIVE_PARENT="${_host_zfs_dataset%%/*}"
+  fi
+  unset _host_zfs_dataset
+fi
 
 # Btrfs configuration
 BTRFS_FILE="$CACHE_DIR/btrfs_backing.img"
