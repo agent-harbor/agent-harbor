@@ -130,6 +130,14 @@ fn configure_llm_provider_env_vars(
             debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
         }
     }
+
+    // Extract scenario role from API key pattern "test-key-<role>" and set
+    // AH_SCENARIO_ROLE env var. This tells the mock-agent to filter scenario
+    // timeline events by role in multi-role scenarios.
+    if let Some(role) = llm_provider.api_key.strip_prefix("test-key-") {
+        env_vars.push(("AH_SCENARIO_ROLE".to_string(), role.to_string()));
+        debug!(role = %role, "Set AH_SCENARIO_ROLE from API key pattern");
+    }
 }
 
 /// Ensure URL ends with /v1 suffix for OpenAI-compatible APIs.
