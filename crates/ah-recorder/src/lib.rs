@@ -9,6 +9,7 @@
 //
 // See: specs/Public/ah-agent-record.md for complete specification
 
+pub mod event_fusion;
 pub mod format;
 pub mod ipc;
 pub mod non_interactive;
@@ -49,6 +50,7 @@ pub use pty_utils::{
     send_pty_slave,
     setup_controlling_terminal,
 };
+pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,
