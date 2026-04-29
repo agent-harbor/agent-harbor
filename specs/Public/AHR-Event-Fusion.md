@@ -226,6 +226,108 @@ assistant text) don't need snapshot correlation. The fusion layer writes
 these as `RecAgentEvent` records immediately when received from the session
 watcher, without waiting for any snapshot.
 
+### Snapshot Trigger Policy
+
+Not every filesystem change warrants a snapshot. Snapshots correspond to
+**top-level tool executions** — one snapshot per tool call, taken after
+the tool completes all of its side effects.
+
+#### Hook-Based Agents vs Shim-Based Detection
+
+Some agents (notably Claude Code) support hooks that explicitly signal
+snapshot points by calling `ah agent fs snapshot`. Other agents don't
+have hooks, so the command trace shim must detect when to snapshot.
+
+**When hooks are available (e.g., Claude Code's `PostToolUse` hook):**
+
+- The **hook signal** is the authoritative snapshot trigger. When
+  `ah agent fs snapshot` is called, create the snapshot.
+- The **shim is NOT used as a snapshot trigger** — it still runs to
+  capture command output, exit codes, and file write metadata, but
+  it does not create snapshots.
+- This avoids double-snapshotting and ensures the snapshot is taken
+  at exactly the point the agent considers the tool execution complete.
+
+**When hooks are NOT available (agents without hook support):**
+
+- The **shim acts as the snapshot trigger** — it detects the top-level
+  tool execution completion (process exit for `runCmd`, file close for
+  `writeFile`) and triggers the snapshot.
+- The shim must distinguish **top-level tool executions** from transitive
+  child processes (see below).
+
+#### Top-Level vs Transitive Executions
+
+A single tool call may spawn many child processes and modify many files.
+Only ONE snapshot should be taken — at the end of the top-level tool
+execution, not for each transitive operation.
+
+**Example: Claude Code runs `Bash` tool with `npm test`**
+
+```
+Bash("npm test")
+  └─ npm
+     ├─ node (jest)
+     │   ├─ writes test-results.xml
+     │   ├─ writes coverage/lcov.info
+     │   └─ spawns worker processes
+     └─ writes node_modules/.cache/...
+```
+
+All of these file writes and process spawns are transitive — they are
+side effects of the single `Bash("npm test")` tool call. The snapshot
+should be taken when `npm test` exits, not for each file write.
+
+**How the shim identifies top-level executions:**
+
+The shim tracks the process tree. The top-level execution is the process
+spawned directly by the agent (the one whose PID is the direct child of
+the agent's shell). When this process exits:
+
+1. Wait a short grace period (e.g., 100ms) for any lingering writes
+   from child processes that haven't been reaped yet
+2. Trigger ONE snapshot
+
+The `parent_pid` field in `CommandStart` events enables this: the shim
+knows which process is the root of the tool execution tree.
+
+**How hooks avoid this problem:**
+
+With hooks, the agent itself decides when to call `ah agent fs snapshot`.
+Claude Code calls it in `PostToolUse`, which fires after the tool handler
+returns — by which point all transitive operations are complete. The shim's
+process tree tracking is unnecessary.
+
+#### File Edit Scope — Workspace-Only Snapshots
+
+When the agent directly modifies files (e.g., Claude Code's `Write` or
+`Edit` tools), snapshots should only be taken for files **within the
+workspace directories**. File edits outside the workspace (e.g., writing
+to `/tmp`, modifying config files in `$HOME`) should not trigger snapshots
+because:
+
+1. The snapshot captures workspace filesystem state — files outside the
+   workspace are not included in the snapshot
+2. Temporary files, caches, and config modifications are not part of the
+   meaningful session state that needs time-travel support
+
+The shim (or hook) should check whether the modified file path is within
+the workspace root before triggering a snapshot. The workspace root is
+provided to the recorder at session start.
+
+#### Summary of Snapshot Trigger Rules
+
+| Agent Has Hooks? | Trigger Source | Shim Role | Transitive Handling |
+|-----------------|----------------|-----------|---------------------|
+| Yes (Claude Code) | `ah agent fs snapshot` from hook | Capture output/exit codes only, NO snapshots | Hook fires once per tool, inherently correct |
+| No (Codex, OpenCode, etc.) | Shim detects top-level process exit | Capture output/exit codes AND trigger snapshots | Shim tracks process tree, snapshots only for root process exit |
+
+| File Location | Snapshot? |
+|--------------|-----------|
+| Within workspace directories | Yes |
+| Outside workspace (e.g., /tmp, $HOME/.config) | No |
+| Agent's own session file (e.g., ~/.claude/projects/...) | No |
+
 ### Snapshot Indicator Positioning
 
 The `RecSnapshot` record stores two pieces of positioning information:
