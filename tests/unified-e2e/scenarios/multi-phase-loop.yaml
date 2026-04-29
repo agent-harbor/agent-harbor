@@ -68,7 +68,7 @@ timeline:
       toolName: writeFile
       toolCallId: startup-decision-write
       args:
-        path: '/tmp/startup_decision.json'
+        path: '.ah/startup_decision.json'
         text: |
           {
             "strategy": "PLANNING",
@@ -81,7 +81,7 @@ timeline:
               "estimatedComplexity": "moderate"
             }
           }
-      result: 'File written: /tmp/startup_decision.json'
+      result: 'File written: .ah/startup_decision.json'
       status: ok
 
   - role: manager_agent
