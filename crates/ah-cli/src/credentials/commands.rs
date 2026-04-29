@@ -24,6 +24,7 @@ use crossterm::style::Stylize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Args)]
 pub struct CredentialsArgs {
@@ -304,6 +305,7 @@ async fn add_account(
         }
     };
 
+    persist_claude_app_state_if_available(config, &acquisition.account).await?;
     print_add_output(&acquisition.account, &acquisition.credential_file, false);
     Ok(())
 }
@@ -430,6 +432,8 @@ async fn import_account(
     let credential_file =
         write_account_credentials(config, &account, &credentials, passphrase, kdf).await?;
 
+    persist_claude_app_state_if_available(config, &account).await?;
+
     if json_output {
         println!(
             "{}",
@@ -517,6 +521,13 @@ async fn remove_account(config: &CredentialsConfig, identifier: &str, json: bool
         // Try to remove account directory if empty
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::remove_dir(parent).await; // Only succeeds if empty
+        }
+    }
+    if target.agent == AgentSoftware::Claude {
+        if let Ok(path) = claude_app_state_path(config, &target.name) {
+            if path.exists() {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
         }
     }
 
@@ -638,6 +649,7 @@ async fn reauth_account(
     registry.remove_account(&existing.name).await?;
     registry.add_account(updated.clone()).await?;
     registry.save().await?;
+    persist_claude_app_state_if_available(config, &updated).await?;
 
     if json {
         println!(
@@ -651,6 +663,51 @@ async fn reauth_account(
         println!("Re-authenticated {}", updated.name.as_str().green());
     }
     Ok(())
+}
+
+fn claude_app_state_path(config: &CredentialsConfig, account_name: &str) -> Result<PathBuf> {
+    Ok(config.keys_dir()?.join(account_name).join("claude-app-state.json"))
+}
+
+async fn persist_claude_app_state_if_available(
+    config: &CredentialsConfig,
+    account: &ah_credentials::Account,
+) -> Result<Option<PathBuf>> {
+    if account.agent != AgentSoftware::Claude {
+        return Ok(None);
+    }
+    let Some(home) = ah_core::resolve_real_user_home() else {
+        return Ok(None);
+    };
+    let source = home.join(".claude.json");
+    let Ok(content) = tokio::fs::read_to_string(&source).await else {
+        return Ok(None);
+    };
+    if !is_claude_account_app_state(&content) {
+        return Ok(None);
+    }
+
+    let target = claude_app_state_path(config, &account.name)?;
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(&target, content).await?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = tokio::fs::metadata(&target).await?.permissions();
+        perms.set_mode(0o600);
+        tokio::fs::set_permissions(&target, perms).await?;
+    }
+
+    Ok(Some(target))
+}
+
+fn is_claude_account_app_state(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content).ok().is_some_and(|value| {
+        value.get("oauthAccount").is_some() && value.get("claudeAiOauth").is_none()
+    })
 }
 
 async fn encrypt_account(

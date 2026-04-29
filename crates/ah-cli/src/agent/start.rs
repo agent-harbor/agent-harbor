@@ -430,6 +430,12 @@ pub fn parse_bool(s: &str) -> Result<bool, String> {
     }
 }
 
+fn is_claude_account_app_state(content: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(content).ok().is_some_and(|value| {
+        value.get("oauthAccount").is_some() && value.get("claudeAiOauth").is_none()
+    })
+}
+
 /// Resolve the effective starting point from `ah agent start` CLI flags.
 ///
 /// This is the `agent start` counterpart of [`crate::task::resolve_starting_point_from_args`].
@@ -1824,6 +1830,10 @@ impl AgentStartArgs {
         let credentials_json = serde_json::to_string_pretty(&credentials)
             .context("Failed to serialize credentials")?;
 
+        if account.agent == AgentSoftware::Claude {
+            self.copy_claude_app_state(account, agent_home).await?;
+        }
+
         fs::write(&target_path, credentials_json)
             .await
             .context("Failed to write credentials to agent home")?;
@@ -1843,6 +1853,51 @@ impl AgentStartArgs {
             target = %target_path.display(),
             "Copied registry credentials to agent home"
         );
+
+        Ok(())
+    }
+
+    async fn copy_claude_app_state(
+        &self,
+        account: &ah_credentials::Account,
+        agent_home: &Path,
+    ) -> anyhow::Result<()> {
+        use tokio::fs;
+
+        let credentials_config = self.load_credentials_config()?;
+        let source = credentials_config
+            .keys_dir()
+            .context("Failed to resolve credentials keys directory")?
+            .join(&account.name)
+            .join("claude-app-state.json");
+        if !source.exists() {
+            return Ok(());
+        }
+
+        let content = fs::read_to_string(&source)
+            .await
+            .with_context(|| format!("Failed to read Claude app-state {}", source.display()))?;
+        if !is_claude_account_app_state(&content) {
+            tracing::warn!(
+                account = %account.name,
+                source = %source.display(),
+                "Ignoring invalid stored Claude app-state sidecar"
+            );
+            return Ok(());
+        }
+
+        let target = agent_home.join(".claude.json");
+        fs::write(&target, content)
+            .await
+            .with_context(|| format!("Failed to write Claude app-state {}", target.display()))?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&target).await?.permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&target, perms).await?;
+        }
 
         Ok(())
     }
