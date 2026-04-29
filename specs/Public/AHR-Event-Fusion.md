@@ -5,25 +5,36 @@
 Agent Harbor records sessions using multiple independent observers:
 
 1. **PTY recorder** — captures terminal output byte-by-byte (`RecData`)
-2. **Session file watcher** — parses the agent's native session file (JSONL)
-   and emits `SessionFileEvent` entries (tool calls, messages, thinking)
-3. **Snapshot daemon** — creates filesystem snapshots after tool executions
-4. **LLM API proxy** — intercepts LLM API calls and extracts expected tool
-   calls before the agent executes them
-5. **Command trace shim** — intercepts process execution at the syscall level
+2. **LLM API proxy** — intercepts LLM API calls and extracts expected tool
+   calls *before* the agent executes them (earliest signal)
+3. **Command trace shim** — intercepts process execution and file writes
+   at the syscall level via LD_PRELOAD/interpose; detects when the
+   side effect is *complete* and **triggers the snapshot** at that precise
+   moment (primary snapshot trigger)
+4. **Session file watcher** — parses the agent's native session file (JSONL)
+   and emits `SessionFileEvent` entries (tool calls, messages, thinking);
+   arrives *asynchronously* — may be before or after the snapshot
+5. **Snapshot provider** — creates the actual filesystem snapshot when
+   triggered by the command trace shim (or by agent hooks if supported)
 
-These observers operate asynchronously. A single agent action (e.g., "write
-a file") is observed at different times by different observers:
+A single agent action (e.g., "write a file") produces observations at
+different times from different sources:
 
-- The LLM proxy sees the tool_use response *before* execution
-- The command trace shim sees the file write *during* execution
-- The snapshot daemon captures the filesystem state *after* execution
-- The session watcher sees the tool_result entry *after* the agent updates
-  its session file (which may happen before or after the snapshot)
+```
+t0: LLM proxy sees tool_use in API response        → "agent WILL write foo.txt"
+t1: Agent starts executing the tool
+t2: Command trace shim intercepts write() syscall   → "foo.txt BEING written"
+t3: Shim detects file close / process exit          → "side effect COMPLETE"
+    → SNAPSHOT TRIGGERED HERE (captures precise filesystem state)
+t4: Session watcher sees tool_result in JSONL       → "agent RECORDED the result"
+    (t4 may occur before or after t3)
+```
 
 The AHR file must fuse these observations into a single coherent timeline
 where each snapshot is precisely correlated with the session event that
-triggered it.
+triggered it. The command trace shim is the primary snapshot trigger
+because it knows exactly when the filesystem mutation is complete — this
+is the only correct moment to capture the filesystem state.
 
 ## Why This Matters
 
@@ -57,25 +68,81 @@ event that triggered it. This ensures:
 ### Correlation Algorithm
 
 The fusion layer maintains a small buffer of pending items from each source.
-It waits until it can pair a snapshot with its corresponding session event.
+It waits until it can pair a snapshot with its corresponding session event
+before writing either to the AHR file.
+
+#### Event Pipeline
+
+```
+LLM API Proxy                Command Trace Shim           Session File Watcher
+     │                              │                              │
+     │ ExpectedEvent                │                              │
+     │ (tool_use_id,                │                              │
+     │  tool_name)                  │                              │
+     │                              │                              │
+     ▼                              │                              │
+┌──────────────────────────────────────────────────────────────────────────┐
+│                        EventFusionBuffer                                │
+│                                                                         │
+│  pending_expected: HashMap<tool_use_id, ExpectedEvent>                 │
+│  pending_snapshots: HashMap<tool_use_id, (snapshot_id, pty_offset)>    │
+│  pending_session_events: HashMap<tool_use_id, SessionFileEvent>       │
+│                                                                         │
+│  On ExpectedEvent:                                                      │
+│    Store in pending_expected[tool_use_id]                               │
+│    (now we know what tool call to expect)                               │
+│                                                                         │
+│  On ShimComplete(tool_use_id, pty_offset):            ◄── from shim    │
+│    TRIGGER SNAPSHOT → snapshot_id = next_snapshot_id++                  │
+│    Store in pending_snapshots[tool_use_id]                              │
+│    Check if pending_session_events has matching tool_use_id             │
+│    If yes → FLUSH (write both snapshot + session event to AHR)         │
+│                                                                         │
+│  On SessionFileEvent(tool_use_id, ...):               ◄── from watcher │
+│    Store in pending_session_events[tool_use_id]                        │
+│    Check if pending_snapshots has matching tool_use_id                  │
+│    If yes → FLUSH (write both snapshot + session event to AHR)         │
+│                                                                         │
+│  FLUSH(tool_use_id):                                                    │
+│    snapshot = pending_snapshots.remove(tool_use_id)                    │
+│    session_event = pending_session_events.remove(tool_use_id)          │
+│    expected = pending_expected.remove(tool_use_id)                     │
+│    Compute indicator_line from terminal state at snapshot.pty_offset    │
+│    Write RecSnapshot { snapshot_id, anchor_byte, indicator_line }      │
+│    Write RecAgentEvent { session_event payload }                       │
+│    (both records now in correct AHR position)                          │
+└──────────────────────────────────────────────────────────────────────────┘
+                              │
+                              ▼
+                         AHR Writer
+                    (append-only, no back-patching)
+```
 
 #### Inputs
 
 - **Expected events** from LLM proxy: `(event_index, tool_name, tool_use_id)`
-  — arrives BEFORE the agent executes the tool
-- **Snapshot notifications** from snapshot daemon: `(snapshot_id, pty_byte_offset)`
-  — arrives AFTER the tool execution modifies the filesystem
+  — arrives BEFORE the agent executes the tool. Stored in the buffer so
+  the fusion layer knows what to look for.
+
+- **Shim completion signals** from command trace shim: `(tool_use_id, pty_byte_offset)`
+  — arrives when the side effect is COMPLETE (process exited, file closed).
+  This is the **snapshot trigger** — the fusion layer requests a snapshot
+  from the snapshot provider at this exact moment.
+
 - **Session file events** from watcher: `(entry_type, tool_use_id, content)`
-  — arrives when the agent writes to its session file (timing varies)
+  — arrives when the agent writes to its session file. Timing varies by
+  agent (some update synchronously, some batch updates).
 
 #### Correlation Key
 
 The primary correlation key is the **tool_use_id** — it appears in:
 
 - The LLM proxy's `ExpectedEventData.tool_use_id`
-- The session watcher's `SessionFileEvent` (for `ToolUse` and `ToolResult` entries)
-- The snapshot daemon associates snapshots with expected events via
-  `expected_event_idx`
+- The command trace shim's completion signal (correlated via the expected
+  event that preceded it — the shim knows which tool_use triggered the
+  process it's monitoring)
+- The session watcher's `SessionFileEvent` (for `ToolUse` and `ToolResult`
+  entries, parsed from the agent's native format)
 
 For agents that don't use tool_use_id (or for events without one), the
 fusion layer falls back to:
@@ -88,45 +155,76 @@ fusion layer falls back to:
 #### Two Orderings
 
 When a tool executes, two things happen asynchronously:
-1. A filesystem snapshot is created (capturing the side effect)
+1. The command trace shim detects completion and triggers a snapshot
 2. The session file is updated (recording the tool call/result)
 
-These can arrive in either order:
+These can arrive in either order at the fusion layer:
 
-**Case A: Session event arrives BEFORE snapshot**
-
-```
-Timeline:
-  t1: LLM proxy → expected event (tool_use_id: "toolu_abc")
-  t2: Session watcher → ToolResult for "toolu_abc" at PTY offset B₁
-  t3: Snapshot daemon → snapshot S created
-
-Fusion:
-  At t2: Buffer the session event, note PTY offset B₁
-  At t3: Match snapshot S with buffered session event via tool_use_id
-         Write RecAgentEvent for the session event
-         Write RecSnapshot with snapshot_id=S, anchor_byte=B₁
-         (snapshot record appears AFTER the session event in AHR)
-```
-
-**Case B: Snapshot arrives BEFORE session event**
+**Case A: Session event arrives BEFORE shim completion**
 
 ```
 Timeline:
   t1: LLM proxy → expected event (tool_use_id: "toolu_abc")
-  t2: Snapshot daemon → snapshot S created at PTY offset B₂
-  t3: Session watcher → ToolResult for "toolu_abc"
+  t2: Agent executes tool
+  t3: Session watcher → ToolResult for "toolu_abc" at PTY offset B₁
+      (agent wrote to session file before shim detected completion)
+  t4: Command trace shim → process exited / file closed
+      → SNAPSHOT TRIGGERED at PTY offset B₂
 
 Fusion:
-  At t2: Buffer the snapshot, note PTY offset B₂
-  At t3: Match session event with buffered snapshot via tool_use_id
+  At t3: Buffer the session event
+  At t4: Create snapshot S, match with buffered session event via tool_use_id
          Write RecSnapshot with snapshot_id=S, anchor_byte=B₂
          Write RecAgentEvent for the session event
-         (snapshot record appears BEFORE the session event in AHR)
+         (snapshot record written alongside session event — both at the
+          correct position in the AHR stream)
 ```
 
-In both cases, the snapshot record's `anchor_byte` precisely identifies
-the terminal state at the time the correlation was established.
+**Case B: Shim completion arrives BEFORE session event**
+
+```
+Timeline:
+  t1: LLM proxy → expected event (tool_use_id: "toolu_abc")
+  t2: Agent executes tool
+  t3: Command trace shim → process exited / file closed
+      → SNAPSHOT TRIGGERED at PTY offset B₂
+  t4: Session watcher → ToolResult for "toolu_abc"
+      (agent updated session file after shim detected completion)
+
+Fusion:
+  At t3: Create snapshot S, buffer it with PTY offset B₂
+  At t4: Match session event with buffered snapshot via tool_use_id
+         Write RecSnapshot with snapshot_id=S, anchor_byte=B₂
+         Write RecAgentEvent for the session event
+         (both written together once correlation is established)
+```
+
+In both cases:
+- The snapshot captures the **exact filesystem state** after the side
+  effect (because the shim triggers it at completion)
+- The `anchor_byte` is from the **shim completion time** (not the session
+  event time) because that's when the filesystem was captured
+- The records are written to AHR only when both pieces are available
+
+#### Timeout Handling
+
+If one side of the correlation never arrives (e.g., session watcher misses
+an event, or the shim doesn't detect a side effect for a read-only tool):
+
+- **Snapshot without session event**: After a timeout (e.g., 5s), write the
+  `RecSnapshot` record without a corresponding `RecAgentEvent`. The snapshot
+  is still valid — it just can't be correlated with a specific session entry.
+
+- **Session event without snapshot**: Write the `RecAgentEvent` immediately.
+  Not all session events produce filesystem changes (e.g., thinking, user
+  messages), so many events correctly have no associated snapshot.
+
+#### Non-Filesystem Events
+
+Events that don't modify the filesystem (thinking blocks, user messages,
+assistant text) don't need snapshot correlation. The fusion layer writes
+these as `RecAgentEvent` records immediately when received from the session
+watcher, without waiting for any snapshot.
 
 ### Snapshot Indicator Positioning
 
