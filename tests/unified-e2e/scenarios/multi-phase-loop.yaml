@@ -69,7 +69,7 @@ timeline:
       toolCallId: startup-decision-write
       args:
         path: '.ah/startup_decision.json'
-        text: |
+        content: |
           {
             "strategy": "PLANNING",
             "reasoning": "Multi-milestone initiative with 2 milestones (M0, M1) requiring sequential implementation, code review, and supervisor approval for each.",

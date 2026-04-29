@@ -133,21 +133,11 @@ fn configure_llm_provider_env_vars(
 
     // Extract scenario role from API key pattern "test-key-<role>" and set
     // AH_SCENARIO_ROLE env var. This tells the mock-agent to filter scenario
-    // timeline events by role in multi-role scenarios.
-    //
-    // Currently opt-in via AH_ENABLE_SCENARIO_ROLE_FILTERING because:
-    // 1. The loop driver reads the startup strategy from a file that the
-    //    mock-agent writes via ACP, but ACP file writes land in the workspace
-    //    (not /tmp/) and the loop driver doesn't find them.
-    // 2. The loop driver needs the strategy response in SSE events, but agent
-    //    text output doesn't currently flow through SessionEvent SSE.
-    //
-    // When these are resolved, remove the opt-in guard.
-    if std::env::var("AH_ENABLE_SCENARIO_ROLE_FILTERING").is_ok() {
-        if let Some(role) = llm_provider.api_key.strip_prefix("test-key-") {
-            env_vars.push(("AH_SCENARIO_ROLE".to_string(), role.to_string()));
-            debug!(role = %role, "Set AH_SCENARIO_ROLE from API key pattern");
-        }
+    // timeline events by role in multi-role scenarios. Each session should only
+    // see events tagged for its role.
+    if let Some(role) = llm_provider.api_key.strip_prefix("test-key-") {
+        env_vars.push(("AH_SCENARIO_ROLE".to_string(), role.to_string()));
+        debug!(role = %role, "Set AH_SCENARIO_ROLE from API key pattern");
     }
 }
 
