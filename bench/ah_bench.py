@@ -400,13 +400,22 @@ def _maybe_create_btrfs_subvolume(path: Path) -> None:
         pass  # Not on Btrfs or subvolume creation failed; clone will work as regular dir.
 
 
-def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
-    """Pre-spawn the AgentFS interpose daemon for a repo.
+_INTERPOSE_WARMED = False
 
-    The interpose daemon is launched by the ah-fs-snapshots-daemon
-    supervisor. Pre-spawning it avoids a ~500ms cold-start penalty
-    on the first benchmark run.
+
+def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
+    """Pre-spawn the AgentFS interpose daemon once.
+
+    The interpose daemon is a long-lived process managed by the
+    ah-fs-snapshots-daemon supervisor. Pre-spawning it avoids a
+    ~500ms cold-start penalty on the first benchmark run. Only
+    needs to be called once — subsequent runs reuse the same daemon.
     """
+    global _INTERPOSE_WARMED
+    if _INTERPOSE_WARMED:
+        return
+    _INTERPOSE_WARMED = True
+
     daemonctl = find_binary("ah-fs-snapshots-daemonctl")
     if not daemonctl:
         return
@@ -423,7 +432,7 @@ def warm_interpose_daemon(repo_dir: Path, ah_binary: Path) -> None:
             cmd, capture_output=True, text=True, timeout=15,
         )
         if result.returncode == 0:
-            print(f"  Pre-spawned interpose daemon for {repo_dir.name}")
+            print(f"  Pre-spawned interpose daemon")
         else:
             print(f"  Interpose pre-spawn failed (non-critical): {result.stderr[:100]}")
     except (subprocess.TimeoutExpired, Exception) as e:
@@ -1919,13 +1928,9 @@ def main() -> None:
                             stderr=subprocess.DEVNULL, timeout=1200,
                         )
 
-                # Pre-spawn interpose daemon for repos that need it.
-                for config in script_configs:
-                    if config.fs_snapshots == "agentfs-interpose":
-                        fs_key = _fs_key_for_config(config) or "default"
-                        repo_dir = cloned_fs_dirs.get(fs_key)
-                        if repo_dir:
-                            warm_interpose_daemon(repo_dir, ah_binary)
+                # Pre-spawn interpose daemon (once, reused across all runs).
+                if any(c.fs_snapshots == "agentfs-interpose" for c in script_configs):
+                    warm_interpose_daemon(default_repo_dir, ah_binary)
 
                 for config in script_configs:
                     if not _is_config_available(config):
