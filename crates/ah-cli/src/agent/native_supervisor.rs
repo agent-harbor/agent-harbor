@@ -162,6 +162,7 @@ impl NativeCliSupervisor {
         let native_agent = native_failover_agent(agent_software).ok_or_else(|| {
             anyhow::anyhow!("{} does not support native failover", agent_software)
         })?;
+        let (pty_cols, pty_rows) = native_terminal_size();
         Ok(Self {
             agent_software,
             native_agent,
@@ -170,10 +171,15 @@ impl NativeCliSupervisor {
                 session_socket_dir: ah_agents::default_session_socket_dir(),
                 sandbox_config: None,
                 default_cwd: Some(base_config.working_dir.clone()),
-                output_byte_limit: Some(16 * 1024 * 1024),
+                // Native full-screen TUIs emit cursor positioning and redraw
+                // frames. Replaying backlog frames into the outer terminal after
+                // follower connection corrupts the visible screen, while the
+                // independent output buffer still captures all bytes for limit
+                // detection and diagnostics.
+                output_byte_limit: Some(0),
                 session_socket_grace_period: Duration::from_secs(5),
-                pty_cols: 120,
-                pty_rows: 40,
+                pty_cols,
+                pty_rows,
             },
             base_config,
             stream_to_terminal,
@@ -404,6 +410,10 @@ async fn wait_for_terminal_exit(terminal_executor: &TerminalCommandExecutor, exe
         execution_id = %execution_id,
         "terminal did not exit promptly after usage-limit termination request"
     );
+}
+
+fn native_terminal_size() -> (u16, u16) {
+    crossterm::terminal::size().unwrap_or((120, 40))
 }
 
 #[async_trait]
