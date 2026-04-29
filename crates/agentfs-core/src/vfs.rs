@@ -1693,13 +1693,16 @@ impl FsCore {
     fn validate_symlink_target(target: &str) -> FsResult<()> {
         use std::path::Component;
 
-        // Symlink targets may be absolute or relative; POSIX imposes no
-        // restriction on the target path — it need not even exist.
-        // We only reject `..` (parent-dir) traversal and Windows-style
-        // drive/UNC prefixes, which have no meaning inside the VFS.
+        // Symlink targets are opaque strings in POSIX — the kernel resolves
+        // them at access time, not at creation time.  Parent-dir (..)
+        // components are perfectly valid in symlink targets (e.g.,
+        // ../../Lib/foo.py is common in many projects).
+        //
+        // We only reject Windows-style drive/UNC prefixes, which have no
+        // meaning inside the VFS.
         let target_path = Path::new(target);
         for component in target_path.components() {
-            if matches!(component, Component::ParentDir | Component::Prefix(_)) {
+            if matches!(component, Component::Prefix(_)) {
                 return Err(FsError::AccessDenied);
             }
         }
