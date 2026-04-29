@@ -2323,6 +2323,15 @@ where
                         }
                     }
                 }
+                Ok(TaskManagerMessage::SessionFileEvent(_payload)) => {
+                    // Session file events are forwarded to the recorder's fusion buffer.
+                    // In the local task manager, these are logged but not processed
+                    // (the fusion buffer lives in the recorder process).
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Received SessionFileEvent (fusion buffer target)"
+                    );
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,
