@@ -748,6 +748,11 @@ impl TaskExecutor for AgentHarborExecutor {
         cmd.arg("--prompt");
         cmd.arg(&config.task_prompt);
 
+        // Strategy is required by the loop driver.
+        // Default to PLANNING since that's the primary use case for the AgentHarborExecutor.
+        cmd.arg("--strategy");
+        cmd.arg("PLANNING");
+
         cmd.arg("--agent");
         cmd.arg(config.agent.cli_arg());
 
