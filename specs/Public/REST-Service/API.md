@@ -750,13 +750,84 @@ The `mountPath` field in the `ready` event provides the actual filesystem path w
 
 **Tool Execution ID (`tool_execution_id`)**: A unique identifier assigned to each tool execution, used to correlate `tool_use`, `tool_result`, and related `log` events when multiple tools are running concurrently. This field is optional for `log` events (set to `null` when the log is not associated with a specific tool execution).
 
+**LLM Request Events** (when `--capture-all-llm-requests` is enabled):
+
+```json
+{
+  "type": "llm_request",
+  "model": "claude-opus-4-20250514",
+  "messageCount": 12,
+  "responseSummary": "I'll create the file as requested.",
+  "hasToolCalls": true,
+  "inputTokens": 1500,
+  "outputTokens": 300,
+  "isSessionTied": true,
+  "timestamp": 1714300000000
+}
+```
+
+- `isSessionTied`: `true` for requests that are part of the conversation flow (contain tool results, match the main system prompt). `false` for auxiliary requests (summarization, context compression, title generation) that don't produce session file entries.
+
+**Sub-Agent Events** (when an agent uses the `Task` tool or similar sub-agent dispatch):
+
+```json
+{
+  "type": "sub_agent",
+  "subAgentId": "toolu_abc123",
+  "parentSessionId": "sess-main-001",
+  "innerEvent": {
+    "type": "thought",
+    "thought": "Sub-agent analyzing the code...",
+    "ts": "2025-01-01T12:05:00Z"
+  },
+  "timestamp": 1714300000000
+}
+```
+
+Sub-agent events recursively wrap inner `SessionEvent` objects. The `subAgentId` is the `tool_use_id` of the `Task` call that spawned the sub-agent. Multiple parallel sub-agents each have unique IDs.
+
 Query parameters for events endpoint:
 
-- `type`: Filter by event types (comma-separated: `thought,tool_use,file_edit,log,status`)
+- `type`: Filter by event types (comma-separated: `thought,tool_use,file_edit,log,status,llm_request,sub_agent`)
 - `level`: Filter by log level (`debug`, `info`, `warn`, `error`)
 - `since`, `until`: Time range filtering (ISO 8601 timestamps)
 - `page`, `perPage`: Pagination (default: 50, max: 200)
 - `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
+
+#### Paginated Event History
+
+Fast endpoint for the Task Details page — loads the most recent events first and supports lazy scroll-up loading.
+
+- `GET /api/v1/sessions/{id}/events/history?limit=50&before=<timestamp_ms>`
+
+Response `200 OK`:
+
+```json
+{
+  "events": [
+    { "type": "tool_use", "tool_name": "Write", "timestamp": 1714300050000, ... },
+    { "type": "thought", "thought": "Analyzing...", "timestamp": 1714300045000, ... }
+  ],
+  "has_more": true,
+  "oldest_timestamp": 1714300000000,
+  "total_count": 195
+}
+```
+
+Query parameters:
+
+- `limit`: Maximum events to return (default: 50, max: 200)
+- `before`: Only return events with timestamp < this value (cursor for pagination). Omit for the most recent events.
+
+Events are returned in **reverse chronological order** (newest first). To load older events, use the `oldest_timestamp` from the response as the `before` value in the next request.
+
+**Usage pattern for Task Details page:**
+
+1. On page load: `GET /events/history?limit=50` → renders latest 50 events instantly
+2. User scrolls up: `GET /events/history?limit=50&before=<oldest_timestamp>` → loads older events
+3. For live updates: subscribe to SSE at `GET /events` (existing endpoint)
+
+When the session is historic (server restarted), events are reconstructed from AHR recording files. The response is identical regardless of whether events come from in-memory state or AHR archives.
 
 #### Conversation Export
 
