@@ -29,8 +29,6 @@ import { ApiClient, type SessionEvent } from '@agent-harbor/rest-client';
 import { SSEClient } from '@agent-harbor/sse-client';
 import { DumpRecorder, createDumpPath } from './dump/recorder.js';
 import { generateSummary } from './dump/summary.js';
-import { StartupAgent } from './phases/startup.js';
-import { suggestStrategy } from './prompts/startup-prompt.js';
 import { getStrategy, isStrategyImplemented } from './strategies/index.js';
 import {
   LoopStateMachine,
@@ -50,7 +48,6 @@ import {
   type Strategy,
   type SupervisorDecision,
   LoopConfigSchema,
-  StartupDecisionSchema,
 } from './types.js';
 
 // =============================================================================
@@ -565,61 +562,26 @@ export class LoopDriver {
   private async executeLoop(): Promise<void> {
     this.log('Starting loop execution');
 
-    let startupDecision: StartupDecision;
+    const strategy = this.config.forceStrategy!;
+    const startupDecision: StartupDecision = {
+      strategy,
+      reasoning: `Strategy selected by manager agent: ${strategy}`,
+    };
 
-    if (this.config.skipStartup) {
-      // Skip the startup phase - use pre-computed decision or fall back to config
-      this.log('Skipping startup phase (--skip-startup)');
-
-      if (this.config.startupDecisionPath) {
-        // Read and parse the pre-computed startup decision file
-        this.log(`Reading startup decision from: ${this.config.startupDecisionPath}`);
-        const decisionJson = await fs.readFile(this.config.startupDecisionPath, 'utf-8');
-        const parsed = JSON.parse(decisionJson);
-        startupDecision = StartupDecisionSchema.parse(parsed);
-        this.log(`Pre-computed strategy: ${startupDecision.strategy}`);
-      } else if (this.config.forceStrategy) {
-        // No decision file, but --strategy was provided
-        this.log(`Using forced strategy for skipped startup: ${this.config.forceStrategy}`);
-        startupDecision = {
-          strategy: this.config.forceStrategy,
-          reasoning: 'Strategy forced via --strategy flag with --skip-startup',
-        };
-      } else {
-        // No decision file and no forced strategy - default to ONE_OFF
-        this.log('No startup decision file or strategy flag; defaulting to ONE_OFF');
-        startupDecision = {
-          strategy: 'ONE_OFF',
-          reasoning: 'Default strategy for --skip-startup without decision file',
-        };
-      }
-
-      if (this.recorder) {
-        await this.recorder.recordStartupDecision(startupDecision);
-      }
-    } else {
-      // Normal path: transition to startup phase and run the Start-Up Agent
-      await this.transitionTo('startup', 'Loop started');
-      startupDecision = await this.executeStartupPhase();
-    }
-
-    // Store the strategy in state
-    this.state.strategy = startupDecision.strategy;
+    this.state.strategy = strategy;
 
     this.emit({
       type: 'progress',
       loopId: this.state.loopId,
-      message: `Selected strategy: ${startupDecision.strategy}`,
+      message: `Selected strategy: ${strategy}`,
       timestamp: new Date(),
     });
 
-    // Check for cancellation
     if (this.isCancelled) {
       await this.transitionTo('failed', 'Loop cancelled');
       return;
     }
 
-    // Execute the selected strategy
     await this.executeStrategy(startupDecision);
   }
 
@@ -832,107 +794,6 @@ export class LoopDriver {
         this.log(`Strategy ${decision.strategy} not recognized`);
         await this.transitionTo('failed', `Unknown strategy: ${decision.strategy}`);
     }
-  }
-
-  /**
-   * Executes the Start-Up Agent phase.
-   *
-   * The Start-Up Agent analyzes the task prompt and repository context
-   * to determine the optimal execution strategy.
-   *
-   * If forceStrategy is set in config, skips agent execution and uses
-   * the forced strategy directly.
-   *
-   * If agent execution fails, falls back to local heuristics.
-   *
-   * @returns StartupDecision with selected strategy and hints
-   */
-  private async executeStartupPhase(): Promise<StartupDecision> {
-    // If a strategy is forced, skip agent execution
-    if (this.config.forceStrategy) {
-      this.log(`Using forced strategy: ${this.config.forceStrategy}`);
-      const decision: StartupDecision = {
-        strategy: this.config.forceStrategy,
-        reasoning: 'Strategy forced via configuration',
-      };
-
-      if (this.recorder) {
-        await this.recorder.recordStartupDecision(decision);
-      }
-
-      return decision;
-    }
-
-    // Try to execute the Start-Up Agent
-    try {
-      this.log('Launching Start-Up Agent to analyze task...');
-
-      const startupAgent = new StartupAgent({
-        apiClient: this.apiClient,
-        config: this.config,
-        recorder: this.recorder ?? undefined,
-      });
-
-      const result = await startupAgent.execute();
-
-      this.log(`Start-Up Agent selected strategy: ${result.decision.strategy}`);
-      this.log(`Reasoning: ${result.decision.reasoning}`);
-
-      // The StartupAgent already records the decision, but we emit a progress event
-      this.emit({
-        type: 'progress',
-        loopId: this.state.loopId,
-        message: `Start-Up Agent analysis complete (${result.durationMs}ms)`,
-        timestamp: new Date(),
-      });
-
-      return result.decision;
-    } catch (error) {
-      // If Start-Up Agent fails, fall back to local heuristics
-      this.log(`Start-Up Agent failed: ${error instanceof Error ? error.message : String(error)}`);
-      this.log('Falling back to local strategy heuristics...');
-
-      return this.executeStartupFallback(error);
-    }
-  }
-
-  /**
-   * Fallback strategy selection when Start-Up Agent fails.
-   *
-   * Uses local heuristics to suggest a strategy without calling an agent.
-   *
-   * @param originalError - The error from the Start-Up Agent
-   * @returns StartupDecision with fallback strategy
-   */
-  private async executeStartupFallback(originalError: unknown): Promise<StartupDecision> {
-    // Use local heuristics to suggest a strategy
-    const suggestion = suggestStrategy(this.config.prompt);
-
-    let decision: StartupDecision;
-
-    if (suggestion) {
-      decision = {
-        strategy: suggestion.strategy,
-        reasoning: `Fallback: ${suggestion.reason} (Start-Up Agent failed: ${originalError instanceof Error ? originalError.message : String(originalError)})`,
-      };
-    } else {
-      // Default to ONE_OFF for simple prompts, PLANNING for complex ones
-      const wordCount = this.config.prompt.split(/\s+/).length;
-      const strategy = wordCount < 30 ? 'ONE_OFF' : 'PLANNING';
-
-      decision = {
-        strategy,
-        reasoning: `Fallback: Default strategy based on prompt length (${wordCount} words). Start-Up Agent failed: ${originalError instanceof Error ? originalError.message : String(originalError)}`,
-      };
-    }
-
-    this.log(`Fallback selected strategy: ${decision.strategy}`);
-
-    if (this.recorder) {
-      await this.recorder.recordStartupDecision(decision);
-    }
-
-    return decision;
   }
 
   /**

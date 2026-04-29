@@ -197,19 +197,6 @@ export {
 export { generateSummary, readSummary } from './dump/summary.js';
 
 // =============================================================================
-// Start-Up Agent (Phase 0)
-// =============================================================================
-
-export {
-  StartupAgent,
-  createStartupAgent,
-  executeStartupAgent,
-  StartupAgentError,
-  type StartupAgentOptions,
-  type StartupAgentResult,
-} from './phases/startup.js';
-
-// =============================================================================
 // Prompt Templates
 // =============================================================================
 

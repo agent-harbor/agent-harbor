@@ -40,14 +40,14 @@ program
 program
   .command('run')
   .description('Execute a task using the loop driver')
-  .requiredOption('-w, --workspace <path>', 'Path to the workspace directory')
+  .option('-w, --workspace <path>', 'Path to the workspace directory', process.cwd())
   .requiredOption('-p, --prompt <text>', 'Task prompt to execute')
   .option('-d, --dump <dir>', 'Directory to store dump data')
-  .option('-a, --api-url <url>', 'REST API base URL', 'http://localhost:8080/api/v1')
+  .option('-a, --api-url <url>', 'REST API base URL', process.env['AH_API_URL'] || 'http://localhost:8080/api/v1')
   .option('-s, --status-file <path>', 'Path to status.org file')
-  .option(
+  .requiredOption(
     '--strategy <strategy>',
-    'Force a specific strategy (ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING)',
+    'Execution strategy (ONE_OFF, PLANNING, RESEARCH, CUSTOM, SPEC_WRITING)',
   )
   .option('--agent <type>', 'Agent type to use', 'opencode')
   .option('--model <model>', 'Model to use', 'opencode/grok-code')
@@ -63,8 +63,6 @@ program
     '--acp-agent-cmd <cmd>',
     'ACP agent launch command (e.g., "mock-agent --scenario foo.yaml")',
   )
-  .option('--skip-startup', 'Skip the startup phase (strategy already decided by REST server)')
-  .option('--startup-decision <path>', 'Path to pre-computed startup decision JSON file')
   .option('--llm-api-style <style>', 'LLM provider API style (openai or anthropic)')
   .option('--llm-base-url <url>', 'LLM provider base URL')
   .option('--llm-api-key <key>', 'LLM provider API key')
@@ -166,7 +164,7 @@ interface RunOptions {
   dump?: string;
   apiUrl: string;
   statusFile?: string;
-  strategy?: string;
+  strategy: string;
   agent: string;
   model: string;
   maxIterations: string;
@@ -174,8 +172,6 @@ interface RunOptions {
   workingCopyMode: string;
   parallelReviews?: boolean;
   acpAgentCmd?: string;
-  skipStartup?: boolean;
-  startupDecision?: string;
   llmApiStyle?: string;
   llmBaseUrl?: string;
   llmApiKey?: string;
@@ -203,17 +199,14 @@ async function runCommand(options: RunOptions): Promise<void> {
     throw error;
   }
 
-  // Validate strategy if provided
-  let forceStrategy: Strategy | undefined;
-  if (options.strategy) {
-    const validStrategies = ['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING'];
-    if (!validStrategies.includes(options.strategy)) {
-      throw new Error(
-        `Invalid strategy: ${options.strategy}. Valid strategies: ${validStrategies.join(', ')}`,
-      );
-    }
-    forceStrategy = options.strategy as Strategy;
+  // Validate strategy
+  const validStrategies = ['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING'];
+  if (!validStrategies.includes(options.strategy)) {
+    throw new Error(
+      `Invalid strategy: ${options.strategy}. Valid strategies: ${validStrategies.join(', ')}`,
+    );
   }
+  const forceStrategy = options.strategy as Strategy;
 
   // Build llmProvider config if CLI flags are provided
   const llmProvider =
@@ -226,11 +219,6 @@ async function runCommand(options: RunOptions): Promise<void> {
         }
       : undefined;
 
-  // Resolve startup decision path if provided
-  const startupDecisionPath = options.startupDecision
-    ? path.resolve(options.startupDecision)
-    : undefined;
-
   // Build configuration
   const config: LoopConfig = {
     apiBaseUrl: options.apiUrl,
@@ -239,8 +227,6 @@ async function runCommand(options: RunOptions): Promise<void> {
     dumpDir,
     statusFilePath,
     forceStrategy,
-    skipStartup: options.skipStartup ?? false,
-    startupDecisionPath,
     agentType: options.agent,
     model: options.model,
     maxIterations: parseInt(options.maxIterations, 10),
@@ -266,12 +252,6 @@ async function runCommand(options: RunOptions): Promise<void> {
   }
   if (config.forceStrategy) {
     console.log(`  Forced Strategy: ${config.forceStrategy}`);
-  }
-  if (config.skipStartup) {
-    console.log(`  Skip Startup: true`);
-  }
-  if (config.startupDecisionPath) {
-    console.log(`  Startup Decision: ${config.startupDecisionPath}`);
   }
   if (config.acpAgentCmd) {
     console.log(`  ACP Agent Cmd: ${config.acpAgentCmd}`);
