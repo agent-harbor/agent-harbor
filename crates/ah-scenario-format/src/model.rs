@@ -111,6 +111,61 @@ impl Scenario {
         }
     }
 
+    /// Like [`partition_by_session_start`](Self::partition_by_session_start) but
+    /// filters events by role. An event is included when:
+    /// - it has no role tag (global event, visible to everyone), OR
+    /// - its role tag matches `role`, OR
+    /// - `role` is `None` (no filter — backwards compat for single-role scenarios).
+    pub fn partition_by_session_start_for_role(
+        &self,
+        role: Option<&str>,
+    ) -> SessionTimeline<'_> {
+        let mut historical = Vec::new();
+        let mut live = Vec::new();
+        let mut session_start: Option<&SessionStartData> = None;
+        let mut session_start_meta: Option<&serde_yaml::Value> = None;
+        let mut after_boundary = false;
+
+        for tagged in &self.timeline {
+            // Check role filter: skip events tagged for a different role.
+            if let Some(filter_role) = role {
+                if let Some(ref event_role) = tagged.role {
+                    if event_role != filter_role {
+                        continue;
+                    }
+                }
+                // Events with no role tag (tagged.role == None) pass through.
+            }
+
+            match &tagged.event {
+                TimelineEvent::SessionStart {
+                    session_start: data,
+                    meta,
+                } => {
+                    if session_start.is_none() {
+                        session_start = Some(data);
+                        session_start_meta = meta.as_ref();
+                    }
+                    after_boundary = true;
+                }
+                _ => {
+                    if after_boundary {
+                        live.push(&tagged.event);
+                    } else {
+                        historical.push(&tagged.event);
+                    }
+                }
+            }
+        }
+
+        SessionTimeline {
+            historical,
+            live,
+            session_start,
+            session_start_meta,
+        }
+    }
+
     /// Validate the scenario against ACP specification requirements
     pub fn validate_acp_requirements(&self) -> Result<(), String> {
         self.validate_acp_requirements_with_base(None)

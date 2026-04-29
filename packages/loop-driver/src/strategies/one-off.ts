@@ -224,7 +224,14 @@ export class OneOffStrategy implements ExecutionStrategy {
           settings: {
             model: config.model,
           },
-          ...(config.acpAgentCmd ? { acpStdioLaunchCommand: parseAcpCmd(config.acpAgentCmd) } : {}),
+          ...(config.acpAgentCmd
+            ? {
+                acpStdioLaunchCommand: (() => {
+                  const parsed = parseAcpCmd(config.acpAgentCmd);
+                  return { ...parsed, args: [...parsed.args, '--role', 'implementation'] };
+                })(),
+              }
+            : {}),
         },
       ],
       workspace_path: config.workspace,
