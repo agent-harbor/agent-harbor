@@ -23,7 +23,7 @@
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { ApiClient, type CreateTaskRequest } from '@agent-harbor/rest-client';
-import { collectSessionEvents } from '@agent-harbor/sse-client';
+import { collectSessionEvents, type SessionEvent } from '@agent-harbor/sse-client';
 import type { LoopConfig, StartupDecision } from '../types.js';
 import { StartupDecisionSchema } from '../types.js';
 import { parseAcpCmd } from '../strategies/utils.js';
@@ -255,9 +255,29 @@ export class StartupAgent {
       );
     }
 
-    // Read the decision file from the workspace
-    // The agent writes to /tmp/startup_decision.json which we need to read
-    const parsedDecision = await this.readAndParseDecision(sessionId);
+    // Read the decision file from the workspace.
+    // The agent writes to /tmp/startup_decision.json which we need to read.
+    // If the file doesn't exist (e.g., mock-agent scenario playback where file
+    // writes go through ACP protocol and may not land on the expected path),
+    // fall back to parsing the strategy from SSE event content.
+    let parsedDecision;
+    try {
+      parsedDecision = await this.readAndParseDecision(sessionId);
+    } catch (fileError) {
+      // Try parsing strategy from SSE event text content
+      const strategyFromEvents = this.parseStrategyFromEvents(events);
+      if (strategyFromEvents) {
+        console.log(`[LoopDriver] Parsed strategy from SSE events: ${strategyFromEvents.strategy}`);
+        parsedDecision = {
+          decision: strategyFromEvents,
+          sessionId,
+          rawOutput: JSON.stringify(strategyFromEvents),
+          durationMs: Date.now() - startTime,
+        };
+      } else {
+        throw fileError;
+      }
+    }
 
     // Calculate duration
     const finalDurationMs = Date.now() - startTime;
@@ -541,6 +561,49 @@ export class StartupAgent {
    * @param sessionId - Session ID
    * @returns Parsed startup decision
    */
+  /**
+   * Attempt to parse the startup strategy from SSE event content.
+   * Looks for JSON blocks or "Strategy: PLANNING" patterns in event text.
+   */
+  private parseStrategyFromEvents(events: SessionEvent[]): StartupDecision | null {
+    const strategies = ['ONE_OFF', 'PLANNING', 'RESEARCH', 'CUSTOM', 'SPEC_WRITING'] as const;
+
+    for (const event of events) {
+      // Check log/thought/status events for content
+      const ev = event as unknown as Record<string, unknown>;
+      const content =
+        (ev['message'] ? String(ev['message']) : '') ||
+        (ev['thought'] ? String(ev['thought']) : '') ||
+        (ev['content'] ? String(ev['content']) : '');
+
+      if (!content) continue;
+
+      // Try to find JSON block with strategy
+      const jsonMatch = content.match(/\{[\s\S]*"strategy"\s*:\s*"(\w+)"[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          const parsed = JSON.parse(jsonMatch[0]);
+          const validation = StartupDecisionSchema.safeParse(parsed);
+          if (validation.success) {
+            return validation.data;
+          }
+        } catch { /* not valid JSON, continue */ }
+      }
+
+      // Try "Strategy: PLANNING" pattern
+      for (const s of strategies) {
+        if (content.includes(`Strategy: ${s}`) || content.includes(`strategy: ${s}`)) {
+          return {
+            strategy: s as StartupDecision['strategy'],
+            reasoning: `Parsed from SSE event content: ${content.slice(0, 200)}`,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
   private async readAndParseDecision(sessionId: string): Promise<{
     decision: StartupDecision;
     sessionId: string;
