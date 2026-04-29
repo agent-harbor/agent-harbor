@@ -708,6 +708,7 @@ def run_custom_script(
     config: BenchConfig,
     ah_binary: Path,
     work_dir: Path,
+    show_output: bool = False,
 ) -> RunResult:
     """Run a custom user script in a project repo via ah agent sandbox.
 
@@ -716,13 +717,17 @@ def run_custom_script(
     The script receives the project repo as its working directory.
     """
     script_abs = script_path.resolve()
+    # When showing output, let stdout/stderr inherit the terminal.
+    # Stderr is always captured for AH sandbox configs (for phase extraction).
+    out = None if show_output else subprocess.PIPE
+    err_in_place = None if show_output else subprocess.PIPE
 
     if config.in_place:
         # Run directly in the repo.
         spawn_ns = time.time_ns()
         result = subprocess.run(
             ["bash", str(script_abs)], cwd=str(repo_dir),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=out, stderr=err_in_place,
             timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
@@ -745,7 +750,7 @@ def run_custom_script(
 
             result = subprocess.run(
                 ["bash", str(script_abs)], cwd=str(wt_path),
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                stdout=out, stderr=err_in_place,
                 timeout=TIMEOUT_SEC,
             )
             t2 = time.time_ns()
@@ -790,9 +795,11 @@ def run_custom_script(
 
     try:
         spawn_ns = time.time_ns()
+        # Stderr is always captured (for phase extraction + error reporting).
+        # Stdout is shown live when --show-output, otherwise captured for du marker.
         result = subprocess.run(
             cmd, cwd=str(repo_dir),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            stdout=out, stderr=subprocess.PIPE,
             env=env, timeout=TIMEOUT_SEC,
         )
         wall_ns = time.time_ns() - spawn_ns
@@ -802,13 +809,20 @@ def run_custom_script(
         phases = extract_phases_from_log(stderr_text)
         disk_usage = _parse_du_marker(stdout_text)
 
-        # Show error details for failed runs.
-        if result.returncode != 0:
-            # Extract the most relevant error lines from stderr.
+        # Show stderr phase/error lines when --show-output.
+        if show_output and stderr_text:
+            import re
+            ansi = re.compile(r'\x1b\[[0-9;]*m')
+            for line in stderr_text.splitlines():
+                clean = ansi.sub('', line).strip()
+                if clean and "ah::sandbox::phases" not in clean:
+                    print(f"      {clean}", file=sys.stderr)
+
+        # Show error details for failed runs (even without --show-output).
+        if result.returncode != 0 and not show_output:
             err_lines = [l for l in stderr_text.splitlines()
                          if "error" in l.lower() or "fail" in l.lower() or "not available" in l.lower()]
             if err_lines:
-                # Strip ANSI codes for readability.
                 import re
                 ansi = re.compile(r'\x1b\[[0-9;]*m')
                 for line in err_lines[-3:]:
@@ -1772,6 +1786,10 @@ def main() -> None:
              "to the matrix. When specified without --warmup-levels, the "
              "'none' level is excluded — add '--warmup-levels none' to include it.",
     )
+    parser.add_argument(
+        "--show-output", action="store_true",
+        help="Show stdout/stderr from executed scripts (for --run-script).",
+    )
 
     args = parser.parse_args()
 
@@ -1910,7 +1928,7 @@ def main() -> None:
                     if repo_dir is None:
                         continue
 
-                    result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir)
+                    result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir, args.show_output)
                     key = f"{project_name}/{warmup.name}/{config.name}"
                     all_script_results[key] = result
 
