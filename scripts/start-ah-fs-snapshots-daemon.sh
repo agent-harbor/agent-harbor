@@ -179,6 +179,13 @@ echo "Stop it with: just stop-ah-fs-snapshots-daemon"
 # detect_fusermount_bin() finds the suid wrapper first.
 DAEMON_PATH="/run/wrappers/bin:$PATH"
 
+# Determine allowed ZFS dataset(s) based on native vs file-backed mode.
+ALLOWED_ZFS_ARGS=()
+if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
+  ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset")
+fi
+ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$ZFS_POOL/test_dataset")
+
 sudo -b \
   PATH="$DAEMON_PATH" \
   RUST_LOG=debug \
@@ -186,13 +193,6 @@ sudo -b \
   AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
   AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
   AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-  # Determine allowed ZFS dataset(s) based on native vs file-backed mode.
-  ALLOWED_ZFS_ARGS=()
-  if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
-    ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$AH_ZFS_NATIVE_PARENT/$ZFS_POOL/test_dataset")
-  fi
-  ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$ZFS_POOL/test_dataset")
-
   "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
   "${ALLOWED_ZFS_ARGS[@]}" \
   --allowed-btrfs-path "$CACHE_DIR/btrfs_mount/test_subvol" \
