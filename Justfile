@@ -5485,9 +5485,11 @@ bench-ah-report *args:
 bench-ah-full *args:
     python3 bench/ah_bench.py --tier full --mode sandbox --html bench-results.html {{args}}
 
-# Run a custom script across all configs on a project repo
-# Example: just bench-ah-run-script my_script.sh --projects lua --configs in-place,ah-zfs
-bench-ah-run-script script *args:
+# Run a custom script across a test matrix on a project repo
+# Example: just bench-ah-run my_script.sh --projects lua
+# Example: just bench-ah-run my_script.sh --projects lua --sandbox yes --fs zfs,agentfs-fuse
+# Example: just bench-ah-run my_script.sh --projects lua --sandbox no
+bench-ah-run script *args:
     python3 bench/ah_bench.py --run-script {{script}} {{args}}
 
 # Run benchmarks with custom options (pass any flags after --)
