@@ -1374,6 +1374,22 @@ def _is_config_available(config: BenchConfig) -> bool:
     return True
 
 
+def _fs_key_for_config(config: BenchConfig) -> str | None:
+    """Return the test-filesystem key a config needs, or None for any FS."""
+    # Check static map first (for the predefined CONFIGS).
+    static = _CONFIG_FS_ROOTS.get(config.name)
+    if static is not None:
+        return static
+    # Dynamic configs from --run-script matrix — derive from fs_snapshots.
+    if config.fs_snapshots == "zfs":
+        return "zfs"
+    if config.fs_snapshots == "btrfs":
+        return "btrfs"
+    if config.fs_snapshots in ("agentfs-fuse", "agentfs-interpose"):
+        return "fuse"
+    return None
+
+
 def _get_repo_dir_for_config(
     config: BenchConfig,
     project: ProjectDef,
@@ -1388,7 +1404,7 @@ def _get_repo_dir_for_config(
     if system_wide:
         return default_cache / project.name
 
-    fs_key = _CONFIG_FS_ROOTS.get(config.name)
+    fs_key = _fs_key_for_config(config)
     if fs_key is None:
         return default_cache / project.name
 
@@ -1448,6 +1464,59 @@ def _parse_du_marker(stdout: str) -> int | None:
     if m:
         return int(m.group(1))
     return None
+
+
+_ALL_FS_PROVIDERS = ["disable", "git", "zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"]
+
+
+def _build_script_matrix(
+    sandbox: str = "both",
+    fs_arg: str | None = None,
+) -> list[BenchConfig]:
+    """Build a list of BenchConfigs from --sandbox and --fs flags.
+
+    The matrix is the cross product of sandbox modes × fs-snapshot providers.
+
+    sandbox:
+        "yes"  — only sandboxed configs
+        "no"   — only non-sandboxed configs (in-place, vanilla worktree)
+        "both" — both sandboxed and non-sandboxed
+
+    fs_arg:
+        Comma-separated providers (e.g. "disable,git,zfs"), or "all".
+        None defaults to all available.
+    """
+    configs: list[BenchConfig] = []
+
+    # Parse fs providers.
+    if fs_arg is None or fs_arg == "all":
+        fs_providers = list(_ALL_FS_PROVIDERS)
+    else:
+        fs_providers = [p.strip() for p in fs_arg.split(",")]
+
+    # Non-sandboxed configs.
+    if sandbox in ("no", "both"):
+        configs.append(BenchConfig(
+            name="in-place", description="Direct execution (no isolation)",
+            fs_snapshots=None, sandbox=False, in_place=True,
+        ))
+        configs.append(BenchConfig(
+            name="vanilla-worktree", description="Git worktree (no Agent Harbor)",
+            fs_snapshots=None, sandbox=False,
+        ))
+
+    # Sandboxed configs — one per fs provider.
+    if sandbox in ("yes", "both"):
+        for provider in fs_providers:
+            name = f"sandbox-{provider}" if provider != "disable" else "sandbox-only"
+            configs.append(BenchConfig(
+                name=name,
+                description=f"AH sandbox, fs-snapshots={provider}",
+                fs_snapshots=provider,
+                sandbox=True,
+            ))
+
+    return configs
 
 
 def _find_main_checkout_cache() -> Path:
@@ -1521,9 +1590,21 @@ def main() -> None:
     )
     parser.add_argument(
         "--run-script", default=None, metavar="SCRIPT",
-        help="Run a custom script in each project repo via ah agent sandbox. "
-             "The script receives the project repo as cwd. Use with --projects "
-             "to select which repo. Reports timing and disk usage per config.",
+        help="Run a custom script across a test matrix. The script receives "
+             "the project repo as cwd. Use --sandbox and --fs-snapshots to "
+             "define the matrix. Reports timing and disk usage per config.",
+    )
+    parser.add_argument(
+        "--sandbox", default=None, choices=["yes", "no", "both"],
+        help="Sandbox mode for --run-script: yes (always sandbox), "
+             "no (never sandbox), both (test with and without). "
+             "Default: both.",
+    )
+    parser.add_argument(
+        "--fs", default=None,
+        help="Comma-separated snapshot providers for --run-script "
+             "(e.g. 'disable,git,zfs,agentfs-fuse'). "
+             "Use 'all' for all available. Default: all.",
     )
 
     args = parser.parse_args()
@@ -1598,8 +1679,17 @@ def main() -> None:
             print(f"Error: script not found: {script_path}", file=sys.stderr)
             sys.exit(1)
 
+        # Build the test matrix from --sandbox and --fs flags.
+        script_configs = _build_script_matrix(
+            sandbox=args.sandbox or "both",
+            fs_arg=args.fs,
+        )
+
         print(f"Custom script: {script_path}")
+        print(f"Test matrix: {[c.name for c in script_configs]}")
         print()
+
+        all_script_results: dict[str, list[RunResult]] = {}
 
         for project_name, project in projects.items():
             print(f"=== Project: {project_name} ({project.category}) ===")
@@ -1608,15 +1698,18 @@ def main() -> None:
 
             warmed_dirs: dict[str, Path] = {"default": default_repo_dir}
 
-            for config in configs:
+            for config in script_configs:
+                if not _is_config_available(config):
+                    continue
+
                 repo_dir_for_config = _get_repo_dir_for_config(
                     config, project, repo_cache, test_fs_roots, args.system_wide,
                 )
                 if repo_dir_for_config is None:
-                    print(f"  {config.name}: SKIPPED (test filesystem not available)")
+                    print(f"  {config.name:<30} SKIPPED (test filesystem not available)")
                     continue
 
-                fs_key = _CONFIG_FS_ROOTS.get(config.name, "default")
+                fs_key = _fs_key_for_config(config) or "default"
                 if fs_key not in warmed_dirs:
                     repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                     try:
@@ -1624,24 +1717,36 @@ def main() -> None:
                         warm_project(project, repo_dir, args.warmup_level)
                         warmed_dirs[fs_key] = repo_dir
                     except subprocess.CalledProcessError:
-                        print(f"  {config.name}: SKIPPED (clone failed)")
+                        print(f"  {config.name:<30} SKIPPED (clone failed)")
                         continue
                 else:
                     repo_dir = warmed_dirs.get(fs_key, default_repo_dir)
 
                 result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir)
+                key = f"{project_name}/{config.name}"
+                all_script_results.setdefault(key, []).append(result)
 
                 status = "OK" if result.exit_code == 0 else f"exit={result.exit_code}"
                 disk_str = _format_bytes(result.disk_usage_bytes) if result.disk_usage_bytes else "--"
                 phases_str = ""
                 if result.phases:
                     phases_str = " [" + ", ".join(f"{k}={v:.0f}" for k, v in result.phases.items()) + "]"
-                print(f"  {config.name:<22} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
+                print(f"  {config.name:<30} {result.wall_clock_ms:>8.0f}ms ({status})  disk={disk_str}{phases_str}")
 
                 if result.workspace_dirty:
                     print(f"    WARNING: {result.workspace_dirty}", file=sys.stderr)
 
             print()
+
+        # Print summary table.
+        print("=== Results ===\n")
+        print(f"{'Config':<30} {'Time':>10} {'Disk':>12} {'Status':>8}")
+        print("-" * 62)
+        for key, results in sorted(all_script_results.items()):
+            r = results[0]
+            status = "OK" if r.exit_code == 0 else f"FAIL({r.exit_code})"
+            disk_str = _format_bytes(r.disk_usage_bytes) if r.disk_usage_bytes else "--"
+            print(f"{key:<30} {r.wall_clock_ms:>9.0f}ms {disk_str:>12} {status:>8}")
 
         return
 
@@ -1678,7 +1783,7 @@ def main() -> None:
                 continue
 
             # Clone + warm into the config-specific dir if needed.
-            fs_key = _CONFIG_FS_ROOTS.get(config.name, "default")
+            fs_key = _fs_key_for_config(config) or "default"
             if fs_key not in warmed_dirs:
                 repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                 try:
@@ -1742,7 +1847,7 @@ def main() -> None:
             else:
                 # Ensure repos are cloned into test filesystems for snapshot configs.
                 for config in configs:
-                    fs_key = _CONFIG_FS_ROOTS.get(config.name)
+                    fs_key = _fs_key_for_config(config)
                     if fs_key and fs_key not in warmed_dirs:
                         repo_dir_for_config = _get_repo_dir_for_config(
                             config, project, repo_cache, test_fs_roots, args.system_wide,
@@ -1794,7 +1899,7 @@ def main() -> None:
                             continue
                         ah_key = f"agent-{config.name}"
                         repo_dir = warmed_dirs.get(
-                            _CONFIG_FS_ROOTS.get(config.name, "default"), default_repo_dir
+                            _fs_key_for_config(config) or "default", default_repo_dir
                         )
                         print(f"  Config: {ah_key}")
                         ah_results: list[RunResult] = []
