@@ -2046,6 +2046,12 @@ async fn handle_recorder_connection(
             Ok(TaskManagerMessage::ExitStatus(code)) => {
                 debug!(session = %session_id, code, "Recorder sent exit status frame (ignored by executor)");
             }
+            Ok(TaskManagerMessage::SessionFileEvent(_payload)) => {
+                // Session file events are for the recorder's fusion buffer.
+                // In the server executor, these are forwarded back to the recorder
+                // if needed (currently logged only).
+                debug!(session = %session_id, "Received SessionFileEvent from recorder");
+            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
                     let _ = session_store.add_session_event(&session_id, event).await;

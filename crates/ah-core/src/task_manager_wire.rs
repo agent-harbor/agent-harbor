@@ -38,6 +38,27 @@ pub enum TaskManagerMessage {
     Signal(u32),
     /// Recorder → task manager (and followers): child exit status (waitpid-style).
     ExitStatus(u32),
+    /// Task manager → recorder: session file event for fusion buffer correlation.
+    /// When the session watcher detects a tool call or other event in the agent's
+    /// native session file, it forwards the event to the recorder's EventFusionBuffer
+    /// for correlation with filesystem snapshots.
+    /// Fields: (tool_use_id, event_kind_tag, payload_json, expects_snapshot)
+    SessionFileEvent(SessionFileEventPayload),
+}
+
+/// Payload for session file events forwarded to the recorder's fusion buffer.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionFileEventPayload {
+    /// Tool use ID for fusion correlation (empty if not applicable)
+    pub tool_use_id: Vec<u8>,
+    /// Event kind tag (EVENT_TAG_* from ah-recorder format)
+    pub event_kind_tag: u8,
+    /// JSON-encoded event payload
+    pub payload: Vec<u8>,
+    /// Whether this event is expected to have a corresponding snapshot
+    pub expects_snapshot: bool,
+    /// Sub-agent ID if this event is from a sub-agent (empty if not)
+    pub sub_agent_id: Vec<u8>,
 }
 
 /// Payload for non-PTY command output chunks.
