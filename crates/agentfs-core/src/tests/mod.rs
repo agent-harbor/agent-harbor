@@ -1331,7 +1331,10 @@ fn test_symlink_relative_path() {
 
 /// Verifies symlinks with `..` parent traversal are rejected.
 #[test]
-fn test_symlink_parent_traversal_rejected() {
+fn test_symlink_parent_traversal_allowed() {
+    // POSIX symlink targets are opaque strings — parent-dir (..)
+    // components are valid.  Projects like CPython use relative
+    // symlinks such as ../../Lib/foo.py extensively.
     let core = test_core();
     let pid = core.register_process(1000, 1000, 0, 0);
 
@@ -1339,10 +1342,9 @@ fn test_symlink_parent_traversal_rejected() {
     core.mkdir(&pid, "/dir1/subdir".as_ref(), 0o755).unwrap();
     core.create(&pid, "/dir1/subdir/target.txt".as_ref(), &rw_create()).unwrap();
 
-    let err = core
-        .symlink(&pid, "../target.txt", "/dir1/subdir/bad_link.txt".as_ref())
-        .unwrap_err();
-    assert!(matches!(err, FsError::AccessDenied));
+    // Creating a symlink with .. should succeed.
+    core.symlink(&pid, "../target.txt", "/dir1/subdir/parent_link.txt".as_ref())
+        .unwrap();
 }
 
 /// Tests symlink error cases: existing name, non-existent paths, etc.
