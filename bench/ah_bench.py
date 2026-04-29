@@ -235,10 +235,17 @@ _CARGO_FEATURES: dict[str, list[str]] = {"ah": ["agentfs"]}
 
 
 def ensure_binary(name: str, override: str | None = None) -> Path:
-    """Find or build a binary, returning its path."""
-    path = find_binary(name, override)
-    if path is not None:
-        return path
+    """Find and rebuild a binary, returning its path.
+
+    Always runs cargo build to ensure the binary is up-to-date with
+    the current source. Cargo's incremental compilation makes this
+    fast when nothing has changed.
+    """
+    if override:
+        path = find_binary(name, override)
+        if path is not None:
+            return path
+        raise FileNotFoundError(f"Specified binary not found: {override}")
 
     pkg = _CARGO_PACKAGES.get(name, name)
     features = _CARGO_FEATURES.get(name, [])
