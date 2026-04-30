@@ -253,8 +253,14 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
     if not _SKIP_REBUILD:
         pkg = _CARGO_PACKAGES.get(name, name)
         features = _CARGO_FEATURES.get(name, [])
-        print(f"  Building {name} (cargo build --release -p {pkg}) ...")
-        cmd = ["cargo", "build", "--release", "-p", pkg]
+        # Build the interpose shim alongside ah so LD_PRELOAD picks up
+        # the release build instead of a stale debug one.
+        extra_pkgs = ["-p", "agentfs-interpose-shim"] if name == "ah" else []
+        label = f"cargo build --release -p {pkg}" + (
+            " -p agentfs-interpose-shim" if extra_pkgs else ""
+        )
+        print(f"  Building {name} ({label}) ...")
+        cmd = ["cargo", "build", "--release", "-p", pkg] + extra_pkgs
         if features:
             cmd += ["--features", ",".join(features)]
         subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
