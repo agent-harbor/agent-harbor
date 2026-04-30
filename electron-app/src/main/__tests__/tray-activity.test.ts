@@ -1,0 +1,567 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Unit tests for tray-activity.ts (animated tray icon rendering logic).
+ *
+ * The module under test is pure (no Electron imports) so we exercise it
+ * directly rather than going through a harness like tray.test.ts does.
+ */
+
+import { test, expect } from '@playwright/test';
+import {
+  ACTIVITY_COLORS,
+  ACTIVITY_PERIOD_MS,
+  ACTIVITY_PULSE_DEPTH,
+  IDLE_CALM_MS,
+  IDLE_FRESH_MS,
+  buildActivitySvg,
+  classifyActivity,
+  computeAlpha,
+  formatBadge,
+  formatRate,
+  formatTooltip,
+  STALLED_RATE_THRESHOLD,
+  type ActivityState,
+  type TrayActivity,
+} from '../tray-activity';
+
+const ALL_STATES: ActivityState[] = [
+  'idleFresh',
+  'idleSettling',
+  'idleCalm',
+  'stalled',
+  'low',
+  'belowTarget',
+  'nearTarget',
+  'aboveTarget',
+];
+
+// Fixed wall-clock used to grade idle thresholds deterministically in tests.
+const NOW = 1_700_000_000_000;
+
+// ---------------------------------------------------------------------------
+// classifyActivity
+// ---------------------------------------------------------------------------
+
+test.describe('classifyActivity (active states)', () => {
+  test('returns stalled when agents are active but rate is below threshold', () => {
+    expect(
+      classifyActivity({ activeAgents: 2, tokensPerSec: 0, targetTokensPerSec: 100 }, NOW),
+    ).toBe('stalled');
+    expect(
+      classifyActivity(
+        {
+          activeAgents: 1,
+          tokensPerSec: STALLED_RATE_THRESHOLD - 0.01,
+          targetTokensPerSec: 100,
+        },
+        NOW,
+      ),
+    ).toBe('stalled');
+  });
+
+  test('returns low for >0% but <25% of target', () => {
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 24, targetTokensPerSec: 100 }, NOW),
+    ).toBe('low');
+  });
+
+  test('returns belowTarget for 25%–75% of target', () => {
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 25, targetTokensPerSec: 100 }, NOW),
+    ).toBe('belowTarget');
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 74, targetTokensPerSec: 100 }, NOW),
+    ).toBe('belowTarget');
+  });
+
+  test('returns nearTarget for the calm 75%–125% zone', () => {
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 75, targetTokensPerSec: 100 }, NOW),
+    ).toBe('nearTarget');
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 100, targetTokensPerSec: 100 }, NOW),
+    ).toBe('nearTarget');
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 125, targetTokensPerSec: 100 }, NOW),
+    ).toBe('nearTarget');
+  });
+
+  test('returns aboveTarget for >125% of target', () => {
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 126, targetTokensPerSec: 100 }, NOW),
+    ).toBe('aboveTarget');
+  });
+
+  test('treats target<=0 as "no grading" — never punishes the user', () => {
+    expect(classifyActivity({ activeAgents: 1, tokensPerSec: 5, targetTokensPerSec: 0 }, NOW)).toBe(
+      'nearTarget',
+    );
+    expect(
+      classifyActivity({ activeAgents: 1, tokensPerSec: 5000, targetTokensPerSec: -1 }, NOW),
+    ).toBe('nearTarget');
+  });
+});
+
+// Idle is graded by how long the user has been idle. Fresh idle is treated as
+// urgent (you may have just stopped without realizing); over time it relaxes
+// to calm. We pass `nowMs` explicitly so tests don't depend on Date.now().
+test.describe('classifyActivity (idle decay)', () => {
+  test('fresh idle (<2 min) → idleFresh (urgent)', () => {
+    expect(
+      classifyActivity(
+        { activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: 100, idleSinceMs: NOW - 1000 },
+        NOW,
+      ),
+    ).toBe('idleFresh');
+    expect(
+      classifyActivity(
+        {
+          activeAgents: 0,
+          tokensPerSec: 0,
+          targetTokensPerSec: 100,
+          idleSinceMs: NOW - (IDLE_FRESH_MS - 1),
+        },
+        NOW,
+      ),
+    ).toBe('idleFresh');
+  });
+
+  test('moderate idle (2–10 min) → idleSettling', () => {
+    expect(
+      classifyActivity(
+        {
+          activeAgents: 0,
+          tokensPerSec: 0,
+          targetTokensPerSec: 100,
+          idleSinceMs: NOW - IDLE_FRESH_MS,
+        },
+        NOW,
+      ),
+    ).toBe('idleSettling');
+    expect(
+      classifyActivity(
+        {
+          activeAgents: 0,
+          tokensPerSec: 0,
+          targetTokensPerSec: 100,
+          idleSinceMs: NOW - (IDLE_CALM_MS - 1),
+        },
+        NOW,
+      ),
+    ).toBe('idleSettling');
+  });
+
+  test('long idle (>=10 min) → idleCalm', () => {
+    expect(
+      classifyActivity(
+        {
+          activeAgents: 0,
+          tokensPerSec: 0,
+          targetTokensPerSec: 100,
+          idleSinceMs: NOW - IDLE_CALM_MS,
+        },
+        NOW,
+      ),
+    ).toBe('idleCalm');
+    expect(
+      classifyActivity(
+        {
+          activeAgents: 0,
+          tokensPerSec: 0,
+          targetTokensPerSec: 100,
+          idleSinceMs: NOW - 24 * 60 * 60 * 1000,
+        },
+        NOW,
+      ),
+    ).toBe('idleCalm');
+  });
+
+  test('missing idleSinceMs assumes long idle (no surprise red flash)', () => {
+    // Important UX guard: if the data feed forgets to include idleSinceMs,
+    // we MUST default to the calm state. Otherwise an idle user with a
+    // missing field would see a permanent red urgency icon.
+    expect(
+      classifyActivity({ activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: 100 }, NOW),
+    ).toBe('idleCalm');
+    expect(
+      classifyActivity(
+        { activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: 100, idleSinceMs: null },
+        NOW,
+      ),
+    ).toBe('idleCalm');
+  });
+
+  test('treats negative active counts as idle (defensive)', () => {
+    expect(
+      classifyActivity({ activeAgents: -1, tokensPerSec: 50, targetTokensPerSec: 100 }, NOW),
+    ).toBe('idleCalm');
+  });
+
+  test('thresholds are at IDLE_FRESH_MS and IDLE_CALM_MS exactly', () => {
+    // Boundary-condition test: the fresh→settling transition happens at
+    // elapsed = IDLE_FRESH_MS (inclusive of settling), and settling→calm at
+    // elapsed = IDLE_CALM_MS (inclusive of calm).
+    expect(IDLE_FRESH_MS).toBeLessThan(IDLE_CALM_MS);
+    expect(IDLE_FRESH_MS).toBeGreaterThanOrEqual(60_000); // not stupidly short
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Animation tables — invariants the renderer + timer logic depend on
+// ---------------------------------------------------------------------------
+
+test.describe('animation tables', () => {
+  test('every state has a color, period, and pulse depth defined', () => {
+    for (const s of ALL_STATES) {
+      expect(ACTIVITY_COLORS[s]).toMatch(/^#[0-9a-f]{6}$/i);
+      expect(s in ACTIVITY_PERIOD_MS).toBe(true);
+      expect(s in ACTIVITY_PULSE_DEPTH).toBe(true);
+    }
+  });
+
+  test('the on-target ("nearTarget") zone is intentionally static', () => {
+    // Calm-when-on-target is the central UX promise. Guard it in tests so it
+    // can't drift back to a pulse without an explicit decision.
+    expect(ACTIVITY_PERIOD_MS.nearTarget).toBeNull();
+  });
+
+  test('idleCalm is static (long-idle should not nag)', () => {
+    expect(ACTIVITY_PERIOD_MS.idleCalm).toBeNull();
+  });
+
+  test('idleFresh and idleSettling pulse (escalation requires animation)', () => {
+    // The whole point of the decay model is that fresh idle catches your eye.
+    // Accidentally setting these to null would silently break the urgency cue.
+    expect(ACTIVITY_PERIOD_MS.idleFresh).not.toBeNull();
+    expect(ACTIVITY_PERIOD_MS.idleSettling).not.toBeNull();
+  });
+
+  test('idle decay periods get gentler as time passes', () => {
+    // Fresh idle pulses faster (more attention), settling pulses slower
+    // (relaxing toward calm). Calm has no pulse.
+    expect(ACTIVITY_PERIOD_MS.idleFresh!).toBeLessThan(ACTIVITY_PERIOD_MS.idleSettling!);
+  });
+
+  test('all pulsing states use slow periods (>=1000ms)', () => {
+    for (const s of ALL_STATES) {
+      const period = ACTIVITY_PERIOD_MS[s];
+      if (period !== null) {
+        expect(period).toBeGreaterThanOrEqual(1000);
+      }
+    }
+  });
+
+  test('pulse depth never drops below 0.6 — pulses must stay soft', () => {
+    for (const s of ALL_STATES) {
+      expect(ACTIVITY_PULSE_DEPTH[s]).toBeGreaterThanOrEqual(0.6);
+      expect(ACTIVITY_PULSE_DEPTH[s]).toBeLessThanOrEqual(1);
+    }
+  });
+
+  test('stalled is the most pronounced pulse (correct attention hierarchy)', () => {
+    for (const s of ALL_STATES) {
+      if (s === 'stalled') continue;
+      // Lower depth = more visible dip = more attention-grabbing.
+      expect(ACTIVITY_PULSE_DEPTH.stalled).toBeLessThanOrEqual(ACTIVITY_PULSE_DEPTH[s]);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// computeAlpha
+// ---------------------------------------------------------------------------
+
+test.describe('computeAlpha', () => {
+  test('static states stay at full brightness regardless of phase', () => {
+    for (const phase of [0, 0.25, 0.5, 0.75, 1]) {
+      expect(computeAlpha('idleCalm', phase)).toBe(1);
+      expect(computeAlpha('nearTarget', phase)).toBe(1);
+    }
+  });
+
+  test('pulsing states are full brightness at phase 0 and 1', () => {
+    for (const s of ALL_STATES) {
+      if (ACTIVITY_PERIOD_MS[s] === null) continue;
+      expect(computeAlpha(s, 0)).toBeCloseTo(1, 5);
+      expect(computeAlpha(s, 1)).toBeCloseTo(1, 5);
+    }
+  });
+
+  test('pulsing states hit pulse-depth at phase 0.5 (cosine trough)', () => {
+    for (const s of ALL_STATES) {
+      if (ACTIVITY_PERIOD_MS[s] === null) continue;
+      expect(computeAlpha(s, 0.5)).toBeCloseTo(ACTIVITY_PULSE_DEPTH[s], 5);
+    }
+  });
+
+  test('cosine curve is symmetric around 0.5', () => {
+    for (const phase of [0.1, 0.2, 0.3]) {
+      expect(computeAlpha('stalled', phase)).toBeCloseTo(computeAlpha('stalled', 1 - phase), 5);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// formatBadge / formatRate / formatTooltip
+// ---------------------------------------------------------------------------
+
+test.describe('formatBadge', () => {
+  test('returns null for zero or negative counts', () => {
+    expect(formatBadge(0)).toBeNull();
+    expect(formatBadge(-3)).toBeNull();
+  });
+
+  test('returns the digit for 1–9', () => {
+    for (let n = 1; n <= 9; n++) {
+      expect(formatBadge(n)).toBe(String(n));
+    }
+  });
+
+  test('returns "9+" for any count >= 10', () => {
+    expect(formatBadge(10)).toBe('9+');
+    expect(formatBadge(42)).toBe('9+');
+    expect(formatBadge(1000)).toBe('9+');
+  });
+});
+
+test.describe('formatRate', () => {
+  test('sub-1 rates render as "0"', () => {
+    expect(formatRate(0)).toBe('0');
+    expect(formatRate(0.4)).toBe('0');
+  });
+
+  test('integer-rounds rates under 1000', () => {
+    expect(formatRate(42)).toBe('42');
+    expect(formatRate(123.6)).toBe('124');
+  });
+
+  test('compacts to k-units above 1000', () => {
+    expect(formatRate(1000)).toBe('1k');
+    expect(formatRate(1234)).toBe('1.2k');
+    expect(formatRate(9999)).toBe('10k');
+  });
+});
+
+test.describe('formatTooltip', () => {
+  test('idleFresh tooltip nudges the user to do something', () => {
+    const a: TrayActivity = { activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: 100 };
+    expect(formatTooltip(a, 'idleFresh')).toContain('Idle');
+    expect(formatTooltip(a, 'idleFresh')).toMatch(/start|no agents/i);
+  });
+
+  test('idleSettling tooltip describes the wind-down', () => {
+    const a: TrayActivity = { activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: 100 };
+    expect(formatTooltip(a, 'idleSettling')).toContain('Idle');
+  });
+
+  test('idleCalm tooltip is neutral / unobtrusive', () => {
+    const a: TrayActivity = { activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: 100 };
+    expect(formatTooltip(a, 'idleCalm')).toContain('Idle');
+    expect(formatTooltip(a, 'idleCalm')).toContain('no active agents');
+  });
+
+  test('stalled tooltip flags the stall', () => {
+    const a: TrayActivity = { activeAgents: 3, tokensPerSec: 0, targetTokensPerSec: 100 };
+    expect(formatTooltip(a, 'stalled')).toContain('3 active');
+    expect(formatTooltip(a, 'stalled')).toContain('stalled');
+  });
+
+  test('active tooltip includes count, rate, and % of target', () => {
+    const a: TrayActivity = { activeAgents: 4, tokensPerSec: 75, targetTokensPerSec: 100 };
+    const t = formatTooltip(a, 'belowTarget');
+    expect(t).toContain('4 active');
+    expect(t).toContain('75 tok/s');
+    expect(t).toContain('75% of target');
+  });
+
+  test('omits "% of target" when no target is configured', () => {
+    const a: TrayActivity = { activeAgents: 1, tokensPerSec: 50, targetTokensPerSec: 0 };
+    const t = formatTooltip(a, 'nearTarget');
+    expect(t).toContain('50 tok/s');
+    expect(t).not.toContain('% of target');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// buildActivitySvg — structural smoke tests (no full DOM parse)
+// ---------------------------------------------------------------------------
+
+test.describe('buildActivitySvg', () => {
+  const baseActivity: TrayActivity = {
+    activeAgents: 3,
+    tokensPerSec: 100,
+    targetTokensPerSec: 100,
+  };
+
+  test('produces a self-contained SVG with the requested size', () => {
+    const svg = buildActivitySvg(baseActivity, 'nearTarget', { size: 22 });
+    expect(svg.startsWith('<svg')).toBe(true);
+    expect(svg.endsWith('</svg>')).toBe(true);
+    expect(svg).toContain('width="22"');
+    expect(svg).toContain('height="22"');
+    expect(svg).toContain('viewBox="0 0 22 22"');
+  });
+
+  test('uses the state color for the body fill', () => {
+    const svg = buildActivitySvg(baseActivity, 'stalled', { size: 22 });
+    expect(svg).toContain(`fill="${ACTIVITY_COLORS.stalled}"`);
+  });
+
+  test('renders a badge for non-zero agent counts', () => {
+    const svg = buildActivitySvg({ ...baseActivity, activeAgents: 3 }, 'nearTarget');
+    // White outer ring + dark inner body + the digit text.
+    expect(svg).toContain('fill="#ffffff"');
+    expect(svg).toContain('fill="#0f172a"');
+    expect(svg).toContain('>3</text>');
+  });
+
+  test('omits the badge entirely when no agents are active', () => {
+    const svg = buildActivitySvg({ ...baseActivity, activeAgents: 0 }, 'idleCalm');
+    // No inner dark badge body.
+    expect(svg).not.toContain('fill="#0f172a"');
+    // No digit text element.
+    expect(svg).not.toMatch(/>\d<\/text>/);
+  });
+
+  test('badge text overflows to "9+" past 9 agents', () => {
+    const svg = buildActivitySvg({ ...baseActivity, activeAgents: 25 }, 'nearTarget');
+    expect(svg).toContain('>9+</text>');
+  });
+
+  test('alpha at phase 0 is full (1.000)', () => {
+    const svg = buildActivitySvg(baseActivity, 'stalled', { phase: 0 });
+    expect(svg).toContain('fill-opacity="1.000"');
+  });
+
+  test('alpha at phase 0.5 matches the configured pulse depth', () => {
+    const svg = buildActivitySvg(baseActivity, 'stalled', { phase: 0.5 });
+    const expected = ACTIVITY_PULSE_DEPTH.stalled.toFixed(3);
+    expect(svg).toContain(`fill-opacity="${expected}"`);
+  });
+
+  test('static states render full alpha regardless of phase', () => {
+    const a = buildActivitySvg(baseActivity, 'nearTarget', { phase: 0 });
+    const b = buildActivitySvg(baseActivity, 'nearTarget', { phase: 0.5 });
+    expect(a).toContain('fill-opacity="1.000"');
+    expect(b).toContain('fill-opacity="1.000"');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Sparkline overlay (nearTarget only)
+// ---------------------------------------------------------------------------
+
+test.describe('sparkline rendering', () => {
+  const target = 100;
+  const history = [90, 95, 100, 105, 100, 95, 100, 105, 110, 105, 100, 95, 92, 96, 102, 108];
+
+  test('renders a polyline at nearTarget when history is supplied', () => {
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
+      'nearTarget',
+    );
+    expect(svg).toContain('<polyline');
+    expect(svg).toContain('<polygon'); // under-fill
+    // Target reference line — dashed white at low opacity.
+    expect(svg).toContain('stroke-dasharray');
+  });
+
+  test('falls back to a plain disk when history is missing or empty', () => {
+    const svgNoHistory = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target },
+      'nearTarget',
+    );
+    expect(svgNoHistory).not.toContain('<polyline');
+    expect(svgNoHistory).not.toContain('<polygon');
+
+    const svgEmpty = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: [] },
+      'nearTarget',
+    );
+    expect(svgEmpty).not.toContain('<polyline');
+
+    const svgSingle = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: [100] },
+      'nearTarget',
+    );
+    // A single sample can't form a line — degrades gracefully.
+    expect(svgSingle).not.toContain('<polyline');
+  });
+
+  test('sparkline only renders at nearTarget — never at alarm/celebratory states', () => {
+    // Sparklines are a "reward" for the calm zone. Adding them to alarm
+    // states would clutter the icon when the user most needs a clean signal.
+    const states: ActivityState[] = [
+      'stalled',
+      'low',
+      'belowTarget',
+      'aboveTarget',
+      'idleFresh',
+      'idleSettling',
+      'idleCalm',
+    ];
+    for (const s of states) {
+      const svg = buildActivitySvg(
+        { activeAgents: 1, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
+        s,
+      );
+      expect(svg).not.toContain('<polyline');
+    }
+  });
+
+  test('points fall within the top strip (y in roughly [2, 9] on a 22px canvas)', () => {
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
+      'nearTarget',
+    );
+    // Pull the polyline points out and check their y-coordinates avoid the
+    // badge zone (which starts around y=8.5). We allow up to 9 to account for
+    // floating-point rendering and the `y0=2.5..y1=8` design.
+    const m = svg.match(/<polyline points="([^"]+)"/);
+    expect(m).not.toBeNull();
+    const ys = m![1]
+      .trim()
+      .split(/\s+/)
+      .map(p => parseFloat(p.split(',')[1]));
+    for (const y of ys) {
+      expect(y).toBeGreaterThanOrEqual(2);
+      expect(y).toBeLessThanOrEqual(9);
+    }
+  });
+
+  test('y-axis maps the [0.7, 1.3] ratio window — values clamp at edges', () => {
+    // A trajectory that starts well below 70% and ends above 130% should
+    // produce points at the strip's bottom and top respectively.
+    const extreme = [10, 50, 100, 150, 200]; // ratios: 0.1, 0.5, 1.0, 1.5, 2.0
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 200, targetTokensPerSec: 100, rateHistory: extreme },
+      'nearTarget',
+    );
+    const m = svg.match(/<polyline points="([^"]+)"/);
+    const ys = m![1]
+      .trim()
+      .split(/\s+/)
+      .map(p => parseFloat(p.split(',')[1]));
+    // First two points (ratios 0.1, 0.5) should clamp to the BOTTOM (highest y).
+    // Last two points (ratios 1.5, 2.0) should clamp to the TOP (lowest y).
+    expect(ys[0]).toBeCloseTo(ys[1], 5);
+    expect(ys[ys.length - 1]).toBeCloseTo(ys[ys.length - 2], 5);
+    expect(ys[0]).toBeGreaterThan(ys[ys.length - 1]);
+  });
+
+  test('uses the most recent samples when history is longer than the cap', () => {
+    // The renderer caps to 16 samples (1px per sample at native 22px width).
+    // Older samples should be dropped, not the newest.
+    const longHistory = Array.from({ length: 50 }, (_, i) => i * 10);
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 490, targetTokensPerSec: 100, rateHistory: longHistory },
+      'nearTarget',
+    );
+    const m = svg.match(/<polyline points="([^"]+)"/);
+    expect(m).not.toBeNull();
+    const points = m![1].trim().split(/\s+/);
+    expect(points.length).toBeLessThanOrEqual(16);
+  });
+});
