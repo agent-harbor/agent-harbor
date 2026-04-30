@@ -141,13 +141,18 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     opencode = {
-      url = "github:anomalyco/opencode";
+      # Pin to a known-working revision. Latest requires bun >= 1.3.13 but
+      # nixpkgs provides 1.3.10. OpenCode from nixpkgs (pkgs.opencode)
+      # provides the user-facing binary at the nixpkgs-compatible version.
+      url = "github:anomalyco/opencode?rev=6ddced4c35f2692055eab051f1b2f9b9dfb78d2e";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     goose = {
-      # For local development with the vendor submodule, use NIX_FLAKE_OVERRIDE_INPUTS
-      # in your .env file. See .env.example for details.
-      url = "github:aaif-goose/goose";
+      # Pin to a known-working revision. Unpinning to latest causes nix build
+      # failures due to missing outputHashes for opentelemetry-0.31.0 git dep.
+      # Goose from nixpkgs (pkgs.goose-cli v1.28.0) provides the user-facing binary.
+      # This input is only used for the goose-local wrapper.
+      url = "github:blocksense-network/goose?rev=24d79724742ff893ae1ed33356547d6dd98f6cbb";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     osx-kvm = {
