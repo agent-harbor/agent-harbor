@@ -363,10 +363,7 @@ The hover tooltip reflects the current snapshot:
 
 The right-click menu is unchanged from the WebUI-status menu (Show Window / Start–Stop WebUI / Quit).
 
-##### Platform considerations
-
-- **macOS**: the activity icon is a _colored_ (non-template) image. Template images are tinted by the system and would erase the red/yellow/green/blue distinction the indicator depends on. The legacy WebUI-status icon remains a template image, so the menu bar still adapts to light/dark mode while the WebUI is starting up.
-- **Windows / Linux**: colored PNGs render directly in the notification area / system tray.
+The legacy WebUI-status icon (shown while the WebUI subprocess is starting / errored / stopped) remains a template image so the menu bar still adapts to light/dark appearance during that phase. Once the WebUI is ready and the activity feed kicks in, the activity icon takes over with the platform-specific rendering described in the table above.
 
 ##### Data source
 
@@ -387,7 +384,7 @@ These snapshots come from the REST service defined in [REST-Service/API.md](REST
 - **Active-agent count**: derived from `GET /api/v1/sessions?status=running` (count of sessions whose attached agent is currently producing output, i.e. has emitted a `tool_use`/`thought`/`log` event in the last N seconds — exact predicate TBD when the data feed is implemented).
 - **Token rate**: aggregated from per-session SSE streams (`GET /api/v1/sessions/{id}/events`) and/or a future fleet-wide rollup endpoint. The current API exposes per-session token counts via `GET /api/v1/sessions/{id}/context`; a streaming/rollup endpoint suitable for the tray (e.g., `GET /api/v1/metrics/tokens` over SSE) is anticipated as part of the data-feed work.
 - **Idle timestamp**: the data-feed component is responsible for tracking when `activeAgents` last transitioned from > 0 to 0 and including that timestamp on every snapshot. The visual layer never tracks state across snapshots — every render is a pure function of the current snapshot + `Date.now()`.
-- **Rate history**: the data-feed component buffers the last ~16 samples (corresponding to roughly the last 30s at a 2s sample interval) and includes them on snapshots. The visual layer never accumulates; missing or short history simply renders a plain disk.
+- **Rate history**: the data-feed component buffers the last ~16 samples (corresponding to roughly the last 30s at a 2s sample interval) and includes them on snapshots. The visual layer never accumulates; missing or short history falls back to using `tokensPerSec` directly so the fill plot still works on the very first snapshot.
 
 Until the feed is wired, the tray module accepts manual `updateTrayActivity()` calls from the main process and falls back to the static status icon. This isolates the visual rendering work — which is testable in isolation — from the API integration.
 
@@ -402,8 +399,9 @@ GUI-specific tray settings (stored in electron-store):
 
 ##### Testing
 
-- **Unit tests** (`src/main/__tests__/tray-activity.test.ts`): exercise the pure classifier, formatters, animation tables, alpha curve, and SVG output.
-- **Visual gallery** (`scripts/capture-tray-icon-gallery.ts`): renders every state × animation phase × agent-count variant into a single PNG sprite-sheet (`screenshots/tray-icon-gallery.png`) with a split light/dark background. Used with the [visual review workflow](../../docs/contributors/how-to-iterate-on-visual-designs.md) to iterate on legibility, contrast, and pulse depth without booting the full Electron app.
+- **Unit tests** (`electron-app/src/main/__tests__/tray-activity.test.ts`): exercise the pure classifier (including idle decay boundaries), animation tables, alpha curve, formatters, fill-level computation, and SVG output (constellation dot count, monochrome override, badge construction).
+- **Visual gallery** (`electron-app/scripts/capture-tray-icon-gallery.ts`): renders every state × animation phase × agent-count variant — plus the macOS monochrome rows — into a single PNG sprite-sheet (`screenshots/tray-icon-gallery.png`) against a split light/dark background. The renderer has no Electron dependencies, so the gallery rasterizes via `sharp` without booting the full app. Used with the [visual review workflow](../../docs/contributors/how-to-iterate-on-visual-designs.md) to iterate on legibility, contrast, fill discrimination, and badge centering.
+- **Storybook stories** (`webui/app/src/stories/electron/TrayIcon.stories.tsx`): mount the same pure renderer (via the `@agent-harbor/tray-activity` alias) for live, interactive design review. Provided stories include the full state gallery (static and animated), per-state focused views, an Idle Decay Timeline that fast-forwards the 10-minute decay in ~10 seconds, a streaming-rate demo, and dedicated **macOS — light appearance** / **macOS — dark appearance** stories that mirror the activity gallery in monochrome. The Playground story exposes every TrayActivity input plus an `appearance` selector (`state` / `mac-light` / `mac-dark`) so any input combination can be previewed in either rendering mode. The Storybook test runner verifies all stories render without errors.
 
 ## CLI Tool Integration
 
