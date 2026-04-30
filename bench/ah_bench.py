@@ -234,12 +234,15 @@ _CARGO_PACKAGES = {"ah": "ah-cli", "llm-api-proxy": "llm-api-proxy"}
 _CARGO_FEATURES: dict[str, list[str]] = {"ah": ["agentfs"]}
 
 
-def ensure_binary(name: str, override: str | None = None) -> Path:
-    """Find and rebuild a binary, returning its path.
+_SKIP_REBUILD = False
 
-    Always runs cargo build to ensure the binary is up-to-date with
-    the current source. Cargo's incremental compilation makes this
-    fast when nothing has changed.
+
+def ensure_binary(name: str, override: str | None = None) -> Path:
+    """Find and optionally rebuild a binary, returning its path.
+
+    Unless --no-rebuild is set, runs cargo build --release to ensure
+    the binary is up-to-date. Cargo's incremental compilation makes
+    this fast when nothing has changed.
     """
     if override:
         path = find_binary(name, override)
@@ -247,17 +250,20 @@ def ensure_binary(name: str, override: str | None = None) -> Path:
             return path
         raise FileNotFoundError(f"Specified binary not found: {override}")
 
-    pkg = _CARGO_PACKAGES.get(name, name)
-    features = _CARGO_FEATURES.get(name, [])
-    print(f"  Building {name} (cargo build --release -p {pkg}) ...")
-    cmd = ["cargo", "build", "--release", "-p", pkg]
-    if features:
-        cmd += ["--features", ",".join(features)]
-    subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
+    if not _SKIP_REBUILD:
+        pkg = _CARGO_PACKAGES.get(name, name)
+        features = _CARGO_FEATURES.get(name, [])
+        print(f"  Building {name} (cargo build --release -p {pkg}) ...")
+        cmd = ["cargo", "build", "--release", "-p", pkg]
+        if features:
+            cmd += ["--features", ",".join(features)]
+        subprocess.run(cmd, check=True, cwd=str(REPO_ROOT))
 
     path = find_binary(name)
     if path is None:
-        raise FileNotFoundError(f"Binary '{name}' not found even after cargo build")
+        raise FileNotFoundError(
+            f"Binary '{name}' not found. Build with: cargo build --release -p {_CARGO_PACKAGES.get(name, name)}"
+        )
     return path
 
 
@@ -1808,8 +1814,15 @@ def main() -> None:
         "--show-output", action="store_true",
         help="Show stdout/stderr from executed scripts (for --run-script).",
     )
+    parser.add_argument(
+        "--no-rebuild", action="store_true",
+        help="Skip rebuilding Rust binaries (use existing binaries as-is).",
+    )
 
     args = parser.parse_args()
+
+    global _SKIP_REBUILD
+    _SKIP_REBUILD = args.no_rebuild
 
     # Resolve binaries.
     ah_binary = ensure_binary("ah", args.ah_binary)
