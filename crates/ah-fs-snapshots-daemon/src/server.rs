@@ -17,7 +17,7 @@ use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 #[cfg(target_os = "macos")]
 use tokio::process::Command;
@@ -370,23 +370,50 @@ async fn handle_client(
     let mut reader = BufReader::new(reader);
 
     debug!(operation = "handle_client_read_request", session_id = %session_id, "Reading request from client");
-    // Continue reading if newline not yet seen.
-    if !line.contains('\n') {
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
-            // Client disconnected
-            debug!(operation = "handle_client_client_disconnected", session_id = %session_id, "Client disconnected without sending data");
-            return Ok(());
+
+    // Read length-prefixed binary SSZ request: [4-byte BE length][SSZ bytes]
+    // The first bytes may already be in `line` from the initial read.
+    let request_bytes = {
+        let mut header_buf = vec![];
+
+        // Use any bytes already read into `line` (from the accept loop's
+        // initial peek), then read the rest from the stream.
+        let existing = line.as_bytes();
+        if existing.len() >= 4 {
+            // We have the length prefix already.
+            let len = u32::from_be_bytes([existing[0], existing[1], existing[2], existing[3]]) as usize;
+            header_buf.extend_from_slice(&existing[4..]);
+            // Read remaining body bytes.
+            let remaining = len.saturating_sub(header_buf.len());
+            if remaining > 0 {
+                let mut rest = vec![0u8; remaining];
+                reader.read_exact(&mut rest).await?;
+                header_buf.extend_from_slice(&rest);
+            }
+            header_buf.truncate(len);
+            header_buf
+        } else {
+            // Need to read more for the length prefix.
+            let mut len_buf = vec![];
+            len_buf.extend_from_slice(existing);
+            while len_buf.len() < 4 {
+                let mut byte = [0u8; 1];
+                reader.read_exact(&mut byte).await?;
+                len_buf.push(byte[0]);
+            }
+            let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
+            let mut body = vec![0u8; len];
+            reader.read_exact(&mut body).await?;
+            body
         }
+    };
+
+    if request_bytes.is_empty() {
+        debug!(operation = "handle_client_client_disconnected", session_id = %session_id, "Client disconnected without sending data");
+        return Ok(());
     }
 
-    debug!(operation = "handle_client_request_received", session_id = %session_id, bytes_read = %line.len(), line_length = %line.len(), "Received request line from client");
-
-    // Parse SSZ-encoded request from hex string
-    let line_trimmed = line.trim();
-    debug!(operation = "handle_client_hex_decode", session_id = %session_id, hex_length = %line_trimmed.len(), "Decoding hex string to SSZ bytes");
-    let request_bytes = hex::decode(line_trimmed)?;
-    debug!(operation = "handle_client_ssz_decode", session_id = %session_id, bytes_len = %request_bytes.len(), "Decoding SSZ bytes to request");
+    debug!(operation = "handle_client_request_received", session_id = %session_id, bytes_read = %request_bytes.len(), "Received binary SSZ request");
     let request: Request = decode_ssz(&request_bytes)?;
     debug!(operation = "handle_client_request_parsed", session_id = %session_id, "Request parsed successfully");
 
@@ -397,18 +424,18 @@ async fn handle_client(
         .await;
     debug!(operation = "handle_client_request_processed", session_id = %session_id, "Request processed successfully");
 
-    // Encode response as SSZ and send as hex
+    // Encode response as length-prefixed binary SSZ.
     debug!(operation = "handle_client_encode_response", session_id = %session_id, "Encoding response as SSZ bytes");
     let response_bytes = encode_ssz(&response);
-    let response_hex = hex::encode(&response_bytes);
-    debug!(operation = "handle_client_response_encoded", session_id = %session_id, response_hex_length = %response_hex.len(), "Response encoded as hex string");
+    let len_bytes = (response_bytes.len() as u32).to_be_bytes();
+    debug!(operation = "handle_client_response_encoded", session_id = %session_id, response_len = %response_bytes.len(), "Response encoded as binary SSZ");
 
-    // Write response followed by newline
+    // Write response: [4-byte BE length][SSZ bytes]
     debug!(operation = "handle_client_write_response", session_id = %session_id, "Writing response to client");
-    writer.write_all(response_hex.as_bytes()).await?;
-    writer.write_all(b"\n").await?;
+    writer.write_all(&len_bytes).await?;
+    writer.write_all(&response_bytes).await?;
     writer.flush().await?;
-    debug!(operation = "handle_client_response_sent", session_id = %session_id, bytes_written = %(response_hex.len() + 1), "Response sent to client successfully");
+    debug!(operation = "handle_client_response_sent", session_id = %session_id, bytes_written = %(4 + response_bytes.len()), "Response sent to client successfully");
 
     debug!(
         operation = "handle_client",
