@@ -1,0 +1,28 @@
+---
+source: crates/tui-testing/tests/region_monitoring_test.rs
+expression: after_second
+---
+  │Line   1: sample content here
+  │Line   2: sample content here
+  │Line   3: sample content here
+  │Line   4: sample content here
+  │Line   5: sample content here
+▶ │Line   6: sample content here
+  │Line   7: sample content here
+  │Line   8: sample content here
+  │Line   9: sample content here
+  │Line  10: sample content here
+  │Line  11: sample content here
+  │Line  12: sample content here
+▶ │Line  13: sample content here
+  │Line  14: sample content here
+  │Line  15: sample content here
+  │Line  16: sample content here
+  │Line  17: sample content here
+  │Line  18: sample content here
+  │Line  19: sample content here
+  │Line  20: sample content here
+  │Line  21: sample content here
+  │Line  22: sample content here
+  │Line  23: sample content here
+ Snapshots: 2   ESC/Ctrl+C to exit
