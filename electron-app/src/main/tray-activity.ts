@@ -385,12 +385,20 @@ export function buildActivitySvg(
   const badgeLetterSpacing = badge && badge.length > 1 ? -0.5 : 0;
   const badgeRingR = badgeR;
   const badgeBodyR = badgeR - 1;
+  // Place the digit baseline so its cap-height midpoint lands on the badge
+  // center. Using an explicit baseline (rather than `dominant-baseline=central`)
+  // is necessary because librsvg — used by sharp for the gallery PNG and by
+  // some Electron rendering paths — does not reliably honor that property,
+  // leaving the digit visibly off-center at small sizes. The factor was
+  // tuned by visual review against librsvg's font fallback; sans-serif
+  // cap-heights vary across fonts so the value is empirical.
+  const badgeBaselineY = badgeCy + badgeFontSize * 0.33;
   const badgeMarkup = badge
     ? `<circle cx="${badgeCx}" cy="${badgeCy}" r="${badgeRingR}" fill="#ffffff"/>` +
       `<circle cx="${badgeCx}" cy="${badgeCy}" r="${badgeBodyR}" fill="#0f172a"/>` +
-      `<text x="${badgeCx}" y="${badgeCy + 0.5}" font-family="-apple-system, system-ui, Segoe UI, sans-serif" ` +
+      `<text x="${badgeCx}" y="${badgeBaselineY.toFixed(2)}" font-family="-apple-system, system-ui, Segoe UI, sans-serif" ` +
       `font-size="${badgeFontSize}" font-weight="700" letter-spacing="${badgeLetterSpacing}" ` +
-      `fill="#ffffff" text-anchor="middle" dominant-baseline="central">${badge}</text>`
+      `fill="#ffffff" text-anchor="middle">${badge}</text>`
     : '';
 
   return (
