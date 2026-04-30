@@ -297,29 +297,6 @@
         "type": "github"
       }
     },
-    "codex": {
-      "inputs": {
-        "nixpkgs": [
-          "nixpkgs"
-        ],
-        "rust-overlay": [
-          "rust-overlay"
-        ]
-      },
-      "locked": {
-        "lastModified": 1775743707,
-        "narHash": "sha256-ZlCXd45hNki6rktubIH4WylYiAMs/vFEpY+/aZnyalk=",
-        "owner": "blocksense-network",
-        "repo": "codex",
-        "rev": "8a6856b86fce74c125d1318f9be6b74b550616b3",
-        "type": "github"
-      },
-      "original": {
-        "owner": "blocksense-network",
-        "repo": "codex",
-        "type": "github"
-      }
-    },
     "crane": {
       "locked": {
         "lastModified": 1773857772,
@@ -1227,17 +1204,16 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1768817808,
-        "narHash": "sha256-GAgPoYQ94nSPCtXKGrbuTDKtReVpt99gnuQD0E5zjSU=",
-        "owner": "blocksense-network",
+        "lastModified": 1777524317,
+        "narHash": "sha256-4aPF8e5zaOwCBe1jh46xrm3PUzGMqiDulSMRykjFrbM=",
+        "owner": "aaif-goose",
         "repo": "goose",
-        "rev": "24d79724742ff893ae1ed33356547d6dd98f6cbb",
+        "rev": "6cdd2473eeb95ab560ceca11b26d68308895f81e",
         "type": "github"
       },
       "original": {
-        "owner": "blocksense-network",
+        "owner": "aaif-goose",
         "repo": "goose",
-        "rev": "24d79724742ff893ae1ed33356547d6dd98f6cbb",
         "type": "github"
       }
     },
@@ -2152,17 +2128,16 @@
         ]
       },
       "locked": {
-        "lastModified": 1768520070,
-        "narHash": "sha256-WADYwTKfmFmF+RhLo9yK18yET2LPCauTiHvtr4EvVo8=",
+        "lastModified": 1777533039,
+        "narHash": "sha256-Ua0HrVaHKN1dMst3m5aMQjDW8mNVNiNRhISH3ZLJ4wI=",
         "owner": "anomalyco",
         "repo": "opencode",
-        "rev": "6ddced4c35f2692055eab051f1b2f9b9dfb78d2e",
+        "rev": "908e28175f9e5c46206c8884bdd9a7dbb31d0f0b",
         "type": "github"
       },
       "original": {
         "owner": "anomalyco",
         "repo": "opencode",
-        "rev": "6ddced4c35f2692055eab051f1b2f9b9dfb78d2e",
         "type": "github"
       }
     },
@@ -2264,7 +2239,6 @@
       "inputs": {
         "bundlers": "bundlers",
         "codetracer-python-recorder": "codetracer-python-recorder",
-        "codex": "codex",
         "flake-parts": [
           "nixos-modules",
           "flake-parts"
