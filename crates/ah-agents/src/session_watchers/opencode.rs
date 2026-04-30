@@ -520,6 +520,10 @@ impl OpenCodeSessionWatcher {
                 let tool_name = part.tool.clone().unwrap_or_else(|| "unknown".to_string());
                 let call_id = part.call_id.clone().unwrap_or_default();
 
+                // Detect sub-agent tool calls: "Task" or "dispatch_agent" spawn sub-agents.
+                let is_sub_agent_tool =
+                    tool_name == "Task" || tool_name == "dispatch_agent";
+
                 if let Some(state) = &part.state {
                     // Check if this is a completed tool call with output
                     if state.status == "completed" || state.output.is_some() {
@@ -527,7 +531,7 @@ impl OpenCodeSessionWatcher {
                         let output = state.output.clone().unwrap_or_default();
                         let is_error = state.status == "error";
 
-                        return Some(SessionFileEvent::new(
+                        let mut event = SessionFileEvent::new(
                             format!("opencode-{}-{}", part.id, Uuid::new_v4()),
                             SessionEntryType::ToolResult {
                                 tool_id: format!("{}:{}", tool_name, call_id),
@@ -536,15 +540,35 @@ impl OpenCodeSessionWatcher {
                             },
                             index,
                             AgentType::OpenCode,
-                        ));
+                        );
+
+                        if is_sub_agent_tool && !call_id.is_empty() {
+                            event.sub_agent_id = Some(call_id);
+                        }
+
+                        return Some(event);
                     } else {
                         // Tool call without result yet
                         let args = state.input.clone().unwrap_or(serde_json::Value::Null);
-                        SessionEntryType::ToolUse {
-                            tool_name,
-                            tool_id: Some(call_id),
+                        let entry_type = SessionEntryType::ToolUse {
+                            tool_name: tool_name.clone(),
+                            tool_id: Some(call_id.clone()),
                             args,
+                        };
+
+                        if is_sub_agent_tool && !call_id.is_empty() {
+                            let event_id = format!("opencode-{}-{}", part.id, Uuid::new_v4());
+                            let mut event = SessionFileEvent::new(
+                                event_id,
+                                entry_type,
+                                index,
+                                AgentType::OpenCode,
+                            );
+                            event.sub_agent_id = Some(call_id);
+                            return Some(event);
                         }
+
+                        entry_type
                     }
                 } else {
                     return None;
@@ -776,12 +800,17 @@ impl OpenCodeSessionWatcher {
                 let tool_name = part.tool.clone().unwrap_or_else(|| "unknown".to_string());
                 let call_id = part.call_id.clone().unwrap_or_default();
 
+                // Detect sub-agent tool calls: OpenCode shares the same tool protocol
+                // as Claude Code, where "Task" or "dispatch_agent" tools spawn sub-agents.
+                let is_sub_agent_tool =
+                    tool_name == "Task" || tool_name == "dispatch_agent";
+
                 if let Some(state) = &part.state {
                     if state.status == "completed" || state.output.is_some() {
                         let output = state.output.clone().unwrap_or_default();
                         let is_error = state.status == "error";
 
-                        return Some(SessionFileEvent::new(
+                        let mut event = SessionFileEvent::new(
                             format!("opencode-{}-{}", part.id, Uuid::new_v4()),
                             SessionEntryType::ToolResult {
                                 tool_id: format!("{}:{}", tool_name, call_id),
@@ -790,14 +819,34 @@ impl OpenCodeSessionWatcher {
                             },
                             index,
                             AgentType::OpenCode,
-                        ));
+                        );
+
+                        if is_sub_agent_tool && !call_id.is_empty() {
+                            event.sub_agent_id = Some(call_id);
+                        }
+
+                        return Some(event);
                     } else {
                         let args = state.input.clone().unwrap_or(serde_json::Value::Null);
-                        SessionEntryType::ToolUse {
-                            tool_name,
-                            tool_id: Some(call_id),
+                        let entry_type = SessionEntryType::ToolUse {
+                            tool_name: tool_name.clone(),
+                            tool_id: Some(call_id.clone()),
                             args,
+                        };
+
+                        if is_sub_agent_tool && !call_id.is_empty() {
+                            let event_id = format!("opencode-{}-{}", part.id, Uuid::new_v4());
+                            let mut event = SessionFileEvent::new(
+                                event_id,
+                                entry_type,
+                                index,
+                                AgentType::OpenCode,
+                            );
+                            event.sub_agent_id = Some(call_id);
+                            return Some(event);
                         }
+
+                        entry_type
                     }
                 } else {
                     return None;
