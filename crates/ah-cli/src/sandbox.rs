@@ -3868,21 +3868,30 @@ fn cleanup_prepared_workspace(
         return;
     }
 
-    // Select provider based on cleanup token prefix, not filesystem auto-detection.
-    // On ZFS hosts, provider_for() would always return ZFS even for git/btrfs workspaces.
+    // Select provider based on provider_kind (set at workspace preparation time).
+    // Don't use filesystem auto-detection — on ZFS hosts, provider_for() would
+    // always return ZFS even for git/btrfs/agentfs workspaces.
     let provider: Result<Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>, _> =
-        if cleanup_token.starts_with("git:") {
-            Ok(Box::new(ah_fs_snapshots::GitProvider::new()))
-        } else if cleanup_token.starts_with("zfs:") {
-            Ok(Box::new(ah_fs_snapshots::ZfsProvider::new()))
-        } else if cleanup_token.starts_with("btrfs:") {
-            Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new()))
-        } else if cleanup_token.starts_with("agentfs:") {
-            Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
-        } else {
-            // Unknown prefix — fall back to auto-detection.
-            ah_fs_snapshots::provider_for(workspace_path)
-                .map(|p| p as Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>)
+        match provider_kind {
+            SnapshotProviderKind::Git => Ok(Box::new(ah_fs_snapshots::GitProvider::new())),
+            SnapshotProviderKind::Zfs => Ok(Box::new(ah_fs_snapshots::ZfsProvider::new())),
+            SnapshotProviderKind::Btrfs => Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new())),
+            SnapshotProviderKind::AgentFs => Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new())),
+            _ => {
+                // Unknown provider — fall back to token prefix, then auto-detection.
+                if cleanup_token.starts_with("git:") {
+                    Ok(Box::new(ah_fs_snapshots::GitProvider::new()))
+                } else if cleanup_token.starts_with("zfs:") {
+                    Ok(Box::new(ah_fs_snapshots::ZfsProvider::new()))
+                } else if cleanup_token.starts_with("btrfs:") {
+                    Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new()))
+                } else if cleanup_token.starts_with("agentfs:") {
+                    Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+                } else {
+                    ah_fs_snapshots::provider_for(workspace_path)
+                        .map(|p| p as Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>)
+                }
+            }
         };
 
     match provider {

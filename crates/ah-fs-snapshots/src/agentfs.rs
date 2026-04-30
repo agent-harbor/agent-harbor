@@ -3627,7 +3627,9 @@ mod runtime {
                 .expect("CString conversion for reconnect symbol");
             let func_ptr = libc::dlsym(libc::RTLD_DEFAULT, symbol.as_ptr());
             if func_ptr.is_null() {
-                tracing::warn!("AgentFsHarness: reconnect symbol not found in interpose shim");
+                tracing::debug!(
+                    "AgentFsHarness: reconnect symbol not found in interpose shim (expected when shim is only in child process)"
+                );
                 return;
             }
             let func: unsafe extern "C" fn() = std::mem::transmute(func_ptr);
