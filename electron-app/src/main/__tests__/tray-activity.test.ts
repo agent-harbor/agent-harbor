@@ -404,9 +404,17 @@ test.describe('buildActivitySvg', () => {
     expect(svg).toContain('viewBox="0 0 22 22"');
   });
 
-  test('uses the state color for the body fill', () => {
+  test('renders the AH constellation — 13 dots (12 + 1 cyan accent)', () => {
     const svg = buildActivitySvg(baseActivity, 'stalled', { size: 22 });
-    expect(svg).toContain(`fill="${ACTIVITY_COLORS.stalled}"`);
+    // Constellation has 12 state-colored dots + 1 cyan accent + 2 badge circles
+    // (white ring + dark body) for a non-zero agent count = 15 total.
+    const circleCount = (svg.match(/<circle /g) ?? []).length;
+    expect(circleCount).toBeGreaterThanOrEqual(13);
+    // Cyan accent dot is always brand cyan, regardless of state.
+    expect(svg.toLowerCase()).toContain('fill="#00fff7"');
+    // 12 of the 13 dots use the state color.
+    const stateDotMatches = svg.match(new RegExp(`fill="${ACTIVITY_COLORS.stalled}"`, 'gi')) ?? [];
+    expect(stateDotMatches.length).toBe(12);
   });
 
   test('renders a badge for non-zero agent counts', () => {
@@ -430,9 +438,13 @@ test.describe('buildActivitySvg', () => {
     expect(svg).toContain('>9+</text>');
   });
 
-  test('alpha at phase 0 is full (1.000)', () => {
+  test('all dots share the same alpha at phase 0 (full brightness)', () => {
     const svg = buildActivitySvg(baseActivity, 'stalled', { phase: 0 });
+    // Every constellation dot's fill-opacity should be 1.000 at full brightness
+    // (no plot active because no rateHistory was supplied).
     expect(svg).toContain('fill-opacity="1.000"');
+    // No partial dots when there's no plot.
+    expect(svg).not.toMatch(/fill-opacity="0\.[0-9]+"/);
   });
 
   test('alpha at phase 0.5 matches the configured pulse depth', () => {
@@ -450,49 +462,81 @@ test.describe('buildActivitySvg', () => {
 });
 
 // ---------------------------------------------------------------------------
-// Sparkline overlay (nearTarget only)
+// Implicit fill-level plot (replaces the old sparkline)
 // ---------------------------------------------------------------------------
+//
+// At `nearTarget` with `rateHistory`, dot opacity varies by row to encode the
+// recent average rate as a "fill level" rising through the constellation.
+// Bottom rows always lit, top rows dim until the rate climbs. The boundary
+// between bright and dim rows IS the plot — no overlay is drawn.
 
-test.describe('sparkline rendering', () => {
+test.describe('implicit fill-level plot', () => {
   const target = 100;
-  const history = [90, 95, 100, 105, 100, 95, 100, 105, 110, 105, 100, 95, 92, 96, 102, 108];
+  const ALL_LIT = '1.000';
+  const DIM_FLOOR = '0.300';
 
-  test('renders a polyline at nearTarget when history is supplied', () => {
+  // Pull every state-colored dot's fill-opacity from the SVG, in document
+  // order (which corresponds to top-row → bottom-row in AH_LOGO_DOTS).
+  function dotOpacities(svg: string, color: string): number[] {
+    const re = new RegExp(`fill="${color}" fill-opacity="([0-9.]+)"`, 'gi');
+    const out: number[] = [];
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(svg)) !== null) out.push(parseFloat(m[1]!));
+    return out;
+  }
+
+  test('fills all rows uniformly when no rateHistory is supplied', () => {
     const svg = buildActivitySvg(
-      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
-      'nearTarget',
-    );
-    expect(svg).toContain('<polyline');
-    expect(svg).toContain('<polygon'); // under-fill
-    // Target reference line — dashed white at low opacity.
-    expect(svg).toContain('stroke-dasharray');
-  });
-
-  test('falls back to a plain disk when history is missing or empty', () => {
-    const svgNoHistory = buildActivitySvg(
       { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target },
       'nearTarget',
     );
-    expect(svgNoHistory).not.toContain('<polyline');
-    expect(svgNoHistory).not.toContain('<polygon');
-
-    const svgEmpty = buildActivitySvg(
-      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: [] },
-      'nearTarget',
-    );
-    expect(svgEmpty).not.toContain('<polyline');
-
-    const svgSingle = buildActivitySvg(
-      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: [100] },
-      'nearTarget',
-    );
-    // A single sample can't form a line — degrades gracefully.
-    expect(svgSingle).not.toContain('<polyline');
+    const opacities = dotOpacities(svg, ACTIVITY_COLORS.nearTarget);
+    expect(opacities.length).toBe(12);
+    for (const a of opacities) expect(a).toBeCloseTo(1, 5);
   });
 
-  test('sparkline only renders at nearTarget — never at alarm/celebratory states', () => {
-    // Sparklines are a "reward" for the calm zone. Adding them to alarm
-    // states would clutter the icon when the user most needs a clean signal.
+  test('high rate (well above target) lights up all rows', () => {
+    const high = [130, 130, 130, 130, 130, 130, 130, 130]; // 1.3× target
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 130, targetTokensPerSec: target, rateHistory: high },
+      'nearTarget',
+    );
+    expect(svg).toContain(`fill-opacity="${ALL_LIT}"`);
+    expect(svg).not.toContain(`fill-opacity="${DIM_FLOOR}"`);
+  });
+
+  test('low rate (well below target) dims the top rows', () => {
+    const low = [60, 60, 60, 60, 60, 60, 60, 60]; // 0.6× target
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 60, targetTokensPerSec: target, rateHistory: low },
+      'nearTarget',
+    );
+    // Both extremes appear: top rows hit the dim floor, bottom rows full.
+    expect(svg).toContain(`fill-opacity="${DIM_FLOOR}"`);
+    expect(svg).toContain(`fill-opacity="${ALL_LIT}"`);
+  });
+
+  test('plot is monotonic — top dots are no brighter than bottom dots', () => {
+    // For any same-target trajectory, the boundary should be a horizontal
+    // band: dots in higher rows can only equal or be dimmer than dots below.
+    const moderate = [85, 88, 90, 92, 95, 93, 91, 89]; // ~0.9× target
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 89, targetTokensPerSec: target, rateHistory: moderate },
+      'nearTarget',
+    );
+    // AH_LOGO_DOTS is laid out top-to-bottom in document order, so dot
+    // opacities should be monotonically non-decreasing through the array.
+    const opacities = dotOpacities(svg, ACTIVITY_COLORS.nearTarget);
+    for (let i = 1; i < opacities.length; i++) {
+      expect(opacities[i]).toBeGreaterThanOrEqual(opacities[i - 1]! - 1e-9);
+    }
+  });
+
+  test('plot only applies at nearTarget — never at alarm/celebratory states', () => {
+    // The implicit plot is reserved for the calm zone. Other states use
+    // pulse + color exclusively, so every dot stays at full opacity (or the
+    // pulse-modulated value) without per-row variation.
+    const history = [60, 70, 80, 90, 100, 110, 120, 130];
     const states: ActivityState[] = [
       'stalled',
       'low',
@@ -504,64 +548,26 @@ test.describe('sparkline rendering', () => {
     ];
     for (const s of states) {
       const svg = buildActivitySvg(
-        { activeAgents: 1, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
+        { activeAgents: 1, tokensPerSec: 90, targetTokensPerSec: target, rateHistory: history },
         s,
       );
-      expect(svg).not.toContain('<polyline');
+      const opacities = dotOpacities(svg, ACTIVITY_COLORS[s]);
+      // Every dot has identical opacity (no per-row variation).
+      const unique = new Set(opacities.map(o => o.toFixed(4)));
+      expect(unique.size).toBe(1);
     }
   });
 
-  test('points fall within the top strip (y in roughly [2, 9] on a 22px canvas)', () => {
-    const svg = buildActivitySvg(
-      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
-      'nearTarget',
-    );
-    // Pull the polyline points out and check their y-coordinates avoid the
-    // badge zone (which starts around y=8.5). We allow up to 9 to account for
-    // floating-point rendering and the `y0=2.5..y1=8` design.
-    const m = svg.match(/<polyline points="([^"]+)"/);
-    expect(m).not.toBeNull();
-    const ys = m![1]
-      .trim()
-      .split(/\s+/)
-      .map(p => parseFloat(p.split(',')[1]));
-    for (const y of ys) {
-      expect(y).toBeGreaterThanOrEqual(2);
-      expect(y).toBeLessThanOrEqual(9);
+  test('falls back gracefully when history is empty or has fewer than 2 samples', () => {
+    for (const history of [[], [100]]) {
+      const svg = buildActivitySvg(
+        { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
+        'nearTarget',
+      );
+      const opacities = dotOpacities(svg, ACTIVITY_COLORS.nearTarget);
+      // No plot → all 12 state-colored dots at full opacity.
+      expect(opacities.length).toBe(12);
+      for (const a of opacities) expect(a).toBeCloseTo(1, 5);
     }
-  });
-
-  test('y-axis maps the [0.7, 1.3] ratio window — values clamp at edges', () => {
-    // A trajectory that starts well below 70% and ends above 130% should
-    // produce points at the strip's bottom and top respectively.
-    const extreme = [10, 50, 100, 150, 200]; // ratios: 0.1, 0.5, 1.0, 1.5, 2.0
-    const svg = buildActivitySvg(
-      { activeAgents: 4, tokensPerSec: 200, targetTokensPerSec: 100, rateHistory: extreme },
-      'nearTarget',
-    );
-    const m = svg.match(/<polyline points="([^"]+)"/);
-    const ys = m![1]
-      .trim()
-      .split(/\s+/)
-      .map(p => parseFloat(p.split(',')[1]));
-    // First two points (ratios 0.1, 0.5) should clamp to the BOTTOM (highest y).
-    // Last two points (ratios 1.5, 2.0) should clamp to the TOP (lowest y).
-    expect(ys[0]).toBeCloseTo(ys[1], 5);
-    expect(ys[ys.length - 1]).toBeCloseTo(ys[ys.length - 2], 5);
-    expect(ys[0]).toBeGreaterThan(ys[ys.length - 1]);
-  });
-
-  test('uses the most recent samples when history is longer than the cap', () => {
-    // The renderer caps to 16 samples (1px per sample at native 22px width).
-    // Older samples should be dropped, not the newest.
-    const longHistory = Array.from({ length: 50 }, (_, i) => i * 10);
-    const svg = buildActivitySvg(
-      { activeAgents: 4, tokensPerSec: 490, targetTokensPerSec: 100, rateHistory: longHistory },
-      'nearTarget',
-    );
-    const m = svg.match(/<polyline points="([^"]+)"/);
-    expect(m).not.toBeNull();
-    const points = m![1].trim().split(/\s+/);
-    expect(points.length).toBeLessThanOrEqual(16);
   });
 });

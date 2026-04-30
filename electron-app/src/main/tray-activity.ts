@@ -39,8 +39,9 @@ export interface TrayActivity {
   idleSinceMs?: number | null;
   /**
    * Recent token-rate samples (oldest first). Optional — when present at the
-   * `nearTarget` state, the icon decorates the body with a small sparkline.
-   * When absent, the body renders as a plain colored disk.
+   * `nearTarget` state, the icon encodes the recent average rate as an
+   * implicit fill level rising through the constellation (per-row dot
+   * brightness). When absent, every dot renders at full brightness.
    */
   rateHistory?: number[];
 }
@@ -194,17 +195,120 @@ export interface RenderOptions {
   phase?: number;
 }
 
+// ---------------------------------------------------------------------------
+// Agent Harbor constellation geometry
+// ---------------------------------------------------------------------------
+//
+// The icon shape mirrors the 13-dot constellation used in the Agent Harbor
+// logo (apps/agent-harbor.com/public/logo.png). Coordinates are normalized to
+// [-1, 1] from the original 261×261 logo viewBox, so the constellation can be
+// rasterized at any size by uniform scaling.
+//
+// One dot is the "cyan accent" — it always renders in the brand cyan
+// regardless of the activity state, anchoring brand recognition across all
+// states.
+
+const AH_DOT_RADIUS_RATIO = 23.5 / 130.5; // ~0.180 of the half-width
+
+interface AhDot {
+  /** Normalized x in [-1, 1]; 0 is center. */
+  x: number;
+  /** Normalized y in [-1, 1]; 0 is center, +y is down. */
+  y: number;
+  /** True for the brand cyan accent dot. */
+  accent?: boolean;
+  /** Vertical row index (0..4 from top to bottom) — used for the plot. */
+  row: number;
+}
+
+// Coordinates derived from `assets/agent-harbor-logo.svg`. Each entry maps a
+// dot center from the 261×261 logo space to the [-1, 1] normalized space:
+//   normalized = (logo_coord - 130.5) / 130.5.
+const AH_LOGO_DOTS: readonly AhDot[] = [
+  // Row 0 — top
+  { x: 0, y: -0.82, row: 0 },
+  // Row 1
+  { x: -0.406, y: -0.406, accent: true, row: 1 },
+  { x: 0, y: -0.406, row: 1 },
+  { x: 0.406, y: -0.406, row: 1 },
+  // Row 2 — middle
+  { x: -0.82, y: 0, row: 2 },
+  { x: -0.406, y: 0, row: 2 },
+  { x: 0, y: 0, row: 2 },
+  { x: 0.406, y: 0, row: 2 },
+  { x: 0.82, y: 0, row: 2 },
+  // Row 3
+  { x: -0.406, y: 0.406, row: 3 },
+  { x: 0, y: 0.406, row: 3 },
+  { x: 0.406, y: 0.406, row: 3 },
+  // Row 4 — bottom
+  { x: 0, y: 0.82, row: 4 },
+];
+
+const AH_ROW_COUNT = 5;
+/** Brand cyan retained for the accent dot regardless of activity state. */
+const AH_ACCENT_COLOR = '#00fff7';
+
+/**
+ * Implicit "plot" — when `nearTarget` is showing live history, brighten dots
+ * up to and including the row whose vertical position matches the recent rate,
+ * and dim rows above. The boundary between bright and dim rows IS the plot;
+ * no explicit chart line is drawn.
+ *
+ * Returns an opacity multiplier in [0, 1] for the given row given a "fill
+ * level" in [0, 1] (0 = only the very bottom row lit, 1 = all rows lit).
+ *
+ * Rows at or below the fill line render at full brightness; rows above the
+ * fill line dim toward `dimFloor`. A one-row-wide taper above the boundary
+ * keeps the transition organic rather than blocky.
+ */
+function rowOpacityForFillLevel(row: number, fillLevel: number, dimFloor: number): number {
+  // Convert row index → vertical position from bottom (0..1).
+  const rowFromBottom = (AH_ROW_COUNT - 1 - row) / (AH_ROW_COUNT - 1);
+  // Distance ABOVE the fill line. Negative = below or at, render fully lit.
+  const distance = rowFromBottom - fillLevel;
+  if (distance <= 0) return 1;
+  const taperWidth = 1 / (AH_ROW_COUNT - 1); // one row's worth
+  if (distance >= taperWidth) return dimFloor;
+  const t = distance / taperWidth;
+  return 1 - (1 - dimFloor) * t;
+}
+
+/**
+ * Map a TrayActivity to a fill-level in [0, 1] for the implicit plot.
+ * Average the recent rate history and normalize to the [0.7, 1.3] ratio
+ * window — `nearTarget` lives in [0.75, 1.25], so a target rate puts the
+ * fill at the middle of the window (≈ middle row), while values at the
+ * window edges fully fill or fully drain the constellation.
+ */
+function computeFillLevel(activity: TrayActivity): number | null {
+  const target = activity.targetTokensPerSec;
+  if (!(target > 0)) return null;
+  const samples =
+    activity.rateHistory && activity.rateHistory.length >= 2
+      ? activity.rateHistory.slice(-8) // average the last few samples for stability
+      : null;
+  if (!samples) return null;
+  const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
+  const ratio = avg / target;
+  // [0.7, 1.3] → [0, 1]. Clamp.
+  return Math.max(0, Math.min(1, (ratio - 0.7) / 0.6));
+}
+
 /**
  * Build the SVG markup for the activity icon at a given animation phase.
  * The result is a self-contained SVG suitable for conversion to a NativeImage
  * via `nativeImage.createFromDataURL`.
  *
  * Visual structure:
- *   - A filled circle whose color encodes the activity state, with alpha
- *     modulated by the pulse phase.
- *   - A small bottom-right badge with the agent count (or none if 0).
- *     The badge has an outline so it remains legible on dark and light
- *     menu-bar/taskbar backgrounds.
+ *   - The Agent Harbor 13-dot constellation, tinted to the activity state's
+ *     color (with the cyan accent dot retaining brand cyan). Pulse animation
+ *     modulates all dots' alpha together.
+ *   - When `nearTarget` is showing live `rateHistory`, dot opacities vary by
+ *     row to encode an implicit "fill level" plot — no separate chart line is
+ *     drawn; the constellation itself becomes the chart.
+ *   - A small bottom-right badge with the agent count (or none if 0). The
+ *     badge has a white outer ring so it stays crisp against any state color.
  */
 export function buildActivitySvg(
   activity: TrayActivity,
@@ -214,25 +318,49 @@ export function buildActivitySvg(
   const size = options.size ?? 22;
   const phase = options.phase ?? 0;
   const color = ACTIVITY_COLORS[state];
-  const alpha = computeAlpha(state, phase);
+  const pulseAlpha = computeAlpha(state, phase);
 
+  // Constellation geometry: dots fit a square of (size - 2*padding), centered.
+  // Each dot's center maps from normalized [-1, 1] to [pad+r, size-pad-r].
   const padding = 1;
-  const radius = (size - padding * 2) / 2;
+  const halfExtent = size / 2 - padding;
+  const dotR = AH_DOT_RADIUS_RATIO * halfExtent;
   const cx = size / 2;
   const cy = size / 2;
 
+  // Implicit fill-level plot — only when nearTarget AND rate history present.
+  // Otherwise every dot renders at full opacity (modulated only by the pulse).
+  const fillLevel =
+    state === 'nearTarget' && activity.rateHistory && activity.rateHistory.length >= 2
+      ? computeFillLevel(activity)
+      : null;
+  // Dim floor for the implicit plot. We keep the floor low enough (≈0.30) that
+  // a dim row reads as visibly different from a lit row at native 22px — at
+  // ~1.8px radius per dot, smaller opacity gaps disappear entirely. Going
+  // below 0.30 makes dim dots feel "broken" rather than "quiet".
+  const PLOT_DIM_FLOOR = 0.3;
+
+  let dotsMarkup = '';
+  for (const dot of AH_LOGO_DOTS) {
+    const x = cx + dot.x * halfExtent;
+    const y = cy + dot.y * halfExtent;
+    const dotColor = dot.accent ? AH_ACCENT_COLOR : color;
+    const rowOpacity =
+      fillLevel === null ? 1 : rowOpacityForFillLevel(dot.row, fillLevel, PLOT_DIM_FLOOR);
+    const alpha = pulseAlpha * rowOpacity;
+    dotsMarkup +=
+      `<circle cx="${x.toFixed(2)}" cy="${y.toFixed(2)}" r="${dotR.toFixed(2)}" ` +
+      `fill="${dotColor}" fill-opacity="${alpha.toFixed(3)}"/>`;
+  }
+
+  // Agent count badge — bottom-right corner, same construction as before.
   const badge = formatBadge(activity.activeAgents);
   const badgeSize = Math.round(size * 0.6);
   const badgeR = badgeSize / 2;
   const badgeCx = size - badgeR - 0.5;
   const badgeCy = size - badgeR - 0.5;
   const badgeFontSize = Math.round(badgeSize * 0.72);
-  // Letter-spacing tightens "9+" so the glyphs don't look cramped at native size.
   const badgeLetterSpacing = badge && badge.length > 1 ? -0.5 : 0;
-
-  // Two-circle ring: the outer white circle gives a crisp 1-px halo against
-  // any saturated body color (red/blue/green) without relying on stroke
-  // sub-pixel rendering. The inner dark circle holds the white digit.
   const badgeRingR = badgeR;
   const badgeBodyR = badgeR - 1;
   const badgeMarkup = badge
@@ -243,94 +371,11 @@ export function buildActivitySvg(
       `fill="#ffffff" text-anchor="middle" dominant-baseline="central">${badge}</text>`
     : '';
 
-  // Sparkline overlay — rewards the calm "good" state with an at-a-glance
-  // snapshot of the recent rate trajectory. Drawn only at `nearTarget` (the
-  // intentionally-static state) so it doesn't compete with a pulse, and only
-  // when history is supplied. Uses the upper portion of the disk so it
-  // doesn't fight the bottom-right badge.
-  const sparkline =
-    state === 'nearTarget' && activity.rateHistory && activity.rateHistory.length >= 2
-      ? buildSparkline(activity.rateHistory, activity.targetTokensPerSec, size)
-      : '';
-
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 ${size} ${size}">` +
-    `<circle cx="${cx}" cy="${cy}" r="${radius}" fill="${color}" fill-opacity="${alpha.toFixed(3)}"/>` +
-    sparkline +
+    dotsMarkup +
     badgeMarkup +
     `</svg>`
-  );
-}
-
-/**
- * Build the sparkline overlay drawn inside the icon disk for `nearTarget`.
- *
- * Layout: a thin strip across the top of the disk, sized to clear the
- * bottom-right agent-count badge entirely (badge top sits at ~y=8.5 on a
- * 22px canvas; we keep the sparkline within y<=8).
- *   x: [3, 19]   (16px wide — leaves 3px gutters)
- *   y: [2.5, 8]  (5.5px tall — top strip, well above the badge)
- *
- * Y-axis maps the rate ratio (rate / target). The window is intentionally
- * tight — `[0.7, 1.3]` — because the sparkline only renders at `nearTarget`
- * (75–125% of target). A tight window means realistic deviations within the
- * calm zone produce *visible* line movement instead of huddling near the
- * target reference. Values outside the window clamp to the edges, but at
- * `nearTarget` that effectively never happens.
- *   ratio 0.7 → bottom of box
- *   ratio 1.0 → middle of box (target line)
- *   ratio 1.3 → top of box
- *
- * Renders three layers, top-to-bottom:
- *   1. A faint horizontal target reference line at ratio = 1.
- *   2. A filled area below the polyline (white at ~25% opacity) for graph feel.
- *   3. The sparkline polyline itself in solid white.
- */
-const SPARKLINE_RATIO_MIN = 0.7;
-const SPARKLINE_RATIO_MAX = 1.3;
-
-function buildSparkline(history: number[], target: number, size: number): string {
-  // Layout assumes 22px canvas; for other sizes we scale linearly so the
-  // gallery's 4× zoom and any future sizes both look right.
-  const scale = size / 22;
-  const x0 = 3 * scale;
-  const x1 = 19 * scale;
-  const y0 = 2.5 * scale; // top
-  const y1 = 8 * scale; // bottom — clears the badge top edge (badge top ≈ 8.5)
-  const targetY = (y0 + y1) / 2;
-
-  // Limit to the most recent N samples so the line doesn't get crammed at
-  // sub-pixel widths. 16 samples across 16px native = 1px per sample.
-  const maxPoints = 16;
-  const samples = history.slice(-maxPoints);
-  if (samples.length < 2) return '';
-
-  const denom = target > 0 ? target : Math.max(...samples, 1);
-  const span = x1 - x0;
-  const ratioRange = SPARKLINE_RATIO_MAX - SPARKLINE_RATIO_MIN;
-  const points = samples.map((v, i) => {
-    const x = x0 + (i / (samples.length - 1)) * span;
-    const ratio = Math.max(SPARKLINE_RATIO_MIN, Math.min(SPARKLINE_RATIO_MAX, v / denom));
-    const normalized = (ratio - SPARKLINE_RATIO_MIN) / ratioRange; // 0..1
-    const y = y1 - normalized * (y1 - y0);
-    return `${x.toFixed(2)},${y.toFixed(2)}`;
-  });
-  const linePath = points.join(' ');
-  // Closed polygon for the under-fill: line points + bottom-right corner +
-  // bottom-left corner.
-  const fillPath = `${linePath} ${x1.toFixed(2)},${y1.toFixed(2)} ${x0.toFixed(2)},${y1.toFixed(2)}`;
-
-  const strokeWidth = Math.max(1, 1.5 * scale);
-
-  return (
-    // Target reference line — very faint white dash across the box.
-    `<line x1="${x0}" y1="${targetY}" x2="${x1}" y2="${targetY}" ` +
-    `stroke="#ffffff" stroke-opacity="0.35" stroke-width="0.5" stroke-dasharray="1.5 1.5"/>` +
-    // Filled area under the line.
-    `<polygon points="${fillPath}" fill="#ffffff" fill-opacity="0.25"/>` +
-    // The line itself.
-    `<polyline points="${linePath}" fill="none" stroke="#ffffff" ` +
-    `stroke-width="${strokeWidth.toFixed(2)}" stroke-linecap="round" stroke-linejoin="round"/>`
   );
 }
 

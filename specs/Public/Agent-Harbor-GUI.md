@@ -296,22 +296,31 @@ Two states share the red family (`idleFresh` and `stalled`); they're distinguish
 
 If the data feed omits `idleSinceMs`, the classifier defaults to `idleCalm` rather than `idleFresh`. This is a deliberate UX guard: a missing field should never produce a permanent "urgent" red icon for an idle user.
 
-##### Sparkline at nearTarget
+##### Icon shape: the AH constellation
 
-When the current state is `nearTarget` (the calm "good" zone) and the snapshot includes `rateHistory`, the icon decorates the green disk with a small white sparkline of the recent token-rate trajectory. This rewards the on-target state with an at-a-glance shape — a heartbeat — rather than a static dot.
+The icon is **not** a filled disk — it's the 13-dot constellation pattern from the Agent Harbor logo (`apps/agent-harbor.com/public/logo.png`). Twelve of the dots are tinted to the activity state's color; one dot — the upper-left "accent" position — is always rendered in brand cyan (`#00fff7`) regardless of state, anchoring brand recognition across every status.
 
-- Sparkline area: a 16×5.5px strip across the top of the disk on a 22px canvas, sized to clear the bottom-right agent-count badge entirely.
-- Y-axis: rate-to-target ratio mapped over a tight `[0.7, 1.3]` window so realistic deviations within the 75–125% nearTarget bounds produce _visible_ line movement (rather than huddling near the center). Values outside the window clamp to the strip edges.
-- Layers: a faint dashed reference line at the target ratio (1.0), a translucent white under-fill below the line, and the polyline itself in solid white.
-- Sample cap: 16 points (the most recent are kept). At native 22px this is ~1px per sample.
-- Fallback: when `rateHistory` is missing, empty, or has fewer than 2 samples, the icon renders as a plain green disk — so absent data degrades gracefully rather than breaking the icon.
-- The sparkline is rendered **only** at `nearTarget`. Alarm states (`stalled`, `low`, `belowTarget`) keep clean colored disks where the color and pulse alone communicate the message; adding a graph there would clutter signals the user most needs read fast. `aboveTarget` keeps its gentle pulse without a sparkline so the celebratory motion isn't muddled.
+This makes the tray icon read as an Agent Harbor product the moment it appears in the menu bar, while still using color to encode the activity state.
+
+Geometry: the 13 dot centers are normalized from the logo's 261×261 viewBox to `[-1, 1]` and scaled to the icon size at render time. At the native 22px tray size each dot is roughly 1.8px in radius.
+
+##### Implicit fill-level plot at nearTarget
+
+When the state is `nearTarget` and the snapshot includes `rateHistory`, the icon encodes the recent rate as a **fill level** rising through the constellation — no separate chart line, no overlay. The shape itself becomes the chart.
+
+- The recent rate history is averaged over the last 8 samples and normalized to the `[0.7, 1.3]` ratio window → a fill level in `[0, 1]`.
+- Each constellation row maps to a vertical position from 0 (bottom row) to 1 (top row).
+- Rows at or below the fill line render at full brightness; rows above dim to ~30% opacity. A one-row-wide soft taper above the boundary keeps the transition organic rather than blocky.
+- A high rate ("you're crushing it") fills the whole constellation; a low rate leaves only the bottom row lit. Mid-target sits the boundary in the middle of the cluster.
+- **The boundary IS the plot.** The user reads the rate by seeing how much of the constellation is "filled in" — the same intuition as a battery indicator or an audio VU meter, but expressed through the brand mark.
+- Fallback: when `rateHistory` is missing, empty, or has fewer than 2 samples, every dot renders at full brightness — graceful degradation that still reads as the brand mark.
+- The plot only applies at `nearTarget`. Alarm states (`stalled`, `low`, `belowTarget`) keep all dots fully lit so the color + pulse communicates urgency without competing visual encoding. `aboveTarget` keeps its gentle pulse without per-row variation for the same reason.
 
 ##### Numeric badge
 
-A small dark disk in the bottom-right corner shows the active-agent count, rendered as a white digit on a slate-900 disk with a 1px white outer ring. The ring guarantees crisp separation from any saturated body color (red/blue/green) without relying on stroke sub-pixel rendering.
+A small dark disk in the bottom-right corner shows the active-agent count, rendered as a white digit on a slate-900 disk with a 1px white outer ring. The badge sits on top of the constellation and may overlay one or two of the bottom-right dots — at native size this is barely perceptible, and overlaid dots are typically in the always-lit bottom row anyway, so the plot is not meaningfully affected.
 
-- 0 active agents → no badge (the icon is just the colored disk).
+- 0 active agents → no badge (the constellation alone).
 - 1–9 → digit.
 - 10+ → `9+`.
 

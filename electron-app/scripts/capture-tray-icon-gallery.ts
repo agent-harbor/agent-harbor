@@ -78,8 +78,8 @@ const STATE_FIXTURES: Record<ActivityState, TrayActivity> = {
     activeAgents: 4,
     tokensPerSec: 100,
     targetTokensPerSec: 100,
-    // Last ~30s of token rate, gently oscillating around target — gives the
-    // sparkline a recognisable "healthy heartbeat" shape.
+    // Last ~30s of token rate, gently oscillating around target — produces a
+    // recognisable mid-row fill level in the implicit plot.
     rateHistory: [92, 95, 98, 102, 105, 107, 106, 103, 100, 97, 96, 99, 102, 105, 104, 101],
   },
   aboveTarget: { activeAgents: 5, tokensPerSec: 160, targetTokensPerSec: 100 },
@@ -121,18 +121,13 @@ function placeIcon(
 // Sparkline variants (all at nearTarget) so the review can judge the graph
 // shape across a few representative trajectories.
 const SPARKLINE_VARIANTS: Array<{ label: string; history: number[] }> = [
-  {
-    label: 'steady (≈target)',
-    history: [98, 100, 102, 99, 101, 100, 103, 99, 101, 100, 98, 102, 100, 101, 99, 100],
-  },
-  {
-    label: 'oscillating',
-    history: [92, 95, 98, 102, 105, 107, 106, 103, 100, 97, 96, 99, 102, 105, 104, 101],
-  },
-  {
-    label: 'climbing',
-    history: [70, 73, 76, 80, 84, 89, 94, 100, 106, 112, 118, 122, 126, 128, 129, 130],
-  },
+  // 0.7× target — fill stays low, only bottom row lit, top dims toward floor.
+  { label: '~70% target (low fill)', history: [70, 71, 70, 69, 71, 72, 70, 70] },
+  // ~target — fill rises to the middle row of the constellation.
+  { label: '~100% target (mid)', history: [98, 100, 102, 99, 101, 100, 99, 101] },
+  // 1.3× target — fill peaks, every row at full brightness.
+  { label: '~130% target (high)', history: [128, 130, 132, 129, 130, 131, 130, 130] },
+  // No history → graceful fallback: every dot at full brightness.
   { label: 'no history (fallback)', history: [] },
 ];
 
@@ -236,8 +231,8 @@ function buildCompositeSvg(): string {
   // Sparkline-variants section: nearTarget body across different recent
   // rate trajectories, so the review can judge the graph shape.
   const sparklineHeader =
-    `<text x="${margin.left}" y="${sparklineRowTop - 24}" font-family="${fontFamily}" font-size="14" font-weight="700" fill="#0f172a">nearTarget sparkline variants</text>` +
-    `<text x="${margin.left}" y="${sparklineRowTop - 8}" font-family="${fontFamily}" font-size="11" fill="#475569">Same nearTarget green disk; sparkline reflects the supplied rateHistory. Last column shows graceful fallback when history is absent.</text>`;
+    `<text x="${margin.left}" y="${sparklineRowTop - 24}" font-family="${fontFamily}" font-size="14" font-weight="700" fill="#0f172a">nearTarget — implicit fill-level plot</text>` +
+    `<text x="${margin.left}" y="${sparklineRowTop - 8}" font-family="${fontFamily}" font-size="11" fill="#475569">Same nearTarget green constellation. Recent rate maps to a "fill level" rising through the rows — top dots dim until the rate climbs.</text>`;
   const sparklineColumnHeaders = SPARKLINE_VARIANTS.map((v, i) => {
     const cx = tableLeft + i * (tableWidth / numSparklineCols) + tableWidth / numSparklineCols / 2;
     return `<text x="${cx}" y="${sparklineRowTop + 18}" font-family="${fontFamily}" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">${v.label}</text>`;
