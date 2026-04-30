@@ -28,12 +28,16 @@ const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND: u32 = 0x00000001;
 const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x00000008;
 
 /// Returns true when debug logging is enabled via `STACKABLE_HOOKS_LOG=1`.
+/// Checked once at first call and cached.
 #[cfg(debug_assertions)]
 pub fn debug_logging_enabled() -> bool {
-    std::env::var_os("STACKABLE_HOOKS_LOG")
-        .as_deref()
-        .and_then(|v| v.to_str())
-        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("STACKABLE_HOOKS_LOG")
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
+    })
 }
 
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);

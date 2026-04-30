@@ -32,12 +32,16 @@ pub unsafe fn dlsym_next(symbol: &'static str) -> *const u8 {
 ///
 /// Used by the macro-generated hook dispatch code to gate verbose stderr output.
 /// Quiet by default so end-users don't see interpose internals.
+/// Checked once at first call and cached.
 #[cfg(debug_assertions)]
 pub fn debug_logging_enabled() -> bool {
-    std::env::var_os("STACKABLE_HOOKS_LOG")
-        .as_deref()
-        .and_then(|v| v.to_str())
-        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var_os("STACKABLE_HOOKS_LOG")
+            .as_deref()
+            .and_then(|v| v.to_str())
+            .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
+    })
 }
 
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
