@@ -377,19 +377,21 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
     _maybe_create_btrfs_subvolume(dest)
 
     if reference and reference.exists():
-        # Clone directly from the local cache — fast and works even when
-        # the cache is a shallow clone (--reference doesn't).
-        clone_cmd = ["git", "clone", "--no-hardlinks", str(reference), str(dest)]
+        # Use local cache as shared object store — avoids network fetch.
+        # --dissociate copies objects so the clone is self-contained afterwards.
+        clone_cmd = ["git", "clone", "--dissociate", "--reference", str(reference),
+                     project.repo_url, str(dest)]
         print(f"  Cloning {project.name} (local reference) ...")
     else:
-        clone_cmd = ["git", "clone", "--depth=50", project.repo_url, str(dest)]
+        # Full clone — matches how real developers work (no --depth).
+        clone_cmd = ["git", "clone", project.repo_url, str(dest)]
         print(f"  Cloning {project.repo_url} @ {project.commit_sha} ...")
     _run_quiet(clone_cmd)
 
     try:
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
     except subprocess.CalledProcessError:
-        _run_quiet(["git", "-C", str(dest), "fetch", "--tags", "--depth=50"])
+        _run_quiet(["git", "-C", str(dest), "fetch", "--tags"])
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
 
     return dest
