@@ -315,12 +315,9 @@ async fn handle_client(
     use std::os::unix::io::AsRawFd;
 
     let mut raw_fds: Vec<std::os::unix::io::RawFd> = Vec::new();
-    let mut line = String::new();
+    let mut initial_bytes: Vec<u8> = Vec::new();
     // Attempt a single non-blocking recvmsg to capture any SCM_RIGHTS file descriptors
-    // that may have been sent alongside the request. The tokio listener delivers a
-    // non-blocking socket; when no data is ready yet we get EAGAIN/EWOULDBLOCK. In that
-    // case we simply defer to the async reader below, which will block until the first
-    // newline arrives, ensuring we don't reject the client prematurely.
+    // that may have been sent alongside the request.
     {
         let mut buf = vec![0u8; 8192];
         let mut cmsg_space = nix::cmsg_space!([std::os::unix::io::RawFd; 8]);
@@ -340,21 +337,17 @@ async fn handle_client(
                         }
                     }
                 }
-                line.push_str(&String::from_utf8_lossy(&buf[..n]));
+                initial_bytes.extend_from_slice(&buf[..n]);
             }
             Err(err) => {
-                // Common non-blocking socket errors that indicate no data ready yet.
-                // Fall through to async read_line for these cases rather than failing.
-                // Note: On macOS, EAGAIN and EWOULDBLOCK are the same value (35).
                 #[allow(unreachable_patterns)]
                 match err {
                     nix::errno::Errno::EAGAIN
                     | nix::errno::Errno::EWOULDBLOCK
                     | nix::errno::Errno::EINTR => {
-                        // No data ready or interrupted; continue with async read_line below.
+                        // No data ready; continue with async read below.
                     }
                     _ => {
-                        // Log unexpected errors but still try async path as fallback
                         debug!(
                             operation = "handle_client_recvmsg_error",
                             error = %err,
@@ -372,40 +365,28 @@ async fn handle_client(
     debug!(operation = "handle_client_read_request", session_id = %session_id, "Reading request from client");
 
     // Read length-prefixed binary SSZ request: [4-byte BE length][SSZ bytes]
-    // The first bytes may already be in `line` from the initial read.
     let request_bytes = {
-        let mut header_buf = vec![];
+        let mut buf = initial_bytes;
 
-        // Use any bytes already read into `line` (from the accept loop's
-        // initial peek), then read the rest from the stream.
-        let existing = line.as_bytes();
-        if existing.len() >= 4 {
-            // We have the length prefix already.
-            let len = u32::from_be_bytes([existing[0], existing[1], existing[2], existing[3]]) as usize;
-            header_buf.extend_from_slice(&existing[4..]);
-            // Read remaining body bytes.
-            let remaining = len.saturating_sub(header_buf.len());
-            if remaining > 0 {
-                let mut rest = vec![0u8; remaining];
-                reader.read_exact(&mut rest).await?;
-                header_buf.extend_from_slice(&rest);
-            }
-            header_buf.truncate(len);
-            header_buf
-        } else {
-            // Need to read more for the length prefix.
-            let mut len_buf = vec![];
-            len_buf.extend_from_slice(existing);
-            while len_buf.len() < 4 {
-                let mut byte = [0u8; 1];
-                reader.read_exact(&mut byte).await?;
-                len_buf.push(byte[0]);
-            }
-            let len = u32::from_be_bytes([len_buf[0], len_buf[1], len_buf[2], len_buf[3]]) as usize;
-            let mut body = vec![0u8; len];
-            reader.read_exact(&mut body).await?;
-            body
+        // Ensure we have at least 4 bytes for the length prefix.
+        while buf.len() < 4 {
+            let mut byte = [0u8; 1];
+            reader.read_exact(&mut byte).await?;
+            buf.push(byte[0]);
         }
+
+        let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let header_data = buf[4..].to_vec();
+
+        let remaining = len.saturating_sub(header_data.len());
+        let mut body = header_data;
+        if remaining > 0 {
+            let mut rest = vec![0u8; remaining];
+            reader.read_exact(&mut rest).await?;
+            body.extend_from_slice(&rest);
+        }
+        body.truncate(len);
+        body
     };
 
     if request_bytes.is_empty() {
