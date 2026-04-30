@@ -400,3 +400,8 @@ harness = true
 name = "resume_from_ahr_matrix"
 path = "tests/resume_from_ahr_matrix.rs"
 harness = true
+
+[[test]]
+name = "interrupted_subagent_resume"
+path = "tests/interrupted_subagent_resume.rs"
+harness = true

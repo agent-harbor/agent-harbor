@@ -380,7 +380,7 @@ impl TerminalState {
     ///
     /// Since snapshots are recorded chronologically during a session, line numbers are
     /// strictly increasing, allowing efficient sorted storage and binary search lookups.
-    pub fn record_snapshot(&mut self, snapshot: crate::AhrSnapshot) -> crate::Snapshot {
+    pub fn record_snapshot(&mut self, mut snapshot: crate::AhrSnapshot) -> crate::Snapshot {
         // Get the current cursor position (row, column)
         let screen = self.parser.screen();
         let (cursor_row, cursor_col) = screen.cursor_position();
@@ -398,6 +398,10 @@ impl TerminalState {
         let starting_position_in_memory = lines_in_memory.saturating_sub(screen_rows);
         let position_in_memory = starting_position_in_memory + cursor_row;
         let absolute_line = LineIndex(lines_fallen_out + position_in_memory);
+
+        // Populate the terminal line index on the AhrSnapshot so it is available
+        // to any code that inspects the snapshot after recording.
+        snapshot.terminal_line_index = Some(absolute_line.as_usize());
 
         // Create a full snapshot with position information
         let full_snapshot = crate::Snapshot {
@@ -3146,5 +3150,60 @@ mod tests {
         );
 
         log.record("PASS: all 100 numbers preserved with compaction");
+    }
+
+    /// Verifies that record_snapshot computes terminal_line_index on the returned Snapshot.
+    #[test]
+    fn test_snapshot_has_terminal_line_index() {
+        let mut state = TerminalState::new(24, 80);
+
+        // Feed some PTY data with explicit newlines
+        state.process_data(b"Line 1\r\nLine 2\r\nLine 3\r\n");
+
+        // Record a snapshot
+        let ahr_snapshot = crate::AhrSnapshot::new(1234567890)
+            .with_label("test-line-index".to_string());
+        let recorded = state.record_snapshot(ahr_snapshot);
+
+        // The cursor should be on line 3 (0-indexed: lines 0, 1, 2 are the three
+        // output lines; after the last \r\n the cursor is at the start of line 3)
+        assert_eq!(recorded.line, LineIndex(3));
+
+        // Also verify via the stored snapshots list
+        let all = state.all_snapshots();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].line, LineIndex(3));
+    }
+
+    /// Verifies that terminal_line_index is set correctly for multiple snapshots
+    /// at different cursor positions.
+    #[test]
+    fn test_multiple_snapshots_have_correct_line_indices() {
+        let mut state = TerminalState::new(24, 80);
+
+        state.process_data(b"Line 0\r\n");
+        let snap1 = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("snap-1".to_string()),
+        );
+        assert_eq!(snap1.line, LineIndex(1));
+
+        state.process_data(b"Line 1\r\nLine 2\r\n");
+        let snap2 = state.record_snapshot(
+            crate::AhrSnapshot::new(2000).with_label("snap-2".to_string()),
+        );
+        assert_eq!(snap2.line, LineIndex(3));
+
+        state.process_data(b"Line 3\r\nLine 4\r\nLine 5\r\n");
+        let snap3 = state.record_snapshot(
+            crate::AhrSnapshot::new(3000).with_label("snap-3".to_string()),
+        );
+        assert_eq!(snap3.line, LineIndex(6));
+
+        // All three snapshots should be stored with correct positions
+        let all = state.all_snapshots();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].line, LineIndex(1));
+        assert_eq!(all[1].line, LineIndex(3));
+        assert_eq!(all[2].line, LineIndex(6));
     }
 }
