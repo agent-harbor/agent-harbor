@@ -395,3 +395,8 @@ harness = true
 name = "session_file_ahr_agreement"
 path = "tests/session_file_ahr_agreement.rs"
 harness = true
+
+[[test]]
+name = "resume_from_ahr_matrix"
+path = "tests/resume_from_ahr_matrix.rs"
+harness = true
