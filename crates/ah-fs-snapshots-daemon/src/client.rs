@@ -5,7 +5,7 @@
 
 use crate::types::{Request, Response};
 use ssz::{Decode, Encode};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -135,37 +135,39 @@ impl DaemonClient {
             DaemonError::ConnectionError(format!("Failed to set write timeout: {}", e))
         })?;
 
-        // Encode request as SSZ bytes and hex
+        // Encode request as SSZ bytes with 4-byte length prefix (binary, no hex).
         let request_bytes = request.as_ssz_bytes();
-        let request_hex = hex::encode(&request_bytes);
+        let len_bytes = (request_bytes.len() as u32).to_be_bytes();
 
-        // Send request
+        // Send request: [4-byte length][SSZ bytes]
         if fds.is_empty() {
-            stream.write_all(format!("{}\n", request_hex).as_bytes()).map_err(|e| {
-                DaemonError::CommunicationError(format!("Failed to send request: {}", e))
+            stream.write_all(&len_bytes).map_err(|e| {
+                DaemonError::CommunicationError(format!("Failed to send request length: {}", e))
+            })?;
+            stream.write_all(&request_bytes).map_err(|e| {
+                DaemonError::CommunicationError(format!("Failed to send request body: {}", e))
             })?;
         } else {
-            let wire = format!("{}\n", request_hex);
-            let iov = [IoSlice::new(wire.as_bytes())];
+            let mut wire = Vec::with_capacity(4 + request_bytes.len());
+            wire.extend_from_slice(&len_bytes);
+            wire.extend_from_slice(&request_bytes);
+            let iov = [IoSlice::new(&wire)];
             let cmsg = ControlMessage::ScmRights(fds);
             sendmsg::<()>(stream.as_raw_fd(), &iov, &[cmsg], MsgFlags::empty(), None).map_err(
                 |e| DaemonError::CommunicationError(format!("Failed to send request: {}", e)),
             )?;
         }
 
-        // Read response
-        let mut reader = BufReader::new(stream);
-        let mut response_line = String::new();
-
-        reader.read_line(&mut response_line).map_err(|e| {
-            DaemonError::CommunicationError(format!("Failed to read response: {}", e))
+        // Read response: [4-byte length][SSZ bytes]
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).map_err(|e| {
+            DaemonError::CommunicationError(format!("Failed to read response length: {}", e))
         })?;
+        let response_len = u32::from_be_bytes(len_buf) as usize;
 
-        let response_hex = response_line.trim();
-
-        // Decode hex to bytes, then SSZ to Response
-        let response_bytes = hex::decode(response_hex).map_err(|e| {
-            DaemonError::ProtocolError(format!("Failed to decode hex response: {}", e))
+        let mut response_bytes = vec![0u8; response_len];
+        stream.read_exact(&mut response_bytes).map_err(|e| {
+            DaemonError::CommunicationError(format!("Failed to read response body: {}", e))
         })?;
 
         let response = Response::from_ssz_bytes(&response_bytes).map_err(|e| {

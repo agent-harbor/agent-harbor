@@ -441,15 +441,12 @@ async fn run_socket_mode(socket_path: PathBuf, state: Arc<DaemonState>) -> Resul
 #[cfg(unix)]
 async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
     use server::ActiveSessions;
-    use tokio::io::{AsyncBufReadExt, BufReader, stdin};
     use types::Request;
 
     debug!(
         operation = "stdin_mode_init",
         "Initializing stdin mode for SSZ command processing"
     );
-    let stdin = BufReader::new(stdin());
-    let mut lines = stdin.lines();
     debug!(
         operation = "stdin_reader_ready",
         "Stdin reader initialized and ready for input"
@@ -458,22 +455,26 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
     // Create active sessions tracker for stdin mode
     let active_sessions = ActiveSessions::new();
 
+    // Read length-prefixed binary SSZ requests from stdin.
+    let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+    let mut stdout = tokio::io::stdout();
     let mut request_count = 0;
-    while let Some(line) = lines.next_line().await? {
-        request_count += 1;
-        let line_trimmed = line.trim();
 
-        // Skip empty lines
-        if line_trimmed.is_empty() {
-            debug!(operation = "stdin_skip_empty", request_count = %request_count, "Skipping empty line");
-            continue;
+    loop {
+        // Read [4-byte BE length][SSZ bytes]
+        let mut len_buf = [0u8; 4];
+        match tokio::io::AsyncReadExt::read_exact(&mut stdin, &mut len_buf).await {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break, // EOF
+            Err(e) => return Err(e.into()),
         }
+        let req_len = u32::from_be_bytes(len_buf) as usize;
 
-        debug!(operation = "stdin_request_received", request_count = %request_count, line_length = %line.len(), "Received line from stdin");
+        let mut request_bytes = vec![0u8; req_len];
+        tokio::io::AsyncReadExt::read_exact(&mut stdin, &mut request_bytes).await?;
 
-        // Parse SSZ-encoded request from hex string
-        let request_bytes = hex::decode(line_trimmed)?;
-        debug!(operation = "stdin_hex_decode", request_count = %request_count, bytes_len = %request_bytes.len(), "Decoded hex string to bytes");
+        request_count += 1;
+        debug!(operation = "stdin_request_received", request_count = %request_count, bytes_len = %req_len, "Received binary SSZ request from stdin");
 
         let request: Request = Request::from_ssz_bytes(&request_bytes).map_err(|e| {
             debug!(operation = "stdin_ssz_decode_error", request_count = %request_count, error = ?e, "SSZ decode error");
@@ -495,10 +496,13 @@ async fn run_stdin_mode(state: Arc<DaemonState>) -> Result<()> {
             .await;
         debug!(operation = "stdin_request_processed", request_count = %request_count, "Request processed by daemon state");
 
-        // Encode response as SSZ and output as hex
+        // Write response: [4-byte BE length][SSZ bytes]
         let response_bytes = Encode::as_ssz_bytes(&response);
-        tracing::info!(operation = "process_request", request_count = %request_count, response_hex = %hex::encode(&response_bytes), "daemon response");
-        debug!(operation = "stdin_response_encoded", request_count = %request_count, response_bytes_len = %response_bytes.len(), "Response encoded as SSZ hex");
+        let resp_len_bytes = (response_bytes.len() as u32).to_be_bytes();
+        tokio::io::AsyncWriteExt::write_all(&mut stdout, &resp_len_bytes).await?;
+        tokio::io::AsyncWriteExt::write_all(&mut stdout, &response_bytes).await?;
+        tokio::io::AsyncWriteExt::flush(&mut stdout).await?;
+        debug!(operation = "stdin_response_sent", request_count = %request_count, response_bytes_len = %response_bytes.len(), "Response sent as binary SSZ");
     }
 
     debug!(operation = "stdin_mode_complete", total_requests = %request_count, "Stdin mode processing completed");

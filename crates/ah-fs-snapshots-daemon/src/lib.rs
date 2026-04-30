@@ -205,7 +205,7 @@ mod tests {
 mod integration_tests {
     use crate::types::{Request, Response};
     use ssz::{Decode, Encode};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     const DAEMON_SOCKET_PATH: &str = "/tmp/agent-harbor/ah-fs-snapshots-daemon";
 
@@ -223,35 +223,34 @@ mod integration_tests {
         // Try to connect and send a ping request
         match tokio::net::UnixStream::connect(DAEMON_SOCKET_PATH).await {
             Ok(mut stream) => {
-                // Create ping request
+                use tokio::io::AsyncReadExt;
+
+                // Create ping request — length-prefixed binary SSZ.
                 let ping_request = Request::ping();
                 let request_bytes = ping_request.as_ssz_bytes();
-                let request_hex = hex::encode(&request_bytes);
+                let len_bytes = (request_bytes.len() as u32).to_be_bytes();
 
-                // Send request
-                if stream.write_all(format!("{}\n", request_hex).as_bytes()).await.is_err() {
+                // Send request: [4-byte BE length][SSZ bytes]
+                if stream.write_all(&len_bytes).await.is_err()
+                    || stream.write_all(&request_bytes).await.is_err()
+                {
                     return false;
                 }
 
-                // Read response
-                let mut reader = tokio::io::BufReader::new(stream);
-                let mut response_line = String::new();
-
-                match reader.read_line(&mut response_line).await {
-                    Ok(_) => {
-                        let response_hex = response_line.trim();
-                        if let Ok(response_bytes) = hex::decode(response_hex) {
-                            if let Ok(response) = Response::from_ssz_bytes(&response_bytes) {
-                                // Check if we got a success response
-                                matches!(response, Response::Success(_))
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    }
-                    Err(_) => false,
+                // Read response: [4-byte BE length][SSZ bytes]
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_err() {
+                    return false;
+                }
+                let resp_len = u32::from_be_bytes(len_buf) as usize;
+                let mut resp_bytes = vec![0u8; resp_len];
+                if stream.read_exact(&mut resp_bytes).await.is_err() {
+                    return false;
+                }
+                if let Ok(response) = Response::from_ssz_bytes(&resp_bytes) {
+                    matches!(response, Response::Success(_))
+                } else {
+                    false
                 }
             }
             Err(_) => false,
@@ -260,20 +259,23 @@ mod integration_tests {
 
     /// Send a request to the daemon and get response
     async fn send_daemon_request(request: Request) -> Result<Response, Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+
         let mut stream = tokio::net::UnixStream::connect(DAEMON_SOCKET_PATH).await?;
         let request_bytes = request.as_ssz_bytes();
-        let request_hex = hex::encode(&request_bytes);
+        let len_bytes = (request_bytes.len() as u32).to_be_bytes();
 
-        // Send request
-        stream.write_all(format!("{}\n", request_hex).as_bytes()).await?;
+        // Send request: [4-byte BE length][SSZ bytes]
+        stream.write_all(&len_bytes).await?;
+        stream.write_all(&request_bytes).await?;
 
-        // Read response
-        let mut reader = tokio::io::BufReader::new(stream);
-        let mut response_line = String::new();
-        reader.read_line(&mut response_line).await?;
+        // Read response: [4-byte BE length][SSZ bytes]
+        let mut len_buf = [0u8; 4];
+        stream.read_exact(&mut len_buf).await?;
+        let resp_len = u32::from_be_bytes(len_buf) as usize;
+        let mut response_bytes = vec![0u8; resp_len];
+        stream.read_exact(&mut response_bytes).await?;
 
-        let response_hex = response_line.trim();
-        let response_bytes = hex::decode(response_hex)?;
         let response = Response::from_ssz_bytes(&response_bytes).map_err(|e| {
             std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
