@@ -376,14 +376,14 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
     # On Btrfs, create a child subvolume for the project.
     _maybe_create_btrfs_subvolume(dest)
 
-    clone_cmd = ["git", "clone", "--depth=50"]
     if reference and reference.exists():
-        # Use local cache as reference — avoids network fetch.
-        clone_cmd += ["--reference", str(reference)]
+        # Clone directly from the local cache — fast and works even when
+        # the cache is a shallow clone (--reference doesn't).
+        clone_cmd = ["git", "clone", "--no-hardlinks", str(reference), str(dest)]
         print(f"  Cloning {project.name} (local reference) ...")
     else:
+        clone_cmd = ["git", "clone", "--depth=50", project.repo_url, str(dest)]
         print(f"  Cloning {project.repo_url} @ {project.commit_sha} ...")
-    clone_cmd += [project.repo_url, str(dest)]
     _run_quiet(clone_cmd)
 
     try:
@@ -1391,7 +1391,7 @@ _CONFIG_FS_ROOTS: dict[str, str | None] = {
     "ah-git": None,
     "ah-zfs": "zfs",
     "ah-btrfs": "btrfs",
-    "ah-agentfs-fuse": "fuse",
+    "ah-agentfs-fuse": None,  # ah creates FUSE overlay internally; source repo on any FS
     "ah-agentfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
 }
 
@@ -1531,8 +1531,7 @@ def _fs_key_for_config(config: BenchConfig) -> str | None:
         return "zfs"
     if config.fs_snapshots == "btrfs":
         return "btrfs"
-    if config.fs_snapshots in ("agentfs-fuse", "agentfs-interpose"):
-        return "fuse"
+    # AgentFS (fuse/interpose) creates overlays internally — source repo on any FS.
     return None
 
 
@@ -1620,7 +1619,9 @@ class WarmupVariant:
     script: Path | None     # Optional custom warmup script to run after project warmup
 
 
-_ALL_FS_PROVIDERS = ["disable", "git", "zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"]
+# Note: agentfs-fuse is excluded — it requires the repo to reside inside the
+# FUSE mount, which the harness cannot set up automatically yet.
+_ALL_FS_PROVIDERS = ["disable", "git", "zfs", "btrfs", "agentfs-interpose"]
 
 
 def _build_script_matrix(
