@@ -122,11 +122,10 @@
       inputs.nixpkgs.follows = "nixpkgs";
       inputs.treefmt-nix.follows = "nixos-modules/treefmt-nix";
     };
-    codex = {
-      url = "github:blocksense-network/codex";
-      inputs.nixpkgs.follows = "nixpkgs";
-      inputs.rust-overlay.follows = "rust-overlay";
-    };
+    # Codex is now sourced from numtide/nix-ai-tools (binary cache)
+    # instead of our fork. The --rollout-hook patch is no longer needed
+    # since snapshots are triggered by the command trace shim.
+    # See: specs/Public/AHR-Event-Fusion.md § Snapshot Trigger Policy
     sosumi-docs-downloader = {
       url = "git+https://github.com/blocksense-network/sosumi-docs-downloader.git";
       inputs.nixpkgs.follows = "nixpkgs";
@@ -142,16 +141,13 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     opencode = {
-      # WARN: `rev` should be kept in sync with <./.git/modules/vendor/opencode/HEAD>
-      url = "github:anomalyco/opencode?rev=6ddced4c35f2692055eab051f1b2f9b9dfb78d2e";
+      url = "github:anomalyco/opencode";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     goose = {
-      # WARN: `rev` should be kept in sync with <./.git/modules/vendor/goose/HEAD>
-      # Using blocksense-network fork which has the crunchy outputHash fix
       # For local development with the vendor submodule, use NIX_FLAKE_OVERRIDE_INPUTS
       # in your .env file. See .env.example for details.
-      url = "github:blocksense-network/goose?rev=24d79724742ff893ae1ed33356547d6dd98f6cbb";
+      url = "github:aaif-goose/goose";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     osx-kvm = {

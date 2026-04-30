@@ -240,7 +240,7 @@
             pkgs.opencode
             pkgs.qwen-code
             pkgs.cursor-cli
-            inputs'.codex.packages.codex-rs
+            inputs'.nix-ai-tools.packages.codex
             opencode-local-wrapper
             goose-local-wrapper
             claude-with-playwright
