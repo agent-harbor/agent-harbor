@@ -737,6 +737,37 @@ impl AgentStartArgs {
             "Agent workspace prepared"
         );
 
+        // When using agentfs-interpose workspace, inject the interpose shim so
+        // the agent's file I/O goes through the AgentFS overlay.
+        if let Some(ref workspace) = prepared_workspace {
+            if workspace.provider == ah_fs_snapshots::SnapshotProviderKind::AgentFs
+                && matches!(
+                    self.fs_snapshots,
+                    crate::tui::FsSnapshotsType::AgentfsInterpose
+                        | crate::tui::FsSnapshotsType::Agentfs
+                )
+            {
+                if let Some(shim_path) = crate::sandbox::find_agentfs_interpose_shim() {
+                    let preload_var = if cfg!(target_os = "macos") {
+                        "DYLD_INSERT_LIBRARIES"
+                    } else {
+                        "LD_PRELOAD"
+                    };
+                    std::env::set_var(preload_var, prepend_path_var(preload_var, &shim_path));
+                    tracing::info!(
+                        target: "ah::agent::agentfs",
+                        shim = %shim_path.display(),
+                        "Injecting AgentFS interpose shim via {preload_var}"
+                    );
+                } else {
+                    tracing::warn!(
+                        "AgentFS interpose shim not found; file I/O interposition disabled. \
+                         Build with: cargo build -p agentfs-interpose-shim"
+                    );
+                }
+            }
+        }
+
         // Handle LLM API proxy configuration
         let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key =

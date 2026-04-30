@@ -1343,8 +1343,12 @@ fn test_symlink_parent_traversal_allowed() {
     core.create(&pid, "/dir1/subdir/target.txt".as_ref(), &rw_create()).unwrap();
 
     // Creating a symlink with .. should succeed.
-    core.symlink(&pid, "../target.txt", "/dir1/subdir/parent_link.txt".as_ref())
-        .unwrap();
+    core.symlink(
+        &pid,
+        "../target.txt",
+        "/dir1/subdir/parent_link.txt".as_ref(),
+    )
+    .unwrap();
 }
 
 /// Tests symlink error cases: existing name, non-existent paths, etc.

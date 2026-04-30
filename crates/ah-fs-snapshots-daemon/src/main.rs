@@ -186,7 +186,10 @@ async fn main() -> Result<()> {
     // Without this, tokio task panics silently kill the process.
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_else(|| "unknown".to_string());
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
         let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
             s.to_string()
         } else if let Some(s) = info.payload().downcast_ref::<String>() {
@@ -195,7 +198,10 @@ async fn main() -> Result<()> {
             "unknown panic payload".to_string()
         };
         // Use eprintln as a last resort since tracing may not work during panic.
-        eprintln!("ah-fs-snapshots-daemon PANIC at {location}: {payload}");
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("ah-fs-snapshots-daemon PANIC at {location}: {payload}");
+        }
         // Also try tracing in case the subscriber is still functional.
         tracing::error!(
             operation = "panic",
