@@ -39,6 +39,12 @@ const config: StorybookConfig = {
       ...(config.resolve.alias as Record<string, string>),
       '~': resolve(__dirname, '../src'),
       '@agent-harbor/platform': resolve(__dirname, '../../../platform'),
+      // Pure SVG-rendering module from the Electron app — no Electron deps,
+      // safe to import in a browser/Storybook context.
+      '@agent-harbor/tray-activity': resolve(
+        __dirname,
+        '../../../electron-app/src/main/tray-activity.ts',
+      ),
     };
 
     // Add vite-plugin-solid-svg to handle SVG imports as SolidJS components

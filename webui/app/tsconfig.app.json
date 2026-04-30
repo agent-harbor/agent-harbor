@@ -26,7 +26,8 @@
     "paths": {
       "~/*": ["./src/*"],
       "@agent-harbor/rest-client": ["../../js-libs/rest-client/src/index.ts"],
-      "@agent-harbor/platform/*": ["../../platform/*"]
+      "@agent-harbor/platform/*": ["../../platform/*"],
+      "@agent-harbor/tray-activity": ["../../electron-app/src/main/tray-activity.ts"]
     }
   },
   "exclude": [
