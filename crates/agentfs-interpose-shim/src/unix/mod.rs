@@ -1515,11 +1515,10 @@ fn is_enabled() -> bool {
 }
 
 fn log_message(message: &str) {
-    if std::env::var_os(ENV_LOG_LEVEL)
-        .as_deref()
-        .is_some_and(|v| matches!(v.to_str(), Some("0" | "false" | "FALSE" | "False")))
-    {
-        return;
+    // Quiet by default. Set AGENTFS_INTERPOSE_LOG=1 (or true/debug) to enable.
+    match std::env::var_os(ENV_LOG_LEVEL).as_deref().and_then(|v| v.to_str()) {
+        Some("1" | "true" | "TRUE" | "True" | "debug" | "DEBUG") => {}
+        _ => return,
     }
     let pid = std::process::id();
     // Avoid clippy::disallowed_methods (eprintln). Write directly to stderr.

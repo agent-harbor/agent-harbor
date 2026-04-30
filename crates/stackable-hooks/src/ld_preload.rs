@@ -28,6 +28,18 @@ pub unsafe fn dlsym_next(symbol: &'static str) -> *const u8 {
     ptr as *const u8
 }
 
+/// Returns true when debug logging is enabled via `STACKABLE_HOOKS_LOG=1`.
+///
+/// Used by the macro-generated hook dispatch code to gate verbose stderr output.
+/// Quiet by default so end-users don't see interpose internals.
+#[cfg(debug_assertions)]
+pub fn debug_logging_enabled() -> bool {
+    std::env::var_os("STACKABLE_HOOKS_LOG")
+        .as_deref()
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
+}
+
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -385,8 +397,11 @@ macro_rules! __stackable_hook_impl {
                         concat!("_", stringify!($real_fn), "\0"),
                         [<__stackable_dispatch_ $real_fn>] as *const () as *const ::core::ffi::c_void,
                     );
+                    // Debug output gated behind both debug_assertions AND
+                    // STACKABLE_HOOKS_LOG=1 at runtime, so debug builds stay quiet
+                    // unless explicitly asked.
                     #[cfg(debug_assertions)]
-                    {
+                    if $crate::ld_preload::debug_logging_enabled() {
                         const PREFIX: &str =
                             concat!("[stackable-hooks] resolved ", stringify!($real_fn), " -> 0x");
                         const DISPATCH_PREFIX: &str =
