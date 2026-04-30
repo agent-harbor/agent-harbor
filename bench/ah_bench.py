@@ -377,11 +377,10 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
     _maybe_create_btrfs_subvolume(dest)
 
     if reference and reference.exists():
-        # Use local cache as shared object store — avoids network fetch.
-        # --dissociate copies objects so the clone is self-contained afterwards.
-        clone_cmd = ["git", "clone", "--dissociate", "--reference", str(reference),
-                     project.repo_url, str(dest)]
-        print(f"  Cloning {project.name} (local reference) ...")
+        # Clone directly from the local cache — no network access needed.
+        # --no-hardlinks because the dest is typically on a different filesystem.
+        clone_cmd = ["git", "clone", "--no-hardlinks", str(reference), str(dest)]
+        print(f"  Cloning {project.name} (local copy) ...")
     else:
         # Full clone — matches how real developers work (no --depth).
         clone_cmd = ["git", "clone", project.repo_url, str(dest)]
