@@ -32,16 +32,25 @@ pub unsafe fn dlsym_next(symbol: &'static str) -> *const u8 {
 ///
 /// Used by the macro-generated hook dispatch code to gate verbose stderr output.
 /// Quiet by default so end-users don't see interpose internals.
-/// Checked once at first call and cached.
+/// Checked once at first call via `libc::getenv` (avoids reentrancy through
+/// hooked std::env functions) and cached in an atomic.
 #[cfg(debug_assertions)]
 pub fn debug_logging_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("STACKABLE_HOOKS_LOG")
-            .as_deref()
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
-    })
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // 0 = unchecked, 1 = disabled, 2 = enabled
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let enabled = unsafe {
+                let val = libc::getenv(c"STACKABLE_HOOKS_LOG".as_ptr());
+                !val.is_null() && *val == b'1' as libc::c_char
+            };
+            STATE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+            enabled
+        }
+    }
 }
 
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);

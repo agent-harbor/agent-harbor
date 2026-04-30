@@ -28,16 +28,25 @@ const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND: u32 = 0x00000001;
 const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x00000008;
 
 /// Returns true when debug logging is enabled via `STACKABLE_HOOKS_LOG=1`.
-/// Checked once at first call and cached.
+/// Checked once at first call via `libc::getenv` (avoids reentrancy through
+/// hooked std::env functions) and cached in an atomic.
 #[cfg(debug_assertions)]
 pub fn debug_logging_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("STACKABLE_HOOKS_LOG")
-            .as_deref()
-            .and_then(|v| v.to_str())
-            .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
-    })
+    use core::sync::atomic::{AtomicU8, Ordering};
+    // 0 = unchecked, 1 = disabled, 2 = enabled
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => {
+            let enabled = unsafe {
+                let val = libc::getenv(c"STACKABLE_HOOKS_LOG".as_ptr());
+                !val.is_null() && *val == b'1' as libc::c_char
+            };
+            STATE.store(if enabled { 2 } else { 1 }, Ordering::Relaxed);
+            enabled
+        }
+    }
 }
 
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
