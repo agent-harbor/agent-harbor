@@ -27,6 +27,15 @@ extern "C" {
 const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND: u32 = 0x00000001;
 const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x00000008;
 
+/// Returns true when debug logging is enabled via `STACKABLE_HOOKS_LOG=1`.
+#[cfg(debug_assertions)]
+pub fn debug_logging_enabled() -> bool {
+    std::env::var_os("STACKABLE_HOOKS_LOG")
+        .as_deref()
+        .and_then(|v| v.to_str())
+        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "debug" | "DEBUG"))
+}
+
 static RUNTIME_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
@@ -332,7 +341,7 @@ macro_rules! __stackable_hook_impl {
                         [<__stackable_dispatch_ $real_fn>] as *const () as *const ::core::ffi::c_void,
                     );
                     #[cfg(debug_assertions)]
-                    {
+                    if $crate::dyld_insert_libraries::debug_logging_enabled() {
                         const PREFIX: &str =
                             concat!("[stackable-hooks] resolved ", stringify!($real_fn), " -> 0x");
                         const DISPATCH_PREFIX: &str =
