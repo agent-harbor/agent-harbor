@@ -193,6 +193,16 @@ export interface RenderOptions {
   size?: number;
   /** Animation phase, 0..1. Default 0 (full brightness). */
   phase?: number;
+  /**
+   * When set, all constellation dots render in this color regardless of the
+   * activity state — used on macOS where the menu-bar convention is grayscale.
+   * The renderer in `tray.ts` passes `#000000` (or `#ffffff` in dark mode)
+   * here so the icon mirrors first-party Apple menu bar items.
+   *
+   * The state is still communicated via the fill level (closeness to target)
+   * and the pulse cadence (urgency); only the hue dimension is dropped.
+   */
+  monochromeColor?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -200,13 +210,11 @@ export interface RenderOptions {
 // ---------------------------------------------------------------------------
 //
 // The icon shape mirrors the 13-dot constellation used in the Agent Harbor
-// logo (apps/agent-harbor.com/public/logo.png). Coordinates are normalized to
-// [-1, 1] from the original 261×261 logo viewBox, so the constellation can be
-// rasterized at any size by uniform scaling.
-//
-// One dot is the "cyan accent" — it always renders in the brand cyan
-// regardless of the activity state, anchoring brand recognition across all
-// states.
+// website logo (apps/agent-harbor.com/public/logo.png). Coordinates are
+// normalized to [-1, 1] from the original 261×261 logo viewBox, so the
+// constellation can be rasterized at any size by uniform scaling. Every dot
+// is rendered uniformly — no per-dot brand accent — to match the website
+// logo as users encounter it.
 
 const AH_DOT_RADIUS_RATIO = 23.5 / 130.5; // ~0.180 of the half-width
 
@@ -215,20 +223,18 @@ interface AhDot {
   x: number;
   /** Normalized y in [-1, 1]; 0 is center, +y is down. */
   y: number;
-  /** True for the brand cyan accent dot. */
-  accent?: boolean;
-  /** Vertical row index (0..4 from top to bottom) — used for the plot. */
+  /** Vertical row index (0..4 from top to bottom) — used for the fill plot. */
   row: number;
 }
 
-// Coordinates derived from `assets/agent-harbor-logo.svg`. Each entry maps a
-// dot center from the 261×261 logo space to the [-1, 1] normalized space:
+// Coordinates derived from the website logo. Each entry maps a dot center
+// from the 261×261 logo space to the [-1, 1] normalized space:
 //   normalized = (logo_coord - 130.5) / 130.5.
 const AH_LOGO_DOTS: readonly AhDot[] = [
   // Row 0 — top
   { x: 0, y: -0.82, row: 0 },
   // Row 1
-  { x: -0.406, y: -0.406, accent: true, row: 1 },
+  { x: -0.406, y: -0.406, row: 1 },
   { x: 0, y: -0.406, row: 1 },
   { x: 0.406, y: -0.406, row: 1 },
   // Row 2 — middle
@@ -246,8 +252,6 @@ const AH_LOGO_DOTS: readonly AhDot[] = [
 ];
 
 const AH_ROW_COUNT = 5;
-/** Brand cyan retained for the accent dot regardless of activity state. */
-const AH_ACCENT_COLOR = '#00fff7';
 
 /**
  * Implicit "plot" — when `nearTarget` is showing live history, brighten dots
@@ -275,24 +279,39 @@ function rowOpacityForFillLevel(row: number, fillLevel: number, dimFloor: number
 }
 
 /**
- * Map a TrayActivity to a fill-level in [0, 1] for the implicit plot.
- * Average the recent rate history and normalize to the [0.7, 1.3] ratio
- * window — `nearTarget` lives in [0.75, 1.25], so a target rate puts the
- * fill at the middle of the window (≈ middle row), while values at the
- * window edges fully fill or fully drain the constellation.
+ * Map a TrayActivity to a fill-level in [0, 1] following the "full container"
+ * metaphor: the icon is fully colorized when at or above target, fades
+ * upward when below, and is fully empty when idle.
+ *
+ *   rate / target ≥ 1   → fill 1.0 (whole constellation lit)
+ *   rate at target      → fill 1.0
+ *   rate at half target → fill 0.5 (bottom half lit)
+ *   rate 0 / idle       → fill 0.0 (only the very bottom row lit at edges)
+ *
+ * If the user has not configured a target (`targetTokensPerSec <= 0`) we
+ * return `null`, which the renderer treats as "no plot — every dot lit"
+ * (graceful degradation; we don't punish the user for no target).
+ *
+ * `rateHistory` is preferred when supplied (averaged over the last 8 samples
+ * for stability), but the renderer falls back to `tokensPerSec` so the plot
+ * works the moment the data feed connects, before any history accumulates.
  */
 function computeFillLevel(activity: TrayActivity): number | null {
   const target = activity.targetTokensPerSec;
   if (!(target > 0)) return null;
+
+  // Idle states (no active agents) are explicitly empty, regardless of any
+  // residual tokensPerSec the data feed might still be reporting.
+  if (activity.activeAgents <= 0) return 0;
+
   const samples =
     activity.rateHistory && activity.rateHistory.length >= 2
-      ? activity.rateHistory.slice(-8) // average the last few samples for stability
+      ? activity.rateHistory.slice(-8)
       : null;
-  if (!samples) return null;
-  const avg = samples.reduce((a, b) => a + b, 0) / samples.length;
-  const ratio = avg / target;
-  // [0.7, 1.3] → [0, 1]. Clamp.
-  return Math.max(0, Math.min(1, (ratio - 0.7) / 0.6));
+  const rate = samples
+    ? samples.reduce((a, b) => a + b, 0) / samples.length
+    : activity.tokensPerSec;
+  return Math.max(0, Math.min(1, rate / target));
 }
 
 /**
@@ -301,14 +320,18 @@ function computeFillLevel(activity: TrayActivity): number | null {
  * via `nativeImage.createFromDataURL`.
  *
  * Visual structure:
- *   - The Agent Harbor 13-dot constellation, tinted to the activity state's
- *     color (with the cyan accent dot retaining brand cyan). Pulse animation
- *     modulates all dots' alpha together.
- *   - When `nearTarget` is showing live `rateHistory`, dot opacities vary by
- *     row to encode an implicit "fill level" plot — no separate chart line is
- *     drawn; the constellation itself becomes the chart.
+ *   - The Agent Harbor 13-dot constellation, all dots tinted with the same
+ *     color: the activity state's color by default, or `monochromeColor`
+ *     when supplied (used on macOS to follow the menu-bar grayscale
+ *     convention). Pulse animation modulates all dots' alpha together.
+ *   - The "full container" implicit plot: dot opacities vary by row to
+ *     encode how close the current rate is to target. At target the whole
+ *     constellation is fully lit; below target, top rows fade toward the
+ *     dim floor; idle is fully empty (only the bottom row anchors). The
+ *     constellation itself becomes the chart — no overlay.
  *   - A small bottom-right badge with the agent count (or none if 0). The
- *     badge has a white outer ring so it stays crisp against any state color.
+ *     badge keeps its colored design even on macOS (Bartender pattern: a
+ *     small colored status pip on a monochrome glyph base).
  */
 export function buildActivitySvg(
   activity: TrayActivity,
@@ -317,7 +340,8 @@ export function buildActivitySvg(
 ): string {
   const size = options.size ?? 22;
   const phase = options.phase ?? 0;
-  const color = ACTIVITY_COLORS[state];
+  const stateColor = ACTIVITY_COLORS[state];
+  const dotColor = options.monochromeColor ?? stateColor;
   const pulseAlpha = computeAlpha(state, phase);
 
   // Constellation geometry: dots fit a square of (size - 2*padding), centered.
@@ -328,23 +352,21 @@ export function buildActivitySvg(
   const cx = size / 2;
   const cy = size / 2;
 
-  // Implicit fill-level plot — only when nearTarget AND rate history present.
-  // Otherwise every dot renders at full opacity (modulated only by the pulse).
-  const fillLevel =
-    state === 'nearTarget' && activity.rateHistory && activity.rateHistory.length >= 2
-      ? computeFillLevel(activity)
-      : null;
-  // Dim floor for the implicit plot. We keep the floor low enough (≈0.30) that
-  // a dim row reads as visibly different from a lit row at native 22px — at
-  // ~1.8px radius per dot, smaller opacity gaps disappear entirely. Going
-  // below 0.30 makes dim dots feel "broken" rather than "quiet".
+  // The "full container" plot applies to *every* state: idle = empty
+  // (everything dim), at-target = full (everything lit), in-between =
+  // partial fill rising through the rows. When the user has not configured
+  // a target the renderer skips the plot and lights all dots uniformly.
+  const fillLevel = computeFillLevel(activity);
+  // Dim floor: opacity of dots above the fill line. Kept at ≈0.30 so a dim
+  // dot reads as visibly different from a lit dot at native 22px — going
+  // lower makes the icon feel "broken" rather than "quiet"; going higher
+  // erases the contrast altogether.
   const PLOT_DIM_FLOOR = 0.3;
 
   let dotsMarkup = '';
   for (const dot of AH_LOGO_DOTS) {
     const x = cx + dot.x * halfExtent;
     const y = cy + dot.y * halfExtent;
-    const dotColor = dot.accent ? AH_ACCENT_COLOR : color;
     const rowOpacity =
       fillLevel === null ? 1 : rowOpacityForFillLevel(dot.row, fillLevel, PLOT_DIM_FLOOR);
     const alpha = pulseAlpha * rowOpacity;

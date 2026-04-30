@@ -404,17 +404,35 @@ test.describe('buildActivitySvg', () => {
     expect(svg).toContain('viewBox="0 0 22 22"');
   });
 
-  test('renders the AH constellation — 13 dots (12 + 1 cyan accent)', () => {
+  test('renders the AH constellation — 13 uniformly-tinted dots', () => {
+    // NOTE: the activity used here has agents > 0 AND rate at target so the
+    // fill plot lights every dot at full opacity. With no fill plot active,
+    // every dot uses the same state color in the SVG.
     const svg = buildActivitySvg(baseActivity, 'stalled', { size: 22 });
-    // Constellation has 12 state-colored dots + 1 cyan accent + 2 badge circles
-    // (white ring + dark body) for a non-zero agent count = 15 total.
+    // Constellation has 13 state-colored dots + 2 badge circles (white ring
+    // + dark body) for a non-zero agent count = 15 total.
     const circleCount = (svg.match(/<circle /g) ?? []).length;
     expect(circleCount).toBeGreaterThanOrEqual(13);
-    // Cyan accent dot is always brand cyan, regardless of state.
-    expect(svg.toLowerCase()).toContain('fill="#00fff7"');
-    // 12 of the 13 dots use the state color.
+    // Every constellation dot uses the state color (no per-dot accent).
     const stateDotMatches = svg.match(new RegExp(`fill="${ACTIVITY_COLORS.stalled}"`, 'gi')) ?? [];
-    expect(stateDotMatches.length).toBe(12);
+    expect(stateDotMatches.length).toBe(13);
+  });
+
+  test('monochromeColor option overrides the per-state hue (used on macOS)', () => {
+    // On macOS we follow the menu-bar grayscale convention: dots render in
+    // black on light appearance and white in dark. The state info is then
+    // conveyed by fill level + pulse alone.
+    const svg = buildActivitySvg(baseActivity, 'nearTarget', {
+      size: 22,
+      monochromeColor: '#000000',
+    });
+    // No state-colored dots when monochromeColor is set.
+    expect(svg).not.toContain(`fill="${ACTIVITY_COLORS.nearTarget}"`);
+    // Every constellation dot is the override color.
+    const monoMatches = svg.match(/fill="#000000"/gi) ?? [];
+    expect(monoMatches.length).toBe(13);
+    // Badge keeps its colored design (dark body remains dark).
+    expect(svg).toContain('fill="#0f172a"');
   });
 
   test('renders a badge for non-zero agent counts', () => {
@@ -485,13 +503,14 @@ test.describe('implicit fill-level plot', () => {
     return out;
   }
 
-  test('fills all rows uniformly when no rateHistory is supplied', () => {
+  test('uses tokensPerSec when rateHistory is missing (fill plot still active)', () => {
+    // With agents=4 and rate=100/target=100, fill = 1.0 — every dot fully lit.
     const svg = buildActivitySvg(
       { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target },
       'nearTarget',
     );
     const opacities = dotOpacities(svg, ACTIVITY_COLORS.nearTarget);
-    expect(opacities.length).toBe(12);
+    expect(opacities.length).toBe(13);
     for (const a of opacities) expect(a).toBeCloseTo(1, 5);
   });
 
@@ -532,41 +551,82 @@ test.describe('implicit fill-level plot', () => {
     }
   });
 
-  test('plot only applies at nearTarget — never at alarm/celebratory states', () => {
-    // The implicit plot is reserved for the calm zone. Other states use
-    // pulse + color exclusively, so every dot stays at full opacity (or the
-    // pulse-modulated value) without per-row variation.
-    const history = [60, 70, 80, 90, 100, 110, 120, 130];
-    const states: ActivityState[] = [
-      'stalled',
-      'low',
-      'belowTarget',
-      'aboveTarget',
-      'idleFresh',
-      'idleSettling',
-      'idleCalm',
+  test('"full container" plot applies to every state with active agents', () => {
+    // The fill metaphor is universal: idle = empty, near-target = full.
+    // For all active-agent states the plot reads the rate vs target ratio.
+    // Stalled is a special case: agents > 0 but rate ≈ 0 → empty container.
+    const cases: Array<{
+      state: ActivityState;
+      agents: number;
+      rate: number;
+      expectFull: boolean;
+    }> = [
+      { state: 'stalled', agents: 2, rate: 0, expectFull: false },
+      { state: 'low', agents: 1, rate: 15, expectFull: false },
+      { state: 'belowTarget', agents: 3, rate: 50, expectFull: false },
+      { state: 'nearTarget', agents: 4, rate: 100, expectFull: true },
+      { state: 'aboveTarget', agents: 5, rate: 160, expectFull: true },
     ];
-    for (const s of states) {
+    for (const c of cases) {
       const svg = buildActivitySvg(
-        { activeAgents: 1, tokensPerSec: 90, targetTokensPerSec: target, rateHistory: history },
-        s,
+        { activeAgents: c.agents, tokensPerSec: c.rate, targetTokensPerSec: target },
+        c.state,
       );
-      const opacities = dotOpacities(svg, ACTIVITY_COLORS[s]);
-      // Every dot has identical opacity (no per-row variation).
-      const unique = new Set(opacities.map(o => o.toFixed(4)));
-      expect(unique.size).toBe(1);
+      const opacities = dotOpacities(svg, ACTIVITY_COLORS[c.state]);
+      expect(opacities.length).toBe(13);
+      if (c.expectFull) {
+        // At/over target → every dot fully lit.
+        for (const a of opacities) expect(a).toBeCloseTo(1, 5);
+      } else {
+        // Below target → at least one dim row exists (top of constellation).
+        const hasDim = opacities.some(a => a < 0.99);
+        const hasLit = opacities.some(a => a > 0.99);
+        expect(hasDim).toBe(true);
+        // Stalled (rate=0) leaves only the very bottom row near full; row 4
+        // sits exactly at the fill boundary at fillLevel=0.
+        if (c.state !== 'stalled') expect(hasLit).toBe(true);
+      }
     }
   });
 
-  test('falls back gracefully when history is empty or has fewer than 2 samples', () => {
+  test('idle states render as empty containers regardless of color', () => {
+    // The "full container" promise: when no agents are running, the icon is
+    // visibly empty — only the bottom row anchors. Active/at-target reads as
+    // a clearly different shape, so the user can spot idle at a glance.
+    const idleStates: ActivityState[] = ['idleFresh', 'idleSettling', 'idleCalm'];
+    for (const s of idleStates) {
+      const svg = buildActivitySvg(
+        { activeAgents: 0, tokensPerSec: 0, targetTokensPerSec: target },
+        s,
+      );
+      const opacities = dotOpacities(svg, ACTIVITY_COLORS[s]);
+      // At fill=0, every row except the very bottom sits above the fill line.
+      const dimCount = opacities.filter(a => a < 0.99).length;
+      expect(dimCount).toBeGreaterThan(opacities.length / 2);
+    }
+  });
+
+  test('falls back to fully lit when target is not configured', () => {
+    // Without a target, the fill metaphor doesn't apply — we render every
+    // dot at full brightness rather than guessing what the user wants.
+    const svg = buildActivitySvg(
+      { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: 0 },
+      'nearTarget',
+    );
+    const opacities = dotOpacities(svg, ACTIVITY_COLORS.nearTarget);
+    expect(opacities.length).toBe(13);
+    for (const a of opacities) expect(a).toBeCloseTo(1, 5);
+  });
+
+  test('history-empty / single-sample fallbacks use tokensPerSec', () => {
     for (const history of [[], [100]]) {
       const svg = buildActivitySvg(
         { activeAgents: 4, tokensPerSec: 100, targetTokensPerSec: target, rateHistory: history },
         'nearTarget',
       );
       const opacities = dotOpacities(svg, ACTIVITY_COLORS.nearTarget);
-      // No plot → all 12 state-colored dots at full opacity.
-      expect(opacities.length).toBe(12);
+      // tokensPerSec=100 / target=100 → fill 1.0 → all lit.
+      expect(opacities.length).toBe(13);
       for (const a of opacities) expect(a).toBeCloseTo(1, 5);
     }
   });

@@ -151,8 +151,15 @@ function buildCompositeSvg(): string {
   const sparklineTableHeight = labelHeaderH + rowHeight;
   const numSparklineCols = SPARKLINE_VARIANTS.length;
 
+  // macOS monochrome row at the bottom — dot color overridden to black on a
+  // light bg and white on a dark bg, mirroring how the Electron app renders
+  // the icon on macOS where the menu-bar convention is grayscale.
+  const macRowTop = sparklineRowTop + sparklineTableHeight + 60;
+  const macTableHeight = labelHeaderH + rowHeight;
+  const macStates: ActivityState[] = ['idleCalm', 'belowTarget', 'nearTarget', 'aboveTarget'];
+
   const totalWidth = margin.left + tableWidth + margin.right;
-  const totalHeight = sparklineRowTop + sparklineTableHeight + margin.bottom;
+  const totalHeight = macRowTop + macTableHeight + margin.bottom;
 
   // Background: split vertically — left half light, right half dark — so we
   // can see the icons against both menu-bar / taskbar contexts at once.
@@ -254,6 +261,61 @@ function buildCompositeSvg(): string {
     return native + zoom;
   }).join('');
 
+  // macOS monochrome row — same fixtures as the main state table but rendered
+  // with `monochromeColor` set to mirror the Electron tray's macOS path
+  // (black on light appearance, white on dark).
+  const macHeader =
+    `<text x="${margin.left}" y="${macRowTop - 24}" font-family="${fontFamily}" font-size="14" font-weight="700" fill="#0f172a">macOS monochrome rendering</text>` +
+    `<text x="${margin.left}" y="${macRowTop - 8}" font-family="${fontFamily}" font-size="11" fill="#475569">macOS menu bars conventionally use grayscale icons. The constellation renders in #000 on light bg and #fff on dark bg; state info is conveyed by fill level + pulse cadence + the colored badge alone.</text>`;
+  const macColumnHeaders = macStates
+    .map((s, i) => {
+      const cx =
+        tableLeft + i * (tableWidth / macStates.length) + tableWidth / macStates.length / 2;
+      return `<text x="${cx}" y="${macRowTop + 18}" font-family="${fontFamily}" font-size="12" font-weight="600" fill="#0f172a" text-anchor="middle">${s}</text>`;
+    })
+    .join('');
+  const macCells = macStates
+    .map((s, i) => {
+      const activity = STATE_FIXTURES[s];
+      const cellLeft = tableLeft + i * (tableWidth / macStates.length);
+      const nativeX = cellLeft + 30;
+      const zoomX = cellLeft + 80;
+      const iconY = macRowTop + labelHeaderH + 5;
+      // Light half of the canvas → black; dark half → white. We render BOTH
+      // here for direct comparison.
+      const lightSvg = buildActivitySvg(activity, s, {
+        size: NATIVE_SIZE,
+        phase: 0,
+        monochromeColor: '#000000',
+      });
+      const lightZoom = buildActivitySvg(activity, s, {
+        size: ZOOM_SIZE,
+        phase: 0,
+        monochromeColor: '#000000',
+      });
+      const darkSvg = buildActivitySvg(activity, s, {
+        size: NATIVE_SIZE,
+        phase: 0,
+        monochromeColor: '#ffffff',
+      });
+      const darkZoom = buildActivitySvg(activity, s, {
+        size: ZOOM_SIZE,
+        phase: 0,
+        monochromeColor: '#ffffff',
+      });
+      // Cell is split visually too: native+zoom black on left half, white on right
+      // half. The whole gallery's split background means each side already shows
+      // the icon against its own bg.
+      const splitMid = splitX;
+      const isLeft = nativeX + ZOOM_SIZE < splitMid;
+      const isRight = nativeX > splitMid;
+      const useDark = isRight && !isLeft;
+      const native = `<g transform="translate(${nativeX},${iconY + (ZOOM_SIZE - NATIVE_SIZE) / 2})">${unwrap(useDark ? darkSvg : lightSvg)}</g>`;
+      const zoom = `<g transform="translate(${zoomX},${iconY})">${unwrap(useDark ? darkZoom : lightZoom)}</g>`;
+      return native + zoom;
+    })
+    .join('');
+
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${totalWidth}" height="${totalHeight}" viewBox="0 0 ${totalWidth} ${totalHeight}">
   <!-- Split background: left light, right dark -->
   <rect x="0" y="0" width="${splitX}" height="${totalHeight}" fill="#f8fafc"/>
@@ -267,6 +329,9 @@ function buildCompositeSvg(): string {
   ${sparklineHeader}
   ${sparklineColumnHeaders}
   ${sparklineCells}
+  ${macHeader}
+  ${macColumnHeaders}
+  ${macCells}
 </svg>`;
 }
 
