@@ -303,6 +303,18 @@ This milestone is the safe default path for Claude Code and Codex subscription f
     - mark the exhausted account `limited` or equivalent with observed reset metadata when the native error includes it;
     - exclude limited and already-attempted accounts from the active failover chain;
     - record structured session events for limit detection, session-state discovery, transplant, native resume, and all-accounts-exhausted.
+  - Add AH-aware native resume:
+    - add `ah agent resume --agent <agent> [--account <account>] <session-id>` for same-agent native sessions;
+    - resolve native resume requests against AH-managed account homes before global native homes;
+    - launch the official native CLI with the correct isolated account home and first-party resume arguments;
+    - preserve the session's recorded working directory unless `--working-copy` overrides it;
+    - report ambiguity when a session id exists under multiple accounts and `--account` was omitted.
+  - Add native session lineage metadata:
+    - write an AH-owned lineage record during initial supervised session discovery;
+    - update the lineage record during transplant preparation, target-account restart, and successful resumed-session discovery;
+    - store source account, source native home, source transcript path, target account, target native home, target transcript/session id, working directory, failover reason, and timestamps;
+    - prefer the latest successful failover target when `ah agent resume` receives the original source session id;
+    - preserve failed lineage attempts with enough paths to support manual recovery.
   - TUI integration:
     - keep the user in the same AH session view while the native process restarts;
     - show a compact status line such as `Claude limit hit for work; continuing with personal`;
@@ -345,6 +357,7 @@ This milestone is the safe default path for Claude Code and Codex subscription f
   - Add an E2E test with two same-agent fake accounts where the first mock invocation emits an eligible limit after accepting a prompt, AH transplants native session state, restarts the second mock invocation, and the second mock reports that it resumed the transplanted state without receiving the full transcript as a first prompt.
   - Add negative E2E fixtures for Claude errors outside Usage limits, proving no failover occurs.
   - Add a negative E2E fixture for `API Error: Server is temporarily limiting requests`, proving no failover occurs on this non-quota throttle.
+  - Add resume E2E fixtures where a mock Claude or Codex session is started under one AH account home, failed over to another account home, and then resumed through `ah agent resume` using the original user-visible session id.
   - Each test creates a unique log file containing full mock stdout/stderr, transcript paths, account labels, and session events. On failure, print only log paths and sizes.
 
 - **Red/Green Verification:**
@@ -372,6 +385,14 @@ This milestone is the safe default path for Claude Code and Codex subscription f
   - [x] Red: `native_failover_restarts_with_next_same_agent_account_codex` fails until the same behavior works for mock Codex rollout transcripts. Green: same-agent Codex→Codex failover completes through transplanted rollout state.
   - [x] Red: `native_failover_exhausted_accounts_reports_attempts` fails until all-candidates-exhausted returns the original limit plus attempted account labels. Green: no cross-agent or repeated-account retry occurs.
   - [x] Red: `native_restart_loop_runs_next_account_after_limit` fails until the generic native launcher loop automatically runs the primary account, observes a usage-limit result, prepares native resume for the backup, and reruns the same agent with the backup account. Green: event order includes start, limit detection, native resume preparation, restart, and completion.
+  - [ ] Red: `native_session_lineage_records_initial_claude_session` fails until supervised Claude startup records source account, isolated native home, working directory, native session id, and transcript path in AH-owned lineage metadata. Green: the lineage record can be loaded without parsing Claude's global home.
+  - [ ] Red: `native_session_lineage_updates_after_claude_failover` fails until Claude failover records both the exhausted source account and the resumed target account. Green: the lineage maps the original session id to the latest successful target account and target transcript/session path.
+  - [ ] Red: `agent_resume_uses_account_home_for_native_session` fails until `ah agent resume --agent claude --account personal <session-id>` launches the native `claude --resume <session-id>` command with `HOME` set to the matching AH account home. Green: the mock native agent proves the global home was not used.
+  - [ ] Red: `agent_resume_prefers_failover_target_lineage` fails until `ah agent resume --agent claude <original-session-id>` resumes the target account created by failover instead of the exhausted source account. Green: the mock resumed process observes the target account home and target transcript.
+  - [ ] Red: `agent_resume_reports_ambiguous_session_without_account` fails until a session id present under multiple accounts returns an actionable ambiguity error. Green: adding `--account` selects the intended account.
+  - [ ] Red: `agent_resume_preserves_recorded_working_directory` fails until manual resume starts in the cwd recorded for the native session lineage. Green: `--working-copy in-place` or an explicit cwd override changes the cwd only when requested.
+  - [ ] Red: `agent_resume_does_not_transplant_or_copy_by_default` fails until manual resume is read-only with respect to native transcript files and credential files. Green: resume only launches the native CLI under the selected account home.
+  - [ ] Red: `agent_resume_supports_codex_lineage` fails until Codex rollout lineage resolves to `codex resume <session-id>` under the correct AH account home. Green: mock Codex resumes from the account-scoped rollout file and does not use newest-file heuristics.
   - [x] Red: `native_failover_does_not_route_default_subscription_through_proxy` fails until default Claude/Codex subscription failover bypasses `llm-api-proxy`. Green: the effective failover-mode resolver returns `native-restart` for guarded subscriptions unless an acknowledged override exists.
   - [x] Red: `explicit_acknowledged_proxy_override_routes_through_proxy` fails until an acknowledged proxy-compatible override still uses `llm-api-proxy`. Green: the effective failover-mode resolver returns `proxy-switch` only for the acknowledged override.
   - [x] Red: TUI/same-view integration test fails until restart status and continued output appear in the same AH session output stream. Green: the view preserves scrollback-visible output and exposes the failover chain through the compact restart status line.

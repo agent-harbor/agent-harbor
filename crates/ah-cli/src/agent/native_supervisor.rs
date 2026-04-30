@@ -151,6 +151,7 @@ pub struct NativeCliSupervisor {
     terminal_config: TerminalExecConfig,
     stream_to_terminal: bool,
     codex_rate_limit_telemetry: Vec<(String, CodexRateLimitTelemetry)>,
+    ah_session_id: Option<String>,
 }
 
 impl NativeCliSupervisor {
@@ -185,7 +186,12 @@ impl NativeCliSupervisor {
             base_config,
             stream_to_terminal,
             codex_rate_limit_telemetry: Vec::new(),
+            ah_session_id: None,
         })
+    }
+
+    pub fn set_ah_session_id(&mut self, session_id: Option<String>) {
+        self.ah_session_id = session_id;
     }
 
     pub fn codex_rate_limit_telemetry(&self) -> &[(String, CodexRateLimitTelemetry)] {
@@ -197,6 +203,23 @@ impl NativeCliSupervisor {
         account: &NativeFailoverAccount,
         resume: Option<&ResumeFailoverDecision>,
     ) -> Result<PreparedNativeCommand> {
+        if let Some(ResumeFailoverDecision::NativeTransplant { copied_paths }) = resume {
+            if let Err(error) = crate::agent::resume::record_failover_lineage(
+                self.agent_software,
+                &account.label,
+                &account.home,
+                copied_paths,
+            )
+            .await
+            {
+                debug!(
+                    account = %account.label,
+                    error = %error,
+                    "failed to update native session lineage before resume"
+                );
+            }
+        }
+
         let mut config = self.base_config.clone();
         config.home_dir = account.home.clone();
         config.copy_credentials = false;
@@ -391,12 +414,50 @@ impl NativeCliSupervisor {
         match self.native_agent {
             NativeFailoverAgent::Claude => {
                 let session_ref = discover_claude_session_by_pid(&account.home, pid).await?;
+                if let Err(error) = crate::agent::resume::record_initial_lineage(
+                    self.agent_software,
+                    &account.label,
+                    &account.home,
+                    &session_ref.session_id,
+                    &session_ref.transcript,
+                    Some(&session_ref.cwd),
+                    self.ah_session_id.as_deref(),
+                )
+                .await
+                {
+                    debug!(
+                        account = %account.label,
+                        session_id = %session_ref.session_id,
+                        error = %error,
+                        "failed to record Claude native session lineage"
+                    );
+                }
                 Ok(claude_native_session_state(&session_ref))
             }
             NativeFailoverAgent::Codex => {
                 let open_files = list_open_files_for_pid(pid).await?;
                 let session_ref =
                     discover_codex_session_from_open_files(&account.home, pid, open_files).await?;
+                if let Some(session_id) = &session_ref.session_id {
+                    if let Err(error) = crate::agent::resume::record_initial_lineage(
+                        self.agent_software,
+                        &account.label,
+                        &account.home,
+                        session_id,
+                        &session_ref.rollout_path,
+                        session_ref.cwd.as_deref(),
+                        self.ah_session_id.as_deref(),
+                    )
+                    .await
+                    {
+                        debug!(
+                            account = %account.label,
+                            session_id = %session_id,
+                            error = %error,
+                            "failed to record Codex native session lineage"
+                        );
+                    }
+                }
                 Ok(codex_native_session_state(&session_ref))
             }
         }

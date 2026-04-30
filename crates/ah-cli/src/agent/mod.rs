@@ -13,6 +13,7 @@ pub mod fs;
 pub mod fuzzy_select;
 pub mod models;
 pub mod native_supervisor;
+pub mod resume;
 pub mod start;
 pub mod status;
 pub mod workspace;

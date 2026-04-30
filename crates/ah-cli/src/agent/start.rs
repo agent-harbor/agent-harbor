@@ -1991,6 +1991,7 @@ impl AgentStartArgs {
         };
 
         let mut supervisor = NativeCliSupervisor::new(agent_software, agent, config, true)?;
+        supervisor.set_ah_session_id(self.session_id.clone());
         let run =
             run_native_restart_failover(native_agent, initial, failover_accounts, &mut supervisor)
                 .await
@@ -2045,6 +2046,15 @@ impl AgentStartArgs {
                 }
                 _ => {}
             }
+        }
+
+        if let Some(hint) =
+            crate::agent::resume::latest_resume_hint(agent_software, Some(&run.final_account))
+                .await?
+        {
+            use std::io::Write;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "\nResume this AH-managed session with:\n{hint}")?;
         }
 
         if run.exit_code == 0 {

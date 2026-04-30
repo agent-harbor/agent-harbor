@@ -178,6 +178,7 @@ async fn main() -> Result<()> {
                 args.ah_lib = ah_lib.clone();
                 args.run().await
             }
+            AgentCommands::Resume(ref args) => args.clone().run().await,
             AgentCommands::Models(ref args) => {
                 let mut args = args.clone();
                 // Apply global --json flag

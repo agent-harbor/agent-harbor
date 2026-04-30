@@ -650,6 +650,63 @@ Implementation must verify the actual resume mechanism for each agent before shi
 
 If native transplant or resume fails, AH falls back to prompt-based full transcript injection. If that fallback also fails, including when the transcript is too large, AH stops and surfaces a recoverable failover error rather than summarizing. The error must include the exhausted account, attempted next account, transplant/resume failure reason, prompt-injection failure reason, and preserved session/transcript paths so the user can retry manually.
 
+### AH-Aware Native Resume
+
+Native agent resume hints are not sufficient once AH account isolation and failover are involved. A first-party CLI may print a command such as `claude --resume <session-id>`, but that command searches the caller's current native home. AH runs each stored account under an isolated account home, so a plain shell resume may look in the user's global `~/.claude` or `~/.codex` directory instead of the account home that owns the session.
+
+Failover adds another complication: after Claude→Claude or Codex→Codex restart failover, the visible original session id may refer to the exhausted source account's transcript, while the useful continuation may have been transplanted and resumed under the target account home. Users need an AH command that resolves the correct account home and continuation target without requiring manual `HOME=...` reconstruction.
+
+Add:
+
+```bash
+ah agent resume \
+  --agent claude \
+  --account work \
+  <session-id>
+```
+
+The command should also support lookup without an explicit account when the session id is unique:
+
+```bash
+ah agent resume --agent claude <session-id>
+```
+
+Behavior:
+
+- Resolve the requested native session id against AH-managed account homes before falling back to global native homes.
+- Search the native session lineage index written by `ah agent start` and native failover before searching filesystem paths directly.
+- If the session was failed over, resume the latest successful continuation account by default, not the exhausted source account.
+- Print a clear ambiguity error if the same native session id exists in more than one AH account home and `--account` was omitted.
+- Launch the official native agent CLI with the correct isolated home and first-party resume arguments.
+- Preserve the working directory recorded for the session unless the user passes an explicit `--working-copy` override.
+- Never copy credentials or transcript files during a manual resume unless the user explicitly asks for repair or transplant.
+- Emit the exact native command context in verbose/debug output with secrets and token-bearing paths redacted.
+
+The session lineage index should be AH-owned metadata, not a native agent file. It should record:
+
+- AH session id, if available;
+- native agent family;
+- original user-visible native session id;
+- source account;
+- source native home;
+- source transcript path;
+- failover target account, if any;
+- target native home;
+- target native session id or transcript path after resume, if the native agent creates a new id;
+- working directory;
+- created/updated timestamps;
+- failover reason and reset metadata when known.
+
+The index should be updated at these points:
+
+- initial native session discovery during supervised `ah agent start`;
+- native session transplant preparation;
+- target account restart;
+- successful resumed-session discovery after restart;
+- recoverable failure, preserving enough paths for manual inspection.
+
+This command is same-agent only in v1. It does not provide cross-agent context swapping; that belongs to the separate context-bundle workflow.
+
 ### Red/Green TDD Path
 
 Each behavior starts as a failing or pending test that demonstrably fails when enabled, then implementation turns that test green:
@@ -659,5 +716,7 @@ Each behavior starts as a failing or pending test that demonstrably fails when e
 - `subscription_proxy_switch_requires_acknowledgement`
 - `native_session_transplant_preserves_resume_state`
 - `native_failover_restarts_with_next_same_agent_account`
+- `agent_resume_uses_account_home_for_native_session`
+- `agent_resume_prefers_failover_target_lineage`
 
 Use a `mock-native-agent` fixture to exercise failover without real provider limits. The fixture writes Claude/Codex-shaped session files into a fake home, emits configured limit messages through controls such as `AH_TEST_AGENT_LIMIT_SIGNAL=claude_session_limit`, writes Codex `token_count.rate_limits` records for telemetry-gated tests, and proves the restarted mock agent loaded the transplanted native session rather than receiving the whole transcript as a first prompt.
