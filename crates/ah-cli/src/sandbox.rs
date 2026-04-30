@@ -3826,7 +3826,24 @@ fn cleanup_prepared_workspace(
         return;
     }
 
-    match ah_fs_snapshots::provider_for(workspace_path) {
+    // Select provider based on cleanup token prefix, not filesystem auto-detection.
+    // On ZFS hosts, provider_for() would always return ZFS even for git/btrfs workspaces.
+    let provider: Result<Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>, _> =
+        if cleanup_token.starts_with("git:") {
+            Ok(Box::new(ah_fs_snapshots::GitProvider::new()))
+        } else if cleanup_token.starts_with("zfs:") {
+            Ok(Box::new(ah_fs_snapshots::ZfsProvider::new()))
+        } else if cleanup_token.starts_with("btrfs:") {
+            Ok(Box::new(ah_fs_snapshots::BtrfsProvider::new()))
+        } else if cleanup_token.starts_with("agentfs:") {
+            Ok(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
+        } else {
+            // Unknown prefix — fall back to auto-detection.
+            ah_fs_snapshots::provider_for(workspace_path)
+                .map(|p| p as Box<dyn ah_fs_snapshots_traits::FsSnapshotProvider>)
+        };
+
+    match provider {
         Ok(provider) => {
             if let Err(err) = provider.cleanup(cleanup_token) {
                 tracing::warn!(
