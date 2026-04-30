@@ -377,6 +377,11 @@ path = "tests/agent_session_capture_matrix.rs"
 harness = true
 
 [[test]]
+name = "session_resume_from_ahr"
+path = "tests/session_resume_from_ahr.rs"
+harness = true
+
+[[test]]
 name = "session_format_scenarios"
 path = "tests/session_format_scenarios.rs"
 harness = true
