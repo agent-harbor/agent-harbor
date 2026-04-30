@@ -30,6 +30,7 @@ use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::Server;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -419,8 +420,7 @@ async fn test_recording_replay_pipeline() {
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut found_development_complete = false;
     let mut session_ids: Vec<String> = Vec::new();
-    let mut session_event_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut session_event_counts: HashMap<String, usize> = HashMap::new();
 
     while Instant::now() < deadline && !found_development_complete {
         if let Ok(resp) = http.get(format!("{}/sessions", api_url)).send().await {
@@ -480,8 +480,7 @@ async fn test_recording_replay_pipeline() {
     );
 
     // Record the SSE event counts for each session before shutdown.
-    let mut recorded_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut recorded_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
         let body =
             read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
@@ -537,8 +536,10 @@ async fn test_recording_replay_pipeline() {
         recordings_dir.display()
     );
 
-    // Verify per-session AHR files.
+    // Verify per-session AHR files — every session that received events should
+    // have an AHR file with meaningful content.
     let mut sessions_with_ahr = 0;
+    let mut ahr_event_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
         let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
         if events_ahr.exists() {
@@ -546,19 +547,38 @@ async fn test_recording_replay_pipeline() {
             let ahr_size = std::fs::metadata(&events_ahr)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            info!(
-                "Phase 2: session {} AHR file: {} bytes at {}",
-                sid,
-                ahr_size,
-                events_ahr.display()
-            );
 
             match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
                 Ok(events) => {
+                    let ahr_count = events.len();
+                    ahr_event_counts.insert(sid.clone(), ahr_count);
+
+                    // Count event types in AHR for diagnostics.
+                    let mut type_counts: HashMap<String, usize> = HashMap::new();
+                    for evt in &events {
+                        let t = serde_json::to_value(evt)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("type")
+                                    .and_then(|t| t.as_str())
+                                    .map(String::from)
+                            })
+                            .unwrap_or_else(|| "unknown".to_string());
+                        *type_counts.entry(t).or_default() += 1;
+                    }
+
                     info!(
-                        "Phase 2: session {} has {} events in AHR",
+                        "Phase 2: session {} AHR: {} bytes, {} events {:?}",
+                        sid, ahr_size, ahr_count, type_counts
+                    );
+
+                    // Every AHR file with events should have at least 2 events
+                    // (typically a status + at least one content event).
+                    assert!(
+                        ahr_count >= 2,
+                        "Session {} AHR should have >= 2 events, got {}",
                         sid,
-                        events.len()
+                        ahr_count
                     );
                 }
                 Err(e) => {
@@ -576,8 +596,22 @@ async fn test_recording_replay_pipeline() {
             );
         }
     }
-    info!("Phase 2: {}/{} sessions have AHR files", sessions_with_ahr, session_ids.len());
-    assert!(sessions_with_ahr >= 3, "At least 3 sessions should have AHR files, got {}", sessions_with_ahr);
+    info!(
+        "Phase 2: {}/{} sessions have AHR files",
+        sessions_with_ahr,
+        session_ids.len()
+    );
+
+    // At least 80% of sessions should have AHR files — sessions that received
+    // events must have them persisted.
+    let ahr_pct = (sessions_with_ahr as f64 / session_ids.len() as f64) * 100.0;
+    assert!(
+        ahr_pct >= 80.0,
+        "At least 80% of sessions should have AHR files: {}/{} ({:.0}%)",
+        sessions_with_ahr,
+        session_ids.len(),
+        ahr_pct
+    );
 
     // =========================================================================
     // Phase 3: Restart server and replay events
@@ -635,8 +669,9 @@ async fn test_recording_replay_pipeline() {
         }
 
         // The AHR file is the ground truth. A few late events (emitted during
-        // executor shutdown after the AHR writer is dropped) may not be captured.
-        // We verify that replay returns a non-trivial number of events.
+        // executor shutdown after the AHR writer is dropped) may not be captured
+        // by the live SSE stream. We verify that replay returns a non-trivial
+        // number of events.
         let events_ahr =
             ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
         if events_ahr.exists() {
@@ -650,11 +685,14 @@ async fn test_recording_replay_pipeline() {
         }
     }
 
-    // At least one session should replay events.
+    // Every session with an AHR file should replay events (not just "at least one").
+    let sessions_with_ahr_count = ahr_event_counts.len();
     assert!(
-        replay_success_count > 0,
-        "At least one session should have replayed events after restart, \
-         but none did. Sessions: {:?}",
+        replay_success_count >= sessions_with_ahr_count,
+        "All {} sessions with AHR files should replay events, but only {}/{} did. Sessions: {:?}",
+        sessions_with_ahr_count,
+        replay_success_count,
+        session_ids.len(),
         session_ids
     );
 
@@ -664,28 +702,61 @@ async fn test_recording_replay_pipeline() {
         session_ids.len()
     );
 
-    // Test paginated history endpoint for each session.
+    // Test paginated history endpoint for each session — verify that the API
+    // returns event counts matching the AHR ground truth.
     let mut paginated_success = 0;
     for sid in &session_ids {
+        let events_ahr =
+            ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
+        if !events_ahr.exists() {
+            continue;
+        }
+
+        let ahr_count = ahr_event_counts.get(sid).copied().unwrap_or(0);
+
         let resp = http
-            .get(format!("{}/sessions/{}/events/history?limit=50", api_url2, sid))
+            .get(format!(
+                "{}/sessions/{}/events/history?limit=200",
+                api_url2, sid
+            ))
             .send()
             .await;
         if let Ok(resp) = resp {
             if resp.status().is_success() {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    let event_count = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
-                    let total = body["total_count"].as_u64().unwrap_or(0);
+                    let event_count =
+                        body["events"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let total = body["total_count"].as_u64().unwrap_or(0) as usize;
                     let has_more = body["has_more"].as_bool().unwrap_or(false);
                     info!(
-                        "Phase 3: session {} via history endpoint: {} events (total: {}, has_more: {})",
-                        sid, event_count, total, has_more
+                        "Phase 3: session {} history: {} events (total: {}, has_more: {}), AHR: {}",
+                        sid, event_count, total, has_more, ahr_count
                     );
+
                     if event_count > 0 {
                         paginated_success += 1;
                     }
+
+                    // The paginated endpoint total_count should match the AHR
+                    // event count exactly — both are sourced from the same file.
+                    assert_eq!(
+                        total, ahr_count,
+                        "Session {} API total_count ({}) should match AHR count ({})",
+                        sid, total, ahr_count
+                    );
                 }
+            } else {
+                panic!(
+                    "Phase 3: history endpoint for session {} returned status {}",
+                    sid,
+                    resp.status()
+                );
             }
+        } else {
+            panic!(
+                "Phase 3: failed to send history request for session {}",
+                sid
+            );
         }
     }
 
@@ -695,9 +766,13 @@ async fn test_recording_replay_pipeline() {
         session_ids.len()
     );
 
+    // Every session with an AHR file should return events via the paginated endpoint.
     assert!(
-        paginated_success > 0,
-        "At least one session should return events via the paginated history endpoint"
+        paginated_success >= sessions_with_ahr_count,
+        "All {} sessions with AHR files should return events via paginated endpoint, \
+         but only {} did",
+        sessions_with_ahr_count,
+        paginated_success
     );
 
     // Test pagination cursor: get first page, then use oldest_timestamp to get next page.
@@ -769,8 +844,10 @@ async fn test_recording_replay_pipeline() {
     let evidence = serde_json::json!({
         "sessions": session_ids,
         "recorded_event_counts": recorded_counts,
+        "ahr_event_counts": ahr_event_counts,
         "ahr_files_found": ahr_files.len(),
         "sessions_with_ahr": sessions_with_ahr,
+        "ahr_coverage_pct": ahr_pct,
         "replay_success_count": replay_success_count,
         "paginated_success_count": paginated_success,
     });
@@ -961,8 +1038,7 @@ async fn test_extended_pipeline_recording() {
 
     // Poll for completion — extended pipeline takes longer
     let mut session_ids: Vec<String> = initial_session_ids.clone();
-    let mut session_event_counts: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
+    let mut session_event_counts: HashMap<String, usize> = HashMap::new();
     let mut found_development_complete = false;
     let deadline = Instant::now() + Duration::from_secs(120); // longer timeout for 3 milestones
 
