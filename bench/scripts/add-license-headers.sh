@@ -51,12 +51,13 @@ for f in $FILES; do
   mv "$TEMP" "$f"
   EDITED=$((EDITED + 1))
 
-  # Create a snapshot after each edit (if ah is available in PATH).
-  if command -v ah >/dev/null 2>&1; then
-    if ah agent fs snapshot --name "license-$(basename "$f")" >/dev/null 2>&1; then
+  # Create a snapshot after each edit (if ah is available and a provider is active).
+  # The first attempt determines whether snapshots work; skip the rest if not.
+  if command -v ah >/dev/null 2>&1 && [ "$SNAPSHOT_FAIL" -eq 0 ]; then
+    if ah agent fs snapshot >/dev/null 2>&1; then
       SNAPSHOT_OK=$((SNAPSHOT_OK + 1))
     else
-      SNAPSHOT_FAIL=$((SNAPSHOT_FAIL + 1))
+      SNAPSHOT_FAIL=1
     fi
   fi
 done

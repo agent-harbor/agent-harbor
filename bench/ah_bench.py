@@ -1980,6 +1980,11 @@ def main() -> None:
                     if repo_dir is None:
                         continue
 
+                    # Reset the repo to a clean state before each run so that
+                    # mutating scripts (e.g. add-license-headers) start fresh.
+                    _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
+                    _run_quiet(["git", "-C", str(repo_dir), "clean", "-fdx"])
+
                     result = run_custom_script(script_path, repo_dir, config, ah_binary, work_dir, args.show_output)
                     key = f"{project_name}/{warmup.name}/{config.name}"
                     all_script_results[key] = result
