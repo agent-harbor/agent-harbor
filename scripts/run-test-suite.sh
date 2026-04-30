@@ -57,6 +57,11 @@ echo "TMUX_TEST_SOCKET=$TMUX_TEST_SOCKET"
 # helpful error message (see .config/nextest.toml [script.resource-guard]).
 export AH_TEST_RESOURCE_GUARD=1
 
+# Enable verbose logging in interpose shims so test failures capture full
+# traces. These are only read at runtime by loaded shims — inert otherwise.
+export AGENTFS_INTERPOSE_LOG=1
+export STACKABLE_HOOKS_LOG=1
+
 # ── Resource limits via cgroups ───────────────────────────────────────────
 # Wrap execution in a systemd transient scope to cap memory.  Gracefully
 # falls back to running without limits when systemd-run is not available
