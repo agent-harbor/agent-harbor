@@ -115,7 +115,12 @@ impl GooseSessionWatcher {
 
         // Detect sub-agent activity: Goose can delegate to sub-agents via specific
         // tool names. Check for known sub-agent dispatch patterns in ToolUse events.
-        if let SessionEntryType::ToolUse { ref tool_name, ref tool_id, .. } = event.entry_type {
+        if let SessionEntryType::ToolUse {
+            ref tool_name,
+            ref tool_id,
+            ..
+        } = event.entry_type
+        {
             if Self::is_sub_agent_tool(tool_name) {
                 if let Some(id) = tool_id {
                     event.sub_agent_id = Some(id.clone());

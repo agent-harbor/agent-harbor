@@ -12,7 +12,7 @@
 /// - `AhrOnly`: Minimal storage, higher read latency (decompress on read)
 /// - `SqliteIndexed`: Fast reads via SQLite index, AHR for detail/replay
 /// - `Hybrid`: Full events in both SQLite and AHR (most storage, fastest reads)
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventStoragePolicy {
     /// Events stored only in AHR files (Brotli-compressed).
@@ -23,19 +23,13 @@ pub enum EventStoragePolicy {
     /// Lightweight index in SQLite (event type, timestamp, summary, AHR offset).
     /// Full event details read from AHR file on demand.
     /// Moderate storage (small SQLite rows + AHR), fast list queries.
+    #[default]
     SqliteIndexed,
 
     /// Full event JSON stored in both SQLite and AHR.
     /// Fastest reads (no AHR decompression for event serving).
     /// Highest storage cost (event data duplicated).
     Hybrid,
-}
-
-impl Default for EventStoragePolicy {
-    fn default() -> Self {
-        // Default to SqliteIndexed — good balance of storage and performance
-        Self::SqliteIndexed
-    }
 }
 
 impl EventStoragePolicy {
@@ -93,7 +87,10 @@ mod tests {
 
     #[test]
     fn default_is_sqlite_indexed() {
-        assert_eq!(EventStoragePolicy::default(), EventStoragePolicy::SqliteIndexed);
+        assert_eq!(
+            EventStoragePolicy::default(),
+            EventStoragePolicy::SqliteIndexed
+        );
     }
 
     #[test]
@@ -138,12 +135,18 @@ mod tests {
 
     #[test]
     fn from_str_parsing() {
-        assert_eq!("ahr_only".parse::<EventStoragePolicy>().unwrap(), EventStoragePolicy::AhrOnly);
+        assert_eq!(
+            "ahr_only".parse::<EventStoragePolicy>().unwrap(),
+            EventStoragePolicy::AhrOnly
+        );
         assert_eq!(
             "sqlite_indexed".parse::<EventStoragePolicy>().unwrap(),
             EventStoragePolicy::SqliteIndexed
         );
-        assert_eq!("hybrid".parse::<EventStoragePolicy>().unwrap(), EventStoragePolicy::Hybrid);
+        assert_eq!(
+            "hybrid".parse::<EventStoragePolicy>().unwrap(),
+            EventStoragePolicy::Hybrid
+        );
         assert!("unknown".parse::<EventStoragePolicy>().is_err());
     }
 

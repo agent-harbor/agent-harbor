@@ -30,11 +30,11 @@
 //! ```
 
 use ah_rest_api_contract::SessionEvent as ApiSessionEvent;
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use futures::StreamExt;
 use std::net::SocketAddr;
@@ -133,9 +133,7 @@ async fn start_test_server(db_path: &Path) -> Result<TestServerHandle> {
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -228,10 +226,7 @@ async fn create_task_with_scenario(
         parent_session_id: None,
     };
 
-    let response = client
-        .create_task(&request)
-        .await
-        .context("Failed to create task")?;
+    let response = client.create_task(&request).await.context("Failed to create task")?;
 
     response
         .session_ids
@@ -417,8 +412,7 @@ async fn session_recording_full_pipeline() -> Result<()> {
     let server1 = start_test_server(&db_path).await?;
     let client1 = RestClient::from_url(&server1.url(), AuthConfig::default())?;
 
-    let session_id =
-        create_task_with_scenario(&client1, &scenario_path, &working_dir).await?;
+    let session_id = create_task_with_scenario(&client1, &scenario_path, &working_dir).await?;
     tracing::info!("Phase 1: task created, session_id = {}", session_id);
 
     let recorded_events =
@@ -454,7 +448,10 @@ async fn session_recording_full_pipeline() -> Result<()> {
         if recorded_events.iter().any(|e| event_type(e) == *expected_type) {
             tracing::info!("  [ok] found '{}' event", expected_type);
         } else {
-            tracing::warn!("  [--] '{}' event not present (may be expected)", expected_type);
+            tracing::warn!(
+                "  [--] '{}' event not present (may be expected)",
+                expected_type
+            );
         }
     }
 
@@ -475,7 +472,10 @@ async fn session_recording_full_pipeline() -> Result<()> {
     // Brief pause so async cleanup can flush.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    assert!(db_path.exists(), "Database file should exist after shutdown");
+    assert!(
+        db_path.exists(),
+        "Database file should exist after shutdown"
+    );
     let db_size = std::fs::metadata(&db_path)?.len();
     assert!(db_size > 0, "Database should have content");
     tracing::info!("Phase 2: DB file is {} bytes", db_size);
@@ -485,13 +485,18 @@ async fn session_recording_full_pipeline() -> Result<()> {
     let events_ahr = recordings_dir.join(&session_id).join("events.ahr");
     if events_ahr.exists() {
         let ahr_size = std::fs::metadata(&events_ahr)?.len();
-        tracing::info!("Phase 2: AHR events file is {} bytes at {}", ahr_size, events_ahr.display());
+        tracing::info!(
+            "Phase 2: AHR events file is {} bytes at {}",
+            ahr_size,
+            events_ahr.display()
+        );
         // Try reading it to count events
         match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
             Ok(ahr_events) => {
                 tracing::info!("Phase 2: AHR file contains {} events", ahr_events.len());
                 for (i, evt) in ahr_events.iter().enumerate() {
-                    let t = serde_json::to_value(evt).ok()
+                    let t = serde_json::to_value(evt)
+                        .ok()
                         .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(|s| s.to_string()))
                         .unwrap_or_else(|| "?".to_string());
                     tracing::debug!("  AHR event {}: {}", i, t);
@@ -500,7 +505,10 @@ async fn session_recording_full_pipeline() -> Result<()> {
             Err(e) => tracing::warn!("Phase 2: failed to read AHR: {}", e),
         }
     } else {
-        tracing::warn!("Phase 2: AHR events file NOT FOUND at {}", events_ahr.display());
+        tracing::warn!(
+            "Phase 2: AHR events file NOT FOUND at {}",
+            events_ahr.display()
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -525,7 +533,8 @@ async fn session_recording_full_pipeline() -> Result<()> {
     // Log any missing events for debugging
     if replayed_events.len() < event_count {
         for i in replayed_events.len()..event_count {
-            let rtype = recorded_events.get(i)
+            let rtype = recorded_events
+                .get(i)
                 .and_then(|e| e.get("type"))
                 .and_then(|t| t.as_str())
                 .unwrap_or("?");
@@ -548,28 +557,31 @@ async fn session_recording_full_pipeline() -> Result<()> {
         replayed_events.len(),
         ahr_count,
         "Replayed events should exactly match AHR file contents: got {} vs {} in AHR",
-        replayed_events.len(), ahr_count,
+        replayed_events.len(),
+        ahr_count,
     );
 
     assert!(
         recovery_pct >= 85.0,
         "AHR should capture at least 85% of live events: got {:.1}% ({}/{})",
-        recovery_pct, replayed_events.len(), event_count,
+        recovery_pct,
+        replayed_events.len(),
+        event_count,
     );
 
     // Verify replayed events are internally consistent (ascending timestamps).
     for window in replayed_events.windows(2) {
         let ts0 = window[0].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
         let ts1 = window[1].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
-        assert!(ts1 >= ts0, "Replayed events should be chronologically ordered");
+        assert!(
+            ts1 >= ts0,
+            "Replayed events should be chronologically ordered"
+        );
     }
 
     // Verify that specific content survived the round-trip.
     // Find the first tool_use event (if any) and compare its tool_name field.
-    if let Some(recorded_tu) = recorded_events
-        .iter()
-        .find(|e| event_type(e) == "tool_use")
-    {
+    if let Some(recorded_tu) = recorded_events.iter().find(|e| event_type(e) == "tool_use") {
         let replayed_tu = replayed_events
             .iter()
             .find(|e| event_type(e) == "tool_use")
@@ -667,8 +679,7 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     let client1 = RestClient::from_url(&server1.url(), AuthConfig::default())?;
 
     // --- Task 1 (tool_write_file scenario) ---
-    let session_id_1 =
-        create_task_with_scenario(&client1, &scenario1, &working_dir).await?;
+    let session_id_1 = create_task_with_scenario(&client1, &scenario1, &working_dir).await?;
     tracing::info!("Phase 1: task 1 created, session_id = {}", session_id_1);
 
     let recorded_events_1 =
@@ -684,8 +695,7 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     );
 
     // --- Task 2 (simple_text scenario) ---
-    let session_id_2 =
-        create_task_with_scenario(&client1, &scenario2, &working_dir).await?;
+    let session_id_2 = create_task_with_scenario(&client1, &scenario2, &working_dir).await?;
     tracing::info!("Phase 1: task 2 created, session_id = {}", session_id_2);
 
     let recorded_events_2 =
@@ -715,7 +725,10 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     // Brief pause so async cleanup can flush.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
-    assert!(db_path.exists(), "Database file should exist after shutdown");
+    assert!(
+        db_path.exists(),
+        "Database file should exist after shutdown"
+    );
 
     let recordings_dir = db_path.parent().unwrap().join("recordings");
     let events_ahr_1 = recordings_dir.join(&session_id_1).join("events.ahr");
@@ -794,14 +807,16 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     // Verify AHR captures a reasonable fraction of live events.
     // Short sessions (few events) lose a higher percentage to shutdown artifacts,
     // so the threshold is lower than the single-session test.
-    let recovery_pct_1 =
-        (replayed_events_1.len() as f64 / recorded_events_1.len() as f64) * 100.0;
-    let recovery_pct_2 =
-        (replayed_events_2.len() as f64 / recorded_events_2.len() as f64) * 100.0;
+    let recovery_pct_1 = (replayed_events_1.len() as f64 / recorded_events_1.len() as f64) * 100.0;
+    let recovery_pct_2 = (replayed_events_2.len() as f64 / recorded_events_2.len() as f64) * 100.0;
     tracing::info!(
         "Phase 3: recovery session 1: {:.1}% ({}/{}), session 2: {:.1}% ({}/{})",
-        recovery_pct_1, replayed_events_1.len(), recorded_events_1.len(),
-        recovery_pct_2, replayed_events_2.len(), recorded_events_2.len(),
+        recovery_pct_1,
+        replayed_events_1.len(),
+        recorded_events_1.len(),
+        recovery_pct_2,
+        replayed_events_2.len(),
+        recorded_events_2.len(),
     );
 
     // The critical assertion is that replay matches AHR exactly (already checked above).
@@ -818,17 +833,13 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     );
 
     // Verify replayed events are chronologically ordered within each session.
-    for (label, events) in [("session 1", &replayed_events_1), ("session 2", &replayed_events_2)]
-    {
+    for (label, events) in [
+        ("session 1", &replayed_events_1),
+        ("session 2", &replayed_events_2),
+    ] {
         for window in events.windows(2) {
-            let ts0 = window[0]
-                .get("timestamp")
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
-            let ts1 = window[1]
-                .get("timestamp")
-                .and_then(|t| t.as_u64())
-                .unwrap_or(0);
+            let ts0 = window[0].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
+            let ts1 = window[1].get("timestamp").and_then(|t| t.as_u64()).unwrap_or(0);
             assert!(
                 ts1 >= ts0,
                 "Replayed events for {} should be chronologically ordered",
@@ -841,12 +852,8 @@ async fn multi_session_recording_and_replay() -> Result<()> {
     // scenarios, so at least event types or counts should differ). The
     // tool_write_file scenario should produce tool_use events while simple_text
     // should not.
-    let session1_has_tool_use = replayed_events_1
-        .iter()
-        .any(|e| event_type(e) == "tool_use");
-    let session2_has_tool_use = replayed_events_2
-        .iter()
-        .any(|e| event_type(e) == "tool_use");
+    let session1_has_tool_use = replayed_events_1.iter().any(|e| event_type(e) == "tool_use");
+    let session2_has_tool_use = replayed_events_2.iter().any(|e| event_type(e) == "tool_use");
 
     if session1_has_tool_use && !session2_has_tool_use {
         tracing::info!(

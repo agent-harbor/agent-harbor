@@ -5,7 +5,7 @@
 //
 // Uses portable-pty for cross-platform PTY support and vt100 for terminal state tracking
 
-use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
+use crate::event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput};
 use crate::format::{RecData, RecResize, RecSnapshot, Record};
 use crate::writer::{AhrWriter, now_ns};
 use anyhow::{Context, Result};
@@ -669,12 +669,8 @@ impl RecordingSession {
         expects_snapshot: bool,
     ) -> Result<()> {
         if let Some(ref mut buf) = self.fusion_buffer {
-            let output = buf.register_session_event(
-                tool_use_id,
-                event_kind_tag,
-                payload,
-                expects_snapshot,
-            );
+            let output =
+                buf.register_session_event(tool_use_id, event_kind_tag, payload, expects_snapshot);
             self.write_fusion_output(output)?;
         }
         Ok(())
@@ -855,18 +851,38 @@ impl RecordingSession {
         label: Option<&str>,
         ts_ns: u64,
     ) -> Result<()> {
-        self.process_snapshot_event_with_correlation(snapshot_id, label, ts_ns, None, SnapshotTriggerSource::Hook)
+        self.process_snapshot_event_with_correlation(
+            snapshot_id,
+            label,
+            ts_ns,
+            None,
+            0, // observed_event_idx: not resolved
+        )
     }
 
-    /// Process a snapshot event with optional tool_use_id for fusion correlation.
+    /// Process a snapshot event with tool_use_id correlation.
+    ///
+    /// This is the correlation-aware variant of [`process_snapshot_event`]. When
+    /// a `tool_use_id` is provided, the snapshot can be correlated with session
+    /// file events (e.g., ToolUse entries) via an [`EventFusionBuffer`].
+    ///
+    /// If `tool_use_id` is `None`, this behaves identically to
+    /// [`process_snapshot_event`] (no correlation, observed_event_idx = 0).
+    ///
+    /// The `observed_event_idx` parameter allows the caller to supply the index
+    /// from a completed fusion correlation. Pass `0` when correlation hasn't
+    /// been resolved yet.
+    ///
+    /// [`EventFusionBuffer`]: crate::event_fusion::EventFusionBuffer
     pub fn process_snapshot_event_with_correlation(
         &mut self,
         snapshot_id: u64,
         label: Option<&str>,
         ts_ns: u64,
         tool_use_id: Option<&str>,
-        trigger_source: SnapshotTriggerSource,
+        observed_event_idx: u32,
     ) -> Result<()> {
+        // Get current byte offset from the session
         let current_offset = self.current_byte_offset();
 
         // Update TerminalState with snapshot if available
@@ -880,33 +896,25 @@ impl RecordingSession {
             rts.borrow_mut().record_snapshot(snapshot);
         }
 
-        // Route through fusion buffer if enabled and we have a correlation key
-        if let (Some(ref mut buf), Some(tuid)) = (&mut self.fusion_buffer, tool_use_id) {
-            let output = buf.register_snapshot(
-                tuid,
-                snapshot_id,
-                current_offset,
-                trigger_source,
-            );
-            if !output.is_empty() {
-                for record in output.records {
-                    self.append_record_sync(record)?;
-                }
-                return Ok(());
-            }
-            // If fusion didn't produce output (waiting for session event),
-            // the snapshot will be written later when correlation completes
-            return Ok(());
-        }
-
-        // Direct write (no fusion buffer or no correlation key)
-        let snapshot_record = RecSnapshot::new_without_events(
+        // Write snapshot record to AHR file with event correlation
+        let snapshot_record = RecSnapshot::new(
             ts_ns,
             snapshot_id,
             current_offset,
+            None, // expected_event_idx: filled by FilteredSnapshotPolicy if available
+            observed_event_idx,
             label.unwrap_or_default().to_string(),
         );
         self.append_record_sync(Record::Snapshot(snapshot_record))?;
+
+        if let Some(id) = tool_use_id {
+            debug!(
+                snapshot_id = snapshot_id,
+                tool_use_id = %id,
+                observed_event_idx = observed_event_idx,
+                "Recorded snapshot with tool_use_id correlation"
+            );
+        }
 
         Ok(())
     }

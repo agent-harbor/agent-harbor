@@ -467,7 +467,36 @@ impl OpenCodeSessionWriter {
             }
         }
 
+        // Synthesize error results for dangling tool calls.
+        // A tool call is "dangling" if an assistant message has a tool_calls
+        // entry whose call_id has no matching tool result message.
+        let dangling_call_ids = Self::find_dangling_tool_call_ids(&messages);
+        for call_id in dangling_call_ids {
+            let tool_message =
+                OpenCodeMessage::tool_result(call_id, "Tool execution was interrupted".to_string());
+            messages.push(tool_message);
+        }
+
         messages
+    }
+
+    /// Find tool call IDs that have no matching tool result message.
+    fn find_dangling_tool_call_ids(messages: &[OpenCodeMessage]) -> Vec<String> {
+        let mut call_ids: Vec<String> = Vec::new();
+        let mut result_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for msg in messages {
+            if let Some(tool_calls) = &msg.tool_calls {
+                for tc in tool_calls {
+                    call_ids.push(tc.id.clone());
+                }
+            }
+            if let Some(ref tcid) = msg.tool_call_id {
+                result_ids.insert(tcid.clone());
+            }
+        }
+
+        call_ids.into_iter().filter(|id| !result_ids.contains(id)).collect()
     }
 }
 
@@ -1226,5 +1255,85 @@ mod tests {
             "Timestamp should be valid RFC 3339: {}",
             formatted
         );
+    }
+
+    /// Test that find_dangling_tool_call_ids detects unmatched tool calls.
+    #[test]
+    fn test_find_dangling_tool_call_ids() {
+        let messages = vec![OpenCodeMessage::assistant_with_tools(
+            None,
+            vec![OpenCodeToolCall::new(
+                "call_dangling123".to_string(),
+                "shell".to_string(),
+                r#"{"command":"ls"}"#.to_string(),
+            )],
+            Utc::now(),
+        )];
+
+        let dangling = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
+        assert_eq!(dangling.len(), 1);
+        assert_eq!(dangling[0], "call_dangling123");
+    }
+
+    /// Test that matched tool_call/tool_result pairs are not dangling.
+    #[test]
+    fn test_find_dangling_tool_call_ids_matched() {
+        let messages = vec![
+            OpenCodeMessage::assistant_with_tools(
+                None,
+                vec![OpenCodeToolCall::new(
+                    "call_matched456".to_string(),
+                    "shell".to_string(),
+                    r#"{"command":"ls"}"#.to_string(),
+                )],
+                Utc::now(),
+            ),
+            OpenCodeMessage::tool_result("call_matched456".to_string(), "output".to_string()),
+        ];
+
+        let dangling = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
+        assert!(dangling.is_empty());
+    }
+
+    /// Test that dangling tool call gets a synthetic error result.
+    #[test]
+    fn test_dangling_tool_call_synthesizes_error_result() {
+        let mut messages = vec![OpenCodeMessage::assistant_with_tools(
+            None,
+            vec![OpenCodeToolCall::new(
+                "call_interrupted789".to_string(),
+                "shell".to_string(),
+                r#"{"command":"ls"}"#.to_string(),
+            )],
+            Utc::now(),
+        )];
+
+        // Simulate the synthesis logic
+        let dangling = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
+        assert_eq!(dangling.len(), 1);
+
+        for call_id in &dangling {
+            messages.push(OpenCodeMessage::tool_result(
+                call_id.clone(),
+                "Tool execution was interrupted".to_string(),
+            ));
+        }
+
+        // Verify the synthetic result
+        assert_eq!(messages.len(), 2);
+        let synthetic = &messages[1];
+        assert_eq!(synthetic.role, "tool");
+        assert_eq!(
+            synthetic.tool_call_id.as_ref().unwrap(),
+            "call_interrupted789"
+        );
+        assert_eq!(
+            synthetic.content.as_ref().unwrap(),
+            "Tool execution was interrupted"
+        );
+
+        // Verify no more dangling
+        let dangling_after = OpenCodeSessionWriter::find_dangling_tool_call_ids(&messages);
+        assert!(dangling_after.is_empty());
     }
 }

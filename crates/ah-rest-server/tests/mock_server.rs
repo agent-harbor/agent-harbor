@@ -100,6 +100,7 @@ async fn rest_client_lists_mock_sessions() {
         project_id: Some("project-demo".into()),
         status: None,
         agent: None,
+        task_id: None,
     };
     let response = client.list_sessions(Some(&filters)).await.expect("list sessions");
 

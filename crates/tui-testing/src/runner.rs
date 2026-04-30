@@ -630,6 +630,96 @@ impl TuiTestRunner {
         self.vt100_parser.screen().contents()
     }
 
+    /// Read the text content of a rectangular screen region.
+    ///
+    /// Rows and columns are 0-based. Returns one string per row, joined by
+    /// newlines. Each row is extracted by iterating over individual cells via
+    /// `screen().cell(row, col)` and concatenating their contents.
+    ///
+    /// Cells that are wide-character continuations are skipped (the leading
+    /// cell already contains the full character). Empty trailing cells are
+    /// included as spaces to preserve column alignment.
+    pub fn region_text(&self, x: u16, y: u16, width: u16, height: u16) -> String {
+        let screen = self.vt100_parser.screen();
+        let mut lines = Vec::with_capacity(height as usize);
+        for row in y..y + height {
+            let mut line = String::new();
+            for col in x..x + width {
+                if let Some(cell) = screen.cell(row, col) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let c = cell.contents();
+                    if c.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(c);
+                    }
+                } else {
+                    line.push(' ');
+                }
+            }
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    /// Monitor a rectangular screen region and wait until its content changes.
+    ///
+    /// This is useful for watching status bars, counters, or gutter columns
+    /// without having to know what text will appear. The method:
+    /// 1. Captures the initial content of the region (rows `y..y+height`,
+    ///    cols `x..x+width`)
+    /// 2. Polls PTY output and checks the region content after each drain
+    /// 3. Returns when the region content differs from the initial capture
+    ///
+    /// Returns the new content of the region as a string.
+    pub async fn wait_for_region_change(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        timeout: Duration,
+    ) -> Result<String> {
+        // Drain any buffered output so the initial capture reflects a
+        // complete frame rather than a partially-received one. We use a
+        // short idle timeout to avoid blocking when the child is
+        // continuously rendering.
+        self.drain_output(30).await?;
+        let initial = self.region_text(x, y, width, height);
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            // Drain any pending PTY output into the vt100 parser.
+            match tokio::time::timeout(Duration::from_millis(50), self.read_and_parse()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(_)) => {}
+                Err(_) => {}
+            }
+
+            let current = self.region_text(x, y, width, height);
+            if current != initial {
+                return Ok(current);
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Timed out after {:?} waiting for region change at ({}, {}) {}x{}.\n\
+                     Region content (unchanged): {:?}",
+                    timeout,
+                    x,
+                    y,
+                    width,
+                    height,
+                    initial,
+                );
+            }
+
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     /// Poll the PTY output until `text` appears on screen or `timeout` expires.
     ///
     /// This is the primary synchronization primitive for PTY-level integration

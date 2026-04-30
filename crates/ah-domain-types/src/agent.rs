@@ -312,7 +312,42 @@ impl AgentSoftware {
 
     /// Whether this agent supports sub-agent spawning (e.g., Claude Code's Task tool)
     pub fn supports_sub_agents(&self) -> bool {
-        matches!(self, Self::Claude)
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+        )
+    }
+
+    /// Behavior when resuming a session interrupted during sub-agent execution.
+    ///
+    /// When a session is truncated mid-sub-agent (tool_use dispatched but no tool_result),
+    /// agents handle the dangling tool call differently:
+    ///
+    /// - `DropDanglingCall`: Agent silently drops the dangling tool_use and resumes
+    ///   as the parent agent. Claude Code v2.1.77 drops silently; Goose v1.23.2
+    ///   uses `fix_tool_calling()` to remove orphaned requests with logging.
+    /// - `SynthesizeAbortedResult`: Agent auto-generates an error result for the
+    ///   dangling call. Codex v0.118.0 uses `ensure_call_outputs_present()` to
+    ///   create "aborted" outputs before sending to the API.
+    /// - `SessionCorrupts`: Agent includes the dangling tool_use as-is and the API
+    ///   rejects it with 400, making the session permanently broken. OpenCode v1.2.27
+    ///   has this bug (anomalyco/opencode#21326).
+    ///
+    /// Version notes (last verified Apr 30, 2026):
+    /// - Claude Code 2.1.77: tested via diagnostic E2E (real binary + mock LLM)
+    /// - Codex 0.118.0: source analysis of `normalize.rs` in codex-rs
+    /// - Goose 1.23.2: source analysis of `conversation/mod.rs` (fix_tool_calling)
+    /// - OpenCode 1.2.27: confirmed via upstream GitHub issue #21326
+    ///
+    /// For AHR → session file conversion, always synthesize error results for dangling
+    /// tool calls to ensure compatibility with all agents.
+    pub fn interrupted_subagent_resume_behavior(&self) -> InterruptedSubAgentResumeBehavior {
+        match self {
+            Self::Claude | Self::Goose => InterruptedSubAgentResumeBehavior::DropDanglingCall,
+            Self::Codex => InterruptedSubAgentResumeBehavior::SynthesizeAbortedResult,
+            Self::Opencode => InterruptedSubAgentResumeBehavior::SessionCorrupts,
+            _ => InterruptedSubAgentResumeBehavior::NotApplicable,
+        }
     }
 
     /// Whether this agent has a session writer for generating native session files
@@ -344,6 +379,30 @@ impl AgentSoftware {
             AgentSoftware::CloudJules,
         ]
     }
+}
+
+/// What happens when resuming a session interrupted during sub-agent execution.
+///
+/// When a session is truncated mid-sub-agent (tool_use dispatched but no tool_result),
+/// agents handle the dangling tool call differently on resume.
+///
+/// Last verified: Apr 30, 2026. Re-check when agent versions change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InterruptedSubAgentResumeBehavior {
+    /// Agent silently drops the dangling tool_use and resumes as parent.
+    /// - Claude Code 2.1.77: drops silently, no trace in API request.
+    /// - Goose 1.23.2: `fix_tool_calling()` removes orphaned requests with logging.
+    DropDanglingCall,
+    /// Agent synthesizes an error result for the dangling call before sending to API.
+    /// - Codex 0.118.0: `ensure_call_outputs_present()` creates "aborted" outputs.
+    ///   The model sees the interrupted call + error, giving it context.
+    SynthesizeAbortedResult,
+    /// Agent includes the dangling tool_use as-is, causing the API to reject with 400.
+    /// The session is permanently corrupted without manual intervention.
+    /// - OpenCode 1.2.27: known bug (anomalyco/opencode#21326).
+    SessionCorrupts,
+    /// Agent does not support resume or sub-agents.
+    NotApplicable,
 }
 
 /// Software and version combination for an agent

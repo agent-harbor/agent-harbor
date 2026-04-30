@@ -392,6 +392,54 @@ export interface Session {
     recent_events?: (SessionEvent | Record<string, unknown>)[];
 }
 /**
+ * Session information within a task context (for session graph visualization).
+ *
+ * A lightweight view of a session including DAG topology fields.
+ */
+export interface TaskSessionInfo {
+    /** Session ID */
+    id: string;
+    /** Role of this session in the loop (startup, implementation, coordinator, reviewer, supervisor) */
+    role?: string;
+    /** Iteration number when this session was created */
+    iteration?: number;
+    /** Current status of the session */
+    status: string;
+    /** ISO 8601 timestamp of when the session started */
+    started_at: string;
+    /** ISO 8601 timestamp of when the session ended (if completed) */
+    ended_at?: string;
+    /**
+     * Parent session IDs for DAG topology.
+     *
+     * Sessions form a directed acyclic graph (DAG):
+     * - Empty/absent for root sessions or parallel-start sessions
+     * - Single entry for simple branching (e.g., manager spawns implementation)
+     * - Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)
+     */
+    parentSessionIds?: string[];
+    /**
+     * If this session is a compaction continuation, the session it continues from.
+     */
+    continuesFrom?: string;
+    /** The prompt/instruction for this session */
+    prompt?: string;
+}
+/**
+ * Response from listing sessions belonging to a task.
+ *
+ * Returned by `GET /api/v1/tasks/{id}/sessions`.
+ * Provides the session DAG structure needed for SessionGraph visualization.
+ */
+export interface TaskSessionsResponse {
+    /** Task ID that owns these sessions */
+    task_id: string;
+    /** Sessions with DAG topology information */
+    sessions: TaskSessionInfo[];
+    /** Total number of sessions */
+    total: number;
+}
+/**
  * Paginated list of sessions.
  */
 export interface SessionsListResponse {

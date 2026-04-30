@@ -2135,6 +2135,9 @@ pub struct FilterQuery {
     pub project_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<String>,
+    /// Filter sessions by task ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
 }
 
 /// Query parameters for session logs
@@ -2658,6 +2661,31 @@ pub struct TaskSessionInfo {
     /// When the session ended (if completed)
     #[serde(rename = "ended_at", skip_serializing_if = "Option::is_none")]
     pub ended_at: Option<String>,
+    /// Parent session IDs for DAG topology.
+    ///
+    /// Sessions form a directed acyclic graph (DAG):
+    /// - Empty for root sessions or parallel-start sessions
+    /// - Single entry for simple branching (e.g., manager spawns implementation)
+    /// - Multiple entries for merge nodes (e.g., supervisor merges impl + reviews)
+    #[serde(
+        rename = "parentSessionIds",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub parent_session_ids: Vec<String>,
+    /// If this session is a compaction continuation, the session it continues from.
+    ///
+    /// Distinct from `parent_session_ids`: continuations represent the same logical
+    /// session split due to context window limits, not a fork in the DAG.
+    #[serde(
+        rename = "continuesFrom",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub continues_from: Option<String>,
+    /// The prompt/instruction for this session
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 // Type alias for backwards compatibility

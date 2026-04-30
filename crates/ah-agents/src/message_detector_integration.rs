@@ -234,6 +234,26 @@ impl MessageAwareRecording {
         self.session.process_snapshot_event(snapshot_id, label, ts_ns)
     }
 
+    /// Process a snapshot event with tool_use_id correlation.
+    ///
+    /// This delegates to [`RecordingSession::process_snapshot_event_with_correlation`].
+    pub fn process_snapshot_event_with_correlation(
+        &mut self,
+        snapshot_id: u64,
+        label: Option<&str>,
+        ts_ns: u64,
+        tool_use_id: Option<&str>,
+        observed_event_idx: u32,
+    ) -> anyhow::Result<()> {
+        self.session.process_snapshot_event_with_correlation(
+            snapshot_id,
+            label,
+            ts_ns,
+            tool_use_id,
+            observed_event_idx,
+        )
+    }
+
     /// Flush the detector and get any pending messages.
     ///
     /// Call this when the PTY stream ends to ensure any buffered message

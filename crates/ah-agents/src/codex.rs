@@ -200,6 +200,7 @@ impl CodexAgent {
         }
     }
 
+    #[allow(dead_code)] // Retained for potential future use when rollout hooks are re-enabled
     async fn supports_rollout_hook(&self, needs_exec: bool) -> bool {
         let mut cmd = Command::new(&self.binary_path);
         if needs_exec {

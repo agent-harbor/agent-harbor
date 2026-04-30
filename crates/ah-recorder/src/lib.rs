@@ -26,6 +26,7 @@ pub mod terminal_state;
 pub mod writer;
 
 // Re-export key types for convenience
+pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 pub use format::{
     AhrBlockHeader, REC_DATA, REC_RESIZE, REC_SNAPSHOT, RecData, RecResize, RecSnapshot, Record,
     SNAPSHOT_NO_EXPECTED_EVENT,
@@ -50,7 +51,6 @@ pub use pty_utils::{
     send_pty_slave,
     setup_controlling_terminal,
 };
-pub use event_fusion::{EventFusionBuffer, FusionConfig, FusionOutput, SnapshotTriggerSource};
 pub use snapshot_association::{NO_EXPECTED_EVENT, SnapshotEventAssociation};
 pub use snapshots::{
     SharedSnapshotsWriter, Snapshot, SnapshotsReader, SnapshotsWriter, create_shared_writer,

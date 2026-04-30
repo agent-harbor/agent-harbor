@@ -75,6 +75,81 @@ pub enum ExpectedEventRequest {
     Event(ExpectedEventData),
     /// The LLM response is complete (session/turn ended).
     SessionEnd(Vec<u8>),
+    /// Full LLM API call notification (for comprehensive request tracking).
+    ///
+    /// Placeholder variant to keep SSZ union indices aligned with the proxy-side
+    /// `ExpectedEventRequest` enum. The LlmApiCall data is currently unused on
+    /// the client side but must occupy position 2 in the union.
+    LlmApiCall(LlmApiCallData),
+    /// Sub-agent boundary notification (start or end of sub-agent context).
+    ///
+    /// Emitted when the proxy detects a system prompt change, indicating
+    /// that a sub-agent has been spawned or has returned control to the
+    /// main agent.
+    SubAgentBoundary(SubAgentBoundaryData),
+}
+
+/// Data for an LLM API call notification (full request tracking).
+///
+/// This mirrors the type in llm-api-proxy for SSZ compatibility.
+/// Currently only used to keep the SSZ union index aligned.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LlmApiCallData {
+    /// Session identifier (UTF-8 encoded)
+    pub session_id: Vec<u8>,
+    /// Model name (UTF-8 encoded)
+    pub model: Vec<u8>,
+    /// Number of messages in the request
+    pub message_count: u32,
+    /// Whether response contained tool calls
+    pub has_tool_calls: bool,
+    /// Input token count (0 if unavailable)
+    pub input_tokens: u64,
+    /// Output token count (0 if unavailable)
+    pub output_tokens: u64,
+    /// Response summary (UTF-8, first 500 chars of text content)
+    pub response_summary: Vec<u8>,
+    /// Timestamp when the response was received (ns since epoch)
+    pub received_at_ns: u64,
+}
+
+/// Data for a sub-agent boundary notification.
+///
+/// Emitted when the proxy detects that the system prompt in an LLM request
+/// differs from the "main" agent's system prompt, indicating a sub-agent
+/// context switch. A `is_start = true` notification marks the beginning of
+/// a sub-agent, and `is_start = false` marks the return to the main agent.
+///
+/// This mirrors the type in llm-api-proxy for SSZ compatibility.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubAgentBoundaryData {
+    /// Session identifier (UTF-8 encoded)
+    pub session_id: Vec<u8>,
+    /// `true` = sub-agent started, `false` = sub-agent ended
+    pub is_start: bool,
+    /// Sub-agent identifier (UTF-8 encoded, e.g., "sub-agent-1")
+    pub sub_agent_id: Vec<u8>,
+    /// Description extracted from the new system prompt (UTF-8, first 200 chars)
+    pub description: Vec<u8>,
+    /// Timestamp when the boundary was detected (ns since epoch)
+    pub received_at_ns: u64,
+}
+
+impl SubAgentBoundaryData {
+    /// Get the session ID as a string.
+    pub fn session_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.session_id)
+    }
+
+    /// Get the sub-agent ID as a string.
+    pub fn sub_agent_id_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.sub_agent_id)
+    }
+
+    /// Get the description as a string.
+    pub fn description_str(&self) -> Result<&str, std::str::Utf8Error> {
+        std::str::from_utf8(&self.description)
+    }
 }
 
 /// Data for an expected event notification.
@@ -184,11 +259,16 @@ impl ExpectedEventsClient {
     /// println!("Tool: {}", event.tool_name_str()?);
     /// ```
     pub async fn recv_event(&mut self) -> Result<ExpectedEventData, ExpectedEventsClientError> {
-        let request = self.recv_request().await?;
-        match request {
-            ExpectedEventRequest::Event(data) => Ok(data),
-            ExpectedEventRequest::SessionEnd(_) => {
-                Err(ExpectedEventsClientError::UnexpectedSessionEnd)
+        loop {
+            let request = self.recv_request().await?;
+            match request {
+                ExpectedEventRequest::Event(data) => return Ok(data),
+                ExpectedEventRequest::SessionEnd(_) => {
+                    return Err(ExpectedEventsClientError::UnexpectedSessionEnd);
+                }
+                // Skip non-event request types (SubAgentBoundary, etc.)
+                // when calling recv_event. Use recv_request for full access.
+                _ => continue,
             }
         }
     }
@@ -363,6 +443,30 @@ mod tests {
         let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("Failed to decode");
 
         assert_eq!(decoded, request);
+    }
+
+    /// Test SSZ encoding and decoding of ExpectedEventRequest::SubAgentBoundary.
+    #[test]
+    fn test_expected_event_request_sub_agent_boundary_roundtrip() {
+        let boundary = SubAgentBoundaryData {
+            session_id: b"session-1".to_vec(),
+            is_start: true,
+            sub_agent_id: b"sub-agent-1".to_vec(),
+            description: b"Task agent for code review".to_vec(),
+            received_at_ns: 1_706_300_000_000_000_000,
+        };
+        let request = ExpectedEventRequest::SubAgentBoundary(boundary);
+        let encoded = request.as_ssz_bytes();
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("Failed to decode");
+
+        assert_eq!(decoded, request);
+        if let ExpectedEventRequest::SubAgentBoundary(data) = decoded {
+            assert_eq!(data.session_id_str().unwrap(), "session-1");
+            assert_eq!(data.sub_agent_id_str().unwrap(), "sub-agent-1");
+            assert!(data.is_start);
+        } else {
+            panic!("Expected SubAgentBoundary variant");
+        }
     }
 
     /// Test SSZ encoding and decoding of ExpectedEventResponse::Ack.

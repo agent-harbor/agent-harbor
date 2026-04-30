@@ -344,7 +344,7 @@ pub struct NotificationSocketServer {
     /// Cross-platform IPC listener for accepting client connections.
     listener: ah_ipc::IpcListener,
     /// Broadcast channel for publishing events to all connection handlers
-    event_tx: broadcast::Sender<ExpectedEventData>,
+    event_tx: broadcast::Sender<ExpectedEventRequest>,
     /// Shutdown flag for graceful termination
     shutdown: Arc<AtomicBool>,
     /// Path to the socket file (for Unix cleanup)
@@ -389,7 +389,7 @@ impl NotificationSocketServer {
 
         let listener = ah_ipc::IpcListener::bind(socket_path)?;
         // 256 channel capacity provides good buffer for bursty tool calls
-        let (event_tx, _) = broadcast::channel(256);
+        let (event_tx, _) = broadcast::channel::<ExpectedEventRequest>(256);
         let shutdown = Arc::new(AtomicBool::new(false));
 
         info!("Notification socket server bound to {:?}", socket_path);
@@ -411,7 +411,7 @@ impl NotificationSocketServer {
     /// # Returns
     ///
     /// A broadcast sender that can be used to publish `ExpectedEventData` events.
-    pub fn event_sender(&self) -> broadcast::Sender<ExpectedEventData> {
+    pub fn event_sender(&self) -> broadcast::Sender<ExpectedEventRequest> {
         self.event_tx.clone()
     }
 
@@ -483,7 +483,7 @@ impl NotificationSocketServer {
 /// using length-prefixed SSZ encoding. Optionally waits for acknowledgments.
 async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
-    mut event_rx: broadcast::Receiver<ExpectedEventData>,
+    mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
     shutdown: Arc<AtomicBool>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream);
@@ -493,9 +493,9 @@ async fn handle_client_connection(
             break;
         }
 
-        // Wait for an event to send
-        let event = match event_rx.recv().await {
-            Ok(event) => event,
+        // Wait for a request to send
+        let request = match event_rx.recv().await {
+            Ok(request) => request,
             Err(broadcast::error::RecvError::Lagged(count)) => {
                 // Client is too slow, skip missed events
                 warn!("Notification client lagged, missed {} events", count);
@@ -506,9 +506,6 @@ async fn handle_client_connection(
                 break;
             }
         };
-
-        // Wrap in ExpectedEventRequest
-        let request = ExpectedEventRequest::Event(event);
 
         // Encode to SSZ
         let request_bytes = request.as_ssz_bytes();
@@ -543,10 +540,11 @@ async fn handle_client_connection(
 /// `Ok(())` if the event was sent successfully or if there are no subscribers.
 /// `Err` is never returned since no-subscriber is treated as success.
 pub fn send_expected_event(
-    tx: &broadcast::Sender<ExpectedEventData>,
+    tx: &broadcast::Sender<ExpectedEventRequest>,
     event: ExpectedEventData,
-) -> Result<(), broadcast::error::SendError<ExpectedEventData>> {
-    match tx.send(event) {
+) -> Result<(), broadcast::error::SendError<ExpectedEventRequest>> {
+    let request = ExpectedEventRequest::Event(event);
+    match tx.send(request) {
         Ok(_) => Ok(()),
         Err(e) => {
             // No subscribers is not an error condition - just means nobody is listening
@@ -861,7 +859,7 @@ mod tests {
         };
 
         // Send event - there should now be a subscriber
-        let send_result = event_tx.send(test_event.clone());
+        let send_result = event_tx.send(ExpectedEventRequest::Event(test_event.clone()));
         assert!(
             send_result.is_ok(),
             "Failed to send event: {:?}",
@@ -969,7 +967,7 @@ mod tests {
     /// Test send_expected_event helper function.
     #[test]
     fn test_send_expected_event_no_subscribers() {
-        let (tx, _) = broadcast::channel::<ExpectedEventData>(16);
+        let (tx, _) = broadcast::channel::<ExpectedEventRequest>(16);
 
         // Drop the receiver so there are no subscribers
         let test_event = ExpectedEventData {

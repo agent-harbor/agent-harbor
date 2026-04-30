@@ -442,10 +442,7 @@ pub async fn stream_session_events(
     // but before we subscribe — which would cause those events to be lost.
     // With subscribe-first, any events broadcast during the history fetch
     // are captured by the subscription.
-    let live_receiver = state
-        .session_store
-        .subscribe_session_events(&session_id)
-        .await;
+    let live_receiver = state.session_store.subscribe_session_events(&session_id).await;
 
     // Fetch historical events (from in-memory store or AHR file).
     let mut history = state.session_store.get_session_events(&session_id).await?;
@@ -644,10 +641,7 @@ pub async fn get_session_events_history(
 
     // Filter by before timestamp if specified
     let filtered: Vec<_> = if let Some(before_ts) = query.before {
-        all_events
-            .into_iter()
-            .filter(|e| e.timestamp() < before_ts)
-            .collect()
+        all_events.into_iter().filter(|e| e.timestamp() < before_ts).collect()
     } else {
         all_events
     };
@@ -660,11 +654,8 @@ pub async fn get_session_events_history(
     let oldest_timestamp = page.first().map(|e| e.timestamp()).unwrap_or(0);
 
     // Serialize events in reverse chronological order (newest first)
-    let events_json: Vec<serde_json::Value> = page
-        .iter()
-        .rev()
-        .map(|e| serde_json::to_value(e).unwrap_or_default())
-        .collect();
+    let events_json: Vec<serde_json::Value> =
+        page.iter().rev().map(|e| serde_json::to_value(e).unwrap_or_default()).collect();
 
     Ok(Json(json!({
         "events": events_json,

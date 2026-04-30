@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use tracing::{debug, warn};
 
-use crate::format::{RecAgentEvent, RecSnapshot, Record, SNAPSHOT_NO_EXPECTED_EVENT};
+use crate::format::{RecAgentEvent, RecSnapshot, Record};
 use crate::writer::now_ns;
 
 /// Source of a snapshot trigger.
@@ -234,7 +234,10 @@ impl EventFusionBuffer {
 
         debug!(
             tool_use_id,
-            snapshot_id, pty_byte_offset, ?source, "Registering snapshot"
+            snapshot_id,
+            pty_byte_offset,
+            ?source,
+            "Registering snapshot"
         );
 
         // Check if a pending session event exists for this tool_use_id.
@@ -297,7 +300,9 @@ impl EventFusionBuffer {
             None => {
                 // A snapshot-expecting event without a tool_use_id cannot be
                 // correlated. Flush it immediately as best-effort.
-                warn!("Session event expects snapshot but has no tool_use_id; flushing immediately");
+                warn!(
+                    "Session event expects snapshot but has no tool_use_id; flushing immediately"
+                );
                 let event_idx = self.allocate_event_idx();
                 let record = Record::AgentEvent(RecAgentEvent::new(
                     now_ns(),
@@ -472,9 +477,7 @@ impl EventFusionBuffer {
 
     /// Look up the expected event index for a tool_use_id, if one was registered.
     fn lookup_expected_event_idx(&self, tool_use_id: &str) -> Option<u32> {
-        self.expected_events
-            .get(tool_use_id)
-            .map(|info| info.event_index)
+        self.expected_events.get(tool_use_id).map(|info| info.event_index)
     }
 
     /// Produce correlated RecSnapshot + RecAgentEvent records for a matched pair.
@@ -554,12 +557,8 @@ mod tests {
         }
 
         // Second immediate event gets next index.
-        let output2 = buf.register_session_event(
-            None,
-            EVENT_TAG_USER_MESSAGE,
-            b"world".to_vec(),
-            false,
-        );
+        let output2 =
+            buf.register_session_event(None, EVENT_TAG_USER_MESSAGE, b"world".to_vec(), false);
         assert_eq!(output2.records.len(), 1);
         match &output2.records[0] {
             Record::AgentEvent(ev) => {
@@ -680,14 +679,8 @@ mod tests {
         assert_eq!(output.records.len(), 2);
 
         // Should have one snapshot and one agent event (order may vary due to HashMap).
-        let has_snapshot = output
-            .records
-            .iter()
-            .any(|r| matches!(r, Record::Snapshot(_)));
-        let has_event = output
-            .records
-            .iter()
-            .any(|r| matches!(r, Record::AgentEvent(_)));
+        let has_snapshot = output.records.iter().any(|r| matches!(r, Record::Snapshot(_)));
+        let has_event = output.records.iter().any(|r| matches!(r, Record::AgentEvent(_)));
         assert!(has_snapshot, "Should contain orphaned snapshot");
         assert!(has_event, "Should contain orphaned session event");
     }
@@ -759,14 +752,8 @@ mod tests {
         let output = buf.flush_all();
         assert_eq!(output.records.len(), 2);
 
-        let has_snapshot = output
-            .records
-            .iter()
-            .any(|r| matches!(r, Record::Snapshot(_)));
-        let has_event = output
-            .records
-            .iter()
-            .any(|r| matches!(r, Record::AgentEvent(_)));
+        let has_snapshot = output.records.iter().any(|r| matches!(r, Record::Snapshot(_)));
+        let has_event = output.records.iter().any(|r| matches!(r, Record::AgentEvent(_)));
         assert!(has_snapshot);
         assert!(has_event);
 
@@ -789,12 +776,7 @@ mod tests {
         buf.register_snapshot("c", 30, 300, SnapshotTriggerSource::Hook);
 
         // Register session event for b.
-        buf.register_session_event(
-            Some("b"),
-            EVENT_TAG_TOOL_EXECUTION,
-            b"write".to_vec(),
-            true,
-        );
+        buf.register_session_event(Some("b"), EVENT_TAG_TOOL_EXECUTION, b"write".to_vec(), true);
 
         // Now complete: session event for a (should flush a).
         let output_a = buf.register_session_event(
@@ -810,12 +792,8 @@ mod tests {
         assert_eq!(output_b.records.len(), 2);
 
         // Complete: session event for c (should flush c).
-        let output_c = buf.register_session_event(
-            Some("c"),
-            EVENT_TAG_TOOL_EXECUTION,
-            b"read".to_vec(),
-            true,
-        );
+        let output_c =
+            buf.register_session_event(Some("c"), EVENT_TAG_TOOL_EXECUTION, b"read".to_vec(), true);
         assert_eq!(output_c.records.len(), 2);
 
         // Nothing pending now.
@@ -841,7 +819,7 @@ mod tests {
         assert_eq!(output.records.len(), 2);
         match &output.records[0] {
             Record::Snapshot(snap) => {
-                assert_eq!(snap.expected_event_idx, SNAPSHOT_NO_EXPECTED_EVENT);
+                assert_eq!(snap.expected_event_idx);
                 assert_eq!(snap.label, "unknown-tool");
             }
             other => panic!("Expected Snapshot, got {:?}", other),
@@ -853,12 +831,8 @@ mod tests {
     fn test_snapshot_expecting_event_without_tool_use_id() {
         let mut buf = EventFusionBuffer::new(default_config());
 
-        let output = buf.register_session_event(
-            None,
-            EVENT_TAG_TOOL_EXECUTION,
-            b"no-id".to_vec(),
-            true,
-        );
+        let output =
+            buf.register_session_event(None, EVENT_TAG_TOOL_EXECUTION, b"no-id".to_vec(), true);
 
         assert_eq!(output.records.len(), 1);
         match &output.records[0] {

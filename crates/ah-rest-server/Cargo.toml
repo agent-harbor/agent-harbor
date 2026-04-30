@@ -36,8 +36,8 @@ ah-ipc = { workspace = true }
 
 # Database
 ah-local-db = { workspace = true }
-ah-recorder = { workspace = true }
 ah-logging = { workspace = true }
+ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-mock-client = { workspace = true }

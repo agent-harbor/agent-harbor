@@ -232,6 +232,12 @@ impl CodexSessionWatcher {
                 }
             }
 
+            CodexRolloutItem::FunctionCallOutput { payload } => SessionEntryType::ToolResult {
+                tool_id: payload.call_id.clone(),
+                content: payload.output.clone(),
+                is_error: false,
+            },
+
             CodexRolloutItem::EventMsg { payload } => SessionEntryType::Unknown {
                 description: format!(
                     "Event: {} (level: {})",

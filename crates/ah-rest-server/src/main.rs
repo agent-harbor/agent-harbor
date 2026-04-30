@@ -34,7 +34,11 @@ struct Args {
     log_level: LogLevel,
 
     /// Event storage policy: ahr_only, sqlite_indexed, hybrid
-    #[arg(long, env = "AH_EVENT_STORAGE_POLICY", default_value = "sqlite_indexed")]
+    #[arg(
+        long,
+        env = "AH_EVENT_STORAGE_POLICY",
+        default_value = "sqlite_indexed"
+    )]
     event_storage_policy: EventStoragePolicy,
 }
 

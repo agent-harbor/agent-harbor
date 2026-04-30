@@ -59,6 +59,12 @@ impl RestClient {
         self.post("/api/v1/tasks", request).await
     }
 
+    /// Get a specific task by ID
+    pub async fn get_task(&self, task_id: &str) -> RestClientResult<LongHorizonTaskResponse> {
+        let url = format!("/api/v1/tasks/{}", task_id);
+        self.get(&url).await
+    }
+
     /// List sessions with optional filtering
     pub async fn list_sessions(
         &self,
@@ -477,6 +483,7 @@ mod tests {
             agent: Some("claude-code".to_string()),
             project_id: None,
             tenant_id: None,
+            task_id: None,
         };
 
         let params = client.build_query_params(&filters);

@@ -29,7 +29,7 @@
 
 use ah_agents::codex_session::{
     CodexContentBlock, CodexFunctionCallPayload, CodexGitState, CodexLocalShellCallPayload,
-    CodexMeta, CodexMessagePayload, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
+    CodexMessagePayload, CodexMeta, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
     CodexShellAction,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
@@ -37,11 +37,11 @@ use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
 };
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use futures::StreamExt;
@@ -143,9 +143,7 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -330,10 +328,8 @@ fn ahr_events_to_codex_rollout_lines(
                         .and_then(|v| v.as_str())
                         .unwrap_or(&tool_args_str)
                         .to_string();
-                    let tool_cwd = tool_args
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                    let tool_cwd =
+                        tool_args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
 
                     CodexRolloutLine {
                         timestamp: ts,
@@ -355,8 +351,7 @@ fn ahr_events_to_codex_rollout_lines(
                         item: CodexRolloutItem::FunctionCall {
                             payload: CodexFunctionCallPayload {
                                 name: tool_name,
-                                arguments: serde_json::to_string(&tool_args)
-                                    .unwrap_or_default(),
+                                arguments: serde_json::to_string(&tool_args).unwrap_or_default(),
                                 call_id: call_id.clone(),
                             },
                         },
@@ -371,10 +366,7 @@ fn ahr_events_to_codex_rollout_lines(
             ApiSessionEvent::ToolResult(tr) => {
                 let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
                 let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(
-                    tr.status,
-                    ah_rest_api_contract::SessionToolStatus::Failed
-                );
+                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
 
                 // Update the corresponding tool call line's output/status
                 if let Some(&idx) = exec_id_to_line_idx.get(&exec_id) {
@@ -620,10 +612,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
     // 3c. First line must be session_meta
     match &parsed_lines[0].item {
         CodexRolloutItem::SessionMeta { payload } => {
-            assert_eq!(
-                payload.meta.id, codex_session_id,
-                "Session ID should match"
-            );
+            assert_eq!(payload.meta.id, codex_session_id, "Session ID should match");
             assert_eq!(payload.meta.cwd, cwd, "CWD should match");
             assert_eq!(
                 payload.meta.originator, "codex-cli",
@@ -755,8 +744,8 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
                 "Function name should not be empty"
             );
             // Arguments should be valid JSON
-            let _args: serde_json::Value = serde_json::from_str(&payload.arguments)
-                .unwrap_or_else(|e| {
+            let _args: serde_json::Value =
+                serde_json::from_str(&payload.arguments).unwrap_or_else(|e| {
                     panic!(
                         "FunctionCall arguments should be valid JSON: {} (args: {})",
                         e, payload.arguments

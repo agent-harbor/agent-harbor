@@ -902,12 +902,48 @@ pub async fn cancel_task(
 ///
 /// GET /api/v1/tasks/{task_id}/sessions
 pub async fn get_task_sessions(
-    State(_state): State<AppState>,
-    Path(_task_id): Path<String>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
 ) -> ServerResult<Json<TaskSessionsResponse>> {
-    Err(ServerError::NotImplemented(
-        "Task sessions are now managed by the loop driver.".to_string(),
-    ))
+    use ah_rest_api_contract::{FilterQuery, TaskSessionInfo};
+
+    // List sessions filtered by task_id
+    let filters = FilterQuery {
+        status: None,
+        agent: None,
+        project_id: None,
+        tenant_id: None,
+        task_id: Some(task_id.clone()),
+    };
+
+    let sessions = state
+        .session_store
+        .list_sessions(&filters)
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to list sessions: {}", e)))?;
+
+    let total = sessions.len() as i64;
+
+    let session_infos: Vec<TaskSessionInfo> = sessions
+        .into_iter()
+        .map(|s| TaskSessionInfo {
+            id: s.id.clone(),
+            role: None, // Role is not stored on Session; set by loop driver if available
+            iteration: None,
+            status: s.status.to_string(),
+            started_at: s.started_at.map(|dt| dt.to_rfc3339()).unwrap_or_default(),
+            ended_at: s.ended_at.map(|dt| dt.to_rfc3339()),
+            parent_session_ids: s.parent_session_ids,
+            continues_from: s.continues_from,
+            prompt: Some(s.task.prompt),
+        })
+        .collect();
+
+    Ok(Json(TaskSessionsResponse {
+        task_id,
+        sessions: session_infos,
+        total,
+    }))
 }
 
 // =============================================================================

@@ -144,7 +144,12 @@ impl ClaudeCodeSessionWatcher {
         }
 
         // Also detect Task tool_use entries — these mark the START of a sub-agent.
-        if let SessionEntryType::ToolUse { ref tool_name, ref tool_id, .. } = event.entry_type {
+        if let SessionEntryType::ToolUse {
+            ref tool_name,
+            ref tool_id,
+            ..
+        } = event.entry_type
+        {
             if tool_name == "Task" {
                 if let Some(id) = tool_id {
                     event.sub_agent_id = Some(id.clone());

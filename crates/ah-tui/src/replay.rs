@@ -136,8 +136,7 @@ async fn fast_replay(ahr_path: &PathBuf, no_colors: bool) -> Result<()> {
             ah_recorder::AhrEvent::Resize { cols, rows, .. } => {
                 terminal_state.resize(*cols, *rows);
             }
-            ah_recorder::AhrEvent::Snapshot { .. }
-            | ah_recorder::AhrEvent::AgentEvent { .. } => {
+            ah_recorder::AhrEvent::Snapshot { .. } | ah_recorder::AhrEvent::AgentEvent { .. } => {
                 // Snapshots and agent events don't affect the final terminal display
             }
         }
