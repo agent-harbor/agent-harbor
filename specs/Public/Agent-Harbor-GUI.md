@@ -257,10 +257,126 @@ entirely by `ah webui` which writes the chosen port to the PID file.
 
 ### Native OS Integration
 
-- System tray presence with quick actions
+- System tray presence with quick actions (see [Animated Tray Icon](#animated-tray-icon) below)
 - Native OS notifications for task completion
 - Global keyboard shortcuts for common operations
 - Platform-specific protocol association (registry, launch services, MIME types)
+
+#### Animated Tray Icon
+
+The tray/menu-bar icon doubles as a live productivity indicator. At a glance it conveys:
+
+1. **The number of running agents that are not idling** — shown as a numeric badge in the icon's bottom-right corner.
+2. **How the current aggregate LLM token-consumption rate compares to a user-configured target** — encoded as the icon's body color and (optionally) a slow breathing animation.
+
+##### Design philosophy: calm at target
+
+The animation is deliberately quiet. High-frequency pulsing is fatiguing, so the on-target zone is **static** — when the user has hit their target rate, the icon is steady, not blinking. Pulses appear only when the user is meaningfully off-target, and even then they are slow (period ≥ 1.3s) and shallow (alpha never drops below 0.6 of full brightness). The most pronounced pulse is reserved for the `stalled` state, where active agents are producing no tokens and the user genuinely needs to investigate.
+
+##### Activity states
+
+Classification depends on the active-agent count, the current rate, the configured target rate (`tray.targetTokensPerSec`), and (for idle) how long the user has been idle. When no target is configured (`<= 0`), the rate is not graded and the icon stays in the calm zone.
+
+Idle is **time-graded**: when the active count first falls to 0 we treat it as a warning — the user may have just stopped giving instructions and not realize agents stopped working. Over time the urgency relaxes; after ~10 minutes the icon goes quiet (the user clearly walked away — that's fine, we shouldn't nag).
+
+| State          | Condition                                                   | Color (body)         | Animation          | Intent                          |
+| -------------- | ----------------------------------------------------------- | -------------------- | ------------------ | ------------------------------- |
+| `idleFresh`    | 0 agents, idle for < `IDLE_FRESH_MS` (default: 2 min)       | red-orange (#f15a3a) | 1500ms, depth 0.65 | warning — did you mean to stop? |
+| `idleSettling` | 0 agents, idle for `IDLE_FRESH_MS`–`IDLE_CALM_MS` (≤10 min) | amber (#f59e0b)      | 2500ms, depth 0.85 | relaxing — winding down         |
+| `idleCalm`     | 0 agents, idle for ≥ `IDLE_CALM_MS` (≥10 min)               | gray (#9ca3af)       | static             | quiet — user is away            |
+| `stalled`      | active agents, rate < 1 tok/s                               | red (#ef4444)        | 1300ms, depth 0.60 | attention — agents stuck        |
+| `low`          | < 25% of target                                             | orange (#f97316)     | 1700ms, depth 0.70 | nudge — far below target        |
+| `belowTarget`  | 25%–75% of target                                           | yellow (#eab308)     | 2200ms, depth 0.78 | gentle nudge                    |
+| `nearTarget`   | 75%–125% of target                                          | green (#22c55e)      | **static (calm)**  | reassurance — on target         |
+| `aboveTarget`  | > 125% of target                                            | blue (#3b82f6)       | 3500ms, depth 0.85 | celebratory — beating target    |
+
+Animation depth is the alpha at the dim trough of a cosine curve (1.0 = full brightness, 0.5 = half-transparent). Frames are redrawn at ~12 fps, which is plenty smooth for 1.3s+ periods and keeps idle CPU at zero (the timer is stopped while a static state is showing). The animation timer also re-classifies on each tick so idle states transition autonomously (`idleFresh → idleSettling → idleCalm`) without needing the data feed to push fresh snapshots.
+
+Two states share the red family (`idleFresh` and `stalled`); they're distinguished at static frames by hue (idleFresh leans orange) and by the badge — `stalled` always carries an agent-count badge, `idleFresh` never does (zero agents).
+
+If the data feed omits `idleSinceMs`, the classifier defaults to `idleCalm` rather than `idleFresh`. This is a deliberate UX guard: a missing field should never produce a permanent "urgent" red icon for an idle user.
+
+##### Sparkline at nearTarget
+
+When the current state is `nearTarget` (the calm "good" zone) and the snapshot includes `rateHistory`, the icon decorates the green disk with a small white sparkline of the recent token-rate trajectory. This rewards the on-target state with an at-a-glance shape — a heartbeat — rather than a static dot.
+
+- Sparkline area: a 16×5.5px strip across the top of the disk on a 22px canvas, sized to clear the bottom-right agent-count badge entirely.
+- Y-axis: rate-to-target ratio mapped over a tight `[0.7, 1.3]` window so realistic deviations within the 75–125% nearTarget bounds produce _visible_ line movement (rather than huddling near the center). Values outside the window clamp to the strip edges.
+- Layers: a faint dashed reference line at the target ratio (1.0), a translucent white under-fill below the line, and the polyline itself in solid white.
+- Sample cap: 16 points (the most recent are kept). At native 22px this is ~1px per sample.
+- Fallback: when `rateHistory` is missing, empty, or has fewer than 2 samples, the icon renders as a plain green disk — so absent data degrades gracefully rather than breaking the icon.
+- The sparkline is rendered **only** at `nearTarget`. Alarm states (`stalled`, `low`, `belowTarget`) keep clean colored disks where the color and pulse alone communicate the message; adding a graph there would clutter signals the user most needs read fast. `aboveTarget` keeps its gentle pulse without a sparkline so the celebratory motion isn't muddled.
+
+##### Numeric badge
+
+A small dark disk in the bottom-right corner shows the active-agent count, rendered as a white digit on a slate-900 disk with a 1px white outer ring. The ring guarantees crisp separation from any saturated body color (red/blue/green) without relying on stroke sub-pixel rendering.
+
+- 0 active agents → no badge (the icon is just the colored disk).
+- 1–9 → digit.
+- 10+ → `9+`.
+
+##### Layered display with WebUI status
+
+The tray icon serves two roles. The activity icon takes precedence **only when the WebUI subprocess is `ready`**:
+
+- WebUI not ready (`starting`, `restarting`, `error`, `stopped`): the existing status icon (gray/amber/red template/colored disk) is shown. The tray's responsibility in this state is to communicate that the local server is unhealthy, not LLM activity.
+- WebUI ready, no activity feed yet: the activity icon shows `idle` (gray, no badge) until the first snapshot arrives.
+- WebUI ready, activity snapshot present: the activity icon takes over, animating per the table above.
+
+##### Tooltip + context menu
+
+The hover tooltip reflects the current snapshot:
+
+- `idleFresh`: `Agent Harbor — Idle (no agents running — start something?)`
+- `idleSettling`: `Agent Harbor — Idle (winding down)`
+- `idleCalm`: `Agent Harbor — Idle (no active agents)`
+- `stalled`: `Agent Harbor — 3 active · stalled (no token activity)`
+- Active: `Agent Harbor — 3 active · 1.2k tok/s · 78% of target`
+- No target configured: `Agent Harbor — 3 active · 1.2k tok/s` (the % suffix is omitted)
+
+The right-click menu is unchanged from the WebUI-status menu (Show Window / Start–Stop WebUI / Quit).
+
+##### Platform considerations
+
+- **macOS**: the activity icon is a _colored_ (non-template) image. Template images are tinted by the system and would erase the red/yellow/green/blue distinction the indicator depends on. The legacy WebUI-status icon remains a template image, so the menu bar still adapts to light/dark mode while the WebUI is starting up.
+- **Windows / Linux**: colored PNGs render directly in the notification area / system tray.
+
+##### Data source
+
+The visual layer is decoupled from any specific transport. Consumers feed it `TrayActivity` snapshots:
+
+```ts
+interface TrayActivity {
+  activeAgents: number; // running agents that are not idling
+  tokensPerSec: number; // aggregate LLM consumption rate
+  targetTokensPerSec: number; // user-configured target (<= 0 disables grading)
+  idleSinceMs?: number | null; // Date.now() when activeAgents last fell to 0
+  rateHistory?: number[]; // recent rate samples, oldest first (cap 16)
+}
+```
+
+These snapshots come from the REST service defined in [REST-Service/API.md](REST-Service/API.md):
+
+- **Active-agent count**: derived from `GET /api/v1/sessions?status=running` (count of sessions whose attached agent is currently producing output, i.e. has emitted a `tool_use`/`thought`/`log` event in the last N seconds — exact predicate TBD when the data feed is implemented).
+- **Token rate**: aggregated from per-session SSE streams (`GET /api/v1/sessions/{id}/events`) and/or a future fleet-wide rollup endpoint. The current API exposes per-session token counts via `GET /api/v1/sessions/{id}/context`; a streaming/rollup endpoint suitable for the tray (e.g., `GET /api/v1/metrics/tokens` over SSE) is anticipated as part of the data-feed work.
+- **Idle timestamp**: the data-feed component is responsible for tracking when `activeAgents` last transitioned from > 0 to 0 and including that timestamp on every snapshot. The visual layer never tracks state across snapshots — every render is a pure function of the current snapshot + `Date.now()`.
+- **Rate history**: the data-feed component buffers the last ~16 samples (corresponding to roughly the last 30s at a 2s sample interval) and includes them on snapshots. The visual layer never accumulates; missing or short history simply renders a plain disk.
+
+Until the feed is wired, the tray module accepts manual `updateTrayActivity()` calls from the main process and falls back to the static status icon. This isolates the visual rendering work — which is testable in isolation — from the API integration.
+
+##### Configuration
+
+GUI-specific tray settings (stored in electron-store):
+
+| Setting                   | Type    | Default | Description                                                                      |
+| ------------------------- | ------- | ------- | -------------------------------------------------------------------------------- |
+| `tray.targetTokensPerSec` | number  | 0       | Target rate against which to grade the current consumption. `0` = no grading.    |
+| `tray.animationEnabled`   | boolean | true    | Master switch for the breathing animation. When false, all states render static. |
+
+##### Testing
+
+- **Unit tests** (`src/main/__tests__/tray-activity.test.ts`): exercise the pure classifier, formatters, animation tables, alpha curve, and SVG output.
+- **Visual gallery** (`scripts/capture-tray-icon-gallery.ts`): renders every state × animation phase × agent-count variant into a single PNG sprite-sheet (`screenshots/tray-icon-gallery.png`) with a split light/dark background. Used with the [visual review workflow](../../docs/contributors/how-to-iterate-on-visual-designs.md) to iterate on legibility, contrast, and pulse depth without booting the full Electron app.
 
 ## CLI Tool Integration
 

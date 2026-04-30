@@ -24,6 +24,14 @@ import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync } from 'fs';
 import type { WebuiStatus } from './ah-webui-subprocess';
+import {
+  ACTIVITY_PERIOD_MS,
+  buildActivitySvg,
+  classifyActivity,
+  formatTooltip,
+  type ActivityState,
+  type TrayActivity,
+} from './tray-activity';
 
 // ES module equivalent of __dirname
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -31,6 +39,21 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 // Module state
 let tray: Tray | null = null;
 let currentStatus: WebuiStatus = 'stopped';
+
+// Activity state — populated by updateTrayActivity() once the WebUI is ready.
+// When `null`, the tray falls back to the legacy status icon. This lets the
+// activity feed (REST + SSE consumer in the main process) drive the tray
+// without the tray module needing to know about its data source.
+let currentActivity: TrayActivity | null = null;
+let currentActivityState: ActivityState | null = null;
+// Animation timer + monotonic phase clock. We keep a single timer for the
+// whole tray; it ticks only while the current state's period is non-null.
+let animationTimer: NodeJS.Timeout | null = null;
+let animationStartMs = 0;
+// Frame budget: we redraw at ~12 fps for breathing animations. The pulse
+// curves are slow (≥1300ms period), so 12 fps is plenty smooth and keeps
+// CPU usage negligible.
+const ANIMATION_FPS = 12;
 
 // Callbacks for menu actions (to be set by the main process)
 let onStartWebui: (() => Promise<void>) | null = null;
@@ -225,6 +248,121 @@ function getIconForStatus(status: WebuiStatus): Electron.NativeImage {
   return createCircleIcon(STATUS_COLORS[status], size);
 }
 
+// ============================================================================
+// Activity icon rendering (animated)
+// ============================================================================
+
+/**
+ * Tray icon size used for the animated activity icon. macOS menu bars render
+ * crisply at 22px (the system upscales to retina); Windows/Linux notification
+ * areas typically scale 16–22px PNGs reasonably.
+ */
+const ACTIVITY_ICON_SIZE = 22;
+
+/**
+ * Render the activity icon at a given animation phase and return a NativeImage
+ * suitable for `tray.setImage()`. The icon is non-template (carries color)
+ * because activity grading is conveyed primarily via hue.
+ */
+function renderActivityIcon(
+  activity: TrayActivity,
+  state: ActivityState,
+  phase: number,
+): Electron.NativeImage {
+  const svg = buildActivitySvg(activity, state, { size: ACTIVITY_ICON_SIZE, phase });
+  const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
+  const image = nativeImage.createFromDataURL(dataUrl);
+  // Explicitly NOT a template image: activity grading depends on color.
+  // macOS will tint template images per appearance, which would erase the
+  // red/amber/green/blue distinction we rely on.
+  if (process.platform === 'darwin') {
+    image.setTemplateImage(false);
+  }
+  return image;
+}
+
+/** True when the WebUI is ready and we have an activity snapshot to render. */
+function shouldRenderActivity(): boolean {
+  return currentStatus === 'ready' && currentActivity !== null && currentActivityState !== null;
+}
+
+/**
+ * Compute the animation phase (0..1) for the current state at the given
+ * absolute timestamp. Returns 0 (full brightness) when the state has no
+ * pulse — callers can short-circuit timer scheduling for these states.
+ */
+function computePhase(state: ActivityState, nowMs: number): number {
+  const period = ACTIVITY_PERIOD_MS[state];
+  if (period === null) return 0;
+  const elapsed = nowMs - animationStartMs;
+  return (((elapsed % period) + period) % period) / period;
+}
+
+function stopAnimationTimer(): void {
+  if (animationTimer !== null) {
+    clearInterval(animationTimer);
+    animationTimer = null;
+  }
+}
+
+/**
+ * (Re)start the animation timer for the current state. No-op when the state
+ * doesn't pulse — we render a single static frame and stop the timer to keep
+ * idle CPU at zero.
+ */
+function ensureAnimationTimer(): void {
+  if (!tray || !shouldRenderActivity()) {
+    stopAnimationTimer();
+    return;
+  }
+
+  const state = currentActivityState!;
+  const period = ACTIVITY_PERIOD_MS[state];
+
+  // Static state — render once, drop the timer.
+  if (period === null) {
+    stopAnimationTimer();
+    drawActivityFrame();
+    return;
+  }
+
+  // Already animating — leave the existing timer alone (changing it would
+  // jank the animation). The interval is fixed by ANIMATION_FPS; only the
+  // phase computation depends on the current state's period.
+  if (animationTimer !== null) return;
+
+  animationStartMs = Date.now();
+  drawActivityFrame();
+  animationTimer = setInterval(drawActivityFrame, Math.round(1000 / ANIMATION_FPS));
+}
+
+function drawActivityFrame(): void {
+  if (!tray || !shouldRenderActivity()) return;
+
+  // Re-classify on each tick so time-dependent states (idleFresh →
+  // idleSettling → idleCalm) can transition autonomously without waiting on
+  // the data feed to push new snapshots. When the state changes mid-animation
+  // we restart the timer so the new period takes effect (and stop it
+  // entirely if we just hit a static state).
+  const now = Date.now();
+  const newState = classifyActivity(currentActivity!, now);
+  if (newState !== currentActivityState) {
+    currentActivityState = newState;
+    if (tray) tray.setToolTip(formatTooltip(currentActivity!, newState));
+    const newPeriod = ACTIVITY_PERIOD_MS[newState];
+    if (newPeriod === null) {
+      stopAnimationTimer();
+    } else {
+      // Reset the phase clock so the new pulse starts at full brightness.
+      animationStartMs = now;
+    }
+  }
+
+  const phase = computePhase(currentActivityState!, now);
+  const icon = renderActivityIcon(currentActivity!, currentActivityState!, phase);
+  tray.setImage(icon);
+}
+
 /**
  * Build the context menu for the tray icon.
  * The menu contents change based on the current WebUI status.
@@ -386,6 +524,14 @@ export function createTray(callbacks: TrayCallbacks, initialStatus: WebuiStatus 
   // Set up context menu
   tray.setContextMenu(buildContextMenu(initialStatus));
 
+  // If an activity snapshot was supplied via updateTrayActivity() before the
+  // tray existed, draw it now (which also kicks off the animation timer if
+  // the state's period is non-null).
+  if (shouldRenderActivity()) {
+    tray.setToolTip(formatTooltip(currentActivity!, currentActivityState!));
+    ensureAnimationTimer();
+  }
+
   // Handle click on tray icon (show/focus window)
   // On macOS, single-click shows the context menu by default,
   // but we also support double-click to show the window.
@@ -435,17 +581,84 @@ export function updateTrayStatus(status: WebuiStatus): void {
 
   currentStatus = status;
 
-  // Update icon
-  const icon = getIconForStatus(status);
-  tray.setImage(icon);
+  // The activity icon takes over once the WebUI is ready and we have an
+  // activity snapshot. While the WebUI is starting/stopped/erroring, we
+  // always show the legacy status icon (and stop any animation).
+  if (shouldRenderActivity()) {
+    tray.setToolTip(formatTooltip(currentActivity!, currentActivityState!));
+    ensureAnimationTimer();
+  } else {
+    stopAnimationTimer();
+    const icon = getIconForStatus(status);
+    tray.setImage(icon);
+    tray.setToolTip(getTrayTooltip(status));
+  }
 
-  // Update tooltip
-  tray.setToolTip(getTrayTooltip(status));
-
-  // Update context menu
+  // Context menu is always status-driven (Start/Stop/Quit semantics).
   tray.setContextMenu(buildContextMenu(status));
 
   console.log(`[tray] Status updated to: ${status}`);
+}
+
+/**
+ * Update the animated activity icon with the latest agent count and token
+ * rate. The visual layer is fully driven by these snapshots — the data feed
+ * (REST polling + SSE events from `ah webui`) lives outside this module.
+ *
+ * Behavior:
+ * - When the WebUI is `ready`, the activity icon replaces the status icon.
+ * - When the WebUI is not ready, the snapshot is stored but not drawn (the
+ *   status icon stays visible). It will be picked up on the next status
+ *   transition to `ready`.
+ * - Animation runs only when the classified state's period is non-null;
+ *   on-target ("nearTarget") is intentionally static.
+ *
+ * @param activity - Latest activity snapshot. Pass null to clear and revert
+ *                   to the status icon.
+ */
+export function updateTrayActivity(activity: TrayActivity | null): void {
+  if (!tray) {
+    // Stash for after createTray runs — but only if non-null. (We don't try
+    // to "preserve" a cleared activity; absence is the default state.)
+    if (activity) {
+      currentActivity = activity;
+      currentActivityState = classifyActivity(activity);
+    }
+    return;
+  }
+
+  if (activity === null) {
+    currentActivity = null;
+    currentActivityState = null;
+    stopAnimationTimer();
+    if (currentStatus === 'ready') {
+      // Fall back to the status icon while no activity feed is available.
+      const icon = getIconForStatus(currentStatus);
+      tray.setImage(icon);
+      tray.setToolTip(getTrayTooltip(currentStatus));
+    }
+    return;
+  }
+
+  const newState = classifyActivity(activity);
+  const stateChanged = newState !== currentActivityState;
+  currentActivity = activity;
+  currentActivityState = newState;
+
+  if (!shouldRenderActivity()) {
+    // WebUI not ready yet — store the snapshot, defer drawing.
+    return;
+  }
+
+  // Tooltip reflects the latest snapshot regardless of whether we redraw.
+  tray.setToolTip(formatTooltip(activity, newState));
+
+  if (stateChanged) {
+    // State transition can change the period (or move to/from a static
+    // state); rebuild the timer.
+    stopAnimationTimer();
+  }
+  ensureAnimationTimer();
 }
 
 /**
@@ -455,12 +668,16 @@ export function updateTrayStatus(status: WebuiStatus): void {
  * After calling this, createTray() must be called again to show the tray.
  */
 export function destroyTray(): void {
+  stopAnimationTimer();
   if (tray) {
     tray.destroy();
     tray = null;
     currentStatus = 'stopped';
     console.log('[tray] System tray destroyed');
   }
+
+  currentActivity = null;
+  currentActivityState = null;
 
   // Clear callbacks
   onStartWebui = null;
