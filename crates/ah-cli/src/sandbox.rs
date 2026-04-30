@@ -664,6 +664,20 @@ impl SandboxRunArgs {
             }
         }
 
+        // Pass sandbox context to child processes so `ah agent fs snapshot`
+        // can use the correct provider without auto-detection.
+        if provider_kind != SnapshotProviderKind::Disable {
+            let provider_str = match provider_kind {
+                SnapshotProviderKind::Git => "git",
+                SnapshotProviderKind::Zfs => "zfs",
+                SnapshotProviderKind::Btrfs => "btrfs",
+                SnapshotProviderKind::AgentFs => "agentfs",
+                _ => "auto",
+            };
+            env_vars.push(("AH_SANDBOX_PROVIDER".into(), provider_str.into()));
+            env_vars.push(("AH_SANDBOX_CLEANUP_TOKEN".into(), cleanup_token.clone()));
+        }
+
         // When using agentfs-interpose, inject the interpose shim into the
         // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
         // so all file I/O is intercepted through the AgentFS overlay.
