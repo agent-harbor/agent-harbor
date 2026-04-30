@@ -142,6 +142,7 @@ async fn main() -> anyhow::Result<()> {
         allow_internet: args.allow_network, // Internet access via slirp4netns if --allow-network
         agentfs_overlay: None, // No AgentFS overlay for sbx-helper (not using fs-snapshots)
         allow_containers: false, // Container workloads disabled by default in sbx-helper
+        init_files: vec![],
     };
 
     // Create filesystem configuration

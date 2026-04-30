@@ -664,20 +664,6 @@ impl SandboxRunArgs {
             }
         }
 
-        // Pass sandbox context to child processes so `ah agent fs snapshot`
-        // can use the correct provider without auto-detection.
-        if provider_kind != SnapshotProviderKind::Disable {
-            let provider_str = match provider_kind {
-                SnapshotProviderKind::Git => "git",
-                SnapshotProviderKind::Zfs => "zfs",
-                SnapshotProviderKind::Btrfs => "btrfs",
-                SnapshotProviderKind::AgentFs => "agentfs",
-                _ => "auto",
-            };
-            env_vars.push(("AH_SANDBOX_PROVIDER".into(), provider_str.into()));
-            env_vars.push(("AH_SANDBOX_CLEANUP_TOKEN".into(), cleanup_token.clone()));
-        }
-
         // When using agentfs-interpose, inject the interpose shim into the
         // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
         // so all file I/O is intercepted through the AgentFS overlay.
@@ -810,18 +796,41 @@ impl SandboxRunArgs {
                 working_dir: Some(sandbox_working_dir.as_path()),
                 tmpfs_size: Some(&tmpfs_size),
             })?
-            .with_process_config(ProcessConfig {
-                command,
-                working_dir: Some(sandbox_working_dir.to_string_lossy().to_string()),
-                env: env_vars,
-                tmpfs_size: Some(tmpfs_size.clone()),
-                // Network isolation is enabled by default (net_ns = true)
-                // When allow_network is true, slirp4netns provides internet access
-                net_isolation: true,           // Always isolate for security
-                allow_internet: allow_network, // Internet access via slirp4netns if requested
-                // Configure snapshot overlay bind-mount for filesystem isolation with path consistency
-                agentfs_overlay: agentfs_overlay_config,
-                allow_containers,
+            .with_process_config({
+                // Build sandbox context file so `ah agent fs snapshot` inside the
+                // sandbox can use the correct provider without auto-detection.
+                // Written to /tmp/.ah-sandbox-context in the sandbox's private tmpfs.
+                let mut init_files = Vec::new();
+                if provider_kind != SnapshotProviderKind::Disable {
+                    let provider_str = match provider_kind {
+                        SnapshotProviderKind::Git => "git",
+                        SnapshotProviderKind::Zfs => "zfs",
+                        SnapshotProviderKind::Btrfs => "btrfs",
+                        SnapshotProviderKind::AgentFs => "agentfs",
+                        _ => "auto",
+                    };
+                    let daemon_socket = std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET")
+                        .unwrap_or_default();
+                    let context = format!(
+                        "{{\n  \"provider\": \"{provider_str}\",\n  \"workspace_token\": \"{cleanup_token}\",\n  \"daemon_socket\": \"{daemon_socket}\"\n}}\n"
+                    );
+                    init_files.push((
+                        ah_snapshot_service::SANDBOX_CONTEXT_PATH.to_string(),
+                        context,
+                    ));
+                }
+
+                ProcessConfig {
+                    command,
+                    working_dir: Some(sandbox_working_dir.to_string_lossy().to_string()),
+                    env: env_vars,
+                    tmpfs_size: Some(tmpfs_size.clone()),
+                    net_isolation: true,
+                    allow_internet: allow_network,
+                    agentfs_overlay: agentfs_overlay_config,
+                    allow_containers,
+                    init_files,
+                }
             });
 
             tracing::info!(

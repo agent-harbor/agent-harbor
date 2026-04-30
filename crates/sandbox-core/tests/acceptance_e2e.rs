@@ -83,6 +83,7 @@ fn run_sandboxed_command(command: Vec<String>, ns_config: NamespaceConfig) -> Re
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let manager = ProcessManager::with_config(config).with_namespace_config(ns_config);
@@ -280,6 +281,7 @@ fn test_sandbox_environment_passthrough() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let manager =
@@ -1364,6 +1366,7 @@ fn test_concurrent_sandboxes() {
                     allow_internet: false,
                     agentfs_overlay: None,
                     allow_containers: false,
+                    init_files: vec![],
                 };
 
                 let manager = ProcessManager::with_config(config)
@@ -1550,6 +1553,7 @@ fn test_sandbox_error_handling_no_userns() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let manager =
@@ -1572,6 +1576,7 @@ fn test_sandbox_error_handling_empty_command() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let manager =

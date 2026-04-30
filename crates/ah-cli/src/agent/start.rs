@@ -1162,6 +1162,7 @@ impl AgentStartArgs {
                     allow_internet: allow_network, // Internet access via slirp4netns if requested
                     agentfs_overlay: None, // AgentFS bind-mount not configured for agent start
                     allow_containers: false, // Container workloads not configured for agent start
+                    init_files: vec![],
                 };
 
                 sandbox = sandbox.with_process_config(process_config);

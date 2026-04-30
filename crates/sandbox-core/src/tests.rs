@@ -71,6 +71,7 @@ fn test_sandbox_process_is_pid_1() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -148,6 +149,7 @@ fn test_sandbox_proc_shows_only_sandbox_pids() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -280,6 +282,7 @@ fn test_sandbox_user_has_real_uid() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -338,6 +341,7 @@ fn test_sandbox_basic_command_execution() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -396,6 +400,7 @@ fn test_sandbox_environment_variables() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -463,6 +468,7 @@ fn test_sandbox_tmp_isolation() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -538,6 +544,7 @@ fn test_sandbox_secrets_protection() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -629,6 +636,7 @@ fn test_sandbox_cannot_write_to_etc() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -746,6 +754,7 @@ fn test_sandbox_can_write_to_project_directory() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -847,6 +856,7 @@ fn test_sandbox_getpwuid_works() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -981,6 +991,7 @@ fn test_sandbox_getgrgid_works() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1073,6 +1084,7 @@ fn test_sandbox_user_env_vars() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1150,6 +1162,7 @@ fn test_sandbox_not_running_as_root_with_subuid() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1214,6 +1227,7 @@ fn test_sandbox_no_new_privs_set() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1292,6 +1306,7 @@ fn test_sandbox_sudo_blocked_by_no_new_privs() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1368,6 +1383,7 @@ fn test_sandbox_capbnd_is_empty() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1442,6 +1458,7 @@ fn test_sandbox_capamb_is_empty() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1518,6 +1535,7 @@ fn test_sandbox_sensitive_paths_survive_remount_attempt() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1592,6 +1610,7 @@ fn test_sandbox_docker_socket_inaccessible() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1672,6 +1691,7 @@ fn test_sandbox_docker_socket_symlink_blocked() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1767,6 +1787,7 @@ fn test_sandbox_dev_fuse_hidden_without_allow_containers() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false, // Explicitly false: /dev/fuse should be hidden
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
@@ -1877,6 +1898,7 @@ fn test_sandbox_escape_blocked_by_no_new_privs() {
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let namespace_config = NamespaceConfig {
