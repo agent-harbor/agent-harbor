@@ -177,6 +177,7 @@ members = [
   "tests/sandbox-integration",
   # Stuck command binaries for anti-halting E2E tests
   "tests/stuck-binaries",
+  "tests/tools/mock-session-viewer",
   "tests/tools/mock-tui-dashboard",
   "tests/tools/session-browser",
   "tests/unified-e2e",

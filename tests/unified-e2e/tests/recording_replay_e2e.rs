@@ -26,9 +26,9 @@
 //!          Historical SSE stream replays events from AHR → verify counts match
 //! ```
 
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -68,10 +68,7 @@ fn find_loop_driver_script() -> Option<PathBuf> {
         }
     }
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or(&manifest_dir);
+    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
     let candidate = repo_root.join("packages/loop-driver/dist/cli.js");
     if candidate.exists() {
         return Some(candidate);
@@ -85,10 +82,7 @@ fn find_loop_driver_script() -> Option<PathBuf> {
 
 fn bytes_field_to_string(value: &serde_json::Value) -> Option<String> {
     let arr = value.as_array()?;
-    let bytes: Vec<u8> = arr
-        .iter()
-        .filter_map(|v| v.as_u64().map(|n| n as u8))
-        .collect();
+    let bytes: Vec<u8> = arr.iter().filter_map(|v| v.as_u64().map(|n| n as u8)).collect();
     Some(String::from_utf8_lossy(&bytes).to_string())
 }
 
@@ -221,9 +215,7 @@ async fn start_rest_server_with_recording(
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
     let host_registry = state.host_registry.clone();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let bind_addr = bound.local_addr();
@@ -299,8 +291,7 @@ async fn test_recording_replay_pipeline() {
 
     // Create dump directory for evidence capture.
     let dump_dir = {
-        let parent =
-            std::env::var("AH_E2E_DUMP_DIR").unwrap_or_else(|_| "dumps".to_string());
+        let parent = std::env::var("AH_E2E_DUMP_DIR").unwrap_or_else(|_| "dumps".to_string());
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -345,12 +336,10 @@ async fn test_recording_replay_pipeline() {
     let http = reqwest::Client::new();
 
     // Copy workspace fixture to temp dir and initialize git.
-    let workspace_temp =
-        tempfile::tempdir().expect("Failed to create workspace temp dir");
+    let workspace_temp = tempfile::tempdir().expect("Failed to create workspace temp dir");
     let workspace_dir = workspace_temp.path().join("workspace");
     // Use a simple recursive copy + git init (same as UltimateTestOrchestrator).
-    copy_dir_recursive(&fixture_path, &workspace_dir)
-        .expect("Failed to copy workspace fixture");
+    copy_dir_recursive(&fixture_path, &workspace_dir).expect("Failed to copy workspace fixture");
     init_git_repo(&workspace_dir).expect("Failed to init git repo");
 
     info!(
@@ -482,8 +471,7 @@ async fn test_recording_replay_pipeline() {
     // Record the SSE event counts for each session before shutdown.
     let mut recorded_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
-        let body =
-            read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
+        let body = read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
         let count = sse_data_line_count(&body);
         recorded_counts.insert(sid.clone(), count);
         info!("Phase 1: session {} has {} SSE data lines", sid, count);
@@ -517,9 +505,7 @@ async fn test_recording_replay_pipeline() {
         "Database file should exist after shutdown at {}",
         db_path.display()
     );
-    let db_size = std::fs::metadata(&db_path)
-        .expect("Failed to stat DB")
-        .len();
+    let db_size = std::fs::metadata(&db_path).expect("Failed to stat DB").len();
     assert!(db_size > 0, "Database should have content, got 0 bytes");
     info!("Phase 2: DB file is {} bytes", db_size);
 
@@ -544,9 +530,7 @@ async fn test_recording_replay_pipeline() {
         let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
         if events_ahr.exists() {
             sessions_with_ahr += 1;
-            let ahr_size = std::fs::metadata(&events_ahr)
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let ahr_size = std::fs::metadata(&events_ahr).map(|m| m.len()).unwrap_or(0);
 
             match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
                 Ok(events) => {
@@ -558,11 +542,7 @@ async fn test_recording_replay_pipeline() {
                     for evt in &events {
                         let t = serde_json::to_value(evt)
                             .ok()
-                            .and_then(|v| {
-                                v.get("type")
-                                    .and_then(|t| t.as_str())
-                                    .map(String::from)
-                            })
+                            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from))
                             .unwrap_or_else(|| "unknown".to_string());
                         *type_counts.entry(t).or_default() += 1;
                     }
@@ -582,11 +562,7 @@ async fn test_recording_replay_pipeline() {
                     );
                 }
                 Err(e) => {
-                    tracing::warn!(
-                        "Phase 2: Failed to read AHR for session {}: {}",
-                        sid,
-                        e
-                    );
+                    tracing::warn!("Phase 2: Failed to read AHR for session {}: {}", sid, e);
                 }
             }
         } else {
@@ -638,9 +614,7 @@ async fn test_recording_replay_pipeline() {
         resp.status()
     );
     let sessions_body: serde_json::Value = resp.json().await.unwrap();
-    let replayed_session_items = sessions_body["items"]
-        .as_array()
-        .expect("sessions items array");
+    let replayed_session_items = sessions_body["items"].as_array().expect("sessions items array");
     info!(
         "Phase 3: Replay server shows {} sessions",
         replayed_session_items.len()
@@ -672,8 +646,7 @@ async fn test_recording_replay_pipeline() {
         // executor shutdown after the AHR writer is dropped) may not be captured
         // by the live SSE stream. We verify that replay returns a non-trivial
         // number of events.
-        let events_ahr =
-            ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
+        let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
         if events_ahr.exists() {
             let ahr_count = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
                 .map(|v| v.len())
@@ -706,8 +679,7 @@ async fn test_recording_replay_pipeline() {
     // returns event counts matching the AHR ground truth.
     let mut paginated_success = 0;
     for sid in &session_ids {
-        let events_ahr =
-            ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
+        let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
         if !events_ahr.exists() {
             continue;
         }
@@ -724,8 +696,7 @@ async fn test_recording_replay_pipeline() {
         if let Ok(resp) = resp {
             if resp.status().is_success() {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
-                    let event_count =
-                        body["events"].as_array().map(|a| a.len()).unwrap_or(0);
+                    let event_count = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
                     let total = body["total_count"].as_u64().unwrap_or(0) as usize;
                     let has_more = body["has_more"].as_bool().unwrap_or(false);
                     info!(
@@ -778,7 +749,10 @@ async fn test_recording_replay_pipeline() {
     // Test pagination cursor: get first page, then use oldest_timestamp to get next page.
     if let Some(sid) = session_ids.first() {
         if let Ok(resp) = http
-            .get(format!("{}/sessions/{}/events/history?limit=10", api_url2, sid))
+            .get(format!(
+                "{}/sessions/{}/events/history?limit=10",
+                api_url2, sid
+            ))
             .send()
             .await
         {
@@ -831,10 +805,7 @@ async fn test_recording_replay_pipeline() {
     // =========================================================================
 
     // Dump AHR file listing.
-    let ahr_listing: Vec<String> = ahr_files
-        .iter()
-        .map(|p| p.display().to_string())
-        .collect();
+    let ahr_listing: Vec<String> = ahr_files.iter().map(|p| p.display().to_string()).collect();
     let _ = std::fs::write(
         dump_dir.join("ahr-files.json"),
         serde_json::to_string_pretty(&ahr_listing).unwrap_or_default(),
@@ -856,10 +827,7 @@ async fn test_recording_replay_pipeline() {
         serde_json::to_string_pretty(&evidence).unwrap_or_default(),
     );
 
-    info!(
-        "Evidence written to {}",
-        dump_dir.display()
-    );
+    info!("Evidence written to {}", dump_dir.display());
 
     // =========================================================================
     // Cleanup
@@ -926,7 +894,10 @@ async fn test_extended_pipeline_recording() {
     // Prerequisites
     let scenario_path = find_extended_pipeline_scenario();
     if !scenario_path.exists() {
-        info!("SKIP: extended-pipeline.yaml not found at {}", scenario_path.display());
+        info!(
+            "SKIP: extended-pipeline.yaml not found at {}",
+            scenario_path.display()
+        );
         return;
     }
 
@@ -1022,7 +993,11 @@ async fn test_extended_pipeline_recording() {
         .send()
         .await
         .expect("POST /tasks");
-    assert!(resp.status().is_success(), "POST /tasks failed: {}", resp.status());
+    assert!(
+        resp.status().is_success(),
+        "POST /tasks failed: {}",
+        resp.status()
+    );
 
     let task_body: serde_json::Value = resp.json().await.unwrap();
     let initial_session_ids: Vec<String> = task_body["session_ids"]
@@ -1032,7 +1007,10 @@ async fn test_extended_pipeline_recording() {
         .filter_map(|v| v.as_str().map(|s| s.to_string()))
         .collect();
 
-    assert!(!initial_session_ids.is_empty(), "Task should have at least one session");
+    assert!(
+        !initial_session_ids.is_empty(),
+        "Task should have at least one session"
+    );
     let main_session_id = initial_session_ids[0].clone();
     info!("Phase 1: main session = {}", main_session_id);
 
@@ -1072,15 +1050,19 @@ async fn test_extended_pipeline_recording() {
 
         if sse_contains_marker(&body, "DEVELOPMENT_COMPLETE") {
             found_development_complete = true;
-            info!("Phase 1: DEVELOPMENT_COMPLETE found after {}s",
-                (Instant::now() - (deadline - Duration::from_secs(120))).as_secs());
+            info!(
+                "Phase 1: DEVELOPMENT_COMPLETE found after {}s",
+                (Instant::now() - (deadline - Duration::from_secs(120))).as_secs()
+            );
         }
     }
 
     let total_events: usize = session_event_counts.values().sum();
     info!(
         "Phase 1 complete: {} sessions discovered, {} events on main session, COMPLETE={}",
-        session_ids.len(), total_events, found_development_complete
+        session_ids.len(),
+        total_events,
+        found_development_complete
     );
 
     assert!(
@@ -1108,20 +1090,15 @@ async fn test_extended_pipeline_recording() {
 
     // Phase 3: Replay
     info!("Phase 3: Restarting for replay");
-    let (server_addr2, abort_handles2) = start_replay_server(&db_path, &recordings_dir)
-        .await
-        .expect("start replay");
+    let (server_addr2, abort_handles2) =
+        start_replay_server(&db_path, &recordings_dir).await.expect("start replay");
 
     let api_url2 = format!("http://127.0.0.1:{}/api/v1", server_addr2.port());
 
     let mut replay_success = 0;
     let mut total_replayed = 0;
     for sid in &session_ids {
-        let body = read_sse_events(
-            &http,
-            &format!("{}/sessions/{}/events", api_url2, sid),
-        )
-        .await;
+        let body = read_sse_events(&http, &format!("{}/sessions/{}/events", api_url2, sid)).await;
         let count = sse_data_line_count(&body);
         if count > 0 {
             replay_success += 1;
@@ -1132,7 +1109,9 @@ async fn test_extended_pipeline_recording() {
 
     info!(
         "Phase 3: {}/{} sessions replayed, {} total events",
-        replay_success, session_ids.len(), total_replayed
+        replay_success,
+        session_ids.len(),
+        total_replayed
     );
 
     assert!(
@@ -1149,7 +1128,12 @@ async fn test_extended_pipeline_recording() {
     info!("  Milestones: 3 (M0 with rework, M1 with 2 reviewers, M2 normal)");
     info!("  Sessions: {}", session_ids.len());
     info!("  AHR files: {}", ahr_files.len());
-    info!("  Replayed: {}/{} sessions, {} total events", replay_success, session_ids.len(), total_replayed);
+    info!(
+        "  Replayed: {}/{} sessions, {} total events",
+        replay_success,
+        session_ids.len(),
+        total_replayed
+    );
     info!("=====================================");
 }
 

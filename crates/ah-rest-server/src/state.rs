@@ -4,9 +4,8 @@
 //! Server state management
 
 use crate::{
-    ahr_events::AhrEventWriterRegistry,
-    config::ServerConfig, dependencies::TaskController, fleet_assignment::DynamicHostRegistry,
-    models::SessionStore,
+    ahr_events::AhrEventWriterRegistry, config::ServerConfig, dependencies::TaskController,
+    fleet_assignment::DynamicHostRegistry, models::SessionStore,
 };
 use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;

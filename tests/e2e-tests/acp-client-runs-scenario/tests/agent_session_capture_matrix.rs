@@ -31,11 +31,11 @@ use ah_rest_api_contract::{
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     SessionEvent as ApiSessionEvent, SessionStatus,
 };
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
@@ -94,10 +94,7 @@ fn parse_scenario_expectations(scenario_path: &Path) -> Result<ScenarioExpectati
         // Check for agentToolUse
         if let Some(tool_use) = event.get("agentToolUse") {
             if let Some(tool_name) = tool_use["toolName"].as_str() {
-                let tool_id = tool_use["toolCallId"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_string();
+                let tool_id = tool_use["toolCallId"].as_str().unwrap_or("").to_string();
                 let entry = (tool_name.to_string(), tool_id);
                 expected_tools.push(entry.clone());
                 if role == "sub_agent" {
@@ -233,9 +230,7 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -344,10 +339,7 @@ async fn create_task_with_scenario(
         parent_session_id: None,
     };
 
-    let response = client
-        .create_task(&request)
-        .await
-        .context("Failed to create task")?;
+    let response = client.create_task(&request).await.context("Failed to create task")?;
 
     response
         .session_ids
@@ -439,10 +431,7 @@ fn extract_tool_name(event: &serde_json::Value) -> Option<String> {
 
     // Otherwise decode from byte array.
     if let Some(arr) = tool_name_val.as_array() {
-        let bytes: Vec<u8> = arr
-            .iter()
-            .filter_map(|b| b.as_u64().map(|n| n as u8))
-            .collect();
+        let bytes: Vec<u8> = arr.iter().filter_map(|b| b.as_u64().map(|n| n as u8)).collect();
         return String::from_utf8(bytes).ok();
     }
 
@@ -469,10 +458,7 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
 
     let scenario_path = scenarios_dir().join(config.scenario);
     if !scenario_path.exists() {
-        tracing::warn!(
-            "SKIP: Scenario file not found: {}",
-            scenario_path.display()
-        );
+        tracing::warn!("SKIP: Scenario file not found: {}", scenario_path.display());
         return Ok(());
     }
 
@@ -519,13 +505,9 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
 
     // --- Phase 2: Create task via POST /api/v1/tasks ---
 
-    let session_id = create_task_with_scenario(
-        &client,
-        &scenario_path,
-        &mock_agent_binary,
-        &working_dir,
-    )
-    .await?;
+    let session_id =
+        create_task_with_scenario(&client, &scenario_path, &mock_agent_binary, &working_dir)
+            .await?;
     tracing::info!(
         "[{}] Task created, session_id = {}",
         config.name,
@@ -534,12 +516,8 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
 
     // --- Phase 3: Collect SSE events until session completes ---
 
-    let events = collect_events_until_complete(
-        &client,
-        &session_id,
-        Duration::from_secs(60),
-    )
-    .await?;
+    let events =
+        collect_events_until_complete(&client, &session_id, Duration::from_secs(60)).await?;
 
     // Log event type breakdown
     let mut type_counts: BTreeMap<&str, usize> = BTreeMap::new();
@@ -569,11 +547,8 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     );
 
     // 4b. Verify each prescribed tool appears in captured events
-    let expected_tool_names: Vec<&str> = expectations
-        .expected_tools
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .collect();
+    let expected_tool_names: Vec<&str> =
+        expectations.expected_tools.iter().map(|(name, _)| name.as_str()).collect();
 
     for (expected_tool, tool_id) in &expectations.expected_tools {
         assert!(
@@ -667,9 +642,7 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         events_ahr.display()
     );
 
-    let ahr_size = std::fs::metadata(&events_ahr)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let ahr_size = std::fs::metadata(&events_ahr).map(|m| m.len()).unwrap_or(0);
     assert!(
         ahr_size > 0,
         "[{}] AHR file exists but is empty: {}",
@@ -712,10 +685,12 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     );
 
     // Extract event types from both streams for comparison
-    let sse_types: Vec<String> = events.iter()
+    let sse_types: Vec<String> = events
+        .iter()
         .filter_map(|e| e.get("type").and_then(|t| t.as_str()).map(String::from))
         .collect();
-    let ahr_types: Vec<String> = ahr_events.iter()
+    let ahr_types: Vec<String> = ahr_events
+        .iter()
         .map(|e| {
             let json = serde_json::to_value(e).unwrap_or_default();
             json.get("type").and_then(|t| t.as_str()).unwrap_or("unknown").to_string()
@@ -727,14 +702,16 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     let ahr_start_in_sse = if ahr_types.is_empty() {
         0
     } else {
-        sse_types.iter().position(|t| t == &ahr_types[0])
-            .unwrap_or_else(|| panic!(
+        sse_types.iter().position(|t| t == &ahr_types[0]).unwrap_or_else(|| {
+            panic!(
                 "[{}] First AHR event type '{}' not found in SSE events. \
                  AHR types: {:?}, SSE types: {:?}",
-                config.name, ahr_types[0],
+                config.name,
+                ahr_types[0],
                 &ahr_types[..ahr_types.len().min(5)],
                 &sse_types[..sse_types.len().min(10)],
-            ))
+            )
+        })
     };
 
     // HEAD: events before AHR starts should only be status/log/workspace events
@@ -742,14 +719,19 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     if !head_events.is_empty() {
         tracing::info!(
             "[{}] AHR head ({} SSE events before AHR starts): {:?}",
-            config.name, head_events.len(), head_events
+            config.name,
+            head_events.len(),
+            head_events
         );
         for (i, head_type) in head_events.iter().enumerate() {
             assert!(
                 *head_type == "status" || *head_type == "log" || *head_type == "workspace",
                 "[{}] Non-status/log/workspace event in AHR head at SSE index {}: '{}'. \
                  Only startup events should precede the AHR recording. Head: {:?}",
-                config.name, i, head_type, head_events,
+                config.name,
+                i,
+                head_type,
+                head_events,
             );
         }
     }
@@ -760,14 +742,25 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         assert!(
             sse_idx < sse_types.len(),
             "[{}] AHR event {} (type '{}') exceeds SSE range (SSE has {} events, AHR starts at {})",
-            config.name, i, ahr_type, sse_types.len(), ahr_start_in_sse,
+            config.name,
+            i,
+            ahr_type,
+            sse_types.len(),
+            ahr_start_in_sse,
         );
         assert_eq!(
-            ahr_type, &sse_types[sse_idx],
+            ahr_type,
+            &sse_types[sse_idx],
             "[{}] AHR/SSE event type mismatch at AHR index {} (SSE index {}): AHR='{}', SSE='{}'.\n\
              AHR has {} events, SSE has {} events (AHR starts at SSE index {}).",
-            config.name, i, sse_idx, ahr_type, sse_types[sse_idx],
-            ahr_events.len(), events.len(), ahr_start_in_sse,
+            config.name,
+            i,
+            sse_idx,
+            ahr_type,
+            sse_types[sse_idx],
+            ahr_events.len(),
+            events.len(),
+            ahr_start_in_sse,
         );
     }
 
@@ -777,21 +770,29 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     if !tail_events.is_empty() {
         tracing::info!(
             "[{}] AHR tail ({} SSE events after AHR ends): {:?}",
-            config.name, tail_events.len(), tail_events
+            config.name,
+            tail_events.len(),
+            tail_events
         );
         for (i, tail_type) in tail_events.iter().enumerate() {
             assert!(
                 *tail_type == "status" || *tail_type == "log",
                 "[{}] Non-status/log event in AHR tail at SSE index {}: '{}'. \
                  Only shutdown events should follow the AHR recording. Tail: {:?}",
-                config.name, tail_start + i, tail_type, tail_events,
+                config.name,
+                tail_start + i,
+                tail_type,
+                tail_events,
             );
         }
     }
 
     tracing::info!(
         "[{}] AHR subsequence match verified: {} head, {} matching, {} tail",
-        config.name, head_events.len(), ahr_events.len(), tail_events.len()
+        config.name,
+        head_events.len(),
+        ahr_events.len(),
+        tail_events.len()
     );
 
     // 5c. Verify AHR contains the same tool names as SSE events
@@ -825,10 +826,8 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         captured_tools,
     );
 
-    for (i, (ahr_name, sse_name)) in ahr_tool_use_names
-        .iter()
-        .zip(captured_tools.iter())
-        .enumerate()
+    for (i, (ahr_name, sse_name)) in
+        ahr_tool_use_names.iter().zip(captured_tools.iter()).enumerate()
     {
         assert_eq!(
             ahr_name, sse_name,
@@ -859,10 +858,7 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     );
 
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
-    let history_count = body["events"]
-        .as_array()
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let history_count = body["events"].as_array().map(|a| a.len()).unwrap_or(0);
     let total = body["total_count"].as_u64().unwrap_or(0) as usize;
 
     tracing::info!(
@@ -990,10 +986,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 
     let scenario_path = scenarios_dir().join(config.scenario);
     if !scenario_path.exists() {
-        tracing::warn!(
-            "SKIP: Scenario file not found: {}",
-            scenario_path.display()
-        );
+        tracing::warn!("SKIP: Scenario file not found: {}", scenario_path.display());
         return Ok(());
     }
 
@@ -1057,8 +1050,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 
     let llm_provider = LlmProviderConfig {
         api_style: config.api_style,
-        base_url: Url::parse(&proxy_url)
-            .context("Failed to parse proxy URL")?,
+        base_url: Url::parse(&proxy_url).context("Failed to parse proxy URL")?,
         api_key: format!("test-capture-real-{}", config.name),
         model: Some("test-model".to_string()),
     };
@@ -1102,10 +1094,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
         parent_session_id: None,
     };
 
-    let response = client
-        .create_task(&request)
-        .await
-        .context("Failed to create task")?;
+    let response = client.create_task(&request).await.context("Failed to create task")?;
 
     let session_id = response
         .session_ids
@@ -1121,12 +1110,8 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 
     // --- Phase 4: Collect SSE events (120s timeout for real agents) ---
 
-    let events = collect_events_until_complete(
-        &client,
-        &session_id,
-        Duration::from_secs(120),
-    )
-    .await?;
+    let events =
+        collect_events_until_complete(&client, &session_id, Duration::from_secs(120)).await?;
 
     let mut type_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for ev in &events {
@@ -1171,8 +1156,7 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
     assert!(
         has_status_event,
         "[{}] Expected at least one status event from real agent session. Event types: {:?}",
-        config.name,
-        type_counts,
+        config.name, type_counts,
     );
 
     // --- Phase 6: Verify AHR files (if session ran long enough) ---
@@ -1189,12 +1173,9 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 
     // AHR file should exist since we got events
     if !ahr_files.is_empty() {
-        let events_ahr =
-            ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
+        let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
         if events_ahr.exists() {
-            let ahr_size = std::fs::metadata(&events_ahr)
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let ahr_size = std::fs::metadata(&events_ahr).map(|m| m.len()).unwrap_or(0);
             tracing::info!(
                 "[{}] AHR file size: {} bytes at {}",
                 config.name,

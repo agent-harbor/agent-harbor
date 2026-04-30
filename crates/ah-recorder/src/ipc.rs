@@ -32,6 +32,18 @@ pub enum Request {
     /// Snapshot notification: (snapshot_id, label as UTF-8 bytes)
     /// snapshot_id may be 0 for pending snapshots (will be updated later)
     Snapshot((u64, Vec<u8>)),
+    /// Snapshot notification with tool_use_id for event correlation:
+    /// (snapshot_id, label as UTF-8 bytes, tool_use_id as UTF-8 bytes)
+    SnapshotWithToolUseId(SnapshotWithToolUseIdPayload),
+}
+
+/// Payload for snapshot notifications that include a tool_use_id for
+/// correlation with session file events.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SnapshotWithToolUseIdPayload {
+    pub snapshot_id: u64,
+    pub label: Vec<u8>,
+    pub tool_use_id: Vec<u8>,
 }
 
 impl Request {
@@ -39,6 +51,15 @@ impl Request {
     /// snapshot_id may be 0 if the actual ID will be determined later
     pub fn snapshot(snapshot_id: u64, label: String) -> Self {
         Self::Snapshot((snapshot_id, label.into_bytes()))
+    }
+
+    /// Create a snapshot notification request with tool_use_id for event correlation.
+    pub fn snapshot_with_tool_use_id(snapshot_id: u64, label: String, tool_use_id: String) -> Self {
+        Self::SnapshotWithToolUseId(SnapshotWithToolUseIdPayload {
+            snapshot_id,
+            label: label.into_bytes(),
+            tool_use_id: tool_use_id.into_bytes(),
+        })
     }
 }
 
@@ -108,6 +129,11 @@ pub enum IpcCommand {
     Snapshot {
         snapshot_id: u64,
         label: String,
+        /// The tool_use_id from the hook that triggered this snapshot.
+        ///
+        /// When present, enables correlation with session file events via
+        /// the [`EventFusionBuffer`](crate::event_fusion::EventFusionBuffer).
+        tool_use_id: Option<String>,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -232,41 +258,49 @@ async fn handle_connection(
         )
     })?;
 
-    match request {
+    // Extract snapshot_id, label, and optional tool_use_id from the request
+    let (snapshot_id, label, tool_use_id) = match request {
         Request::Snapshot((snapshot_id, label_bytes)) => {
             let label = String::from_utf8_lossy(&label_bytes).to_string();
-            debug!(
-                "Received snapshot notification: id={}, label={:?}",
-                snapshot_id, label
-            );
-
-            // Send command to recorder and wait for response
-            let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-
-            command_tx
-                .send(IpcCommand::Snapshot {
-                    snapshot_id,
-                    label,
-                    response_tx,
-                })
-                .map_err(|_| io::Error::other("Failed to send command to recorder"))?;
-
-            // Wait for recorder to process snapshot and respond
-            let response =
-                response_rx.await.map_err(|_| io::Error::other("Recorder did not respond"))?;
-
-            // Send length-prefixed response
-            let response_bytes = response.as_ssz_bytes();
-            let response_len = response_bytes.len() as u32;
-
-            let mut stream = reader.into_inner();
-            stream.write_all(&response_len.to_le_bytes()).await?;
-            stream.write_all(&response_bytes).await?;
-            stream.flush().await?;
-
-            debug!("Sent snapshot response: success={}", response.is_success());
+            (snapshot_id, label, None)
         }
-    }
+        Request::SnapshotWithToolUseId(payload) => {
+            let label = String::from_utf8_lossy(&payload.label).to_string();
+            let tool_use_id = String::from_utf8_lossy(&payload.tool_use_id).to_string();
+            (payload.snapshot_id, label, Some(tool_use_id))
+        }
+    };
+
+    debug!(
+        "Received snapshot notification: id={}, label={:?}, tool_use_id={:?}",
+        snapshot_id, label, tool_use_id
+    );
+
+    // Send command to recorder and wait for response
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+
+    command_tx
+        .send(IpcCommand::Snapshot {
+            snapshot_id,
+            label,
+            tool_use_id,
+            response_tx,
+        })
+        .map_err(|_| io::Error::other("Failed to send command to recorder"))?;
+
+    // Wait for recorder to process snapshot and respond
+    let response = response_rx.await.map_err(|_| io::Error::other("Recorder did not respond"))?;
+
+    // Send length-prefixed response
+    let response_bytes = response.as_ssz_bytes();
+    let response_len = response_bytes.len() as u32;
+
+    let mut stream = reader.into_inner();
+    stream.write_all(&response_len.to_le_bytes()).await?;
+    stream.write_all(&response_bytes).await?;
+    stream.flush().await?;
+
+    debug!("Sent snapshot response: success={}", response.is_success());
 
     Ok(())
 }
@@ -335,6 +369,7 @@ mod tests {
                 assert_eq!(id, 42);
                 assert_eq!(String::from_utf8_lossy(&label_bytes), "test-checkpoint");
             }
+            other => panic!("Expected Snapshot, got {:?}", other),
         }
     }
 
@@ -350,6 +385,31 @@ mod tests {
                 assert_eq!(id, 99);
                 assert_eq!(label_bytes.len(), 0);
             }
+            other => panic!("Expected Snapshot, got {:?}", other),
+        }
+    }
+
+    /// Verifies IPC Request with tool_use_id roundtrips correctly.
+    #[test]
+    fn test_request_with_tool_use_id_roundtrip() {
+        let req = Request::snapshot_with_tool_use_id(
+            42,
+            "post-write".to_string(),
+            "toolu_abc123".to_string(),
+        );
+        let bytes = req.as_ssz_bytes();
+        let decoded = Request::from_ssz_bytes(&bytes).unwrap();
+
+        match decoded {
+            Request::SnapshotWithToolUseId(payload) => {
+                assert_eq!(payload.snapshot_id, 42);
+                assert_eq!(String::from_utf8_lossy(&payload.label), "post-write");
+                assert_eq!(
+                    String::from_utf8_lossy(&payload.tool_use_id),
+                    "toolu_abc123"
+                );
+            }
+            other => panic!("Expected SnapshotWithToolUseId, got {:?}", other),
         }
     }
 

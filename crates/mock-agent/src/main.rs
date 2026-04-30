@@ -133,10 +133,7 @@ async fn main() -> anyhow::Result<()> {
     let cap_override = build_capability_override(&args);
 
     // Resolve role: CLI flag takes precedence, then env var.
-    let role = args
-        .role
-        .clone()
-        .or_else(|| std::env::var("AH_SCENARIO_ROLE").ok());
+    let role = args.role.clone().or_else(|| std::env::var("AH_SCENARIO_ROLE").ok());
 
     if let Some(ref r) = role {
         tracing::info!(role = %r, "Using role filter for scenario playback");

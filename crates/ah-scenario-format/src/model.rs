@@ -116,10 +116,7 @@ impl Scenario {
     /// - it has no role tag (global event, visible to everyone), OR
     /// - its role tag matches `role`, OR
     /// - `role` is `None` (no filter — backwards compat for single-role scenarios).
-    pub fn partition_by_session_start_for_role(
-        &self,
-        role: Option<&str>,
-    ) -> SessionTimeline<'_> {
+    pub fn partition_by_session_start_for_role(&self, role: Option<&str>) -> SessionTimeline<'_> {
         let mut historical = Vec::new();
         let mut live = Vec::new();
         let mut session_start: Option<&SessionStartData> = None;

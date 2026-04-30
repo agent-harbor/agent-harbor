@@ -3161,8 +3161,8 @@ mod tests {
         state.process_data(b"Line 1\r\nLine 2\r\nLine 3\r\n");
 
         // Record a snapshot
-        let ahr_snapshot = crate::AhrSnapshot::new(1234567890)
-            .with_label("test-line-index".to_string());
+        let ahr_snapshot =
+            crate::AhrSnapshot::new(1234567890).with_label("test-line-index".to_string());
         let recorded = state.record_snapshot(ahr_snapshot);
 
         // The cursor should be on line 3 (0-indexed: lines 0, 1, 2 are the three
@@ -3182,21 +3182,18 @@ mod tests {
         let mut state = TerminalState::new(24, 80);
 
         state.process_data(b"Line 0\r\n");
-        let snap1 = state.record_snapshot(
-            crate::AhrSnapshot::new(1000).with_label("snap-1".to_string()),
-        );
+        let snap1 =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("snap-1".to_string()));
         assert_eq!(snap1.line, LineIndex(1));
 
         state.process_data(b"Line 1\r\nLine 2\r\n");
-        let snap2 = state.record_snapshot(
-            crate::AhrSnapshot::new(2000).with_label("snap-2".to_string()),
-        );
+        let snap2 =
+            state.record_snapshot(crate::AhrSnapshot::new(2000).with_label("snap-2".to_string()));
         assert_eq!(snap2.line, LineIndex(3));
 
         state.process_data(b"Line 3\r\nLine 4\r\nLine 5\r\n");
-        let snap3 = state.record_snapshot(
-            crate::AhrSnapshot::new(3000).with_label("snap-3".to_string()),
-        );
+        let snap3 =
+            state.record_snapshot(crate::AhrSnapshot::new(3000).with_label("snap-3".to_string()));
         assert_eq!(snap3.line, LineIndex(6));
 
         // All three snapshots should be stored with correct positions

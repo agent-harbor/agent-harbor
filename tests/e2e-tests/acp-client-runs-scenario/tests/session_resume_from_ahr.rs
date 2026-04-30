@@ -39,11 +39,11 @@ use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
 };
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
@@ -157,9 +157,7 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -311,7 +309,10 @@ fn ahr_events_to_claude_session_entries(
                 let tool_args: serde_json::Value =
                     serde_json::from_str(&tool_args_str).unwrap_or(serde_json::json!({}));
 
-                let tool_id = format!("toolu_{}", Uuid::new_v4().to_string().replace('-', "")[..24].to_string());
+                let tool_id = format!(
+                    "toolu_{}",
+                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                );
 
                 // Map the execution_id to our generated tool_id
                 let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
@@ -333,21 +334,15 @@ fn ahr_events_to_claude_session_entries(
 
             ApiSessionEvent::ToolResult(tr) => {
                 let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-                let tool_id = exec_id_to_tool_id
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        format!(
-                            "toolu_{}",
-                            Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
-                        )
-                    });
+                let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
+                    format!(
+                        "toolu_{}",
+                        Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    )
+                });
 
                 let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(
-                    tr.status,
-                    ah_rest_api_contract::SessionToolStatus::Failed
-                );
+                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
 
                 let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
                 entries.push(ClaudeSessionEntry::tool_result(
@@ -558,13 +553,8 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
     );
 
     // Write to the path Claude Code expects
-    let encoded_path = project_dir
-        .to_string_lossy()
-        .replace(['\\', '/', ':'], "-");
-    let session_dir = resume_home
-        .join(".claude")
-        .join("projects")
-        .join(&encoded_path);
+    let encoded_path = project_dir.to_string_lossy().replace(['\\', '/', ':'], "-");
+    let session_dir = resume_home.join(".claude").join("projects").join(&encoded_path);
     std::fs::create_dir_all(&session_dir)?;
 
     let session_file = session_dir.join(format!("{}.jsonl", resume_session_id));

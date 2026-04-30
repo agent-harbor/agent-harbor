@@ -499,7 +499,47 @@ impl GooseSessionWriter {
             }
         }
 
+        // Synthesize error responses for dangling toolRequest messages.
+        // A toolRequest is "dangling" if no toolResponse with the same id
+        // appears in the messages list.
+        let dangling = Self::find_dangling_tool_request_ids(&messages);
+        for (id, tool_name) in dangling {
+            let response = GooseMessage {
+                role: "user".to_string(),
+                content: vec![GooseContentBlock::ToolResponse {
+                    id,
+                    tool_name,
+                    content: "Tool execution was interrupted".to_string(),
+                }],
+                created: datetime_to_float(Utc::now()),
+            };
+            messages.push(response);
+        }
+
         messages
+    }
+
+    /// Find toolRequest ids that have no matching toolResponse.
+    /// Returns (id, tool_name) pairs for each dangling request.
+    fn find_dangling_tool_request_ids(messages: &[GooseMessage]) -> Vec<(String, String)> {
+        let mut request_ids: Vec<(String, String)> = Vec::new();
+        let mut response_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        for msg in messages {
+            for block in &msg.content {
+                match block {
+                    GooseContentBlock::ToolRequest { id, tool_name, .. } => {
+                        request_ids.push((id.clone(), tool_name.clone()));
+                    }
+                    GooseContentBlock::ToolResponse { id, .. } => {
+                        response_ids.insert(id.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        request_ids.into_iter().filter(|(id, _)| !response_ids.contains(id)).collect()
     }
 }
 
@@ -1332,5 +1372,98 @@ mod tests {
         let lines: Vec<&str> = trimmed_str.lines().collect();
         // Should get header + 1 message = 2 lines (minimum of file entries, requested, and timeline)
         assert_eq!(lines.len(), 2);
+    }
+
+    /// Test that find_dangling_tool_request_ids detects unmatched toolRequest.
+    #[test]
+    fn test_find_dangling_tool_request_ids() {
+        let messages = vec![GooseMessage {
+            role: "assistant".to_string(),
+            content: vec![GooseContentBlock::ToolRequest {
+                id: "tc_dangling123".to_string(),
+                tool_name: "developer__shell".to_string(),
+                arguments: serde_json::json!({"command": "ls"}),
+            }],
+            created: 1700000000.0,
+        }];
+
+        let dangling = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
+        assert_eq!(dangling.len(), 1);
+        assert_eq!(dangling[0].0, "tc_dangling123");
+        assert_eq!(dangling[0].1, "developer__shell");
+    }
+
+    /// Test that matched toolRequest/toolResponse pairs are not dangling.
+    #[test]
+    fn test_find_dangling_tool_request_ids_matched() {
+        let messages = vec![
+            GooseMessage {
+                role: "assistant".to_string(),
+                content: vec![GooseContentBlock::ToolRequest {
+                    id: "tc_matched456".to_string(),
+                    tool_name: "developer__shell".to_string(),
+                    arguments: serde_json::json!({"command": "ls"}),
+                }],
+                created: 1700000000.0,
+            },
+            GooseMessage {
+                role: "assistant".to_string(),
+                content: vec![GooseContentBlock::ToolResponse {
+                    id: "tc_matched456".to_string(),
+                    tool_name: "developer__shell".to_string(),
+                    content: "file1.txt".to_string(),
+                }],
+                created: 1700000001.0,
+            },
+        ];
+
+        let dangling = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
+        assert!(dangling.is_empty());
+    }
+
+    /// Test that dangling toolRequest gets a synthetic error response.
+    #[test]
+    fn test_dangling_tool_request_synthesizes_error_response() {
+        let mut messages = vec![GooseMessage {
+            role: "assistant".to_string(),
+            content: vec![GooseContentBlock::ToolRequest {
+                id: "tc_interrupted789".to_string(),
+                tool_name: "developer__shell".to_string(),
+                arguments: serde_json::json!({"command": "ls"}),
+            }],
+            created: 1700000000.0,
+        }];
+
+        // Simulate the synthesis logic
+        let dangling = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
+        assert_eq!(dangling.len(), 1);
+
+        for (id, tool_name) in &dangling {
+            messages.push(GooseMessage {
+                role: "user".to_string(),
+                content: vec![GooseContentBlock::ToolResponse {
+                    id: id.clone(),
+                    tool_name: tool_name.clone(),
+                    content: "Tool execution was interrupted".to_string(),
+                }],
+                created: 1700000001.0,
+            });
+        }
+
+        // Verify the synthetic response
+        assert_eq!(messages.len(), 2);
+        let synthetic = &messages[1];
+        assert_eq!(synthetic.role, "user");
+        match &synthetic.content[0] {
+            GooseContentBlock::ToolResponse { id, content, .. } => {
+                assert_eq!(id, "tc_interrupted789");
+                assert_eq!(content, "Tool execution was interrupted");
+            }
+            _ => panic!("Expected ToolResponse"),
+        }
+
+        // Verify no more dangling
+        let dangling_after = GooseSessionWriter::find_dangling_tool_request_ids(&messages);
+        assert!(dangling_after.is_empty());
     }
 }

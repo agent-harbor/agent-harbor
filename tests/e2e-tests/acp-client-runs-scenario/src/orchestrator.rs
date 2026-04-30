@@ -356,6 +356,8 @@ impl TestOrchestrator {
         // Add request logging if specified
         if let Some(log_path) = request_log {
             cmd.arg("--request-log").arg(log_path);
+            cmd.arg("--log-body");
+            cmd.arg("--log-headers");
         }
 
         // Spawn with timeout

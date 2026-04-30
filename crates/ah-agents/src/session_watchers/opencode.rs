@@ -521,8 +521,7 @@ impl OpenCodeSessionWatcher {
                 let call_id = part.call_id.clone().unwrap_or_default();
 
                 // Detect sub-agent tool calls: "Task" or "dispatch_agent" spawn sub-agents.
-                let is_sub_agent_tool =
-                    tool_name == "Task" || tool_name == "dispatch_agent";
+                let is_sub_agent_tool = tool_name == "Task" || tool_name == "dispatch_agent";
 
                 if let Some(state) = &part.state {
                     // Check if this is a completed tool call with output
@@ -802,8 +801,7 @@ impl OpenCodeSessionWatcher {
 
                 // Detect sub-agent tool calls: OpenCode shares the same tool protocol
                 // as Claude Code, where "Task" or "dispatch_agent" tools spawn sub-agents.
-                let is_sub_agent_tool =
-                    tool_name == "Task" || tool_name == "dispatch_agent";
+                let is_sub_agent_tool = tool_name == "Task" || tool_name == "dispatch_agent";
 
                 if let Some(state) = &part.state {
                     if state.status == "completed" || state.output.is_some() {

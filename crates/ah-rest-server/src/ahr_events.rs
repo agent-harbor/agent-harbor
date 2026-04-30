@@ -19,9 +19,9 @@
 
 use ah_core::EventStoragePolicy;
 use ah_recorder::format::{
-    RecAgentEvent, Record, EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION,
-    EVENT_TAG_SESSION_INFO, EVENT_TAG_SUB_AGENT_START,
-    EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE,
+    EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_FILE_MODIFICATION, EVENT_TAG_SESSION_INFO,
+    EVENT_TAG_SUB_AGENT_START, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE, RecAgentEvent,
+    Record,
 };
 use ah_recorder::reader::AhrReader;
 use ah_recorder::writer::{AhrWriter, WriterConfig, now_ns};
@@ -56,18 +56,16 @@ impl AhrEventWriterRegistry {
 
     /// Get or create the AHR writer for a session's events file.
     fn get_or_create_writer(&self, session_id: &str) -> Result<Arc<Mutex<AhrWriter>>> {
-        let mut writers = self.writers.lock().map_err(|e| {
-            anyhow::anyhow!("AHR writer registry lock poisoned: {}", e)
-        })?;
+        let mut writers = self
+            .writers
+            .lock()
+            .map_err(|e| anyhow::anyhow!("AHR writer registry lock poisoned: {}", e))?;
 
         if let Some(writer) = writers.get(session_id) {
             return Ok(Arc::clone(writer));
         }
 
-        let events_path = self
-            .recordings_dir
-            .join(session_id)
-            .join("events.ahr");
+        let events_path = self.recordings_dir.join(session_id).join("events.ahr");
 
         debug!(
             session_id = %session_id,
@@ -76,11 +74,12 @@ impl AhrEventWriterRegistry {
         );
 
         let config = WriterConfig::default();
-        let writer = AhrWriter::create(&events_path, config)
-            .with_context(|| format!(
+        let writer = AhrWriter::create(&events_path, config).with_context(|| {
+            format!(
                 "Failed to create events AHR writer at {}",
                 events_path.display()
-            ))?;
+            )
+        })?;
 
         let writer = Arc::new(Mutex::new(writer));
         writers.insert(session_id.to_string(), Arc::clone(&writer));
@@ -272,10 +271,8 @@ mod tests {
     #[test]
     fn test_roundtrip_status_event() {
         let tmp = TempDir::new().unwrap();
-        let registry = AhrEventWriterRegistry::new(
-            tmp.path().to_path_buf(),
-            EventStoragePolicy::AhrOnly,
-        );
+        let registry =
+            AhrEventWriterRegistry::new(tmp.path().to_path_buf(), EventStoragePolicy::AhrOnly);
 
         let event = SessionEvent::status(SessionStatus::Running, 1234567890);
         registry.write_event("test-session", &event, 0).unwrap();
@@ -336,8 +333,11 @@ mod tests {
         assert_eq!(session_event_kind_tag(&thought), EVENT_TAG_AGENT_MESSAGE);
 
         let tool = SessionEvent::tool_use(
-            "bash".into(), "cmd".into(), "id".into(),
-            ah_rest_api_contract::SessionToolStatus::Started, 0,
+            "bash".into(),
+            "cmd".into(),
+            "id".into(),
+            ah_rest_api_contract::SessionToolStatus::Started,
+            0,
         );
         assert_eq!(session_event_kind_tag(&tool), EVENT_TAG_TOOL_EXECUTION);
 

@@ -130,15 +130,6 @@ fn configure_llm_provider_env_vars(
             debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
         }
     }
-
-    // Extract scenario role from API key pattern "test-key-<role>" and set
-    // AH_SCENARIO_ROLE env var. This tells the mock-agent to filter scenario
-    // timeline events by role in multi-role scenarios. Each session should only
-    // see events tagged for its role.
-    if let Some(role) = llm_provider.api_key.strip_prefix("test-key-") {
-        env_vars.push(("AH_SCENARIO_ROLE".to_string(), role.to_string()));
-        info!(role = %role, "Set AH_SCENARIO_ROLE from API key pattern");
-    }
 }
 
 /// Ensure URL ends with /v1 suffix for OpenAI-compatible APIs.
@@ -592,6 +583,7 @@ impl TaskExecutor {
             agent: None,
             project_id: None,
             tenant_id: None,
+            task_id: None,
         };
         let sessions = self.session_store.list_sessions(&filter).await?;
         let queued_sessions: Vec<_> = sessions
@@ -903,21 +895,6 @@ impl TaskExecutor {
             );
         }
 
-        // Set AH_API_URL so subprocesses (e.g., loop driver launched by the agent)
-        // can find this REST server. The agent may spawn the loop driver as a shell
-        // command, and the loop driver needs to create sessions via the REST API.
-        if let Ok(port) = std::env::var("AH_SERVER_PORT") {
-            env_vars.push((
-                "AH_API_URL".to_string(),
-                format!("http://127.0.0.1:{}/api/v1", port),
-            ));
-        }
-
-        // Forward AH_LOOP_DRIVER_SCRIPT so the agent can launch the loop driver.
-        if let Ok(script) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
-            env_vars.push(("AH_LOOP_DRIVER_SCRIPT".to_string(), script));
-        }
-
         // Determine the agent type to use for spawning.
         // If an ACP launch command is specified, use the ACP agent type to enable
         // the ACP bridge for communication with the external agent.
@@ -1009,6 +986,23 @@ impl TaskExecutor {
 
         // Store the running task handle
         self.running_tasks.write().await.insert(session_id.to_string(), handle);
+
+        // Start session file watcher alongside the agent.
+        // This watches the agent's native session file (e.g., Claude Code's .jsonl)
+        // and emits SessionFileEvents to the session store.
+        let workspace_path = PathBuf::from(&internal_session.session.workspace.mount_path);
+        let agent_software = internal_session.session.agent.agent.software.clone();
+        if let Err(e) = self
+            .start_session_file_watcher(session_id, &agent_software, &workspace_path)
+            .await
+        {
+            // Non-fatal: session watcher is supplementary to PTY/shim-based detection
+            warn!(
+                session_id = %session_id,
+                error = %e,
+                "Failed to start session file watcher, continuing without it"
+            );
+        }
 
         Ok(())
     }
@@ -1819,6 +1813,296 @@ impl TaskExecutor {
         Ok(())
     }
 
+    /// Start a session file watcher for the given agent.
+    ///
+    /// Determines the agent's native session file location based on the agent
+    /// software type and workspace path, then spawns a background task that:
+    /// 1. Waits for the session directory to appear
+    /// 2. Watches for new session files (e.g., `.jsonl` files)
+    /// 3. Starts the appropriate [`SessionFileWatcher`] on the first file found
+    /// 4. Forwards [`SessionFileEvent`]s to the session store as log events
+    ///
+    /// The watcher terminates when the event channel closes (agent process exits
+    /// and the watcher has nothing more to read) or when the running_tasks entry
+    /// for this session is removed.
+    ///
+    /// [`SessionFileWatcher`]: ah_agents::session_watchers::SessionFileWatcher
+    /// [`SessionFileEvent`]: ah_agents::session_watchers::SessionFileEvent
+    async fn start_session_file_watcher(
+        &self,
+        session_id: &str,
+        agent_software: &AgentSoftware,
+        workspace_path: &Path,
+    ) -> Result<()> {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileWatcher};
+
+        // Determine the session file directory pattern based on agent type
+        let session_dir = match agent_software {
+            AgentSoftware::Claude => {
+                // Claude Code: ~/.claude/projects/<encoded-path>/
+                let home = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
+                let encoded_path = workspace_path.to_string_lossy().replace(['\\', '/', ':'], "-");
+                home.join(".claude").join("projects").join(encoded_path)
+            }
+            AgentSoftware::Codex => {
+                // Codex: ~/.codex/sessions/YYYY/MM/DD/
+                let home = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
+                let now = chrono::Utc::now();
+                home.join(".codex")
+                    .join("sessions")
+                    .join(now.format("%Y").to_string())
+                    .join(now.format("%m").to_string())
+                    .join(now.format("%d").to_string())
+            }
+            AgentSoftware::Goose => {
+                // Goose: ~/.local/share/goose/sessions/
+                let home = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
+                home.join(".local").join("share").join("goose").join("sessions")
+            }
+            AgentSoftware::Opencode => {
+                // OpenCode: ~/.local/share/opencode/storage/session/
+                let home = std::env::var("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
+                home.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("storage")
+                    .join("session")
+            }
+            _ => {
+                debug!(
+                    session_id = %session_id,
+                    agent = ?agent_software,
+                    "No session file watcher available for this agent type"
+                );
+                return Ok(());
+            }
+        };
+
+        let file_extension = match agent_software {
+            AgentSoftware::Claude | AgentSoftware::Goose => ".jsonl",
+            AgentSoftware::Codex => ".rollout.jsonl",
+            AgentSoftware::Opencode => ".json",
+            _ => return Ok(()),
+        };
+
+        let session_id_owned = session_id.to_string();
+        let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
+        let running_tasks = Arc::clone(&self.running_tasks);
+        let agent_sw = agent_software.clone();
+
+        tokio::spawn(async move {
+            debug!(
+                session_id = %session_id_owned,
+                session_dir = %session_dir.display(),
+                "Session file watcher: waiting for session directory"
+            );
+
+            // Phase 1: Wait for the session directory to appear (max 60s)
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                if tokio::time::Instant::now() >= deadline {
+                    debug!(
+                        session_id = %session_id_owned,
+                        "Session file watcher: timed out waiting for session directory"
+                    );
+                    return;
+                }
+
+                // Check if the task is still running
+                if !running_tasks.read().await.contains_key(&session_id_owned) {
+                    debug!(
+                        session_id = %session_id_owned,
+                        "Session file watcher: task no longer running, stopping"
+                    );
+                    return;
+                }
+
+                if session_dir.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            // Phase 2: Watch for a new session file to appear in the directory
+            let session_file = loop {
+                if tokio::time::Instant::now() >= deadline {
+                    debug!(
+                        session_id = %session_id_owned,
+                        "Session file watcher: timed out waiting for session file"
+                    );
+                    return;
+                }
+
+                if !running_tasks.read().await.contains_key(&session_id_owned) {
+                    return;
+                }
+
+                // Scan directory for matching files
+                match tokio::fs::read_dir(&session_dir).await {
+                    Ok(mut entries) => {
+                        let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
+                        while let Ok(Some(entry)) = entries.next_entry().await {
+                            let path = entry.path();
+                            if path.to_string_lossy().ends_with(file_extension) {
+                                if let Ok(meta) = entry.metadata().await {
+                                    if let Ok(modified) = meta.modified() {
+                                        if newest
+                                            .as_ref()
+                                            .map(|(_, t)| modified > *t)
+                                            .unwrap_or(true)
+                                        {
+                                            newest = Some((path, modified));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((path, _)) = newest {
+                            break path;
+                        }
+                    }
+                    Err(e) => {
+                        debug!(
+                            session_id = %session_id_owned,
+                            error = %e,
+                            "Session file watcher: error reading session directory"
+                        );
+                    }
+                }
+
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            };
+
+            info!(
+                session_id = %session_id_owned,
+                session_file = %session_file.display(),
+                "Session file watcher: found session file, starting watcher"
+            );
+
+            // Phase 3: Create and start the appropriate watcher
+            let mut watcher: Box<dyn SessionFileWatcher> = match agent_sw {
+                AgentSoftware::Claude => Box::new(
+                    ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(session_file),
+                ),
+                AgentSoftware::Codex => Box::new(
+                    ah_agents::session_watchers::CodexSessionWatcher::new(session_file),
+                ),
+                AgentSoftware::Goose => Box::new(
+                    ah_agents::session_watchers::GooseSessionWatcher::new(session_file),
+                ),
+                AgentSoftware::Opencode => Box::new(
+                    ah_agents::session_watchers::OpenCodeSessionWatcher::new(session_file),
+                ),
+                _ => return,
+            };
+
+            let mut rx = match watcher.start(true).await {
+                Ok(rx) => rx,
+                Err(e) => {
+                    warn!(
+                        session_id = %session_id_owned,
+                        error = %e,
+                        "Session file watcher: failed to start watcher"
+                    );
+                    return;
+                }
+            };
+
+            // Phase 4: Forward events to session store
+            loop {
+                tokio::select! {
+                    event = rx.recv() => {
+                        match event {
+                            Some(session_event) => {
+                                // Convert SessionFileEvent to a SessionEvent log
+                                let message = match &session_event.entry_type {
+                                    SessionEntryType::AgentMessage { content, is_thinking } => {
+                                        if *is_thinking {
+                                            format!("[session-file:thinking] {}", truncate_str(content, 200))
+                                        } else {
+                                            format!("[session-file:agent] {}", truncate_str(content, 200))
+                                        }
+                                    }
+                                    SessionEntryType::UserMessage { content } => {
+                                        format!("[session-file:user] {}", truncate_str(content, 200))
+                                    }
+                                    SessionEntryType::ToolUse { tool_name, tool_id, .. } => {
+                                        format!(
+                                            "[session-file:tool-use] {} ({})",
+                                            tool_name,
+                                            tool_id.as_deref().unwrap_or("no-id")
+                                        )
+                                    }
+                                    SessionEntryType::ToolResult { tool_id, is_error, .. } => {
+                                        let status = if *is_error { "error" } else { "ok" };
+                                        format!("[session-file:tool-result] {} ({})", tool_id, status)
+                                    }
+                                    SessionEntryType::SessionHeader { session_id: sid, .. } => {
+                                        format!("[session-file:header] session_id={}", sid)
+                                    }
+                                    SessionEntryType::Unknown { description } => {
+                                        format!("[session-file:unknown] {}", description)
+                                    }
+                                };
+
+                                let ts = chrono::Utc::now().timestamp_millis() as u64;
+                                let log_event = SessionEvent::log(
+                                    ah_rest_api_contract::SessionLogLevel::Info,
+                                    message,
+                                    None,
+                                    ts,
+                                );
+                                let _ = session_store
+                                    .add_session_event(&session_id_owned, log_event)
+                                    .await;
+                            }
+                            None => {
+                                debug!(
+                                    session_id = %session_id_owned,
+                                    "Session file watcher: event channel closed"
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                        // Periodic check: is the task still running?
+                        if !running_tasks.read().await.contains_key(&session_id_owned) {
+                            debug!(
+                                session_id = %session_id_owned,
+                                "Session file watcher: task completed, stopping watcher"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Clean up
+            if let Err(e) = watcher.stop().await {
+                debug!(
+                    session_id = %session_id_owned,
+                    error = %e,
+                    "Session file watcher: error stopping watcher"
+                );
+            }
+        });
+
+        info!(
+            session_id = %session_id,
+            "Session file watcher task spawned"
+        );
+        Ok(())
+    }
+
     /// Check if an observed event should trigger a snapshot using the filtered policy.
     ///
     /// This consults the session's FilteredSnapshotPolicy to determine if the
@@ -2046,12 +2330,6 @@ async fn handle_recorder_connection(
             Ok(TaskManagerMessage::ExitStatus(code)) => {
                 debug!(session = %session_id, code, "Recorder sent exit status frame (ignored by executor)");
             }
-            Ok(TaskManagerMessage::SessionFileEvent(_payload)) => {
-                // Session file events are for the recorder's fusion buffer.
-                // In the server executor, these are forwarded back to the recorder
-                // if needed (currently logged only).
-                debug!(session = %session_id, "Received SessionFileEvent from recorder");
-            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
                     let _ = session_store.add_session_event(&session_id, event).await;
@@ -2082,6 +2360,15 @@ async fn handle_recorder_connection(
 ///
 /// Command trace events (CommandStart, CommandChunk, CommandEnd) are converted to
 /// Log events for SSE streaming to clients.
+/// Truncate a string to at most `max_len` characters, appending "..." if truncated.
+fn truncate_str(s: &str, max_len: usize) -> String {
+    if s.len() <= max_len {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..max_len])
+    }
+}
+
 fn convert_core_event_to_api_event(
     core_event: &ah_core::task_manager::SessionEvent,
 ) -> Option<SessionEvent> {

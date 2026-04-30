@@ -237,6 +237,10 @@ impl CodexRolloutHookHandler {
                 let event = function_call_to_observed_event(&payload, self.event_index);
                 self.push_event(event)?;
             }
+            CodexRolloutItem::FunctionCallOutput { .. } => {
+                // Function call outputs are handled as part of function call processing;
+                // they don't generate separate observed events
+            }
             CodexRolloutItem::EventMsg { .. } => {
                 // Event messages are informational; we don't track them as observed events
                 // They could be logged for debugging purposes

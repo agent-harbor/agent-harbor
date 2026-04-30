@@ -38,11 +38,11 @@ use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
 };
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
@@ -144,9 +144,7 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -230,8 +228,8 @@ async fn collect_events_until_complete(
 async fn record_ahr_session(
     scenario_file: &str,
 ) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
-    let mock_agent_binary = find_mock_agent_binary()
-        .ok_or_else(|| anyhow::anyhow!("mock-agent binary not found"))?;
+    let mock_agent_binary =
+        find_mock_agent_binary().ok_or_else(|| anyhow::anyhow!("mock-agent binary not found"))?;
 
     let temp_dir = tempfile::tempdir()?;
     let workspace_dir = temp_dir.path().join("workspace");
@@ -361,6 +359,18 @@ fn ahr_events_to_claude_session_entries(
     let mut entries = Vec::new();
     let mut exec_id_to_tool_id: HashMap<String, String> = HashMap::new();
 
+    // Claude Code requires the first conversation entry to be a user message.
+    // AHR events from ACP sessions don't include UserInput events (the prompt
+    // is part of task creation, not SSE). Synthesize one.
+    entries.push(ClaudeSessionEntry::user_message(
+        "Create a utils module with helper functions".to_string(),
+        session_id.to_string(),
+        cwd.to_string(),
+        version.clone(),
+        None,
+        None,
+    ));
+
     for event in events {
         match event {
             ApiSessionEvent::UserInput(ui) => {
@@ -426,21 +436,15 @@ fn ahr_events_to_claude_session_entries(
 
             ApiSessionEvent::ToolResult(tr) => {
                 let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-                let tool_id = exec_id_to_tool_id
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        format!(
-                            "toolu_{}",
-                            Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
-                        )
-                    });
+                let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
+                    format!(
+                        "toolu_{}",
+                        Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    )
+                });
 
                 let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(
-                    tr.status,
-                    ah_rest_api_contract::SessionToolStatus::Failed
-                );
+                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
 
                 let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
                 entries.push(ClaudeSessionEntry::tool_result(
@@ -528,13 +532,9 @@ async fn interrupted_subagent_claude_code() -> Result<()> {
     // Phase 1: Record full session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) =
-        record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
 
-    tracing::info!(
-        "Phase 1 complete: {} AHR events captured",
-        ahr_events.len()
-    );
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
     // Log event types for diagnostics
     for (i, event) in ahr_events.iter().enumerate() {
@@ -557,13 +557,11 @@ async fn interrupted_subagent_claude_code() -> Result<()> {
     // Phase 2: Find the sub-agent boundary (task tool_use)
     // ------------------------------------------------------------------ //
 
-    let task_tool_idx = ahr_events
-        .iter()
-        .position(|e| is_tool_use_named(e, "task"));
+    let task_tool_idx = ahr_events.iter().position(|e| is_tool_use_named(e, "task"));
 
     // Also look for "Task" (capitalised, as Claude Code may report it either way)
-    let task_tool_idx = task_tool_idx
-        .or_else(|| ahr_events.iter().position(|e| is_tool_use_named(e, "Task")));
+    let task_tool_idx =
+        task_tool_idx.or_else(|| ahr_events.iter().position(|e| is_tool_use_named(e, "Task")));
 
     // Fallback: look for any tool that looks like a sub-agent dispatch
     let task_tool_idx = task_tool_idx.or_else(|| {
@@ -622,12 +620,13 @@ async fn interrupted_subagent_claude_code() -> Result<()> {
     let mut truncated_events: Vec<&ApiSessionEvent> = Vec::new();
     for event in &ahr_events[..end_idx] {
         // Skip the ToolResult that matches the truncation-point ToolUse
-        if let (Some(ref exec_id), ApiSessionEvent::ToolResult(tr)) =
-            (&truncation_exec_id, event)
-        {
+        if let (Some(ref exec_id), ApiSessionEvent::ToolResult(tr)) = (&truncation_exec_id, event) {
             let result_exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
             if &result_exec_id == exec_id {
-                tracing::debug!("Dropping ToolResult for truncated ToolUse (exec_id={})", exec_id);
+                tracing::debug!(
+                    "Dropping ToolResult for truncated ToolUse (exec_id={})",
+                    exec_id
+                );
                 continue;
             }
         }
@@ -657,11 +656,8 @@ async fn interrupted_subagent_claude_code() -> Result<()> {
     let truncated_owned: Vec<ApiSessionEvent> =
         truncated_events.iter().map(|e| (*e).clone()).collect();
 
-    let entries = ahr_events_to_claude_session_entries(
-        &truncated_owned,
-        &session_id,
-        workspace_dir,
-    );
+    let entries =
+        ahr_events_to_claude_session_entries(&truncated_owned, &session_id, workspace_dir);
 
     tracing::info!(
         "Generated {} Claude session entries from {} truncated AHR events",
@@ -743,19 +739,12 @@ async fn interrupted_subagent_claude_code() -> Result<()> {
     // 5e. Verify that the last entry is NOT a ToolResult for the truncated
     //     sub-agent — confirming the truncation is effective
     if let Some(last) = entries.last() {
-        tracing::info!(
-            "Last entry type: {}, uuid: {}",
-            last.entry_type,
-            last.uuid
-        );
+        tracing::info!("Last entry type: {}, uuid: {}", last.entry_type, last.uuid);
     }
 
     // 5f. Compare entry count: truncated should have fewer entries than full
-    let full_entries = ahr_events_to_claude_session_entries(
-        &ahr_events,
-        &session_id,
-        workspace_dir,
-    );
+    let full_entries =
+        ahr_events_to_claude_session_entries(&ahr_events, &session_id, workspace_dir);
 
     assert!(
         entries.len() <= full_entries.len(),
@@ -794,8 +783,7 @@ async fn truncation_at_every_tool_boundary() -> Result<()> {
     }
 
     // Record full session
-    let (ahr_events, _capture_dir) =
-        record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
 
     tracing::info!("{} AHR events captured", ahr_events.len());
 
@@ -843,10 +831,7 @@ async fn truncation_at_every_tool_boundary() -> Result<()> {
         // Validate JSON serialisation
         for (i, entry) in entries.iter().enumerate() {
             let json = serde_json::to_string(entry).unwrap_or_else(|e| {
-                panic!(
-                    "Truncation@{}: entry {} failed to serialise: {}",
-                    idx, i, e
-                )
+                panic!("Truncation@{}: entry {} failed to serialise: {}", idx, i, e)
             });
             let _: serde_json::Value = serde_json::from_str(&json).unwrap_or_else(|e| {
                 panic!(
@@ -857,12 +842,8 @@ async fn truncation_at_every_tool_boundary() -> Result<()> {
         }
 
         // Validate UUID threading
-        verify_uuid_threading(&entries).unwrap_or_else(|e| {
-            panic!(
-                "Truncation@{}: UUID threading broken: {}",
-                idx, e
-            )
-        });
+        verify_uuid_threading(&entries)
+            .unwrap_or_else(|e| panic!("Truncation@{}: UUID threading broken: {}", idx, e));
 
         // All entries must have correct sessionId
         for entry in &entries {
@@ -904,6 +885,27 @@ fn resume_scenarios_dir() -> PathBuf {
 /// Write Claude Code session entries as JSONL.
 fn write_jsonl(path: &Path, entries: &[ClaudeSessionEntry]) -> Result<()> {
     let mut content = String::new();
+
+    // Claude Code expects the first entry to be a file-history-snapshot.
+    // Without it, the session file may not be recognized.
+    let first_uuid = entries.first().map(|e| e.uuid.clone()).unwrap_or_default();
+    let first_ts = entries
+        .first()
+        .map(|e| e.timestamp.clone())
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true));
+    let snapshot_entry = serde_json::json!({
+        "type": "file-history-snapshot",
+        "messageId": first_uuid,
+        "snapshot": {
+            "messageId": first_uuid,
+            "trackedFileBackups": {},
+            "timestamp": first_ts
+        },
+        "isSnapshotUpdate": false
+    });
+    content.push_str(&serde_json::to_string(&snapshot_entry)?);
+    content.push('\n');
+
     for entry in entries {
         let line = serde_json::to_string(entry)?;
         content.push_str(&line);
@@ -940,13 +942,9 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     // Phase 1: Record full session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) =
-        record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
 
-    tracing::info!(
-        "Phase 1 complete: {} AHR events captured",
-        ahr_events.len()
-    );
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
     // Log event types for diagnostics
     for (i, event) in ahr_events.iter().enumerate() {
@@ -1021,9 +1019,7 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     let mut truncated_events: Vec<ApiSessionEvent> = Vec::new();
     for event in &ahr_events[..end_idx] {
         // Skip the ToolResult matching the truncation-point ToolUse
-        if let (Some(ref exec_id), ApiSessionEvent::ToolResult(tr)) =
-            (&truncation_exec_id, event)
-        {
+        if let (Some(ref exec_id), ApiSessionEvent::ToolResult(tr)) = (&truncation_exec_id, event) {
             let result_exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
             if &result_exec_id == exec_id {
                 tracing::debug!(
@@ -1053,10 +1049,13 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     // ------------------------------------------------------------------ //
 
     let temp_dir = tempfile::tempdir()?;
-    let resume_home = temp_dir.path().join("resume-home");
+    // Canonicalize to resolve macOS /var → /private/var symlinks.
+    // Claude Code may canonicalize HOME and CWD independently.
+    let canonical_temp = std::fs::canonicalize(temp_dir.path())?;
+    let resume_home = canonical_temp.join("resume-home");
     std::fs::create_dir_all(&resume_home)?;
 
-    let project_dir = temp_dir.path().join("resume-project");
+    let project_dir = canonical_temp.join("resume-project");
     std::fs::create_dir_all(&project_dir)?;
     init_git_repo(&project_dir)?;
 
@@ -1083,29 +1082,34 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     for (i, entry) in entries.iter().enumerate().rev().take(3) {
         let json = serde_json::to_string(&entry.message).unwrap_or_default();
         let preview = &json[..json.len().min(200)];
-        tracing::info!(
-            "  Entry {} (type={}): {}...",
-            i,
-            entry.entry_type,
-            preview
-        );
+        tracing::info!("  Entry {} (type={}): {}...", i, entry.entry_type, preview);
     }
 
     // ------------------------------------------------------------------ //
     // Phase 5: Place the session file where Claude Code expects it
     // ------------------------------------------------------------------ //
 
-    let encoded_path = project_dir
+    // Claude Code encodes project paths by replacing ALL non-alphanumeric chars with '-'.
+    // See: bD() in cli.js: A.replace(/[^a-zA-Z0-9]/g, "-")
+    let encoded_path: String = project_dir
         .to_string_lossy()
-        .replace(['\\', '/', ':'], "-");
-    let session_dir = resume_home
-        .join(".claude")
-        .join("projects")
-        .join(&encoded_path);
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let session_dir = resume_home.join(".claude").join("projects").join(&encoded_path);
     std::fs::create_dir_all(&session_dir)?;
 
     let session_file = session_dir.join(format!("{}.jsonl", resume_session_id));
     write_jsonl(&session_file, &entries)?;
+
+    // Claude Code also needs minimal config files to start up
+    let claude_dir = resume_home.join(".claude");
+    std::fs::write(
+        claude_dir.join("settings.json"),
+        r#"{"permissions":{"allow":[],"deny":[]}}"#,
+    )?;
+    // Create an empty statsig cache to prevent network calls
+    std::fs::write(claude_dir.join("statsig_cache.json"), "{}")?;
 
     tracing::info!(
         "Wrote session file: {} ({} bytes, {} entries)",
@@ -1113,6 +1117,15 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
         std::fs::metadata(&session_file)?.len(),
         entries.len()
     );
+    tracing::info!("Session dir: {}", session_dir.display());
+
+    // Log first 3 lines of the session file for format debugging
+    if let Ok(content) = std::fs::read_to_string(&session_file) {
+        for (i, line) in content.lines().take(3).enumerate() {
+            let preview = &line[..line.len().min(300)];
+            tracing::info!("  Session file line {}: {}", i, preview);
+        }
+    }
 
     // ------------------------------------------------------------------ //
     // Phase 6: Start LlmMockServer with request logging
@@ -1128,10 +1141,10 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     }
 
     let port = allocate_port().await?;
-    let request_log = temp_dir.path().join("interrupted-subagent-requests.jsonl");
+    let request_log = canonical_temp.join("interrupted-subagent-requests.jsonl");
 
     let mut orchestrator = TestOrchestrator::new()
-        .with_working_dir(temp_dir.path())
+        .with_working_dir(&canonical_temp)
         .with_spawn_timeout(Duration::from_secs(30))
         .with_health_check_timeout(Duration::from_secs(10));
 
@@ -1157,11 +1170,21 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     // Phase 7: Launch Claude Code in resume mode
     // ------------------------------------------------------------------ //
 
+    // List session dir contents for debugging
+    if let Ok(entries_iter) = std::fs::read_dir(&session_dir) {
+        for entry in entries_iter {
+            if let Ok(e) = entry {
+                tracing::info!("  Session dir entry: {}", e.path().display());
+            }
+        }
+    }
+
     let mut cmd = tokio::process::Command::new("claude");
     cmd.arg("--resume")
         .arg(&resume_session_id)
         .arg("--print")
         .arg("--dangerously-skip-permissions")
+        .arg("--no-chrome")
         .arg("Continue from where you left off")
         .env("HOME", &resume_home)
         .env("ANTHROPIC_BASE_URL", &base_url)
@@ -1172,9 +1195,9 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
         .stderr(std::process::Stdio::piped());
 
     tracing::info!(
-        "Launching: claude --resume {} --print ... (HOME={}, ANTHROPIC_BASE_URL={})",
-        resume_session_id,
+        "Launching: claude --continue --print ... (HOME={}, CWD={}, ANTHROPIC_BASE_URL={})",
         resume_home.display(),
+        project_dir.display(),
         base_url
     );
 
@@ -1182,9 +1205,27 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
 
     match child {
         Ok(mut child) => {
+            // Take stdout/stderr handles BEFORE waiting, so we can read them
+            let mut stdout_handle = child.stdout.take();
+            let mut stderr_handle = child.stderr.take();
+
             let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
-            let exit_status = tokio::select! {
-                status = child.wait() => Some(status),
+
+            // Use wait_with_output pattern: read stdout/stderr concurrently with timeout
+            let output_result = tokio::select! {
+                result = async {
+                    use tokio::io::AsyncReadExt;
+                    let mut stdout_buf = Vec::new();
+                    let mut stderr_buf = Vec::new();
+                    if let Some(ref mut stdout) = stdout_handle {
+                        let _ = stdout.read_to_end(&mut stdout_buf).await;
+                    }
+                    if let Some(ref mut stderr) = stderr_handle {
+                        let _ = stderr.read_to_end(&mut stderr_buf).await;
+                    }
+                    let status = child.wait().await;
+                    (status, stdout_buf, stderr_buf)
+                } => Some(result),
                 _ = tokio::time::sleep_until(deadline) => {
                     tracing::warn!("Claude Code did not exit within 45s, killing");
                     let _ = child.kill().await;
@@ -1192,34 +1233,22 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
                 }
             };
 
-            if let Some(Ok(status)) = &exit_status {
-                tracing::info!("Claude Code exited with status: {}", status);
-            }
+            if let Some((status_result, stdout_buf, stderr_buf)) = output_result {
+                if let Ok(status) = &status_result {
+                    tracing::info!("Claude Code exited with status: {}", status);
+                }
 
-            // Capture stdout for diagnostics
-            if let Some(stdout) = child.stdout.take() {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                let mut stdout = stdout;
-                let _ = stdout.read_to_end(&mut buf).await;
-                let stdout_text = String::from_utf8_lossy(&buf);
+                let stdout_text = String::from_utf8_lossy(&stdout_buf);
                 if !stdout_text.is_empty() {
                     tracing::info!(
                         "Claude Code stdout (first 2000 chars): {}",
                         &stdout_text[..stdout_text.len().min(2000)]
                     );
                 }
-            }
 
-            // Capture stderr for diagnostics
-            if let Some(stderr) = child.stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let mut buf = Vec::new();
-                let mut stderr = stderr;
-                let _ = stderr.read_to_end(&mut buf).await;
-                let stderr_text = String::from_utf8_lossy(&buf);
+                let stderr_text = String::from_utf8_lossy(&stderr_buf);
                 if !stderr_text.is_empty() {
-                    tracing::debug!(
+                    tracing::info!(
                         "Claude Code stderr (first 2000 chars): {}",
                         &stderr_text[..stderr_text.len().min(2000)]
                     );
@@ -1295,10 +1324,7 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
             "First request contains system prompt: {}",
             has_system_prompt
         );
-        tracing::info!(
-            "First request contains messages array: {}",
-            has_messages
-        );
+        tracing::info!("First request contains messages array: {}", has_messages);
         tracing::info!(
             "User role messages: {}, Assistant role messages: {}",
             user_role_count,

@@ -43,7 +43,7 @@ use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::claude_code::ClaudeSessionEntry;
 use ah_agents::codex_session::{
     CodexContentBlock, CodexFunctionCallPayload, CodexGitState, CodexLocalShellCallPayload,
-    CodexMeta, CodexMessagePayload, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
+    CodexMessagePayload, CodexMeta, CodexRolloutItem, CodexRolloutLine, CodexSessionMetaPayload,
     CodexShellAction,
 };
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
@@ -51,11 +51,11 @@ use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode,
     RuntimeConfig, RuntimeType, SessionEvent as ApiSessionEvent, SessionStatus,
 };
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use ci_skip_tracker::skip_if_binary_unavailable;
@@ -171,9 +171,7 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -257,8 +255,8 @@ async fn collect_events_until_complete(
 async fn record_ahr_session(
     scenario_file: &str,
 ) -> Result<(Vec<ApiSessionEvent>, tempfile::TempDir)> {
-    let mock_agent_binary = find_mock_agent_binary()
-        .ok_or_else(|| anyhow::anyhow!("mock-agent binary not found"))?;
+    let mock_agent_binary =
+        find_mock_agent_binary().ok_or_else(|| anyhow::anyhow!("mock-agent binary not found"))?;
 
     let temp_dir = tempfile::tempdir()?;
     let workspace_dir = temp_dir.path().join("workspace");
@@ -450,21 +448,15 @@ fn ahr_events_to_claude_session_entries(
 
             ApiSessionEvent::ToolResult(tr) => {
                 let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
-                let tool_id = exec_id_to_tool_id
-                    .get(&exec_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        format!(
-                            "toolu_{}",
-                            Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
-                        )
-                    });
+                let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
+                    format!(
+                        "toolu_{}",
+                        Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    )
+                });
 
                 let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(
-                    tr.status,
-                    ah_rest_api_contract::SessionToolStatus::Failed
-                );
+                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
 
                 let parent_uuid = entries.last().map(|e: &ClaudeSessionEntry| e.uuid.clone());
                 entries.push(ClaudeSessionEntry::tool_result(
@@ -593,10 +585,8 @@ fn ahr_events_to_codex_rollout_lines(
                         .and_then(|v| v.as_str())
                         .unwrap_or(&tool_args_str)
                         .to_string();
-                    let tool_cwd = tool_args
-                        .get("cwd")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                    let tool_cwd =
+                        tool_args.get("cwd").and_then(|v| v.as_str()).map(|s| s.to_string());
 
                     CodexRolloutLine {
                         timestamp: ts,
@@ -633,10 +623,7 @@ fn ahr_events_to_codex_rollout_lines(
             ApiSessionEvent::ToolResult(tr) => {
                 let exec_id = String::from_utf8_lossy(&tr.tool_execution_id).to_string();
                 let result_content = String::from_utf8_lossy(&tr.tool_output).to_string();
-                let is_error = matches!(
-                    tr.status,
-                    ah_rest_api_contract::SessionToolStatus::Failed
-                );
+                let is_error = matches!(tr.status, ah_rest_api_contract::SessionToolStatus::Failed);
 
                 if let Some(&idx) = exec_id_to_line_idx.get(&exec_id) {
                     if let Some(line) = lines.get_mut(idx) {
@@ -679,10 +666,7 @@ fn codex_lines_to_jsonl(lines: &[CodexRolloutLine]) -> Result<String> {
 /// multi-role conversation structure from the original AHR session.
 fn verify_request_log_has_history(log_path: &Path) -> (bool, String) {
     if !log_path.exists() {
-        return (
-            false,
-            "Request log file does not exist".to_string(),
-        );
+        return (false, "Request log file does not exist".to_string());
     }
 
     let log_content = match std::fs::read_to_string(log_path) {
@@ -756,13 +740,9 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) =
-        record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
 
-    tracing::info!(
-        "Phase 1 complete: {} AHR events captured",
-        ahr_events.len()
-    );
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
     // ------------------------------------------------------------------ //
     // Phase 2: Generate Claude Code session file from AHR
@@ -798,13 +778,8 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
 
     // Write to the path Claude Code expects:
     // $HOME/.claude/projects/<encoded-path>/<session-id>.jsonl
-    let encoded_path = project_dir
-        .to_string_lossy()
-        .replace(['\\', '/', ':'], "-");
-    let session_dir = resume_home
-        .join(".claude")
-        .join("projects")
-        .join(&encoded_path);
+    let encoded_path = project_dir.to_string_lossy().replace(['\\', '/', ':'], "-");
+    let session_dir = resume_home.join(".claude").join("projects").join(&encoded_path);
     std::fs::create_dir_all(&session_dir)?;
 
     let session_file = session_dir.join(format!("{}.jsonl", resume_session_id));
@@ -967,13 +942,9 @@ async fn resume_from_ahr_codex() -> Result<()> {
     // Phase 1: Record session via REST server + mock-agent
     // ------------------------------------------------------------------ //
 
-    let (ahr_events, _capture_dir) =
-        record_ahr_session("claude_code_all_events.yaml").await?;
+    let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
 
-    tracing::info!(
-        "Phase 1 complete: {} AHR events captured",
-        ahr_events.len()
-    );
+    tracing::info!("Phase 1 complete: {} AHR events captured", ahr_events.len());
 
     // ------------------------------------------------------------------ //
     // Phase 2: Generate Codex rollout session file from AHR
@@ -1079,10 +1050,7 @@ async fn resume_from_ahr_codex() -> Result<()> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    tracing::info!(
-        "Launching: codex resume {} ...",
-        resume_session_id
-    );
+    tracing::info!("Launching: codex resume {} ...", resume_session_id);
 
     let child = cmd.spawn();
 

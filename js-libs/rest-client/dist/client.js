@@ -233,6 +233,8 @@ export class ApiClient {
             searchParams.set('status', params.status);
         if (params?.projectId)
             searchParams.set('projectId', params.projectId);
+        if (params?.taskId)
+            searchParams.set('task_id', params.taskId);
         if (params?.page)
             searchParams.set('page', params.page.toString());
         if (params?.perPage)
@@ -1245,6 +1247,19 @@ export class ApiClient {
      */
     async listResearchThreads(taskId) {
         return this.request(`/tasks/${taskId}/research-threads`);
+    }
+    /**
+     * Gets sessions belonging to a task with DAG topology information.
+     *
+     * Returns all sessions for a task with parent relationships needed
+     * for SessionGraph visualization. Sessions include `parentSessionIds`
+     * and `continuesFrom` fields for constructing the session DAG.
+     *
+     * @param taskId - Task ID
+     * @returns Task sessions response with DAG topology
+     */
+    async getTaskSessions(taskId) {
+        return this.request(`/tasks/${taskId}/sessions`);
     }
     /**
      * Returns the feature catalog for a task.

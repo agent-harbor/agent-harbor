@@ -420,9 +420,13 @@ fn format_timestamp(dt: DateTime<Utc>) -> String {
 ///
 /// The encoded path string suitable for use in a directory name.
 fn encode_project_path(path: &Path) -> String {
-    // Convert path to string and replace path separators and drive letter colons with -
+    // Claude Code's bD() function: A.replace(/[^a-zA-Z0-9]/g, "-")
+    // Replaces ALL non-alphanumeric characters with '-', not just path separators.
     let path_str = path.to_string_lossy();
-    path_str.replace(['\\', '/', ':'], "-")
+    path_str
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
 /// Generate a tool use ID in the Claude format.
@@ -499,8 +503,36 @@ impl ClaudeCodeSessionWriter {
         entries: impl Iterator<Item = &'a ClaudeSessionEntry>,
     ) -> std::result::Result<Vec<u8>, serde_json::Error> {
         let mut bytes = Vec::new();
+        let mut first_entry_uuid = None;
+        let mut first_entry_timestamp = None;
 
-        for entry in entries {
+        // Collect entries so we can peek at the first one
+        let entries: Vec<_> = entries.collect();
+
+        if let Some(first) = entries.first() {
+            first_entry_uuid = Some(first.uuid.clone());
+            first_entry_timestamp = Some(first.timestamp.clone());
+        }
+
+        // Claude Code requires a file-history-snapshot header as the first line.
+        // Without it, the session file may not be recognized on resume.
+        if let (Some(msg_id), Some(ts)) = (first_entry_uuid, first_entry_timestamp) {
+            let snapshot = serde_json::json!({
+                "type": "file-history-snapshot",
+                "messageId": msg_id,
+                "snapshot": {
+                    "messageId": msg_id,
+                    "trackedFileBackups": {},
+                    "timestamp": ts
+                },
+                "isSnapshotUpdate": false
+            });
+            let json = serde_json::to_string(&snapshot)?;
+            bytes.extend_from_slice(json.as_bytes());
+            bytes.push(b'\n');
+        }
+
+        for entry in &entries {
             let json = serde_json::to_string(entry)?;
             bytes.extend_from_slice(json.as_bytes());
             bytes.push(b'\n');
@@ -528,6 +560,11 @@ impl ClaudeCodeSessionWriter {
         for (line_num, line_result) in reader.lines().enumerate() {
             let line = line_result?;
             if line.trim().is_empty() {
+                continue;
+            }
+
+            // Skip the file-history-snapshot header line (not a session entry)
+            if line.contains("\"file-history-snapshot\"") {
                 continue;
             }
 
@@ -647,7 +684,63 @@ impl ClaudeCodeSessionWriter {
             }
         }
 
+        // Synthesize error results for dangling tool_use blocks.
+        // A tool_use is "dangling" if no subsequent tool_result entry references
+        // its ID. This can happen when a recording is interrupted mid-tool-execution.
+        let dangling_tool_ids = Self::find_dangling_tool_use_ids(&entries);
+        if !dangling_tool_ids.is_empty() {
+            let last_uuid = entries.last().map(|e| e.uuid.clone());
+            let session_id = session_metadata.session_id.clone();
+            let cwd = session_metadata.cwd.to_string_lossy().to_string();
+            let version = self.version.clone();
+            let git_branch = session_metadata.git_branch.clone();
+
+            for (i, tool_id) in dangling_tool_ids.into_iter().enumerate() {
+                let parent = if i == 0 {
+                    last_uuid.clone()
+                } else {
+                    entries.last().map(|e| e.uuid.clone())
+                };
+                let entry = ClaudeSessionEntry::tool_result(
+                    tool_id,
+                    "Tool execution was interrupted".to_string(),
+                    true,
+                    session_id.clone(),
+                    cwd.clone(),
+                    version.clone(),
+                    git_branch.clone(),
+                    parent,
+                );
+                entries.push(entry);
+            }
+        }
+
         entries
+    }
+
+    /// Find tool_use IDs that have no matching tool_result entry.
+    fn find_dangling_tool_use_ids(entries: &[ClaudeSessionEntry]) -> Vec<String> {
+        let mut tool_use_ids: Vec<String> = Vec::new();
+        let mut tool_result_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+
+        for entry in entries {
+            if let ClaudeContent::Blocks(blocks) = &entry.message.content {
+                for block in blocks {
+                    match block {
+                        ClaudeContentBlock::ToolUse { id, .. } => {
+                            tool_use_ids.push(id.clone());
+                        }
+                        ClaudeContentBlock::ToolResult { tool_use_id, .. } => {
+                            tool_result_ids.insert(tool_use_id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        tool_use_ids.into_iter().filter(|id| !tool_result_ids.contains(id)).collect()
     }
 }
 
@@ -1093,12 +1186,25 @@ mod tests {
 
         // Parse the content and verify each line is valid JSON
         let content_str = content.as_str().expect("Content should be valid UTF-8");
-        for (i, line) in content_str.lines().enumerate() {
+        let lines: Vec<&str> = content_str.lines().collect();
+
+        // First line should be the file-history-snapshot header
+        assert!(!lines.is_empty(), "Content should have at least one line");
+        let header: serde_json::Value =
+            serde_json::from_str(lines[0]).expect("First line should be valid JSON");
+        assert_eq!(
+            header.get("type").and_then(|v| v.as_str()),
+            Some("file-history-snapshot"),
+            "First line should be file-history-snapshot header"
+        );
+
+        // Remaining lines should be valid session entries
+        for (i, line) in lines[1..].iter().enumerate() {
             let parsed: serde_json::Result<ClaudeSessionEntry> = serde_json::from_str(line);
             assert!(
                 parsed.is_ok(),
                 "Line {} should be valid JSON: {}",
-                i + 1,
+                i + 2,
                 line
             );
         }
@@ -1128,7 +1234,12 @@ mod tests {
         // Verify trimmed content
         let trimmed_str = trimmed.as_str().expect("Trimmed content should be valid UTF-8");
         let lines: Vec<&str> = trimmed_str.lines().collect();
-        assert_eq!(lines.len(), 2, "Should have 2 entries after trimming");
+        // +1 for file-history-snapshot header
+        assert_eq!(
+            lines.len(),
+            3,
+            "Should have 3 lines (1 header + 2 entries) after trimming"
+        );
 
         // Verify checksum is valid
         assert!(trimmed.verify_checksum());
@@ -1165,11 +1276,16 @@ mod tests {
         // Parse and verify the injected message
         let content_str = content.as_str().expect("Content should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
-        assert_eq!(lines.len(), 5, "Should have 5 entries after injection");
+        // +1 for file-history-snapshot header
+        assert_eq!(
+            lines.len(),
+            6,
+            "Should have 6 lines (1 header + 5 entries) after injection"
+        );
 
-        // Verify last entry is the injected user message
+        // Verify last entry is the injected user message (lines[5] = 6th line)
         let last_entry: ClaudeSessionEntry =
-            serde_json::from_str(lines[4]).expect("Failed to parse last entry");
+            serde_json::from_str(lines[5]).expect("Failed to parse last entry");
         assert_eq!(last_entry.entry_type, "user");
         assert_eq!(last_entry.message.role, "user");
         match &last_entry.message.content {
@@ -1181,7 +1297,7 @@ mod tests {
 
         // Verify parent UUID points to previous entry
         let prev_entry: ClaudeSessionEntry =
-            serde_json::from_str(lines[3]).expect("Failed to parse previous entry");
+            serde_json::from_str(lines[4]).expect("Failed to parse previous entry");
         assert_eq!(
             last_entry.parent_uuid,
             Some(prev_entry.uuid.clone()),
@@ -1202,10 +1318,11 @@ mod tests {
 
         let content_str = content.as_str().expect("Content should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
-        assert_eq!(lines.len(), 1, "Should have 1 entry");
+        // +1 for file-history-snapshot header
+        assert_eq!(lines.len(), 2, "Should have 2 lines (1 header + 1 entry)");
 
         let entry: ClaudeSessionEntry =
-            serde_json::from_str(lines[0]).expect("Failed to parse entry");
+            serde_json::from_str(lines[1]).expect("Failed to parse entry");
         assert_eq!(entry.entry_type, "assistant");
     }
 
@@ -1568,8 +1685,8 @@ mod tests {
 
         let trimmed_str = trimmed.as_str().expect("Should be valid UTF-8");
         let lines: Vec<&str> = trimmed_str.lines().collect();
-        // Should get 1 entry (the minimum of file entries, requested, and timeline)
-        assert_eq!(lines.len(), 1);
+        // Should get 1 header + 1 entry (the minimum of file entries, requested, and timeline)
+        assert_eq!(lines.len(), 2);
     }
 
     /// Test trimming file that doesn't exist.
@@ -1629,5 +1746,146 @@ mod tests {
             "Timestamp should be valid RFC 3339: {}",
             formatted
         );
+    }
+
+    /// Test that find_dangling_tool_use_ids detects unmatched tool_use blocks.
+    #[test]
+    fn test_find_dangling_tool_use_ids() {
+        // Create entries with a tool_use but no matching tool_result
+        let tool_use_entry = ClaudeSessionEntry::tool_use(
+            "Read".to_string(),
+            "toolu_dangling123".to_string(),
+            serde_json::json!({"file_path": "test.txt"}),
+            "session-1".to_string(),
+            "/workspace".to_string(),
+            "2.0.15".to_string(),
+            None,
+            None,
+            None,
+        );
+
+        let entries = vec![tool_use_entry];
+        let dangling = ClaudeCodeSessionWriter::find_dangling_tool_use_ids(&entries);
+        assert_eq!(dangling.len(), 1);
+        assert_eq!(dangling[0], "toolu_dangling123");
+    }
+
+    /// Test that matched tool_use/tool_result pairs are not reported as dangling.
+    #[test]
+    fn test_find_dangling_tool_use_ids_matched() {
+        let tool_use_entry = ClaudeSessionEntry::tool_use(
+            "Read".to_string(),
+            "toolu_matched456".to_string(),
+            serde_json::json!({"file_path": "test.txt"}),
+            "session-1".to_string(),
+            "/workspace".to_string(),
+            "2.0.15".to_string(),
+            None,
+            None,
+            None,
+        );
+        let tool_result_entry = ClaudeSessionEntry::tool_result(
+            "toolu_matched456".to_string(),
+            "file contents".to_string(),
+            false,
+            "session-1".to_string(),
+            "/workspace".to_string(),
+            "2.0.15".to_string(),
+            None,
+            Some(tool_use_entry.uuid.clone()),
+        );
+
+        let entries = vec![tool_use_entry, tool_result_entry];
+        let dangling = ClaudeCodeSessionWriter::find_dangling_tool_use_ids(&entries);
+        assert!(dangling.is_empty());
+    }
+
+    /// Test that dangling tool_use gets a synthetic error result in session output.
+    #[test]
+    fn test_dangling_tool_use_synthesizes_error_result() {
+        let writer = ClaudeCodeSessionWriter::new("2.0.15".to_string());
+
+        // Manually construct entries with a dangling tool_use, then use
+        // events_to_entries indirectly by constructing a scenario where
+        // we inject a dangling entry and verify the output.
+        //
+        // Since events_to_entries always pairs tool_use/tool_result from
+        // ToolExecution events, we test find_dangling_tool_use_ids on
+        // manually constructed entries and verify the synthesis logic.
+        let tool_id = "toolu_interrupted789".to_string();
+        let mut entries = vec![
+            ClaudeSessionEntry::assistant_message(
+                "I will read the file.".to_string(),
+                "session-1".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                None,
+                None,
+                None,
+            ),
+            ClaudeSessionEntry::tool_use(
+                "Read".to_string(),
+                tool_id.clone(),
+                serde_json::json!({"file_path": "test.txt"}),
+                "session-1".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                None,
+                None,
+                None,
+            ),
+        ];
+
+        // Verify it's dangling before synthesis
+        let dangling = ClaudeCodeSessionWriter::find_dangling_tool_use_ids(&entries);
+        assert_eq!(dangling.len(), 1);
+        assert_eq!(dangling[0], tool_id);
+
+        // Simulate the synthesis logic from events_to_entries
+        let last_uuid = entries.last().map(|e| e.uuid.clone());
+        for dangling_id in dangling {
+            let entry = ClaudeSessionEntry::tool_result(
+                dangling_id,
+                "Tool execution was interrupted".to_string(),
+                true,
+                "session-1".to_string(),
+                "/workspace".to_string(),
+                "2.0.15".to_string(),
+                None,
+                last_uuid.clone(),
+            );
+            entries.push(entry);
+        }
+
+        // Verify the synthetic result
+        assert_eq!(entries.len(), 3);
+        let synthetic = &entries[2];
+        assert_eq!(synthetic.entry_type, "user");
+        match &synthetic.message.content {
+            ClaudeContent::Blocks(blocks) => {
+                assert_eq!(blocks.len(), 1);
+                match &blocks[0] {
+                    ClaudeContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => {
+                        assert_eq!(tool_use_id, &tool_id);
+                        assert_eq!(content, "Tool execution was interrupted");
+                        assert!(*is_error, "Synthetic result should have is_error: true");
+                    }
+                    _ => panic!("Expected ToolResult block"),
+                }
+            }
+            _ => panic!("Expected Blocks content"),
+        }
+
+        // Verify no more dangling after synthesis
+        let dangling_after = ClaudeCodeSessionWriter::find_dangling_tool_use_ids(&entries);
+        assert!(dangling_after.is_empty());
+
+        // Verify the result can be serialized to valid JSONL
+        let jsonl = writer.entries_to_jsonl(entries.iter()).expect("Should serialize");
+        assert!(!jsonl.is_empty());
     }
 }

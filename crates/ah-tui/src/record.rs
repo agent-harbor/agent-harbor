@@ -2266,13 +2266,20 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // Process IPC snapshot commands
             ipc_cmd = ipc_rx.recv() => {
                 match ipc_cmd {
-                    Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, response_tx }) => {
+                    Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, response_tx }) => {
                         let ts_ns = ah_recorder::now_ns();
-                        debug!("Processing snapshot notification: id={}, label={}", snapshot_id, label);
-                        info!(snapshot_id, label = %label, "Processing snapshot notification");
+                        debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);
+                        info!(snapshot_id, label = %label, tool_use_id = ?tool_use_id, "Processing snapshot notification");
 
                         // Process snapshot through the pipeline: AHR writer -> TerminalState -> viewer
-                        if let Err(e) = session.process_snapshot_event(snapshot_id, Some(&label), ts_ns) {
+                        // Use correlation-aware method when tool_use_id is available
+                        if let Err(e) = session.process_snapshot_event_with_correlation(
+                            snapshot_id,
+                            Some(&label),
+                            ts_ns,
+                            tool_use_id.as_deref(),
+                            0, // observed_event_idx: not yet resolved by fusion buffer
+                        ) {
                             error!(error = %e, "Failed to process snapshot event");
                         }
                         needs_redraw = true;

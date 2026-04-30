@@ -2564,13 +2564,11 @@ expect:
 /// Unit test for extracting expected events from OpenAI Chat Completions response.
 #[tokio::test]
 async fn test_extract_openai_tool_calls() {
-    use llm_api_proxy::ExpectedEventData;
-    use std::sync::Arc;
     use tokio::sync::broadcast;
 
     // Create a broadcast channel to capture events
-    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
-    let tx = Arc::new(tx);
+    let (tx, mut rx) = broadcast::channel::<llm_api_proxy::ExpectedEventRequest>(16);
+    // tx is used directly (not wrapped in Arc) - send_expected_event accepts &Sender
 
     // OpenAI response with tool calls
     let response_payload = serde_json::json!({
@@ -2609,13 +2607,19 @@ async fn test_extract_openai_tool_calls() {
 
     // Verify we received both events
     // Note: ExpectedEventData uses Vec<u8> for strings (SSZ requirement)
-    let event1 = rx.try_recv().expect("Should receive first event");
+    let event1 = match rx.try_recv().expect("Should receive first event") {
+        llm_api_proxy::ExpectedEventRequest::Event(d) => d,
+        other => panic!("Expected Event, got {other:?}"),
+    };
     assert_eq!(String::from_utf8_lossy(&event1.tool_name), "write_file");
     assert_eq!(String::from_utf8_lossy(&event1.tool_use_id), "call_abc123");
     assert_eq!(String::from_utf8_lossy(&event1.session_id), "test-session");
     assert!(event1.may_modify_fs); // write_file modifies fs
 
-    let event2 = rx.try_recv().expect("Should receive second event");
+    let event2 = match rx.try_recv().expect("Should receive second event") {
+        llm_api_proxy::ExpectedEventRequest::Event(d) => d,
+        other => panic!("Expected Event, got {other:?}"),
+    };
     assert_eq!(String::from_utf8_lossy(&event2.tool_name), "bash");
     assert_eq!(String::from_utf8_lossy(&event2.tool_use_id), "call_def456");
     assert!(event2.may_modify_fs); // bash may modify fs
@@ -2624,13 +2628,11 @@ async fn test_extract_openai_tool_calls() {
 /// Unit test for extracting expected events from Anthropic Messages response.
 #[tokio::test]
 async fn test_extract_anthropic_tool_use() {
-    use llm_api_proxy::ExpectedEventData;
-    use std::sync::Arc;
     use tokio::sync::broadcast;
 
     // Create a broadcast channel to capture events
-    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
-    let tx = Arc::new(tx);
+    let (tx, mut rx) = broadcast::channel::<llm_api_proxy::ExpectedEventRequest>(16);
+    // tx is used directly (not wrapped in Arc) - send_expected_event accepts &Sender
 
     // Anthropic response with tool_use blocks
     let response_payload = serde_json::json!({
@@ -2663,7 +2665,10 @@ async fn test_extract_anthropic_tool_use() {
 
     // Verify we received both events
     // Note: ExpectedEventData uses Vec<u8> for strings (SSZ requirement)
-    let event1 = rx.try_recv().expect("Should receive first event");
+    let event1 = match rx.try_recv().expect("Should receive first event") {
+        llm_api_proxy::ExpectedEventRequest::Event(d) => d,
+        other => panic!("Expected Event, got {other:?}"),
+    };
     assert_eq!(String::from_utf8_lossy(&event1.tool_name), "read_file");
     assert_eq!(
         String::from_utf8_lossy(&event1.tool_use_id),
@@ -2675,7 +2680,10 @@ async fn test_extract_anthropic_tool_use() {
     );
     assert!(!event1.may_modify_fs); // read_file does not modify fs
 
-    let event2 = rx.try_recv().expect("Should receive second event");
+    let event2 = match rx.try_recv().expect("Should receive second event") {
+        llm_api_proxy::ExpectedEventRequest::Event(d) => d,
+        other => panic!("Expected Event, got {other:?}"),
+    };
     assert_eq!(String::from_utf8_lossy(&event2.tool_name), "search");
     assert_eq!(
         String::from_utf8_lossy(&event2.tool_use_id),
@@ -2687,13 +2695,11 @@ async fn test_extract_anthropic_tool_use() {
 /// Unit test for extracting events from Anthropic streaming SSE data.
 #[tokio::test]
 async fn test_extract_anthropic_sse_tool_use() {
-    use llm_api_proxy::ExpectedEventData;
-    use std::sync::Arc;
     use tokio::sync::broadcast;
 
     // Create a broadcast channel to capture events
-    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
-    let tx = Arc::new(tx);
+    let (tx, mut rx) = broadcast::channel::<llm_api_proxy::ExpectedEventRequest>(16);
+    // tx is used directly (not wrapped in Arc) - send_expected_event accepts &Sender
 
     // SSE data with content_block_start events containing tool_use
     let sse_data = r#"event: message_start
@@ -2720,7 +2726,10 @@ data: {"type":"message_stop"}
 
     // Verify we received the tool_use event
     // Note: ExpectedEventData uses Vec<u8> for strings (SSZ requirement)
-    let event = rx.try_recv().expect("Should receive tool_use event from SSE");
+    let event = match rx.try_recv().expect("Should receive tool_use event from SSE") {
+        llm_api_proxy::ExpectedEventRequest::Event(d) => d,
+        other => panic!("Expected Event, got {other:?}"),
+    };
     assert_eq!(String::from_utf8_lossy(&event.tool_name), "edit_file");
     assert_eq!(
         String::from_utf8_lossy(&event.tool_use_id),
@@ -2733,13 +2742,11 @@ data: {"type":"message_stop"}
 /// Verifies no events are extracted from responses without tool calls.
 #[tokio::test]
 async fn test_no_events_for_text_only_response() {
-    use llm_api_proxy::ExpectedEventData;
-    use std::sync::Arc;
     use tokio::sync::broadcast;
 
     // Create a broadcast channel to capture events
-    let (tx, mut rx) = broadcast::channel::<ExpectedEventData>(16);
-    let tx = Arc::new(tx);
+    let (tx, mut rx) = broadcast::channel::<llm_api_proxy::ExpectedEventRequest>(16);
+    // tx is used directly (not wrapped in Arc) - send_expected_event accepts &Sender
 
     // OpenAI response with just text, no tool calls
     let openai_response = serde_json::json!({
@@ -2790,7 +2797,7 @@ async fn test_no_events_for_text_only_response() {
 fn extract_openai_events_for_test(
     payload: &serde_json::Value,
     session_id: &str,
-    tx: &std::sync::Arc<tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventData>>,
+    tx: &tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventRequest>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
@@ -2835,7 +2842,7 @@ fn extract_openai_events_for_test(
 fn extract_anthropic_events_for_test(
     payload: &serde_json::Value,
     session_id: &str,
-    tx: &std::sync::Arc<tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventData>>,
+    tx: &tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventRequest>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
@@ -2865,7 +2872,7 @@ fn extract_anthropic_events_for_test(
 fn extract_anthropic_sse_events_for_test(
     sse_data: &str,
     session_id: &str,
-    tx: &std::sync::Arc<tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventData>>,
+    tx: &tokio::sync::broadcast::Sender<llm_api_proxy::ExpectedEventRequest>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 

@@ -649,9 +649,7 @@ impl ScenarioExecutor {
     /// When a role filter is set, only events tagged with that role (or untagged
     /// global events) are included in the playbook.
     pub fn build_playbook(&self) -> AcpPlaybook {
-        let partition = self
-            .scenario
-            .partition_by_session_start_for_role(self.role.as_deref());
+        let partition = self.scenario.partition_by_session_start_for_role(self.role.as_deref());
         let historical = schedule_events(&partition.historical);
         let live = schedule_events(&partition.live);
 

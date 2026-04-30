@@ -13,7 +13,9 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
-use llm_api_proxy::notification_socket::{NotificationSocketServer, SubAgentBoundaryData};
+use llm_api_proxy::notification_socket::{
+    ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
+};
 use llm_api_proxy::proxy::ProxyResponse;
 use llm_api_proxy::proxy::{ModelMapping, ProviderDefinition};
 use llm_api_proxy::{ExpectedEventData, LlmApiProxy, ProxyConfig};
@@ -30,7 +32,7 @@ use tower_http::cors::CorsLayer;
 /// Type alias for the optional expected event notification sender.
 /// When present, handlers will extract tool_use from LLM responses and
 /// broadcast them to connected listeners (e.g., the snapshot daemon).
-type EventSender = Option<Arc<broadcast::Sender<ExpectedEventData>>>;
+type EventSender = Option<Arc<broadcast::Sender<ExpectedEventRequest>>>;
 
 /// Type alias for the shared sub-agent tracker state.
 type SharedSubAgentTracker = Arc<Mutex<HashMap<String, SubAgentTracker>>>;
@@ -179,7 +181,7 @@ fn check_sub_agent_boundary(
     payload: &serde_json::Value,
     session_id: &str,
     tracker_map: &SharedSubAgentTracker,
-    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     let system_prompt = extract_system_prompt(payload);
 
@@ -210,26 +212,28 @@ fn check_sub_agent_boundary(
             session_id
         );
 
-        // Encode and send via the notification channel.
-        // Since the broadcast channel carries ExpectedEventData, we log the
-        // boundary data for now. The notification socket would need to be
-        // extended to handle SubAgentBoundary messages for full wire support.
-        let _ = boundary_data;
-
-        // Log the boundary for downstream consumers
-        tracing::debug!(
-            "SubAgentBoundary: is_start={}, sub_agent_id={}, description_len={}, session={}",
-            is_start,
-            sub_agent_id,
-            description.len(),
-            session_id
-        );
-
-        // Note: Full wire support would require the broadcast channel to carry
-        // ExpectedEventRequest instead of ExpectedEventData. For now, the
-        // boundary events are logged and the SubAgentBoundaryData is available
-        // for consumers to use when the notification protocol is extended.
-        let _ = tx;
+        // Send the boundary notification through the broadcast channel.
+        let request = ExpectedEventRequest::SubAgentBoundary(boundary_data);
+        match tx.send(request) {
+            Ok(_) => {
+                tracing::debug!(
+                    "SubAgentBoundary sent: is_start={}, sub_agent_id={}, description_len={}, session={}",
+                    is_start,
+                    sub_agent_id,
+                    description.len(),
+                    session_id
+                );
+            }
+            Err(_) => {
+                // No subscribers — not an error
+                tracing::debug!(
+                    "SubAgentBoundary: no subscribers (is_start={}, sub_agent_id={}, session={})",
+                    is_start,
+                    sub_agent_id,
+                    session_id
+                );
+            }
+        }
     }
 }
 
@@ -1473,7 +1477,7 @@ async fn handle_anthropic_messages(
 fn extract_and_broadcast_openai_events(
     payload: &serde_json::Value,
     session_id: &str,
-    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
@@ -1536,7 +1540,7 @@ fn extract_and_broadcast_openai_events(
 fn extract_and_broadcast_openai_responses_sse_events(
     sse_data: &str,
     session_id: &str,
-    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
@@ -1604,7 +1608,7 @@ fn extract_and_broadcast_openai_responses_sse_events(
 fn extract_and_broadcast_openai_responses_events(
     payload: &serde_json::Value,
     session_id: &str,
-    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
@@ -1686,7 +1690,7 @@ fn extract_and_broadcast_openai_responses_events(
 fn extract_and_broadcast_anthropic_events(
     payload: &serde_json::Value,
     session_id: &str,
-    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 
@@ -1731,7 +1735,7 @@ fn broadcast_llm_api_call_openai(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
-    _tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    _tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
 
@@ -1818,7 +1822,7 @@ fn broadcast_llm_api_call_anthropic(
     payload: &serde_json::Value,
     session_id: &str,
     message_count: u32,
-    _tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    _tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use llm_api_proxy::notification_socket::LlmApiCallData;
 
@@ -1901,7 +1905,7 @@ fn broadcast_llm_api_call_anthropic(
 fn extract_and_broadcast_anthropic_sse_events(
     sse_data: &str,
     session_id: &str,
-    tx: &Arc<broadcast::Sender<ExpectedEventData>>,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
 ) {
     use ah_core::expected_events::{ApiFormat, ExpectedEvent};
 

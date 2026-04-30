@@ -1,0 +1,19 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[package]
+name = "mock-session-viewer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "mock-session-viewer"
+path = "src/mock_session_viewer.rs"
+
+[dependencies]
+crossterm = "0.28"
+ratatui = "0.29"
+tokio = { version = "1.0", features = ["rt-multi-thread", "macros", "time"] }

@@ -41,17 +41,17 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     SessionEvent as ApiSessionEvent, SessionStatus,
 };
-use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
-use ah_rest_client::auth::AuthConfig;
 use ah_rest_client::RestClient;
+use ah_rest_client::auth::AuthConfig;
+use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
-use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
@@ -177,9 +177,7 @@ async fn start_test_server(db_path: &Path, recordings_dir: &Path) -> Result<Test
 
     let (state, mut bg_abort_handles) = deps.into_state_with_abort_handles();
 
-    let server = Server::with_state(config, state)
-        .await
-        .context("Failed to create server")?;
+    let server = Server::with_state(config, state).await.context("Failed to create server")?;
 
     let bound = server.bind().await.context("Failed to bind server")?;
     let addr = bound.local_addr();
@@ -309,81 +307,75 @@ fn parse_claude_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
 }
 
 /// Convert a ClaudeSessionEntry to SessionEntryType.
-fn convert_claude_entry(
-    entry: &ah_agents::claude_code::ClaudeSessionEntry,
-) -> SessionEntryType {
+fn convert_claude_entry(entry: &ah_agents::claude_code::ClaudeSessionEntry) -> SessionEntryType {
     use ah_agents::claude_code::{ClaudeContent, ClaudeContentBlock};
 
     match entry.entry_type.as_str() {
-        "user" => {
-            match &entry.message.content {
-                ClaudeContent::Text(text) => SessionEntryType::UserMessage {
-                    content: text.clone(),
-                },
-                ClaudeContent::Blocks(blocks) => {
-                    for block in blocks {
-                        if let ClaudeContentBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            is_error,
-                        } = block
-                        {
-                            return SessionEntryType::ToolResult {
-                                tool_id: tool_use_id.clone(),
-                                content: content.clone(),
-                                is_error: *is_error,
-                            };
-                        }
+        "user" => match &entry.message.content {
+            ClaudeContent::Text(text) => SessionEntryType::UserMessage {
+                content: text.clone(),
+            },
+            ClaudeContent::Blocks(blocks) => {
+                for block in blocks {
+                    if let ClaudeContentBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } = block
+                    {
+                        return SessionEntryType::ToolResult {
+                            tool_id: tool_use_id.clone(),
+                            content: content.clone(),
+                            is_error: *is_error,
+                        };
                     }
-                    let text = blocks
-                        .iter()
-                        .filter_map(|b| {
-                            if let ClaudeContentBlock::Text { text } = b {
-                                Some(text.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    SessionEntryType::UserMessage { content: text }
                 }
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| {
+                        if let ClaudeContentBlock::Text { text } = b {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                SessionEntryType::UserMessage { content: text }
             }
-        }
-        "assistant" => {
-            match &entry.message.content {
-                ClaudeContent::Text(text) => SessionEntryType::AgentMessage {
-                    content: text.clone(),
+        },
+        "assistant" => match &entry.message.content {
+            ClaudeContent::Text(text) => SessionEntryType::AgentMessage {
+                content: text.clone(),
+                is_thinking: false,
+            },
+            ClaudeContent::Blocks(blocks) => {
+                for block in blocks {
+                    if let ClaudeContentBlock::ToolUse { id, name, input } = block {
+                        return SessionEntryType::ToolUse {
+                            tool_name: name.clone(),
+                            tool_id: Some(id.clone()),
+                            args: input.clone(),
+                        };
+                    }
+                }
+                let text = blocks
+                    .iter()
+                    .filter_map(|b| {
+                        if let ClaudeContentBlock::Text { text } = b {
+                            Some(text.as_str())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                SessionEntryType::AgentMessage {
+                    content: text,
                     is_thinking: false,
-                },
-                ClaudeContent::Blocks(blocks) => {
-                    for block in blocks {
-                        if let ClaudeContentBlock::ToolUse { id, name, input } = block {
-                            return SessionEntryType::ToolUse {
-                                tool_name: name.clone(),
-                                tool_id: Some(id.clone()),
-                                args: input.clone(),
-                            };
-                        }
-                    }
-                    let text = blocks
-                        .iter()
-                        .filter_map(|b| {
-                            if let ClaudeContentBlock::Text { text } = b {
-                                Some(text.as_str())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    SessionEntryType::AgentMessage {
-                        content: text,
-                        is_thinking: false,
-                    }
                 }
             }
-        }
+        },
         _ => SessionEntryType::Unknown {
             description: format!("Unknown entry type: {}", entry.entry_type),
         },
@@ -407,15 +399,13 @@ fn parse_codex_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
         match serde_json::from_str::<CodexRolloutLine>(trimmed) {
             Ok(rollout_line) => {
                 let entry_type = match &rollout_line.item {
-                    CodexRolloutItem::LocalShellCall { payload } => {
-                        SessionEntryType::ToolUse {
-                            tool_name: "Bash".to_string(),
-                            tool_id: Some(payload.call_id.clone()),
-                            args: serde_json::json!({
-                                "command": payload.action.command,
-                            }),
-                        }
-                    }
+                    CodexRolloutItem::LocalShellCall { payload } => SessionEntryType::ToolUse {
+                        tool_name: "Bash".to_string(),
+                        tool_id: Some(payload.call_id.clone()),
+                        args: serde_json::json!({
+                            "command": payload.action.command,
+                        }),
+                    },
                     CodexRolloutItem::FunctionCall { payload } => {
                         let args = serde_json::from_str(&payload.arguments)
                             .unwrap_or(serde_json::json!({}));
@@ -425,55 +415,49 @@ fn parse_codex_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
                             args,
                         }
                     }
-                    CodexRolloutItem::Message { payload } => {
-                        match payload.role.as_str() {
-                            "user" => {
-                                let text = payload
-                                    .content
-                                    .iter()
-                                    .filter_map(|block| {
-                                        if let CodexContentBlock::Text { text, .. } = block {
-                                            Some(text.as_str())
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                SessionEntryType::UserMessage { content: text }
-                            }
-                            _ => {
-                                let text = payload
-                                    .content
-                                    .iter()
-                                    .filter_map(|block| {
-                                        if let CodexContentBlock::Text { text, .. } = block {
-                                            Some(text.as_str())
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                SessionEntryType::AgentMessage {
-                                    content: text,
-                                    is_thinking: false,
-                                }
+                    CodexRolloutItem::Message { payload } => match payload.role.as_str() {
+                        "user" => {
+                            let text = payload
+                                .content
+                                .iter()
+                                .filter_map(|block| {
+                                    if let CodexContentBlock::Text { text, .. } = block {
+                                        Some(text.as_str())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            SessionEntryType::UserMessage { content: text }
+                        }
+                        _ => {
+                            let text = payload
+                                .content
+                                .iter()
+                                .filter_map(|block| {
+                                    if let CodexContentBlock::Text { text, .. } = block {
+                                        Some(text.as_str())
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            SessionEntryType::AgentMessage {
+                                content: text,
+                                is_thinking: false,
                             }
                         }
-                    }
-                    CodexRolloutItem::SessionMeta { .. } => {
-                        SessionEntryType::SessionHeader {
-                            session_id: String::new(),
-                            cwd: String::new(),
-                            metadata: serde_json::json!({}),
-                        }
-                    }
-                    _ => {
-                        SessionEntryType::Unknown {
-                            description: "Unknown Codex rollout item".to_string(),
-                        }
-                    }
+                    },
+                    CodexRolloutItem::SessionMeta { .. } => SessionEntryType::SessionHeader {
+                        session_id: String::new(),
+                        cwd: String::new(),
+                        metadata: serde_json::json!({}),
+                    },
+                    _ => SessionEntryType::Unknown {
+                        description: "Unknown Codex rollout item".to_string(),
+                    },
                 };
 
                 let event = SessionFileEvent::new(
@@ -503,7 +487,10 @@ fn parse_codex_session_file(path: &Path) -> Result<Vec<SessionFileEvent>> {
 /// - session/{projectID}/ses_*.json - session metadata
 /// - message/{sessionID}/msg_*.json - message metadata
 /// - part/{messageID}/prt_*.json - message content (text, tool calls)
-fn parse_opencode_session_files(storage_dir: &Path, session_id: &str) -> Result<Vec<SessionFileEvent>> {
+fn parse_opencode_session_files(
+    storage_dir: &Path,
+    session_id: &str,
+) -> Result<Vec<SessionFileEvent>> {
     let mut events = Vec::new();
 
     // Find message files for this session
@@ -574,14 +561,8 @@ fn parse_opencode_session_files(storage_dir: &Path, session_id: &str) -> Result<
                     }
                 }
                 "tool" => {
-                    let tool_name = part_json["tool"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    let call_id = part_json["callID"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
+                    let tool_name = part_json["tool"].as_str().unwrap_or_default().to_string();
+                    let call_id = part_json["callID"].as_str().unwrap_or_default().to_string();
                     let input = part_json["state"]["input"].clone();
                     SessionEntryType::ToolUse {
                         tool_name,
@@ -707,10 +688,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     let scenario_path = scenarios_dir().join(config.scenario);
     if !scenario_path.exists() {
-        tracing::warn!(
-            "SKIP: Scenario file not found: {}",
-            scenario_path.display()
-        );
+        tracing::warn!("SKIP: Scenario file not found: {}", scenario_path.display());
         return Ok(());
     }
 
@@ -824,10 +802,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
         parent_session_id: None,
     };
 
-    let response = client
-        .create_task(&request)
-        .await
-        .context("Failed to create task")?;
+    let response = client.create_task(&request).await.context("Failed to create task")?;
 
     let session_id = response
         .session_ids
@@ -843,8 +818,8 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
 
     // --- Phase 4: Collect SSE events (120s timeout for real agents) ---
 
-    let events = collect_events_until_complete(&client, &session_id, Duration::from_secs(120))
-        .await?;
+    let events =
+        collect_events_until_complete(&client, &session_id, Duration::from_secs(120)).await?;
 
     let mut type_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for ev in &events {
@@ -902,11 +877,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
     );
 
     let ahr_tool_names = extract_ahr_tool_names(&ahr_events);
-    tracing::info!(
-        "[{}] AHR tool names: {:?}",
-        config.name,
-        ahr_tool_names
-    );
+    tracing::info!("[{}] AHR tool names: {:?}", config.name, ahr_tool_names);
 
     // --- Phase 6: Find and parse native session file ---
 
@@ -999,11 +970,8 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                     latest.display()
                 );
                 // Extract session ID from filename (e.g. ses_abc123.json -> ses_abc123)
-                let oc_session_id = latest
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
+                let oc_session_id =
+                    latest.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
                 let parsed = parse_opencode_session_files(&opencode_storage, &oc_session_id)?;
                 (parsed, true)
             } else {
@@ -1091,8 +1059,7 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
             // At least one session file user message should appear in AHR (partial match)
             for session_msg in &session_user_msgs {
                 let found = ahr_user_msgs.iter().any(|ahr_msg| {
-                    ahr_msg.contains(session_msg.as_str())
-                        || session_msg.contains(ahr_msg.as_str())
+                    ahr_msg.contains(session_msg.as_str()) || session_msg.contains(ahr_msg.as_str())
                 });
                 if !found {
                     tracing::warn!(

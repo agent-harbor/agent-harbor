@@ -478,6 +478,7 @@ pub struct RecordingResult {
 ///
 /// This determines whether the recorder spawns its own command or uses
 /// an externally-provided PTY master.
+#[allow(clippy::large_enum_variant)] // RecordingSession is always stack-allocated; Box would add indirection without benefit since PtySource lives on the heap in PassthroughRecorder
 enum PtySource {
     /// Recorder spawned the command and owns the recording session
     Spawned(RecordingSession),

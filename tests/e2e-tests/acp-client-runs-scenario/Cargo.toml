@@ -273,9 +273,9 @@ anthropic-ai-sdk = "0.2"
 
 # Core dependencies
 anyhow = "1.0"
-futures = "0.3"
 async-openai = "0.29"
 async-trait = "0.1"
+futures = "0.3"
 
 # Time handling
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -364,6 +364,11 @@ harness = true
 [[test]]
 name = "session_recording_e2e"
 path = "tests/session_recording_e2e.rs"
+harness = true
+
+[[test]]
+name = "resume_cross_client_matrix"
+path = "tests/resume_cross_client_matrix.rs"
 harness = true
 
 [[test]]
