@@ -705,6 +705,22 @@ impl SandboxRunArgs {
             }
         }
 
+        // Sync late-bound AgentFS env vars into the child's environment.
+        // The provider may have set these after env_vars was collected (e.g.
+        // AgentFsHarness::start() sets AGENTFS_INTERPOSE_SOCKET after daemon
+        // startup). Without this, the interpose shim in the child won't
+        // connect to the daemon and I/O falls through to native syscalls.
+        for key in [
+            "AGENTFS_INTERPOSE_SOCKET",
+            "AGENTFS_INTERPOSE_RUNTIME_DIR",
+            "AGENTFS_BRANCH_ID",
+        ] {
+            if let Ok(val) = std::env::var(key) {
+                env_vars.retain(|(k, _)| k != key);
+                env_vars.push((key.to_string(), val));
+            }
+        }
+
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
@@ -2072,7 +2088,9 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    let modes_to_try = vec![WorkingCopyMode::CowOverlay, WorkingCopyMode::InPlace];
+                    // Never fall back to InPlace — it modifies the source repo
+                    // directly and cleanup is a no-op, defeating isolation.
+                    let modes_to_try = vec![WorkingCopyMode::CowOverlay, WorkingCopyMode::Worktree];
 
                     for mode in modes_to_try {
                         tracing::debug!(
@@ -2266,7 +2284,9 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    let modes_to_try = vec![WorkingCopyMode::CowOverlay, WorkingCopyMode::InPlace];
+                    // Never fall back to InPlace — it modifies the source repo
+                    // directly and cleanup is a no-op, defeating isolation.
+                    let modes_to_try = vec![WorkingCopyMode::CowOverlay, WorkingCopyMode::Worktree];
 
                     for mode in modes_to_try {
                         tracing::debug!(mode = ?mode, "Trying Git workspace preparation mode");
