@@ -3,3 +3,10 @@
 
 [build]
 rustflags = ["--check-cfg=cfg(stackable_hooks_internal_export)"]
+
+[env]
+# Enable verbose logging in interpose shims so test failures capture
+# full traces. These only affect runtime behavior of loaded shims —
+# completely inert during compilation and normal execution.
+AGENTFS_INTERPOSE_LOG = "1"
+STACKABLE_HOOKS_LOG = "1"
