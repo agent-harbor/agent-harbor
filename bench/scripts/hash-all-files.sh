@@ -13,7 +13,7 @@ set -euo pipefail
 if git rev-parse --git-dir > /dev/null 2>&1; then
     FILE_LIST=$(git ls-files)
 else
-    FILE_LIST=$(find . -type f -not -path './.git/*' | sort)
+    FILE_LIST=$(find . -type f -not -path './.git/*' -not -name '.git' | sort)
 fi
 
 COUNT=0
