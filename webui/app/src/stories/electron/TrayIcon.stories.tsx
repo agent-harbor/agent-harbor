@@ -16,7 +16,7 @@
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
-import { For, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, createSignal, onCleanup, onMount, type JSX } from 'solid-js';
 import {
   ACTIVITY_COLORS,
   ACTIVITY_PERIOD_MS,
@@ -79,6 +79,7 @@ function StateRow(props: {
   activity: TrayActivity;
   nowMs?: number;
   animated?: boolean;
+  monochromeColor?: string;
 }) {
   return (
     <div
@@ -123,7 +124,12 @@ function StateRow(props: {
           <TrayIconStateLabel activity={props.activity} nowMs={props.nowMs} />
         </div>
       </div>
-      <TrayIconPair activity={props.activity} nowMs={props.nowMs} animated={props.animated} />
+      <TrayIconPair
+        activity={props.activity}
+        nowMs={props.nowMs}
+        animated={props.animated}
+        monochromeColor={props.monochromeColor}
+      />
     </div>
   );
 }
@@ -209,6 +215,69 @@ export const AllStatesAnimated: Story = {
 };
 
 // ---------------------------------------------------------------------------
+// Story: macOS gallery (grayscale convention)
+// ---------------------------------------------------------------------------
+//
+// On macOS the tray module renders the constellation in monochrome (black on
+// light appearance, white on dark) to follow Apple's menu-bar convention. The
+// state info is conveyed by fill level (closeness to target) + pulse cadence
+// (urgency) + the colored agent-count badge, with no per-state hue.
+
+export const MacOSLight: Story = {
+  name: 'macOS — light appearance',
+  render: () => (
+    <div style={{ background: '#f8fafc', padding: '8px 0', 'border-radius': '6px' }}>
+      <For each={Object.keys(STATE_FIXTURES) as ActivityState[]}>
+        {state => (
+          <StateRow
+            state={state}
+            activity={STATE_FIXTURES[state]}
+            nowMs={FIXED_NOW}
+            animated
+            monochromeColor="#000000"
+          />
+        )}
+      </For>
+    </div>
+  ),
+  parameters: {
+    docs: {
+      description: {
+        story:
+          'macOS rendering against a light menu bar. All constellation dots are black (`#000000`); the colored agent-count badge is the only retained hue — same Bartender/Dropbox pattern Apple-friendly menu bar tools use. State now reads from fill level + animation cadence + badge presence, not from constellation color.',
+      },
+    },
+  },
+};
+
+export const MacOSDark: Story = {
+  name: 'macOS — dark appearance',
+  render: () => (
+    <div style={{ background: '#0f172a', padding: '8px 0', 'border-radius': '6px' }}>
+      <For each={Object.keys(STATE_FIXTURES) as ActivityState[]}>
+        {state => (
+          <StateRow
+            state={state}
+            activity={STATE_FIXTURES[state]}
+            nowMs={FIXED_NOW}
+            animated
+            monochromeColor="#ffffff"
+          />
+        )}
+      </For>
+    </div>
+  ),
+  parameters: {
+    docs: {
+      description: {
+        story:
+          'macOS rendering against a dark menu bar. All constellation dots flip to white (`#ffffff`). In production this happens automatically: the Electron main process listens for `nativeTheme.updated` and repaints when the user toggles dark mode.',
+      },
+    },
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Story: Interactive playground
 // ---------------------------------------------------------------------------
 
@@ -220,6 +289,8 @@ interface PlaygroundArgs {
   rateHistoryShape: 'none' | 'steady' | 'oscillating' | 'climbing';
   size: number;
   animated: boolean;
+  /** 'state' = per-state hue (Linux/Windows path); 'mac-light' / 'mac-dark' = macOS grayscale. */
+  appearance: 'state' | 'mac-light' | 'mac-dark';
 }
 
 const HISTORY_PRESETS: Record<PlaygroundArgs['rateHistoryShape'], number[] | undefined> = {
@@ -243,10 +314,17 @@ export const Playground: StoryObj<PlaygroundArgs> = {
     rateHistoryShape: {
       control: { type: 'select' },
       options: ['none', 'steady', 'oscillating', 'climbing'],
-      description: 'Sparkline only renders at nearTarget. Try 4 agents, 100 tok/s, target 100.',
+      description:
+        'Recent rate trajectory (drives the fill level for the implicit plot). Try 4 agents, target 100.',
     },
     size: { control: { type: 'range', min: 16, max: 256, step: 2 } },
     animated: { control: 'boolean' },
+    appearance: {
+      control: { type: 'select' },
+      options: ['state', 'mac-light', 'mac-dark'],
+      description:
+        'Rendering mode. `state` keeps per-state colors (Linux/Windows). `mac-light`/`mac-dark` follow the macOS grayscale convention (black/white dots) with the colored badge as the only retained hue.',
+    },
   },
   args: {
     activeAgents: 4,
@@ -256,6 +334,7 @@ export const Playground: StoryObj<PlaygroundArgs> = {
     rateHistoryShape: 'oscillating',
     size: 88,
     animated: true,
+    appearance: 'state',
   },
   render: args => {
     // The "now" used for classification is fixed per render so the idle slider
@@ -274,9 +353,29 @@ export const Playground: StoryObj<PlaygroundArgs> = {
       return history ? { ...base, rateHistory: history } : base;
     };
 
+    // Map the appearance arg to a monochromeColor + a backdrop. Single-color
+    // backdrops here so the macOS appearances render against the right
+    // menu-bar context; the default state appearance keeps the split bg.
+    const monochromeColor =
+      args.appearance === 'mac-light'
+        ? '#000000'
+        : args.appearance === 'mac-dark'
+          ? '#ffffff'
+          : undefined;
+    const backdropStyle: JSX.CSSProperties =
+      args.appearance === 'mac-light'
+        ? { background: '#f8fafc', 'border-radius': '6px', padding: '8px 0' }
+        : args.appearance === 'mac-dark'
+          ? { background: '#0f172a', 'border-radius': '6px', padding: '8px 0' }
+          : {
+              background: 'linear-gradient(to right, #f8fafc 50%, #0f172a 50%)',
+              'border-radius': '6px',
+              padding: '8px 0',
+            };
+
     return (
       <div style={{ padding: '24px' }}>
-        <SplitBackground>
+        <div style={backdropStyle}>
           <div
             style={{
               display: 'flex',
@@ -291,15 +390,17 @@ export const Playground: StoryObj<PlaygroundArgs> = {
               nowMs={referenceNow}
               size={22}
               animated={args.animated}
+              monochromeColor={monochromeColor}
             />
             <TrayIcon
               activity={activity()}
               nowMs={referenceNow}
               size={args.size}
               animated={args.animated}
+              monochromeColor={monochromeColor}
             />
           </div>
-        </SplitBackground>
+        </div>
         <div
           style={{
             'margin-top': '16px',
