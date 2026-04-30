@@ -357,8 +357,11 @@ def check_workspace_clean(repo_dir: Path) -> str | None:
 # Project cloning
 # ---------------------------------------------------------------------------
 
-def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
+def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None = None) -> Path:
     """Clone (or reuse) a project repo at the pinned commit.
+
+    When ``reference`` is set, uses ``git clone --reference`` to share
+    objects from the local cache instead of fetching from the network.
 
     For Btrfs filesystems, creates a child subvolume so btrfs snapshots
     work (btrfs can only snapshot subvolumes, not arbitrary dirs).
@@ -367,16 +370,22 @@ def clone_project(project: ProjectDef, cache_dir: Path) -> Path:
     if dest.exists():
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha, "--force"])
         # Clean untracked files so the cached repo matches a fresh clone.
-        # Without this, leftover build artifacts from previous warmup runs
-        # make sandbox configs operate on more files than worktree configs.
         _run_quiet(["git", "-C", str(dest), "clean", "-fdx"])
         return dest
 
     # On Btrfs, create a child subvolume for the project.
     _maybe_create_btrfs_subvolume(dest)
 
-    print(f"  Cloning {project.repo_url} @ {project.commit_sha} ...")
-    _run_quiet(["git", "clone", "--depth=50", project.repo_url, str(dest)])
+    clone_cmd = ["git", "clone", "--depth=50"]
+    if reference and reference.exists():
+        # Use local cache as reference — avoids network fetch.
+        clone_cmd += ["--reference", str(reference)]
+        print(f"  Cloning {project.name} (local reference) ...")
+    else:
+        print(f"  Cloning {project.repo_url} @ {project.commit_sha} ...")
+    clone_cmd += [project.repo_url, str(dest)]
+    _run_quiet(clone_cmd)
+
     try:
         _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
     except subprocess.CalledProcessError:
@@ -1932,7 +1941,7 @@ def main() -> None:
                     continue
                 repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    cloned_fs_dirs[fs_key] = clone_project(project, repo_dir_for_config.parent)
+                    cloned_fs_dirs[fs_key] = clone_project(project, repo_dir_for_config.parent, default_repo_dir)
                 except subprocess.CalledProcessError:
                     print(f"  WARNING: clone into {fs_key} filesystem failed, skipping those configs")
 
@@ -2027,7 +2036,7 @@ def main() -> None:
             if fs_key not in warmed_dirs:
                 repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                 try:
-                    repo_dir = clone_project(project, repo_dir_for_config.parent)
+                    repo_dir = clone_project(project, repo_dir_for_config.parent, default_repo_dir)
                     warm_project(project, repo_dir, args.warmup_level)
                     warmed_dirs[fs_key] = repo_dir
                 except subprocess.CalledProcessError:
@@ -2095,7 +2104,7 @@ def main() -> None:
                         if repo_dir_for_config:
                             repo_dir_for_config.parent.mkdir(parents=True, exist_ok=True)
                             try:
-                                repo_dir = clone_project(project, repo_dir_for_config.parent)
+                                repo_dir = clone_project(project, repo_dir_for_config.parent, default_repo_dir)
                                 warm_project(project, repo_dir, args.warmup_level)
                                 warmed_dirs[fs_key] = repo_dir
                             except subprocess.CalledProcessError:
