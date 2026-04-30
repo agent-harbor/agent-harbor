@@ -5,18 +5,22 @@
 //!
 //! This test matrix drives mock-agent through each supported agent's scenario
 //! via the REST server's task executor path (POST /api/v1/tasks), verifying
-//! that the full event pipeline is exercised and AHR files are written.
+//! EXACT event matching against scenario prescriptions.
 //!
 //! For each agent scenario (Claude Code, Codex, OpenCode):
-//! 1. Start a REST server with `recordings_dir` configured
-//! 2. Create a task via POST /api/v1/tasks with mock-agent replaying the scenario
-//! 3. Collect SSE events until the session completes
-//! 4. Verify:
-//!    a. AHR file exists and is non-empty
-//!    b. Events can be reconstructed from AHR
-//!    c. AHR event count is close to SSE event count
-//!    d. Paginated history endpoint returns events
-//!    e. Specific event types are present (tool_use, thought/log, etc.)
+//! 1. Parse the scenario YAML to extract expected events (tool names, counts)
+//! 2. Start a REST server with `recordings_dir` configured
+//! 3. Create a task via POST /api/v1/tasks with mock-agent replaying the scenario
+//! 4. Collect SSE events until the session completes
+//! 5. Verify:
+//!    a. Each prescribed `agentToolUse` with `toolName: X` has a matching
+//!       `tool_use` SSE event with the same tool name
+//!    b. Total tool_use event count matches scenario prescription count
+//!    c. Thinking/thought events appear when scenario has `llmResponse.think` blocks
+//!    d. AHR file exists for the session
+//!    e. AHR event count matches SSE event count (within tolerance)
+//!    f. AHR events contain the same tool names as SSE events
+//!    g. Paginated history endpoint returns events with matching total count
 
 use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
@@ -30,10 +34,101 @@ use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_rest_server::Server;
 use anyhow::{Context, Result};
 use futures::StreamExt;
+use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
+
+// ---------------------------------------------------------------------------
+// Scenario expectations (parsed from YAML)
+// ---------------------------------------------------------------------------
+
+/// Expectations extracted from a scenario YAML file.
+#[derive(Debug)]
+struct ScenarioExpectations {
+    /// Expected tool calls: (toolName, toolCallId) for ALL roles combined.
+    expected_tools: Vec<(String, String)>,
+    /// Expected tool calls for the main_agent role only.
+    expected_main_agent_tools: Vec<(String, String)>,
+    /// Expected tool calls for sub_agent roles.
+    expected_sub_agent_tools: Vec<(String, String)>,
+    /// Number of `llmResponse` blocks that contain an `assistant` section.
+    expected_llm_responses: usize,
+    /// Number of `think` blocks across all `llmResponse` entries.
+    expected_think_blocks: usize,
+    /// Whether the scenario has sub-agent events (role: sub_agent).
+    has_sub_agents: bool,
+    /// Set of distinct roles in the scenario.
+    roles: HashSet<String>,
+}
+
+/// Parse a scenario YAML file and extract expected events.
+fn parse_scenario_expectations(scenario_path: &Path) -> Result<ScenarioExpectations> {
+    let content = std::fs::read_to_string(scenario_path)
+        .with_context(|| format!("Failed to read scenario file: {}", scenario_path.display()))?;
+    let yaml: serde_yaml::Value = serde_yaml::from_str(&content)
+        .with_context(|| format!("Failed to parse scenario YAML: {}", scenario_path.display()))?;
+
+    let empty_seq = vec![];
+    let timeline = yaml["timeline"].as_sequence().unwrap_or(&empty_seq);
+
+    let mut expected_tools = Vec::new();
+    let mut expected_main_agent_tools = Vec::new();
+    let mut expected_sub_agent_tools = Vec::new();
+    let mut expected_llm_responses: usize = 0;
+    let mut expected_think_blocks: usize = 0;
+    let mut roles = HashSet::new();
+
+    for event in timeline {
+        // Determine the role for this timeline entry (default: main_agent).
+        let role = event["role"].as_str().unwrap_or("main_agent");
+        roles.insert(role.to_string());
+
+        // Check for agentToolUse
+        if let Some(tool_use) = event.get("agentToolUse") {
+            if let Some(tool_name) = tool_use["toolName"].as_str() {
+                let tool_id = tool_use["toolCallId"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                let entry = (tool_name.to_string(), tool_id);
+                expected_tools.push(entry.clone());
+                if role == "sub_agent" {
+                    expected_sub_agent_tools.push(entry);
+                } else {
+                    expected_main_agent_tools.push(entry);
+                }
+            }
+        }
+
+        // Check for llmResponse
+        if let Some(llm_resp) = event.get("llmResponse") {
+            if let Some(items) = llm_resp.as_sequence() {
+                for item in items {
+                    if item.get("assistant").is_some() {
+                        expected_llm_responses += 1;
+                    }
+                    if item.get("think").is_some() {
+                        expected_think_blocks += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let has_sub_agents = roles.contains("sub_agent");
+
+    Ok(ScenarioExpectations {
+        expected_tools,
+        expected_main_agent_tools,
+        expected_sub_agent_tools,
+        expected_llm_responses,
+        expected_think_blocks,
+        has_sub_agents,
+        roles,
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -45,12 +140,6 @@ struct AgentTestConfig {
     name: &'static str,
     /// Scenario file path relative to the crate's `scenarios/session_format/` directory.
     scenario: &'static str,
-    /// Minimum number of tool_use events expected.
-    min_tool_use_events: usize,
-    /// Whether the scenario includes thought/log events.
-    expect_thought_events: bool,
-    /// Minimum total events expected from the scenario.
-    min_total_events: usize,
 }
 
 // ---------------------------------------------------------------------------
@@ -329,6 +418,31 @@ fn event_type(v: &serde_json::Value) -> &str {
     v.get("type").and_then(|t| t.as_str()).unwrap_or("unknown")
 }
 
+/// Extract the tool name string from a serialized `SessionEvent` Value.
+///
+/// The `tool_name` field is `Vec<u8>` in the struct, so serde serializes it
+/// as a JSON array of integers (byte values). This helper decodes that back
+/// to a UTF-8 string.
+fn extract_tool_name(event: &serde_json::Value) -> Option<String> {
+    let tool_name_val = event.get("tool_name")?;
+
+    // First try as a string (in case serde serialization ever changes).
+    if let Some(s) = tool_name_val.as_str() {
+        return Some(s.to_string());
+    }
+
+    // Otherwise decode from byte array.
+    if let Some(arr) = tool_name_val.as_array() {
+        let bytes: Vec<u8> = arr
+            .iter()
+            .filter_map(|b| b.as_u64().map(|n| n as u8))
+            .collect();
+        return String::from_utf8(bytes).ok();
+    }
+
+    None
+}
+
 // ---------------------------------------------------------------------------
 // Core test logic
 // ---------------------------------------------------------------------------
@@ -336,11 +450,13 @@ fn event_type(v: &serde_json::Value) -> &str {
 /// Run the session capture test for a single agent scenario configuration.
 ///
 /// This function:
-/// 1. Starts a REST server with recordings_dir configured
-/// 2. Creates a task via POST /api/v1/tasks with mock-agent replaying the scenario
-/// 3. Collects SSE events until session completes
-/// 4. Verifies AHR files, event counts, and event types
-/// 5. Verifies paginated history endpoint
+/// 1. Parses the scenario YAML to extract expected events
+/// 2. Starts a REST server with recordings_dir configured
+/// 3. Creates a task via POST /api/v1/tasks with mock-agent replaying the scenario
+/// 4. Collects SSE events until session completes
+/// 5. Verifies exact event matching against scenario prescriptions
+/// 6. Verifies AHR files exist and contain matching events
+/// 7. Verifies paginated history endpoint
 async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     init_tracing();
     tracing::info!("Test: agent_session_capture_{}", config.name);
@@ -353,6 +469,23 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         );
         return Ok(());
     }
+
+    // --- Phase 0: Parse scenario expectations ---
+
+    let expectations = parse_scenario_expectations(&scenario_path)?;
+    tracing::info!(
+        "[{}] Scenario expectations: {} total tools ({} main, {} sub-agent), \
+         {} llm responses, {} think blocks, {} roles {:?}, has_sub_agents={}",
+        config.name,
+        expectations.expected_tools.len(),
+        expectations.expected_main_agent_tools.len(),
+        expectations.expected_sub_agent_tools.len(),
+        expectations.expected_llm_responses,
+        expectations.expected_think_blocks,
+        expectations.roles.len(),
+        expectations.roles,
+        expectations.has_sub_agents,
+    );
 
     let mock_agent_binary = match find_mock_agent_binary() {
         Some(b) => b,
@@ -403,8 +536,7 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     .await?;
 
     // Log event type breakdown
-    let mut type_counts: std::collections::BTreeMap<&str, usize> =
-        std::collections::BTreeMap::new();
+    let mut type_counts: BTreeMap<&str, usize> = BTreeMap::new();
     for ev in &events {
         *type_counts.entry(event_type(ev)).or_default() += 1;
     }
@@ -415,37 +547,89 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         type_counts
     );
 
-    // --- Phase 4: Verify event counts and types ---
+    // --- Phase 4: Verify EXACT event matching against scenario ---
 
-    assert!(
-        events.len() >= config.min_total_events,
-        "[{}] Expected at least {} total events, got {}. Types: {:?}",
+    // 4a. Extract tool names from SSE tool_use events
+    let captured_tools: Vec<String> = events
+        .iter()
+        .filter(|e| event_type(e) == "tool_use")
+        .filter_map(|e| extract_tool_name(e))
+        .collect();
+
+    tracing::info!(
+        "[{}] Captured tool names from SSE: {:?}",
         config.name,
-        config.min_total_events,
-        events.len(),
-        type_counts
+        captured_tools
     );
 
-    let tool_use_count = type_counts.get("tool_use").copied().unwrap_or(0);
-    assert!(
-        tool_use_count >= config.min_tool_use_events,
-        "[{}] Expected at least {} tool_use events, got {}. Types: {:?}",
+    // 4b. Verify each prescribed tool appears in captured events
+    let expected_tool_names: Vec<&str> = expectations
+        .expected_tools
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+
+    for (expected_tool, tool_id) in &expectations.expected_tools {
+        assert!(
+            captured_tools.iter().any(|t| t == expected_tool),
+            "[{}] Expected tool '{}' (id: {}) not found in captured SSE events. \
+             Captured: {:?}",
+            config.name,
+            expected_tool,
+            tool_id,
+            captured_tools
+        );
+    }
+
+    // 4c. Verify total tool_use count matches scenario prescription count
+    assert_eq!(
+        captured_tools.len(),
+        expectations.expected_tools.len(),
+        "[{}] Tool count mismatch: expected {} tools, captured {}. \
+         Expected: {:?}, Captured: {:?}",
         config.name,
-        config.min_tool_use_events,
-        tool_use_count,
-        type_counts
+        expectations.expected_tools.len(),
+        captured_tools.len(),
+        expected_tool_names,
+        captured_tools,
     );
 
-    if config.expect_thought_events {
+    // 4d. Verify thinking/thought events when scenario has think blocks
+    if expectations.expected_think_blocks > 0 {
         let thought_count = type_counts.get("thought").copied().unwrap_or(0)
             + type_counts.get("log").copied().unwrap_or(0);
         assert!(
             thought_count >= 1,
-            "[{}] Expected at least 1 thought/log event, got {}. Types: {:?}",
+            "[{}] Scenario has {} think blocks but no thought/log events in SSE. Types: {:?}",
             config.name,
-            thought_count,
+            expectations.expected_think_blocks,
             type_counts
         );
+        tracing::info!(
+            "[{}] Verified {} thought/log events for {} expected think blocks",
+            config.name,
+            thought_count,
+            expectations.expected_think_blocks
+        );
+    }
+
+    // 4e. Verify tool_use events appear in the correct order
+    //     (the mock-agent replays events sequentially, so order should be preserved)
+    for (i, (expected_name, _)) in expectations.expected_tools.iter().enumerate() {
+        if i < captured_tools.len() {
+            assert_eq!(
+                &captured_tools[i],
+                expected_name,
+                "[{}] Tool at position {} mismatch: expected '{}', got '{}'. \
+                 Full expected order: {:?}, Full captured order: {:?}",
+                config.name,
+                i,
+                expected_name,
+                captured_tools[i],
+                expected_tool_names,
+                captured_tools,
+            );
+        }
     }
 
     // --- Phase 5: Verify AHR files ---
@@ -467,58 +651,95 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         recordings_dir.display()
     );
 
-    // Check the per-session AHR file specifically
+    // 5a. Check the per-session AHR file specifically
     let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, &session_id);
-    if events_ahr.exists() {
-        let ahr_size = std::fs::metadata(&events_ahr)
-            .map(|m| m.len())
-            .unwrap_or(0);
-        assert!(
-            ahr_size > 0,
-            "[{}] AHR file exists but is empty: {}",
-            config.name,
-            events_ahr.display()
-        );
+    assert!(
+        events_ahr.exists(),
+        "[{}] AHR file missing for session {}: expected at {}",
+        config.name,
+        session_id,
+        events_ahr.display()
+    );
 
-        match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
-            Ok(ahr_events) => {
-                tracing::info!(
-                    "[{}] AHR has {} events (SSE had {})",
-                    config.name,
-                    ahr_events.len(),
-                    events.len()
-                );
+    let ahr_size = std::fs::metadata(&events_ahr)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    assert!(
+        ahr_size > 0,
+        "[{}] AHR file exists but is empty: {}",
+        config.name,
+        events_ahr.display()
+    );
 
-                // AHR event count should be at least 85% of SSE event count.
-                // Some events (like initial status) may not be persisted to AHR.
-                let min_expected = (events.len() as f64 * 0.85) as usize;
-                if min_expected > 0 {
-                    assert!(
-                        ahr_events.len() >= min_expected.saturating_sub(1),
-                        "[{}] AHR event count ({}) should be >= 85% of SSE event count ({}). \
-                         Min expected: {}",
-                        config.name,
-                        ahr_events.len(),
-                        events.len(),
-                        min_expected
-                    );
-                }
+    // 5b. Reconstruct events from AHR and verify counts
+    let ahr_events = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
+        .with_context(|| {
+            format!(
+                "[{}] Failed to reconstruct AHR events from {}",
+                config.name,
+                events_ahr.display()
+            )
+        })?;
+
+    tracing::info!(
+        "[{}] AHR has {} events (SSE had {})",
+        config.name,
+        ahr_events.len(),
+        events.len()
+    );
+
+    // AHR event count should be close to SSE event count (within 2 for shutdown artifacts).
+    let ahr_sse_diff = (ahr_events.len() as i64 - events.len() as i64).unsigned_abs() as usize;
+    assert!(
+        ahr_sse_diff <= 2,
+        "[{}] AHR event count ({}) differs from SSE event count ({}) by {} (max tolerance: 2)",
+        config.name,
+        ahr_events.len(),
+        events.len(),
+        ahr_sse_diff,
+    );
+
+    // 5c. Verify AHR contains the same tool names as SSE events
+    // Extract tool names from ToolUse events in AHR
+    let ahr_tool_use_names: Vec<String> = ahr_events
+        .iter()
+        .filter_map(|e| {
+            if let ApiSessionEvent::ToolUse(tu) = e {
+                String::from_utf8(tu.tool_name.clone()).ok()
+            } else {
+                None
             }
-            Err(e) => {
-                tracing::warn!(
-                    "[{}] Failed to reconstruct AHR events: {}",
-                    config.name,
-                    e
-                );
-                // Don't fail the test on AHR reconstruction errors -- the file
-                // may use a format version we don't fully handle yet.
-            }
-        }
-    } else {
-        tracing::info!(
-            "[{}] No per-session AHR file at {} (checking generic AHR files)",
-            config.name,
-            events_ahr.display()
+        })
+        .collect();
+
+    tracing::info!(
+        "[{}] AHR tool_use names: {:?}",
+        config.name,
+        ahr_tool_use_names
+    );
+
+    // Verify AHR tool_use names match SSE tool_use names
+    assert_eq!(
+        ahr_tool_use_names.len(),
+        captured_tools.len(),
+        "[{}] AHR tool_use count ({}) differs from SSE tool_use count ({}). \
+         AHR: {:?}, SSE: {:?}",
+        config.name,
+        ahr_tool_use_names.len(),
+        captured_tools.len(),
+        ahr_tool_use_names,
+        captured_tools,
+    );
+
+    for (i, (ahr_name, sse_name)) in ahr_tool_use_names
+        .iter()
+        .zip(captured_tools.iter())
+        .enumerate()
+    {
+        assert_eq!(
+            ahr_name, sse_name,
+            "[{}] AHR/SSE tool name mismatch at position {}: AHR='{}', SSE='{}'",
+            config.name, i, ahr_name, sse_name,
         );
     }
 
@@ -536,40 +757,52 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         .await
         .context("Failed to query history endpoint")?;
 
-    if resp.status().is_success() {
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        let history_count = body["events"]
-            .as_array()
-            .map(|a| a.len())
-            .unwrap_or(0);
-        let total = body["total_count"].as_u64().unwrap_or(0);
-        tracing::info!(
-            "[{}] History endpoint: {} events (total: {})",
-            config.name,
-            history_count,
-            total
-        );
+    assert!(
+        resp.status().is_success(),
+        "[{}] History endpoint returned non-success status: {}",
+        config.name,
+        resp.status()
+    );
 
-        // History endpoint should return events if AHR file exists.
-        if events_ahr.exists() {
-            assert!(
-                history_count > 0,
-                "[{}] Paginated history endpoint returned 0 events but AHR file exists",
-                config.name
-            );
-        }
-    } else {
-        tracing::info!(
-            "[{}] History endpoint returned status {}",
-            config.name,
-            resp.status()
-        );
-    }
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    let history_count = body["events"]
+        .as_array()
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let total = body["total_count"].as_u64().unwrap_or(0) as usize;
+
+    tracing::info!(
+        "[{}] History endpoint: {} events in page (total: {})",
+        config.name,
+        history_count,
+        total
+    );
+
+    assert!(
+        history_count > 0,
+        "[{}] Paginated history endpoint returned 0 events but AHR file exists with {} events",
+        config.name,
+        ahr_events.len()
+    );
+
+    // History total count should match AHR count
+    let history_ahr_diff = (total as i64 - ahr_events.len() as i64).unsigned_abs() as usize;
+    assert!(
+        history_ahr_diff <= 2,
+        "[{}] History total_count ({}) differs from AHR event count ({}) by {} (max tolerance: 2)",
+        config.name,
+        total,
+        ahr_events.len(),
+        history_ahr_diff,
+    );
 
     // --- Cleanup ---
 
     drop(server);
-    tracing::info!("[{}] Session capture test completed", config.name);
+    tracing::info!(
+        "[{}] Session capture test completed -- all assertions passed",
+        config.name
+    );
     Ok(())
 }
 
@@ -579,48 +812,42 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
 
 /// Session capture E2E test for Claude Code scenario.
 ///
-/// Drives mock-agent through `claude_code_all_events.yaml`, verifying the full
-/// recording pipeline including tool_use and thought events.
+/// Drives mock-agent through `claude_code_all_events.yaml`, verifying exact
+/// event matching: 11 tool_use events (7 main + 3 sub-agent + 1 task),
+/// thinking blocks, AHR persistence, and paginated history.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_claude_code() -> Result<()> {
     run_agent_session_capture(AgentTestConfig {
         name: "claude_code",
         scenario: "claude_code_all_events.yaml",
-        min_tool_use_events: 1,
-        expect_thought_events: true,
-        min_total_events: 5,
     })
     .await
 }
 
 /// Session capture E2E test for Codex scenario.
 ///
-/// Drives mock-agent through `codex_all_events.yaml`, verifying the full
-/// recording pipeline including tool_use events.
+/// Drives mock-agent through `codex_all_events.yaml`, verifying exact
+/// event matching: tool_use events, thinking blocks, sub-agent dispatch,
+/// AHR persistence, and paginated history.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_codex() -> Result<()> {
     run_agent_session_capture(AgentTestConfig {
         name: "codex",
         scenario: "codex_all_events.yaml",
-        min_tool_use_events: 1,
-        expect_thought_events: false,
-        min_total_events: 5,
     })
     .await
 }
 
 /// Session capture E2E test for OpenCode scenario.
 ///
-/// Drives mock-agent through `opencode_all_events.yaml`, verifying the full
-/// recording pipeline including tool_use events.
+/// Drives mock-agent through `opencode_all_events.yaml`, verifying exact
+/// event matching: tool_use events (no sub-agents, no thinking blocks),
+/// AHR persistence, and paginated history.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_opencode() -> Result<()> {
     run_agent_session_capture(AgentTestConfig {
         name: "opencode",
         scenario: "opencode_all_events.yaml",
-        min_tool_use_events: 1,
-        expect_thought_events: false,
-        min_total_events: 5,
     })
     .await
 }
