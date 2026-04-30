@@ -1785,8 +1785,13 @@ impl TaskExecutor {
                                     session_id = %session_id_clone,
                                     "Received session end notification"
                                 );
-                                // Session ended, stop receiving events
                                 break;
+                            }
+                            Ok(ExpectedEventRequest::SubAgentBoundary(_))
+                            | Ok(ExpectedEventRequest::LlmApiCall(_)) => {
+                                // Sub-agent boundary and LLM API call notifications
+                                // are handled by the sub-agent tracking in the
+                                // command-trace event loop, or currently unused.
                             }
                             Err(e) => {
                                 debug!(
@@ -2329,6 +2334,9 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::ExitStatus(code)) => {
                 debug!(session = %session_id, code, "Recorder sent exit status frame (ignored by executor)");
+            }
+            Ok(TaskManagerMessage::SessionFileEvent(event)) => {
+                debug!(session = %session_id, "Received session file event (forwarded by watcher): {:?}", event);
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {

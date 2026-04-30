@@ -169,10 +169,22 @@ impl TestHarness {
         );
         anyhow::ensure!(scenario.exists(), "Scenario not found: {}", scenario.display());
 
-        // Temp workspace with git repo
+        // Temp workspace with git repo + pre-seeded Claude config
         let temp_dir = tempfile::tempdir()?;
         let workspace = temp_dir.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
+
+        // Pre-create Claude Code config to skip the first-run onboarding
+        // screen. Without this, Claude shows the ASCII art setup wizard
+        // and waits for user input instead of processing the prompt.
+        let claude_dir = temp_dir.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir)?;
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"permissions":{"allow":[],"deny":[]}}"#,
+        )?;
+        // Mark that onboarding is complete
+        std::fs::write(claude_dir.join("statsig_cache.json"), "{}")?;
         std::process::Command::new("git")
             .args(["init", "--initial-branch=main"])
             .current_dir(&workspace)
