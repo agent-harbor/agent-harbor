@@ -795,3 +795,84 @@ fn test_filesystem_isolation_principles() {
         "Filesystem isolation principles test passed - conceptual overlay isolation verified"
     );
 }
+
+/// Verifies that init_files in ProcessConfig are written inside the sandbox's
+/// private /tmp tmpfs and visible to the child process.
+///
+/// This is the mechanism used by `ah agent sandbox` to pass snapshot context
+/// to `ah agent fs snapshot` without relying on environment variable inheritance.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn test_init_files_visible_in_sandbox() {
+    use sandbox_core::{NamespaceConfig, ProcessConfig, Sandbox};
+
+    let context_path = ah_snapshot_service::SANDBOX_CONTEXT_PATH;
+    let context_content =
+        r#"{"provider":"git","workspace_token":"test-token-123","daemon_socket":""}"#;
+
+    // The child script reads the init file and prints its content.
+    // If the file doesn't exist or has wrong content, it exits with code 1.
+    let check_script = format!(
+        r#"
+        if [ ! -f "{context_path}" ]; then
+            echo "FAIL: {context_path} not found"
+            exit 1
+        fi
+        content=$(cat "{context_path}")
+        if echo "$content" | grep -q "test-token-123"; then
+            echo "OK: context file found with correct workspace_token"
+            exit 0
+        else
+            echo "FAIL: unexpected content: $content"
+            exit 1
+        fi
+        "#
+    );
+
+    let namespace_config = NamespaceConfig {
+        user_ns: true,
+        mount_ns: true,
+        pid_ns: true,
+        uts_ns: true,
+        ipc_ns: true,
+        net_ns: true,
+        time_ns: false,
+        uid_map: None,
+        gid_map: None,
+    };
+
+    let process_config = ProcessConfig {
+        command: vec!["sh".to_string(), "-c".to_string(), check_script],
+        working_dir: None,
+        env: vec![],
+        tmpfs_size: None,
+        net_isolation: true,
+        allow_internet: false,
+        agentfs_overlay: None,
+        allow_containers: false,
+        init_files: vec![(context_path.to_string(), context_content.to_string())],
+    };
+
+    let mut sandbox =
+        Sandbox::with_namespace_config(namespace_config).with_process_config(process_config);
+
+    let result = sandbox.exec_process().await;
+    assert!(
+        result.is_ok(),
+        "Sandbox init_files test failed: {:?}",
+        result.err()
+    );
+}
+
+/// Verifies that init_files are NOT visible on the host filesystem —
+/// they only exist inside the sandbox's private mount namespace.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_init_files_not_on_host() {
+    let context_path = ah_snapshot_service::SANDBOX_CONTEXT_PATH;
+    // The file should not exist on the host (it's only in the sandbox's private tmpfs).
+    assert!(
+        !std::path::Path::new(context_path).exists(),
+        "Sandbox context file should not exist on the host filesystem"
+    );
+}
