@@ -420,7 +420,24 @@ impl AgentFsCommands {
 
         let mut request = ah_snapshot_service::SnapshotRequest::from_workspace(&repo_path);
         request.label = Some(label.clone());
-        request.cleanup_token = Some(format!("test:inplace:{}", repo_path.display()));
+
+        // When running inside a sandbox, use the provider and cleanup token
+        // set by the sandbox executor instead of auto-detection.
+        if let Ok(provider_str) = std::env::var("AH_SANDBOX_PROVIDER") {
+            request.provider = match provider_str.as_str() {
+                "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
+                "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
+                "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
+                "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+                _ => ah_fs_snapshots::SnapshotProviderKind::Auto,
+            };
+        }
+        if let Ok(token) = std::env::var("AH_SANDBOX_CLEANUP_TOKEN") {
+            request.cleanup_token = Some(token);
+        } else {
+            request.cleanup_token = Some(format!("test:inplace:{}", repo_path.display()));
+        }
+
         if let Some(socket) = opts.recorder_socket {
             request.recorder_socket = Some(socket.into());
         }
