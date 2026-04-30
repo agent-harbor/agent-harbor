@@ -643,6 +643,47 @@ impl SandboxRunArgs {
         #[allow(unused)]
         let mut command = command;
 
+        // When using agentfs-interpose, inject the interpose shim into the
+        // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
+        // so all file I/O is intercepted through the AgentFS overlay.
+        if provider_kind == SnapshotProviderKind::AgentFs
+            && matches!(
+                fs_snapshots,
+                FsSnapshotsType::AgentfsInterpose | FsSnapshotsType::Agentfs
+            )
+        {
+            if let Some(shim_path) = find_agentfs_interpose_shim() {
+                let preload_var = if cfg!(target_os = "macos") {
+                    "DYLD_INSERT_LIBRARIES"
+                } else {
+                    "LD_PRELOAD"
+                };
+                // Prepend to existing value if any.
+                let existing = env_vars
+                    .iter()
+                    .find(|(k, _)| k == preload_var)
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let merged = if existing.is_empty() {
+                    shim_path.to_string_lossy().to_string()
+                } else {
+                    format!("{}:{}", shim_path.display(), existing)
+                };
+                env_vars.retain(|(k, _)| k != preload_var);
+                env_vars.push((preload_var.to_string(), merged.clone()));
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    shim = %shim_path.display(),
+                    "{preload_var}={merged}",
+                );
+            } else {
+                tracing::warn!(
+                    "AgentFS interpose shim not found; file I/O interposition disabled. \
+                     Build with: cargo build -p agentfs-interpose-shim"
+                );
+            }
+        }
+
         #[cfg(target_os = "linux")]
         let result: Result<()> = {
             let exec_dir = prepared_workspace.exec_path.clone();
@@ -3707,34 +3748,35 @@ fn copy_dir_to_chroot(src: &Path, dst: &Path) -> std::io::Result<()> {
 ///
 /// On macOS: looks for `libagentfs_interpose_shim.dylib`
 /// On Windows: looks for `agentfs_interpose_shim.dll`
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
+pub(crate) fn find_agentfs_interpose_shim() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
-    let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("target")
-        .join(&profile);
-
+    #[cfg(target_os = "linux")]
+    let (prefix, suffix) = ("libagentfs_interpose_shim", ".so");
     #[cfg(target_os = "macos")]
     let (prefix, suffix) = ("libagentfs_interpose_shim", ".dylib");
     #[cfg(target_os = "windows")]
     let (prefix, suffix) = ("agentfs_interpose_shim", ".dll");
 
-    let direct = root.join(format!("{}{}", prefix, suffix));
-    if direct.exists() {
-        return Some(direct);
-    }
+    // Search release first, then debug.
+    let manifest_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
 
-    let deps_dir = root.join("deps");
-    if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
-                if name.starts_with(prefix) && name.ends_with(suffix) {
-                    return Some(path);
+    for profile in ["release", "debug"] {
+        let root = manifest_root.join("target").join(profile);
+
+        let direct = root.join(format!("{}{}", prefix, suffix));
+        if direct.exists() {
+            return Some(direct);
+        }
+
+        let deps_dir = root.join("deps");
+        if let Ok(entries) = std::fs::read_dir(&deps_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) {
+                    if name.starts_with(prefix) && name.ends_with(suffix) {
+                        return Some(path);
+                    }
                 }
             }
         }

@@ -20623,8 +20623,7 @@ pub fn test_symlink_parent_traversal_ops(args: &[String]) {
 
             // Verify readlink returns the correct target.
             let mut buf = [0u8; 256];
-            let len =
-                libc::readlink(c_link.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len());
+            let len = libc::readlink(c_link.as_ptr(), buf.as_mut_ptr() as *mut _, buf.len());
             assert!(len > 0, "readlink failed");
             let target_str = std::str::from_utf8(&buf[..len as usize]).unwrap();
             assert_eq!(target_str, "../target.txt", "readlink mismatch");
@@ -20648,8 +20647,7 @@ pub fn test_symlink_parent_traversal_ops(args: &[String]) {
             let c_grandchild = std::ffi::CString::new(grandchild_dir.as_str()).unwrap();
             libc::mkdir(c_grandchild.as_ptr(), 0o755);
 
-            let link_path =
-                format!("{}/sympt_parent/child/grandchild/link2.txt", test_dir);
+            let link_path = format!("{}/sympt_parent/child/grandchild/link2.txt", test_dir);
             let c_link = std::ffi::CString::new(link_path.as_str()).unwrap();
             let c_rel_target = std::ffi::CString::new("../../target.txt").unwrap();
 
@@ -20685,10 +20683,7 @@ pub fn test_symlink_parent_traversal_ops(args: &[String]) {
             let result = libc::symlink(c_rel_target.as_ptr(), c_link.as_ptr());
             if result < 0 {
                 let err = std::io::Error::last_os_error();
-                eprintln!(
-                    "Test 3 FAILED: dangling symlink with .. failed: {}",
-                    err
-                );
+                eprintln!("Test 3 FAILED: dangling symlink with .. failed: {}", err);
                 std::process::exit(1);
             }
 
