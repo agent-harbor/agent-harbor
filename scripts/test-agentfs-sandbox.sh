@@ -112,6 +112,8 @@ AVAILABLE_TESTS=(
   child_process_fork
   child_process_pipeline
   child_process_subshell
+  snapshot_from_sandbox
+  snapshot_from_sandbox_indirect
   single_test_flag
 )
 
@@ -2035,6 +2037,127 @@ test_child_process_subshell() {
     fi
 
     record_result "24 Child Process Subshell [$provider]" "fail" "0" "Subshell in sandbox failed (exit: $exit_code)"
+  done
+  return 0
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# T16.25 Snapshot from Inside Sandbox (direct)
+# ═══════════════════════════════════════════════════════════════════════════════
+test_snapshot_from_sandbox() {
+  log_section "T16.25 Snapshot from Inside Sandbox"
+  local start_time=$(date +%s)
+
+  for provider in "${SANDBOX_PROVIDERS[@]}"; do
+    ACTIVE_PROVIDER="$provider"
+    local test_log="$LOG_DIR/t16_25_snapshot_${provider}.log"
+    local workspace
+    if ! workspace=$(select_workspace_for_provider "$provider" "snapshot" 0); then
+      local rc=$?
+      if [[ $rc -eq 2 ]]; then
+        record_result "25 Snapshot Direct [$provider]" "skip" "0" "Mount not available for provider"
+        continue
+      fi
+      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Workspace selection failed"
+      continue
+    fi
+    cd "$workspace"
+
+    # Initialize a git repo so providers have something to snapshot.
+    git init -q . 2>/dev/null || true
+    echo "initial" >snapshot-test.txt
+    git add -A && git commit -q -m "init" 2>/dev/null || true
+
+    # Direct: the sandbox child process calls `ah agent fs snapshot` directly.
+    local output
+    local exit_code=0
+    output=$(run_sandbox "$test_log" -- bash -c "
+        # Verify the sandbox context file exists
+        if [ -f /tmp/.ah-sandbox-context ]; then
+            echo 'CONTEXT_FILE_FOUND'
+            cat /tmp/.ah-sandbox-context
+        else
+            echo 'CONTEXT_FILE_MISSING'
+        fi
+        # Modify a file then snapshot
+        echo 'modified' > snapshot-test.txt
+        ah agent fs snapshot
+        echo 'SNAPSHOT_EXIT='\$?
+    " 2>&1) || exit_code=$?
+
+    if is_namespace_failure "$output"; then
+      record_result "25 Snapshot Direct [$provider]" "skip" "0" "Namespace setup failed"
+      continue
+    fi
+
+    if output_or_log_contains "CONTEXT_FILE_MISSING" "$output" "$test_log"; then
+      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Context file not found in sandbox"
+      continue
+    fi
+
+    if output_or_log_contains "SNAPSHOT_EXIT=0" "$output" "$test_log"; then
+      local duration=$(($(date +%s) - start_time))
+      record_result "25 Snapshot Direct [$provider]" "pass" "$duration"
+    else
+      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Snapshot failed (exit: $exit_code)"
+    fi
+  done
+  return 0
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# T16.26 Snapshot from Inside Sandbox (indirect child process)
+# ═══════════════════════════════════════════════════════════════════════════════
+test_snapshot_from_sandbox_indirect() {
+  log_section "T16.26 Snapshot from Indirect Child Process"
+  local start_time=$(date +%s)
+
+  for provider in "${SANDBOX_PROVIDERS[@]}"; do
+    ACTIVE_PROVIDER="$provider"
+    local test_log="$LOG_DIR/t16_26_snapshot_indirect_${provider}.log"
+    local workspace
+    if ! workspace=$(select_workspace_for_provider "$provider" "snapshot-indirect" 0); then
+      local rc=$?
+      if [[ $rc -eq 2 ]]; then
+        record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Mount not available for provider"
+        continue
+      fi
+      record_result "26 Snapshot Indirect [$provider]" "fail" "0" "Workspace selection failed"
+      continue
+    fi
+    cd "$workspace"
+
+    # Initialize a git repo so providers have something to snapshot.
+    git init -q . 2>/dev/null || true
+    echo "initial" >snapshot-test.txt
+    git add -A && git commit -q -m "init" 2>/dev/null || true
+
+    # Indirect: nested bash → bash → ah agent fs snapshot.
+    # This proves the context file approach works (env vars would NOT
+    # survive if any intermediate process clears the environment).
+    local output
+    local exit_code=0
+    output=$(run_sandbox "$test_log" -- bash -c "
+        bash -c '
+            bash -c \"
+                echo modified-indirect > snapshot-test.txt
+                ah agent fs snapshot
+                echo SNAPSHOT_EXIT=\\\$?
+            \"
+        '
+    " 2>&1) || exit_code=$?
+
+    if is_namespace_failure "$output"; then
+      record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Namespace setup failed"
+      continue
+    fi
+
+    if output_or_log_contains "SNAPSHOT_EXIT=0" "$output" "$test_log"; then
+      local duration=$(($(date +%s) - start_time))
+      record_result "26 Snapshot Indirect [$provider]" "pass" "$duration"
+    else
+      record_result "26 Snapshot Indirect [$provider]" "fail" "0" "Indirect snapshot failed (exit: $exit_code)"
+    fi
   done
   return 0
 }
