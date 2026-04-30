@@ -48,6 +48,13 @@ export interface TrayIconProps {
   animated?: boolean | undefined;
   /** Fixed phase (0..1). Ignored when `animated` is true. */
   phase?: number | undefined;
+  /**
+   * When set, all constellation dots render in this color, mirroring the
+   * macOS menu-bar grayscale convention. `#000000` for light appearance,
+   * `#ffffff` for dark. State is then conveyed via fill level + pulse
+   * cadence + the colored badge alone.
+   */
+  monochromeColor?: string | undefined;
   /** Optional inline styles forwarded to the wrapper element. */
   style?: JSX.CSSProperties | undefined;
 }
@@ -92,9 +99,14 @@ export function TrayIcon(props: TrayIconProps): JSX.Element {
 
   const phase = () => (props.animated ? animPhase() : (props.phase ?? 0));
 
-  const svg = createMemo(() =>
-    buildActivitySvg(props.activity, state(), { size: size(), phase: phase() }),
-  );
+  const svg = createMemo(() => {
+    const opts: { size: number; phase: number; monochromeColor?: string } = {
+      size: size(),
+      phase: phase(),
+    };
+    if (props.monochromeColor !== undefined) opts.monochromeColor = props.monochromeColor;
+    return buildActivitySvg(props.activity, state(), opts);
+  });
 
   const tooltip = createMemo(() => formatTooltip(props.activity, state()));
 
