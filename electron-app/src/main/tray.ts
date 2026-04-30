@@ -19,7 +19,7 @@
  * @see https://www.electronjs.org/docs/latest/api/native-image
  */
 
-import { Tray, Menu, nativeImage, app, MenuItemConstructorOptions } from 'electron';
+import { Tray, Menu, nativeImage, nativeTheme, app, MenuItemConstructorOptions } from 'electron';
 import { join, dirname } from 'path';
 import { fileURLToPath } from 'url';
 import { existsSync } from 'fs';
@@ -260,21 +260,45 @@ function getIconForStatus(status: WebuiStatus): Electron.NativeImage {
 const ACTIVITY_ICON_SIZE = 22;
 
 /**
+ * Pick the dot color for the activity icon. On macOS we follow the menu-bar
+ * grayscale convention — render the constellation in black on light
+ * appearance and white in dark, with the small colored badge as the only
+ * remaining hue. The state info is still conveyed by fill level (closeness
+ * to target) and pulse cadence (urgency).
+ *
+ * On Linux/Windows we keep state colors. Their tray/notification areas
+ * tolerate (and often expect) colored indicators.
+ *
+ * Returns `undefined` on non-macOS, signalling the renderer to fall back
+ * to the per-state color.
+ */
+function activityDotColorForPlatform(): string | undefined {
+  if (process.platform !== 'darwin') return undefined;
+  return nativeTheme.shouldUseDarkColors ? '#ffffff' : '#000000';
+}
+
+/**
  * Render the activity icon at a given animation phase and return a NativeImage
- * suitable for `tray.setImage()`. The icon is non-template (carries color)
- * because activity grading is conveyed primarily via hue.
+ * suitable for `tray.setImage()`. We always ship as non-template — even on
+ * macOS — because the badge carries color (Bartender/Dropbox pattern). The
+ * constellation itself is rendered in monochrome on macOS via
+ * `monochromeColor`, so the overall icon still respects the menu-bar
+ * convention while keeping the badge readable.
  */
 function renderActivityIcon(
   activity: TrayActivity,
   state: ActivityState,
   phase: number,
 ): Electron.NativeImage {
-  const svg = buildActivitySvg(activity, state, { size: ACTIVITY_ICON_SIZE, phase });
+  const monochromeColor = activityDotColorForPlatform();
+  const opts: { size: number; phase: number; monochromeColor?: string } = {
+    size: ACTIVITY_ICON_SIZE,
+    phase,
+  };
+  if (monochromeColor !== undefined) opts.monochromeColor = monochromeColor;
+  const svg = buildActivitySvg(activity, state, opts);
   const dataUrl = `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`;
   const image = nativeImage.createFromDataURL(dataUrl);
-  // Explicitly NOT a template image: activity grading depends on color.
-  // macOS will tint template images per appearance, which would erase the
-  // red/amber/green/blue distinction we rely on.
   if (process.platform === 'darwin') {
     image.setTemplateImage(false);
   }
@@ -552,9 +576,25 @@ export function createTray(callbacks: TrayCallbacks, initialStatus: WebuiStatus 
     });
   }
 
+  // On macOS the dot color depends on the system appearance (black in light
+  // mode, white in dark). When the user toggles appearance, redraw the
+  // current frame so the icon picks up the new color immediately. The
+  // listener is registered exactly once per tray lifecycle.
+  if (process.platform === 'darwin') {
+    nativeTheme.on('updated', handleNativeThemeUpdated);
+  }
+
   console.log(`[tray] System tray created with status: ${initialStatus}`);
 
   return tray;
+}
+
+/**
+ * Repaint the activity icon when macOS appearance changes. The dot color is
+ * computed each draw, so we only need to nudge the renderer.
+ */
+function handleNativeThemeUpdated(): void {
+  if (shouldRenderActivity()) drawActivityFrame();
 }
 
 /**
@@ -669,6 +709,9 @@ export function updateTrayActivity(activity: TrayActivity | null): void {
  */
 export function destroyTray(): void {
   stopAnimationTimer();
+  if (process.platform === 'darwin') {
+    nativeTheme.removeListener('updated', handleNativeThemeUpdated);
+  }
   if (tray) {
     tray.destroy();
     tray = null;

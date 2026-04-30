@@ -298,23 +298,41 @@ If the data feed omits `idleSinceMs`, the classifier defaults to `idleCalm` rath
 
 ##### Icon shape: the AH constellation
 
-The icon is **not** a filled disk — it's the 13-dot constellation pattern from the Agent Harbor logo (`apps/agent-harbor.com/public/logo.png`). Twelve of the dots are tinted to the activity state's color; one dot — the upper-left "accent" position — is always rendered in brand cyan (`#00fff7`) regardless of state, anchoring brand recognition across every status.
-
-This makes the tray icon read as an Agent Harbor product the moment it appears in the menu bar, while still using color to encode the activity state.
+The icon is **not** a filled disk — it's the 13-dot constellation pattern from the Agent Harbor logo (`apps/agent-harbor.com/public/logo.png`). Every dot is uniformly tinted with the activity state's color, matching the website logo as users encounter it elsewhere in the product.
 
 Geometry: the 13 dot centers are normalized from the logo's 261×261 viewBox to `[-1, 1]` and scaled to the icon size at render time. At the native 22px tray size each dot is roughly 1.8px in radius.
 
-##### Implicit fill-level plot at nearTarget
+##### "Full container" fill-level plot
 
-When the state is `nearTarget` and the snapshot includes `rateHistory`, the icon encodes the recent rate as a **fill level** rising through the constellation — no separate chart line, no overlay. The shape itself becomes the chart.
+The constellation is treated as a **container that fills as the user approaches their target rate**. The fill level is computed once for every state, with no reliance on a separate chart line:
 
-- The recent rate history is averaged over the last 8 samples and normalized to the `[0.7, 1.3]` ratio window → a fill level in `[0, 1]`.
-- Each constellation row maps to a vertical position from 0 (bottom row) to 1 (top row).
-- Rows at or below the fill line render at full brightness; rows above dim to ~30% opacity. A one-row-wide soft taper above the boundary keeps the transition organic rather than blocky.
-- A high rate ("you're crushing it") fills the whole constellation; a low rate leaves only the bottom row lit. Mid-target sits the boundary in the middle of the cluster.
-- **The boundary IS the plot.** The user reads the rate by seeing how much of the constellation is "filled in" — the same intuition as a battery indicator or an audio VU meter, but expressed through the brand mark.
-- Fallback: when `rateHistory` is missing, empty, or has fewer than 2 samples, every dot renders at full brightness — graceful degradation that still reads as the brand mark.
-- The plot only applies at `nearTarget`. Alarm states (`stalled`, `low`, `belowTarget`) keep all dots fully lit so the color + pulse communicates urgency without competing visual encoding. `aboveTarget` keeps its gentle pulse without per-row variation for the same reason.
+```
+fillLevel = clamp(currentRate / targetTokensPerSec, 0, 1)
+```
+
+- At target (or above) → fill 1.0 → the whole constellation is fully lit.
+- At half-target → fill 0.5 → lower half lit, upper half dims to ~30% opacity.
+- Idle (no active agents) → fill 0.0 → only the very bottom row anchors; the rest of the constellation reads as a faint silhouette.
+- A one-row-wide soft taper around the boundary keeps the transition between bright and dim rows organic rather than blocky.
+
+The metaphor is intentional: the icon is "fully colorized" when the user is on-target, and progressively "drains" as they fall away. The user reads the rate by seeing how much of the brand mark is filled in — the same intuition as a battery indicator or a fuel gauge, but expressed through the AH logo.
+
+Stalled (active agents but ~0 token rate) reads as an empty container with the urgency color and pulse — distinct from idle by virtue of carrying an agent-count badge.
+
+Fallback: when `targetTokensPerSec ≤ 0` (no target configured) we render every dot at full brightness rather than guessing. The implicit plot only kicks in once the user has set a meaningful target.
+
+`rateHistory` is preferred when supplied (averaged over the last 8 samples for stability), but the renderer falls back to `tokensPerSec` so the plot works the moment the data feed connects, before any history accumulates.
+
+##### Platform-specific rendering
+
+Per Apple's HIG, macOS menu bar icons conventionally use template-style grayscale rendering so the system can tint them for light/dark appearance, accent colors, and accessibility settings. We honor this convention while still preserving the colored agent-count badge — a pattern used by Bartender, Dropbox, Backblaze, etc. (template-style monochrome glyph + small colored status pip, shipped as a single non-template composited image).
+
+| Platform          | Constellation dot color                          | Badge   |
+| ----------------- | ------------------------------------------------ | ------- |
+| **macOS**         | `#000000` on light appearance, `#ffffff` on dark | colored |
+| **Linux/Windows** | per-state color (red/orange/yellow/green/blue)   | colored |
+
+On macOS the loss of hue is compensated for by the fill-level (closeness to target), pulse cadence (urgency), and badge color/presence (state). The Electron main process listens for `nativeTheme.updated` and repaints the icon when the user toggles dark mode.
 
 ##### Numeric badge
 
