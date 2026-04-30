@@ -694,19 +694,107 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         events.len()
     );
 
-    // AHR event count should be close to SSE event count (within 2 for shutdown artifacts).
-    let ahr_sse_diff = (ahr_events.len() as i64 - events.len() as i64).unsigned_abs() as usize;
+    // 5b-1. CONTIGUOUS SUBSEQUENCE MATCH: AHR events must be a contiguous
+    // subsequence of SSE events. Missing events are allowed only at the
+    // HEAD (early status events before AHR writer starts) and TAIL
+    // (shutdown status events after AHR writer is dropped).
+    //
+    // The AHR writer starts recording when the agent process spawns, so
+    // early status transitions (queued → provisioning → running) are NOT
+    // in the AHR. Similarly, final status transitions during shutdown may
+    // arrive after the writer is dropped. Everything in between must match.
     assert!(
-        ahr_sse_diff <= 2,
-        "[{}] AHR event count ({}) differs from SSE event count ({}) by {} (max tolerance: 2)",
+        ahr_events.len() <= events.len(),
+        "[{}] AHR has MORE events ({}) than SSE ({}); this should never happen",
         config.name,
         ahr_events.len(),
         events.len(),
-        ahr_sse_diff,
+    );
+
+    // Extract event types from both streams for comparison
+    let sse_types: Vec<String> = events.iter()
+        .filter_map(|e| e.get("type").and_then(|t| t.as_str()).map(String::from))
+        .collect();
+    let ahr_types: Vec<String> = ahr_events.iter()
+        .map(|e| {
+            let json = serde_json::to_value(e).unwrap_or_default();
+            json.get("type").and_then(|t| t.as_str()).unwrap_or("unknown").to_string()
+        })
+        .collect();
+
+    // Find where AHR events start in the SSE sequence.
+    // The first AHR event type should match somewhere in the SSE sequence.
+    let ahr_start_in_sse = if ahr_types.is_empty() {
+        0
+    } else {
+        sse_types.iter().position(|t| t == &ahr_types[0])
+            .unwrap_or_else(|| panic!(
+                "[{}] First AHR event type '{}' not found in SSE events. \
+                 AHR types: {:?}, SSE types: {:?}",
+                config.name, ahr_types[0],
+                &ahr_types[..ahr_types.len().min(5)],
+                &sse_types[..sse_types.len().min(10)],
+            ))
+    };
+
+    // HEAD: events before AHR starts should only be status/log/workspace events
+    let head_events: Vec<&str> = sse_types[..ahr_start_in_sse].iter().map(|s| s.as_str()).collect();
+    if !head_events.is_empty() {
+        tracing::info!(
+            "[{}] AHR head ({} SSE events before AHR starts): {:?}",
+            config.name, head_events.len(), head_events
+        );
+        for (i, head_type) in head_events.iter().enumerate() {
+            assert!(
+                *head_type == "status" || *head_type == "log" || *head_type == "workspace",
+                "[{}] Non-status/log/workspace event in AHR head at SSE index {}: '{}'. \
+                 Only startup events should precede the AHR recording. Head: {:?}",
+                config.name, i, head_type, head_events,
+            );
+        }
+    }
+
+    // MIDDLE: AHR events must match SSE events in type and order
+    for (i, ahr_type) in ahr_types.iter().enumerate() {
+        let sse_idx = ahr_start_in_sse + i;
+        assert!(
+            sse_idx < sse_types.len(),
+            "[{}] AHR event {} (type '{}') exceeds SSE range (SSE has {} events, AHR starts at {})",
+            config.name, i, ahr_type, sse_types.len(), ahr_start_in_sse,
+        );
+        assert_eq!(
+            ahr_type, &sse_types[sse_idx],
+            "[{}] AHR/SSE event type mismatch at AHR index {} (SSE index {}): AHR='{}', SSE='{}'.\n\
+             AHR has {} events, SSE has {} events (AHR starts at SSE index {}).",
+            config.name, i, sse_idx, ahr_type, sse_types[sse_idx],
+            ahr_events.len(), events.len(), ahr_start_in_sse,
+        );
+    }
+
+    // TAIL: events after AHR ends should only be status/log events
+    let tail_start = ahr_start_in_sse + ahr_events.len();
+    let tail_events: Vec<&str> = sse_types[tail_start..].iter().map(|s| s.as_str()).collect();
+    if !tail_events.is_empty() {
+        tracing::info!(
+            "[{}] AHR tail ({} SSE events after AHR ends): {:?}",
+            config.name, tail_events.len(), tail_events
+        );
+        for (i, tail_type) in tail_events.iter().enumerate() {
+            assert!(
+                *tail_type == "status" || *tail_type == "log",
+                "[{}] Non-status/log event in AHR tail at SSE index {}: '{}'. \
+                 Only shutdown events should follow the AHR recording. Tail: {:?}",
+                config.name, tail_start + i, tail_type, tail_events,
+            );
+        }
+    }
+
+    tracing::info!(
+        "[{}] AHR subsequence match verified: {} head, {} matching, {} tail",
+        config.name, head_events.len(), ahr_events.len(), tail_events.len()
     );
 
     // 5c. Verify AHR contains the same tool names as SSE events
-    // Extract tool names from ToolUse events in AHR
     let ahr_tool_use_names: Vec<String> = ahr_events
         .iter()
         .filter_map(|e| {
