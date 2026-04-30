@@ -1994,10 +1994,10 @@ def main() -> None:
                     if result.workspace_dirty:
                         print(f"      WARNING: {result.workspace_dirty}", file=sys.stderr)
 
-                    # In-place runs modify the repo directly — reset so the
-                    # next config starts with a clean working tree. Other
-                    # configs (worktree, sandbox) already provide isolation.
-                    if config.in_place:
+                    # Reset repo if the run modified it. This covers in-place
+                    # configs and sandbox providers that leak changes (e.g.
+                    # sandbox-only, sandbox-git, agentfs-interpose).
+                    if result.workspace_dirty or config.in_place:
                         _run_quiet(["git", "-C", str(repo_dir), "checkout", ".", "--force"])
                         _run_quiet(["git", "-C", str(repo_dir), "clean", "-fdx"])
 

@@ -51,9 +51,10 @@ for f in $FILES; do
   mv "$TEMP" "$f"
   EDITED=$((EDITED + 1))
 
-  # Create a snapshot after each edit (if ah is available and a provider is active).
-  # The first attempt determines whether snapshots work; skip the rest if not.
-  if command -v ah >/dev/null 2>&1 && [ "$SNAPSHOT_FAIL" -eq 0 ]; then
+  # Create a snapshot after each edit, but only inside a sandbox (where the
+  # context file tells ah which provider to use). Without it, ah would
+  # auto-detect the host filesystem and create unintended snapshots.
+  if [ -f /tmp/.ah-sandbox-context ] && command -v ah >/dev/null 2>&1 && [ "$SNAPSHOT_FAIL" -eq 0 ]; then
     if ah agent fs snapshot >/dev/null 2>&1; then
       SNAPSHOT_OK=$((SNAPSHOT_OK + 1))
     else
