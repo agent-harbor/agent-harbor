@@ -2075,14 +2075,12 @@ test_snapshot_from_sandbox() {
         # Verify the sandbox context file exists
         if [ -f /tmp/.ah-sandbox-context ]; then
             echo 'CONTEXT_FILE_FOUND'
-            cat /tmp/.ah-sandbox-context
         else
             echo 'CONTEXT_FILE_MISSING'
         fi
         # Modify a file then snapshot
         echo 'modified' > snapshot-test.txt
         ah agent fs snapshot
-        echo 'SNAPSHOT_EXIT='\$?
     " 2>&1) || exit_code=$?
 
     if is_namespace_failure "$output"; then
@@ -2095,11 +2093,13 @@ test_snapshot_from_sandbox() {
       continue
     fi
 
-    if output_or_log_contains "SNAPSHOT_EXIT=0" "$output" "$test_log"; then
+    # Verify the snapshot was actually created — the snapshot command prints
+    # "snapshot:<id>" on success, nothing on silent skip.
+    if output_or_log_contains "snapshot:" "$output" "$test_log"; then
       local duration=$(($(date +%s) - start_time))
       record_result "25 Snapshot Direct [$provider]" "pass" "$duration"
     else
-      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Snapshot failed (exit: $exit_code)"
+      record_result "25 Snapshot Direct [$provider]" "fail" "0" "No snapshot created (missing snapshot:<id> in output, exit: $exit_code)"
     fi
   done
   return 0
@@ -2142,7 +2142,6 @@ test_snapshot_from_sandbox_indirect() {
             bash -c \"
                 echo modified-indirect > snapshot-test.txt
                 ah agent fs snapshot
-                echo SNAPSHOT_EXIT=\\\$?
             \"
         '
     " 2>&1) || exit_code=$?
@@ -2152,11 +2151,12 @@ test_snapshot_from_sandbox_indirect() {
       continue
     fi
 
-    if output_or_log_contains "SNAPSHOT_EXIT=0" "$output" "$test_log"; then
+    # Verify the snapshot was actually created via the snapshot:<id> marker.
+    if output_or_log_contains "snapshot:" "$output" "$test_log"; then
       local duration=$(($(date +%s) - start_time))
       record_result "26 Snapshot Indirect [$provider]" "pass" "$duration"
     else
-      record_result "26 Snapshot Indirect [$provider]" "fail" "0" "Indirect snapshot failed (exit: $exit_code)"
+      record_result "26 Snapshot Indirect [$provider]" "fail" "0" "No snapshot created from indirect child (exit: $exit_code)"
     fi
   done
   return 0
