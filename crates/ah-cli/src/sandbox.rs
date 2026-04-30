@@ -643,6 +643,27 @@ impl SandboxRunArgs {
         #[allow(unused)]
         let mut command = command;
 
+        // Prepend the directory containing the current `ah` binary to PATH so
+        // scripts inside the sandbox can invoke `ah` subcommands (e.g.
+        // `ah agent fs snapshot`).
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                let exe_dir_str = exe_dir.to_string_lossy().to_string();
+                let existing_path = env_vars
+                    .iter()
+                    .find(|(k, _)| k == "PATH")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let new_path = if existing_path.is_empty() {
+                    exe_dir_str
+                } else {
+                    format!("{exe_dir_str}:{existing_path}")
+                };
+                env_vars.retain(|(k, _)| k != "PATH");
+                env_vars.push(("PATH".to_string(), new_path));
+            }
+        }
+
         // When using agentfs-interpose, inject the interpose shim into the
         // child process via LD_PRELOAD (Linux) or DYLD_INSERT_LIBRARIES (macOS)
         // so all file I/O is intercepted through the AgentFS overlay.

@@ -2,22 +2,26 @@
 # Copyright 2025 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-# Benchmark script: add a license header to every text file missing one.
+# Benchmark script: add a license header to every text file missing one,
+# creating a snapshot after each edit.
 #
 # This exercises:
 #   - File listing (git ls-files or find)
 #   - File reading (grep for existing header, head, cat)
 #   - File writing (prepend header via tmp + mv)
+#   - Snapshot creation (ah agent fs snapshot per file, when available)
 #
 # For CoW providers (ZFS, btrfs, AgentFS), each write triggers a
-# copy-on-write at the block/page level, so this measures write
-# amplification under realistic edit patterns.
+# copy-on-write at the block/page level. The optional snapshots measure
+# provider overhead for checkpoint creation.
 
 set -euo pipefail
 
 LICENSE_HEADER="// Copyright 2025 Example Corp. All rights reserved."
 EDITED=0
 SKIPPED=0
+SNAPSHOT_OK=0
+SNAPSHOT_FAIL=0
 
 # Use git ls-files for tracked files; fall back to find.
 if git rev-parse --git-dir >/dev/null 2>&1; then
@@ -46,6 +50,15 @@ for f in $FILES; do
   } >"$TEMP"
   mv "$TEMP" "$f"
   EDITED=$((EDITED + 1))
+
+  # Create a snapshot after each edit (if ah is available in PATH).
+  if command -v ah >/dev/null 2>&1; then
+    if ah agent fs snapshot --name "license-$(basename "$f")" >/dev/null 2>&1; then
+      SNAPSHOT_OK=$((SNAPSHOT_OK + 1))
+    else
+      SNAPSHOT_FAIL=$((SNAPSHOT_FAIL + 1))
+    fi
+  fi
 done
 
-echo "Edited: $EDITED, Skipped: $SKIPPED (total: $((EDITED + SKIPPED)) text files)"
+echo "Edited: $EDITED, Skipped: $SKIPPED, Snapshots: ${SNAPSHOT_OK}ok/${SNAPSHOT_FAIL}fail"

@@ -768,6 +768,14 @@ impl AgentStartArgs {
             }
         }
 
+        // Prepend the directory containing the current `ah` binary to PATH so
+        // agent child processes and their scripts can invoke `ah` subcommands.
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(exe_dir) = exe.parent() {
+                std::env::set_var("PATH", prepend_path_var("PATH", exe_dir));
+            }
+        }
+
         // Handle LLM API proxy configuration
         let mut config = if let Some(proxy_url) = &self.llm_api_proxy_url {
             let session_api_key =
