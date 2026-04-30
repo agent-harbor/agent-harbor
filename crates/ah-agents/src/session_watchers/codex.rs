@@ -218,6 +218,13 @@ impl CodexSessionWatcher {
                 let args: serde_json::Value = serde_json::from_str(&payload.arguments)
                     .unwrap_or_else(|_| serde_json::json!({"raw": payload.arguments}));
 
+                // TODO: Codex sub-agent detection. Codex sub-agents operate at the API
+                // level — the CLI spawns parallel agents that make separate API calls.
+                // The rollout JSONL does not have an explicit sub-agent marker. To detect
+                // sub-agents, we would need to inspect the conversation structure (e.g.,
+                // detecting fresh system prompts mid-conversation, or function_call entries
+                // that spawn agents). For now, sub_agent_id remains None for Codex entries.
+
                 SessionEntryType::ToolUse {
                     tool_name: payload.name.clone(),
                     tool_id: Some(payload.call_id.clone()),

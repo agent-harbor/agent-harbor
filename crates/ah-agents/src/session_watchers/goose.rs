@@ -113,7 +113,35 @@ impl GooseSessionWatcher {
         let mut event = SessionFileEvent::new(event_id, entry_type, line_offset, AgentType::Goose);
         event.raw_json = Some(json_line.to_string());
 
+        // Detect sub-agent activity: Goose can delegate to sub-agents via specific
+        // tool names. Check for known sub-agent dispatch patterns in ToolUse events.
+        if let SessionEntryType::ToolUse { ref tool_name, ref tool_id, .. } = event.entry_type {
+            if Self::is_sub_agent_tool(tool_name) {
+                if let Some(id) = tool_id {
+                    event.sub_agent_id = Some(id.clone());
+                }
+            }
+        }
+
         Ok(event)
+    }
+
+    /// Check whether a tool name indicates a sub-agent dispatch.
+    ///
+    /// Goose extensions can spawn sub-agents. Known patterns include:
+    /// - "Task" (shared protocol with Claude Code / OpenCode)
+    /// - "dispatch_agent" (generic agent dispatch)
+    /// - Tool names containing "agent" in the Goose extension namespace
+    ///
+    /// TODO: Goose sub-agent delegation may also appear as separate entries
+    /// marked with a different agent context, or via extension-specific tool
+    /// names not yet known. Update this list as Goose sub-agent patterns are
+    /// discovered in real session files.
+    fn is_sub_agent_tool(tool_name: &str) -> bool {
+        tool_name == "Task"
+            || tool_name == "dispatch_agent"
+            || tool_name.ends_with("__agent")
+            || tool_name.ends_with("__delegate")
     }
 
     /// Try to parse a line as a Goose header.

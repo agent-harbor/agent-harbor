@@ -76,6 +76,12 @@ pub struct AhrSnapshot {
     pub pty_byte_offset: Option<u64>,
     /// Unique identifier for the filesystem snapshot
     pub snapshot_id: Option<u64>,
+    /// Terminal line index at snapshot time, computed by `record_snapshot()`.
+    ///
+    /// This is the absolute line index (including scrollback) of the cursor
+    /// position when the snapshot was recorded. It is `None` until
+    /// `TerminalState::record_snapshot()` populates it from the vt100 parser.
+    pub terminal_line_index: Option<usize>,
 }
 
 impl AhrSnapshot {
@@ -90,6 +96,7 @@ impl AhrSnapshot {
             observed_event_index: None,
             pty_byte_offset: None,
             snapshot_id: None,
+            terminal_line_index: None,
         }
     }
 
@@ -123,6 +130,12 @@ impl AhrSnapshot {
         self
     }
 
+    /// Set the terminal line index for this snapshot.
+    pub fn with_terminal_line(mut self, line: usize) -> Self {
+        self.terminal_line_index = Some(line);
+        self
+    }
+
     /// Check if this snapshot has an associated expected event.
     pub fn has_expected_event(&self) -> bool {
         self.expected_event_index.is_some()
@@ -131,6 +144,11 @@ impl AhrSnapshot {
     /// Check if this snapshot has an associated observed event.
     pub fn has_observed_event(&self) -> bool {
         self.observed_event_index.is_some()
+    }
+
+    /// Check if the terminal line index has been computed.
+    pub fn has_terminal_line(&self) -> bool {
+        self.terminal_line_index.is_some()
     }
 }
 
@@ -149,8 +167,10 @@ mod tests {
         assert_eq!(snapshot.observed_event_index, None);
         assert_eq!(snapshot.pty_byte_offset, None);
         assert_eq!(snapshot.snapshot_id, None);
+        assert_eq!(snapshot.terminal_line_index, None);
         assert!(!snapshot.has_expected_event());
         assert!(!snapshot.has_observed_event());
+        assert!(!snapshot.has_terminal_line());
     }
 
     /// Verifies builder methods chain correctly and set values.
@@ -161,7 +181,8 @@ mod tests {
             .with_expected_event(5)
             .with_observed_event(10)
             .with_pty_byte_offset(2048)
-            .with_snapshot_id(42);
+            .with_snapshot_id(42)
+            .with_terminal_line(15);
 
         assert_eq!(snapshot.ts_ns, 9999999999);
         assert_eq!(snapshot.label, Some("test-label".to_string()));
@@ -169,8 +190,10 @@ mod tests {
         assert_eq!(snapshot.observed_event_index, Some(10));
         assert_eq!(snapshot.pty_byte_offset, Some(2048));
         assert_eq!(snapshot.snapshot_id, Some(42));
+        assert_eq!(snapshot.terminal_line_index, Some(15));
         assert!(snapshot.has_expected_event());
         assert!(snapshot.has_observed_event());
+        assert!(snapshot.has_terminal_line());
     }
 
     /// Verifies AhrEvent variants can be constructed correctly.
