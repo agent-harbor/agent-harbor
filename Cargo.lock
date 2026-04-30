@@ -10783,6 +10783,7 @@ name = "sandbox-integration"
 version = "0.2.0"
 dependencies = [
  "ah-sandbox-macos",
+ "ah-snapshot-service",
  "anyhow",
  "sandbox-core",
  "sandbox-fs",
