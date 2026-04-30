@@ -454,11 +454,12 @@ impl AgentFsCommands {
             }
         };
 
-        debug!("Snapshot created: {}", result.snapshot.id);
-        debug!("Provider: {:?}", result.snapshot.provider);
-        if let Some(label) = &result.snapshot.label {
-            debug!("Label: {}", label);
+        // Print snapshot ID so callers (tests, scripts) can verify creation.
+        #[allow(clippy::disallowed_methods)]
+        {
+            println!("snapshot:{}", result.snapshot.id);
         }
+        debug!("Provider: {:?}", result.snapshot.provider);
 
         Ok(())
     }
