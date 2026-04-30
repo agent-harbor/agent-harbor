@@ -302,6 +302,35 @@ impl AgentSoftware {
         ]
     }
 
+    /// Whether this agent supports session resume (loading previous conversation)
+    pub fn supports_resume(&self) -> bool {
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+        )
+    }
+
+    /// Whether this agent supports sub-agent spawning (e.g., Claude Code's Task tool)
+    pub fn supports_sub_agents(&self) -> bool {
+        matches!(self, Self::Claude)
+    }
+
+    /// Whether this agent has a session writer for generating native session files
+    pub fn has_session_writer(&self) -> bool {
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+        )
+    }
+
+    /// Whether this agent has a session watcher for parsing native session files
+    pub fn has_session_watcher(&self) -> bool {
+        matches!(
+            self,
+            Self::Claude | Self::Codex | Self::Opencode | Self::Goose
+        )
+    }
+
     /// Get all agent software variants that support ACP.
     pub fn acp_capable_variants() -> &'static [AgentSoftware] {
         &[

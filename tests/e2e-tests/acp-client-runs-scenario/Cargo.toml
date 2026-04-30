@@ -382,6 +382,11 @@ path = "tests/session_resume_from_ahr.rs"
 harness = true
 
 [[test]]
+name = "cross_client_resume"
+path = "tests/cross_client_resume.rs"
+harness = true
+
+[[test]]
 name = "session_format_scenarios"
 path = "tests/session_format_scenarios.rs"
 harness = true
