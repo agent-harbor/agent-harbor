@@ -390,3 +390,8 @@ harness = true
 name = "session_format_scenarios"
 path = "tests/session_format_scenarios.rs"
 harness = true
+
+[[test]]
+name = "session_file_ahr_agreement"
+path = "tests/session_file_ahr_agreement.rs"
+harness = true
