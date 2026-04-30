@@ -107,6 +107,11 @@ pub struct ProcessConfig {
     /// devices (Docker sockets, `/dev/mem`, `/dev/kmem`, `/dev/port`).
     /// When `true`, `/dev/fuse` remains accessible for overlay filesystem use.
     pub allow_containers: bool,
+    /// Files to create inside the sandbox after namespace setup but before exec.
+    /// Each entry is `(path, content)`. Paths should be absolute and point to
+    /// writable locations inside the sandbox (e.g. `/tmp/.ah-sandbox-context`).
+    /// Parent directories are created automatically.
+    pub init_files: Vec<(String, String)>,
 }
 
 /// Configuration for snapshot overlay bind-mount integration.
@@ -141,6 +146,7 @@ impl Default for ProcessConfig {
             allow_internet: false,   // No internet access by default
             agentfs_overlay: None,   // No AgentFS overlay by default
             allow_containers: false, // Container workloads disabled by default
+            init_files: Vec::new(),  // No init files by default
         }
     }
 }
@@ -1331,6 +1337,19 @@ impl ProcessManager {
         // "bind-mount approach" described in F18 of FUSE.status.md.
         self.mount_agentfs_overlay()?;
 
+        // Write init files (e.g. sandbox context for `ah agent fs snapshot`).
+        // These are written after all mounts are set up so they land in the
+        // sandbox's private filesystem namespace.
+        for (path, content) in &self.config.init_files {
+            let p = std::path::Path::new(path);
+            if let Some(parent) = p.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(p, content) {
+                debug!("Failed to write init file {}: {}", path, e);
+            }
+        }
+
         Ok(())
     }
 
@@ -2129,6 +2148,7 @@ mod tests {
             allow_internet: false,                // Test no internet access
             agentfs_overlay: None,                // Test no AgentFS overlay
             allow_containers: false,              // Test containers disabled
+            init_files: vec![],
         };
         let manager = ProcessManager::with_config(config.clone());
         assert_eq!(manager.config().command, config.command);
@@ -2156,6 +2176,7 @@ mod tests {
                 branch_view_path: "/tmp/agentfs".to_string(),
                 branch_id: Some("test-branch-123".to_string()),
             }),
+            init_files: vec![],
         };
         let manager = ProcessManager::with_config(config);
         let overlay = manager.config().agentfs_overlay.as_ref().unwrap();

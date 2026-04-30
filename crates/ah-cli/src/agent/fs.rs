@@ -422,18 +422,13 @@ impl AgentFsCommands {
         request.label = Some(label.clone());
 
         // When running inside a sandbox, use the provider and cleanup token
-        // set by the sandbox executor instead of auto-detection.
-        if let Ok(provider_str) = std::env::var("AH_SANDBOX_PROVIDER") {
-            request.provider = match provider_str.as_str() {
-                "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
-                "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
-                "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
-                "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
-                _ => ah_fs_snapshots::SnapshotProviderKind::Auto,
-            };
-        }
-        if let Ok(token) = std::env::var("AH_SANDBOX_CLEANUP_TOKEN") {
-            request.cleanup_token = Some(token);
+        // from the sandbox context file instead of auto-detection.
+        if let Some(ctx) = ah_snapshot_service::read_sandbox_context() {
+            request.provider = ctx.provider;
+            request.cleanup_token = Some(ctx.workspace_token);
+            if let Some(socket) = ctx.daemon_socket {
+                std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket);
+            }
         } else {
             request.cleanup_token = Some(format!("test:inplace:{}", repo_path.display()));
         }
@@ -747,6 +742,7 @@ impl AgentFsCommands {
                     allow_internet: false,           // No internet by default
                     agentfs_overlay: None,           // Branch path is already the AgentFS mount
                     allow_containers: false,         // Container workloads disabled by default
+                    init_files: vec![],
                 };
 
                 // Create and execute the sandbox

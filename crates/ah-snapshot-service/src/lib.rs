@@ -15,6 +15,13 @@
 use ah_fs_snapshots::{
     PreparedWorkspace, SnapshotProviderKind, SnapshotRef, WorkingCopyMode, provider_for_kind,
 };
+
+/// Well-known path for sandbox context, written by the sandbox executor into
+/// the sandbox's private `/tmp` tmpfs. Read by `ah agent fs snapshot` to
+/// discover the active provider and cleanup token without auto-detection.
+/// This file is invisible outside the sandbox's mount namespace and cannot
+/// be accidentally committed.
+pub const SANDBOX_CONTEXT_PATH: &str = "/tmp/.ah-sandbox-context";
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
@@ -56,6 +63,56 @@ impl SnapshotRequest {
 #[derive(Debug, Clone)]
 pub struct SnapshotResult {
     pub snapshot: SnapshotRef,
+}
+
+/// Sandbox context read from [`SANDBOX_CONTEXT_PATH`].
+///
+/// The `workspace_token` identifies the active workspace/branch for snapshot
+/// operations. The sandbox launcher is responsible for cleanup — this token
+/// is only used here to tell the provider *which workspace* to snapshot.
+#[derive(Debug, Clone)]
+pub struct SandboxContext {
+    pub provider: SnapshotProviderKind,
+    /// Identifies the workspace/branch to snapshot (same value as the sandbox's
+    /// cleanup token, but used here only as a workspace identifier).
+    pub workspace_token: String,
+    pub daemon_socket: Option<String>,
+}
+
+/// Try to read sandbox context from the well-known path.
+/// Returns `None` if the file doesn't exist (i.e. not running inside a sandbox).
+pub fn read_sandbox_context() -> Option<SandboxContext> {
+    let content = std::fs::read_to_string(SANDBOX_CONTEXT_PATH).ok()?;
+    // Minimal JSON parsing without pulling in serde_json.
+    let get_field = |key: &str| -> Option<String> {
+        let pattern = format!("\"{}\"", key);
+        let idx = content.find(&pattern)?;
+        let rest = &content[idx + pattern.len()..];
+        let colon = rest.find(':')?;
+        let rest = &rest[colon + 1..];
+        let quote_start = rest.find('"')?;
+        let rest = &rest[quote_start + 1..];
+        let quote_end = rest.find('"')?;
+        Some(rest[..quote_end].to_string())
+    };
+
+    let provider_str = get_field("provider")?;
+    let provider = match provider_str.as_str() {
+        "git" => SnapshotProviderKind::Git,
+        "zfs" => SnapshotProviderKind::Zfs,
+        "btrfs" => SnapshotProviderKind::Btrfs,
+        "agentfs" => SnapshotProviderKind::AgentFs,
+        _ => SnapshotProviderKind::Auto,
+    };
+    // Accept both "cleanup_token" (legacy) and "workspace_token" field names.
+    let workspace_token = get_field("workspace_token").or_else(|| get_field("cleanup_token"))?;
+    let daemon_socket = get_field("daemon_socket").filter(|s| !s.is_empty());
+
+    Some(SandboxContext {
+        provider,
+        workspace_token,
+        daemon_socket,
+    })
 }
 
 /// Create a filesystem snapshot; callers should await to preserve ordering.

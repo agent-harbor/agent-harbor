@@ -147,6 +147,7 @@ echo "SANDBOX_TEST_SUCCESS"
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let mut sandbox =
@@ -283,6 +284,7 @@ fi
         allow_internet: false,
         agentfs_overlay: None,
         allow_containers: false,
+        init_files: vec![],
     };
 
     let mut sandbox =
