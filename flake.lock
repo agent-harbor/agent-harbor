@@ -1204,16 +1204,17 @@
         "rust-overlay": "rust-overlay"
       },
       "locked": {
-        "lastModified": 1777524317,
-        "narHash": "sha256-4aPF8e5zaOwCBe1jh46xrm3PUzGMqiDulSMRykjFrbM=",
-        "owner": "aaif-goose",
+        "lastModified": 1768817808,
+        "narHash": "sha256-GAgPoYQ94nSPCtXKGrbuTDKtReVpt99gnuQD0E5zjSU=",
+        "owner": "blocksense-network",
         "repo": "goose",
-        "rev": "6cdd2473eeb95ab560ceca11b26d68308895f81e",
+        "rev": "24d79724742ff893ae1ed33356547d6dd98f6cbb",
         "type": "github"
       },
       "original": {
-        "owner": "aaif-goose",
+        "owner": "blocksense-network",
         "repo": "goose",
+        "rev": "24d79724742ff893ae1ed33356547d6dd98f6cbb",
         "type": "github"
       }
     },
@@ -2128,16 +2129,17 @@
         ]
       },
       "locked": {
-        "lastModified": 1777533039,
-        "narHash": "sha256-Ua0HrVaHKN1dMst3m5aMQjDW8mNVNiNRhISH3ZLJ4wI=",
+        "lastModified": 1768520070,
+        "narHash": "sha256-WADYwTKfmFmF+RhLo9yK18yET2LPCauTiHvtr4EvVo8=",
         "owner": "anomalyco",
         "repo": "opencode",
-        "rev": "908e28175f9e5c46206c8884bdd9a7dbb31d0f0b",
+        "rev": "6ddced4c35f2692055eab051f1b2f9b9dfb78d2e",
         "type": "github"
       },
       "original": {
         "owner": "anomalyco",
         "repo": "opencode",
+        "rev": "6ddced4c35f2692055eab051f1b2f9b9dfb78d2e",
         "type": "github"
       }
     },
@@ -2287,11 +2289,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1768445213,
-        "narHash": "sha256-y0BglISgDr61vvdb35m0O4npuqh1pojlBNDILo9j8AI=",
+        "lastModified": 1755571033,
+        "narHash": "sha256-V8gmZBfMiFGCyGJQx/yO81LFJ4d/I5Jxs2id96rLxrM=",
         "owner": "oxalica",
         "repo": "rust-overlay",
-        "rev": "1cd63408e71cc0e6a89ff2cb7c4107214e2523cc",
+        "rev": "95487740bb7ac11553445e9249041a6fa4b5eccf",
         "type": "github"
       },
       "original": {
