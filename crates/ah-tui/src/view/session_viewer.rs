@@ -17,7 +17,7 @@ use crate::view_model::session_viewer_model::{
 };
 use ah_recorder::{LineIndex, ScreenLineIndex, TerminalState};
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
@@ -267,6 +267,7 @@ fn render_terminal_lines_span_with_snapshot_suppression(
     recording_state: &TerminalState,
     suppress_snapshot_line: Option<LineIndex>,
     focus_element: SessionViewerFocusState,
+    selected_snapshot_line: Option<LineIndex>,
     theme: &Theme,
 ) -> u16 {
     let mut current_row = start_row;
@@ -300,6 +301,14 @@ fn render_terminal_lines_span_with_snapshot_suppression(
             height: 1,
         });
 
+        // Determine if this line is at or after the selected snapshot (branch point)
+        let is_selected_snapshot_line = selected_snapshot_line
+            .map(|line_idx| line_idx == LineIndex(current_line_idx))
+            .unwrap_or(false);
+        let is_after_branch_point = selected_snapshot_line
+            .map(|line_idx| LineIndex(current_line_idx) > line_idx)
+            .unwrap_or(false);
+
         // Render gutter entry
         if let Some(gutter_chunk) = gutter_chunk {
             let suppress_snapshot = suppress_snapshot_line
@@ -313,32 +322,44 @@ fn render_terminal_lines_span_with_snapshot_suppression(
                 gutter_config,
                 recording_state,
                 suppress_snapshot,
+                is_selected_snapshot_line,
                 theme,
             );
         }
 
-        // Check if we should position the cursor on this line (only when terminal is focused
-        // and the agent hasn't hidden the cursor via DECTCEM)
-        if matches!(focus_element, SessionViewerFocusState::Terminal)
-            && cursor_line_index == Some(LineIndex(current_line_idx))
-        {
-            // Cursor is on this line - position it
-            let cursor_x = terminal_chunk.x + cursor_col;
-            let cursor_y = terminal_chunk.y;
-            frame.set_cursor_position((cursor_x, cursor_y));
+        // Render branch indicator line at the selected snapshot position
+        if is_selected_snapshot_line {
+            // Render the branch indicator across the full terminal width
+            render_branch_indicator_line(frame, terminal_chunk, theme);
+        } else {
+            // Check if we should position the cursor on this line (only when terminal is focused
+            // and the agent hasn't hidden the cursor via DECTCEM)
+            if matches!(focus_element, SessionViewerFocusState::Terminal)
+                && cursor_line_index == Some(LineIndex(current_line_idx))
+            {
+                // Cursor is on this line - position it
+                let cursor_x = terminal_chunk.x + cursor_col;
+                let cursor_y = terminal_chunk.y;
+                frame.set_cursor_position((cursor_x, cursor_y));
+            }
+
+            // Render terminal content
+            let line_content_formatted = recording_state
+                .line_content_by_line_index_formatted(LineIndex(current_line_idx))
+                .unwrap_or_default();
+
+            // Convert ANSI bytes to spans using manual ANSI parsing.
+            // Pass theme.bg so cells with default background use the TUI theme color.
+            let spans = ansi_bytes_to_spans(&line_content_formatted, theme.bg);
+            let mut line = Line::from(spans);
+
+            // Dim lines after the branch point
+            if is_after_branch_point {
+                line = line.patch_style(Style::default().add_modifier(Modifier::DIM));
+            }
+
+            frame.render_widget(line, terminal_chunk);
         }
-
-        // Render terminal content
-        let line_content_formatted = recording_state
-            .line_content_by_line_index_formatted(LineIndex(current_line_idx))
-            .unwrap_or_default();
-
-        // Convert ANSI bytes to spans using manual ANSI parsing.
-        // Pass theme.bg so cells with default background use the TUI theme color.
-        let spans = ansi_bytes_to_spans(&line_content_formatted, theme.bg);
-        let line = Line::from(spans);
-
-        frame.render_widget(line, terminal_chunk);
 
         current_row += 1;
         current_line_idx += 1;
@@ -418,6 +439,13 @@ fn render_terminal_content(
     let mut current_row = 0;
     let actual_focus = view_model.focus_element;
 
+    // Compute the selected snapshot line index for branch indicator rendering.
+    // When a snapshot is selected, lines at the snapshot get a branch indicator
+    // and lines after it are dimmed.
+    let selected_snapshot_line = view_model
+        .current_snapshot_index
+        .map(|idx| view_model.recording_terminal_state.borrow().snapshot_line_index(idx));
+
     // Render before_task_entry lines
     current_row = render_terminal_lines_span_with_snapshot_suppression(
         frame,
@@ -429,6 +457,7 @@ fn render_terminal_content(
         &view_model.recording_terminal_state.borrow(),
         None, // No snapshot suppression for before_task_entry
         actual_focus,
+        selected_snapshot_line,
         theme,
     );
 
@@ -492,6 +521,7 @@ fn render_terminal_content(
         &view_model.recording_terminal_state.borrow(),
         suppress_snapshot_line,
         actual_focus,
+        selected_snapshot_line,
         theme,
     );
 }
@@ -509,9 +539,33 @@ fn render_gutter_item_for_line_with_suppression(
     _gutter_config: &GutterConfig,
     recording_state: &TerminalState,
     suppress_snapshot: bool,
+    is_selected_snapshot: bool,
     theme: &Theme,
 ) {
     let has_snapshot = recording_state.has_snapshot_at_line(line_idx) && !suppress_snapshot;
+
+    // If this is the selected snapshot line, use the warning background for the entire gutter
+    if is_selected_snapshot {
+        let mut spans = Vec::new();
+        let snapshot_char = if has_snapshot { "▶" } else { " " };
+        spans.push(Span::styled(
+            snapshot_char,
+            Style::default().fg(theme.surface).bg(theme.warning),
+        ));
+        spans.push(Span::styled(
+            " ",
+            Style::default().bg(theme.warning),
+        ));
+
+        let line = Line::from(spans);
+        let gutter_widget = Paragraph::new(line)
+            .style(Style::default().bg(theme.warning))
+            .wrap(Wrap { trim: false });
+
+        frame.render_widget(gutter_widget, area);
+        return;
+    }
+
     let mut spans = Vec::new();
 
     // Left space or snapshot indicator
@@ -532,6 +586,29 @@ fn render_gutter_item_for_line_with_suppression(
         .wrap(Wrap { trim: false });
 
     frame.render_widget(gutter_widget, area);
+}
+
+/// Render the branch indicator line at the active snapshot position.
+///
+/// This renders a full-width highlighted line with the message
+/// "The agent session will be branched here" at the position of the
+/// currently selected snapshot. The line uses the warning theme color
+/// as background with padding on both sides.
+fn render_branch_indicator_line(frame: &mut Frame<'_>, area: Rect, theme: &Theme) {
+    let message = " The agent session will be branched here ";
+    let padding = " ".repeat(3);
+    let text = format!("{}{}{}", padding, message, padding);
+
+    let line = Line::from(Span::styled(
+        text,
+        Style::default().fg(theme.surface).bg(theme.warning),
+    ));
+
+    let widget = Paragraph::new(line)
+        .style(Style::default().bg(theme.warning))
+        .alignment(Alignment::Center);
+
+    frame.render_widget(widget, area);
 }
 
 /// Render gutter content for a terminal line
@@ -555,6 +632,7 @@ fn render_gutter_item_for_line(
         line_idx,
         _gutter_config,
         recording_state,
+        false,
         false,
         theme,
     );
