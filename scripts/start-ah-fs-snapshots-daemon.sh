@@ -195,7 +195,7 @@ sudo -b \
   AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
   "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
   "${ALLOWED_ZFS_ARGS[@]}" \
-  --allowed-btrfs-path "$CACHE_DIR/btrfs_mount/test_subvol" \
+  --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
   >/dev/null 2>&1
 
 # Wait for daemon to be ready by polling with daemonctl ping

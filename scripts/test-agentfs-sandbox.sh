@@ -2095,9 +2095,7 @@ test_snapshot_from_sandbox() {
   local start_time=$(date +%s)
 
   # Test each provider on its own test filesystem.
-  # Btrfs is excluded: its provider calls btrfs commands directly instead
-  # of delegating to the daemon, so it fails with Permission denied.
-  local snapshot_providers=("git" "zfs")
+  local snapshot_providers=("git" "zfs" "btrfs")
 
   for provider in "${snapshot_providers[@]}"; do
     local test_log="$LOG_DIR/t16_25_snapshot_${provider}.log"
@@ -2110,13 +2108,21 @@ test_snapshot_from_sandbox() {
     fi
 
     # Create a small git repo on the provider's test filesystem.
-    local workspace="$fs_root/snapshot-test-direct-$$"
-    rm -rf "$workspace" 2>/dev/null
-    mkdir -p "$workspace"
+    # For btrfs, use the test subvolume directly (btrfs can only snapshot
+    # subvolumes, not regular directories inside them).
+    local workspace
+    if [[ "$provider" == "btrfs" ]]; then
+      workspace="$fs_root"
+    else
+      workspace="$fs_root/snapshot-test-direct-$$"
+      rm -rf "$workspace" 2>/dev/null
+      mkdir -p "$workspace"
+    fi
     cd "$workspace"
-    git init -q .
+    git init -q . 2>/dev/null || true
+    rm -f snapshot-test.txt 2>/dev/null
     echo "initial" >snapshot-test.txt
-    git add -A && git commit -q -m "init"
+    git add -A && git commit -q -m "init" --allow-empty 2>/dev/null || true
 
     # Direct: the sandbox child process calls `ah agent fs snapshot`.
     local output
@@ -2131,8 +2137,10 @@ test_snapshot_from_sandbox() {
         ah agent fs snapshot
     " 2>&1) || exit_code=$?
 
-    # Clean up test repo.
-    rm -rf "$workspace" 2>/dev/null
+    # Clean up test repo (don't delete btrfs subvolume itself).
+    if [[ "$provider" != "btrfs" ]]; then
+      rm -rf "$workspace" 2>/dev/null
+    fi
 
     if output_or_log_contains "CONTEXT_FILE_FOUND" "$output" "$test_log"; then
       if output_or_log_contains "snapshot:" "$output" "$test_log"; then
@@ -2157,7 +2165,7 @@ test_snapshot_from_sandbox_indirect() {
   log_section "T16.26 Snapshot from Indirect Child Process"
   local start_time=$(date +%s)
 
-  local snapshot_providers=("git" "zfs")
+  local snapshot_providers=("git" "zfs" "btrfs")
 
   for provider in "${snapshot_providers[@]}"; do
     local test_log="$LOG_DIR/t16_26_snapshot_indirect_${provider}.log"
@@ -2168,13 +2176,19 @@ test_snapshot_from_sandbox_indirect() {
       continue
     fi
 
-    local workspace="$fs_root/snapshot-test-indirect-$$"
-    rm -rf "$workspace" 2>/dev/null
-    mkdir -p "$workspace"
+    local workspace
+    if [[ "$provider" == "btrfs" ]]; then
+      workspace="$fs_root"
+    else
+      workspace="$fs_root/snapshot-test-indirect-$$"
+      rm -rf "$workspace" 2>/dev/null
+      mkdir -p "$workspace"
+    fi
     cd "$workspace"
-    git init -q .
+    git init -q . 2>/dev/null || true
+    rm -f snapshot-test.txt 2>/dev/null
     echo "initial" >snapshot-test.txt
-    git add -A && git commit -q -m "init"
+    git add -A && git commit -q -m "init" --allow-empty 2>/dev/null || true
 
     # Indirect: nested bash → bash → ah agent fs snapshot.
     # Proves the /tmp/.ah-sandbox-context file approach works for
@@ -2190,7 +2204,9 @@ test_snapshot_from_sandbox_indirect() {
         '
     " 2>&1) || exit_code=$?
 
-    rm -rf "$workspace" 2>/dev/null
+    if [[ "$provider" != "btrfs" ]]; then
+      rm -rf "$workspace" 2>/dev/null
+    fi
 
     if output_or_log_contains "snapshot:" "$output" "$test_log"; then
       local duration=$(($(date +%s) - start_time))
