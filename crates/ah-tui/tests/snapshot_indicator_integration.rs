@@ -226,6 +226,7 @@ impl TestHarness {
                 "--llm-api", &port_str,
                 "--llm-api-key", "test-snapshot-indicator-key",
                 "--no-sandbox",
+                "--working-copy", "in-place",
                 "--cwd", workspace.to_str().unwrap(),
                 "Create a utils module with helper functions",
             ])
