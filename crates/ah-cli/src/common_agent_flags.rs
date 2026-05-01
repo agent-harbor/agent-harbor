@@ -245,7 +245,7 @@ pub struct CommonAgentFlags {
     pub use_desktop_skill: bool,
 
     /// Working copy mode for filesystem isolation
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, default_value = "isolated")]
     pub working_copy: ah_fs_snapshots::WorkingCopyMode,
 
     /// Filesystem snapshot provider

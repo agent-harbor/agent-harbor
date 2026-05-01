@@ -21,7 +21,13 @@ use ah_fs_snapshots::{
 /// discover the active provider and cleanup token without auto-detection.
 /// This file is invisible outside the sandbox's mount namespace and cannot
 /// be accidentally committed.
-pub const SANDBOX_CONTEXT_PATH: &str = "/tmp/.ah-sandbox-context";
+/// Well-known path for sandbox context.
+///
+/// Uses `/run/ah/sandbox-context` rather than `/tmp/` because the sandbox
+/// may skip the `/tmp` tmpfs mount when bind-mount targets exist under
+/// `/tmp`, which would cause the file to leak onto the host filesystem.
+/// `/run` is always a tmpfs on Linux, so this is safe.
+pub const SANDBOX_CONTEXT_PATH: &str = "/run/ah/sandbox-context";
 use ah_recorder::IpcClient;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
