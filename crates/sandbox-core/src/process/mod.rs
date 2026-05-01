@@ -1340,13 +1340,58 @@ impl ProcessManager {
         // Write init files (e.g. sandbox context for `ah agent fs snapshot`).
         // These are written after all mounts are set up so they land in the
         // sandbox's private filesystem namespace.
-        for (path, content) in &self.config.init_files {
-            let p = std::path::Path::new(path);
-            if let Some(parent) = p.parent() {
-                let _ = std::fs::create_dir_all(parent);
+        //
+        // Some init_file paths target directories that are owned by host root
+        // (e.g. `/run/ah/sandbox-context`). In a user namespace we cannot
+        // create directories there, even though we hold CAP_SYS_ADMIN inside
+        // the namespace, because the underlying inode owner is the host's
+        // root which is unmapped. To make these writes succeed and stay
+        // private to the sandbox, mount a fresh tmpfs over each top-level
+        // ancestor we need to write into, then materialize the path inside it.
+        if !self.config.init_files.is_empty() {
+            let mut tmpfs_roots: std::collections::BTreeSet<std::path::PathBuf> =
+                std::collections::BTreeSet::new();
+            for (path, _) in &self.config.init_files {
+                let p = std::path::Path::new(path);
+                // The first component after the root, e.g. "/run" for "/run/ah/foo".
+                // /tmp already gets a tmpfs in mount_isolated_tmp() above, so we
+                // skip it here to avoid double-mounting.
+                if let Some(top) = p.components().nth(1) {
+                    let root = std::path::PathBuf::from("/").join(top.as_os_str());
+                    if root != std::path::Path::new("/tmp") && root.exists() {
+                        tmpfs_roots.insert(root);
+                    }
+                }
             }
-            if let Err(e) = std::fs::write(p, content) {
-                debug!("Failed to write init file {}: {}", path, e);
+            for root in &tmpfs_roots {
+                if let Err(e) = mount(
+                    Some("tmpfs"),
+                    root,
+                    Some("tmpfs"),
+                    MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                    Some("mode=755"),
+                ) {
+                    warn!(
+                        "Failed to mount tmpfs over {} for init_files: {}",
+                        root.display(),
+                        e
+                    );
+                }
+            }
+            for (path, content) in &self.config.init_files {
+                let p = std::path::Path::new(path);
+                if let Some(parent) = p.parent() {
+                    if let Err(e) = std::fs::create_dir_all(parent) {
+                        warn!(
+                            "Failed to create init_file parent dir {}: {}",
+                            parent.display(),
+                            e
+                        );
+                    }
+                }
+                if let Err(e) = std::fs::write(p, content) {
+                    warn!("Failed to write init file {}: {}", path, e);
+                }
             }
         }
 
