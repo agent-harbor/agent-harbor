@@ -12,6 +12,7 @@ repository.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+dirs = { workspace = true }
 tokio = { workspace = true, features = [
   "rt",
   "net",
@@ -23,6 +24,7 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 
 [dev-dependencies]
+serial_test = "3"
 tempfile = { workspace = true }
 tokio = { workspace = true, features = [
   "rt-multi-thread",
