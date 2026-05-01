@@ -13,7 +13,7 @@ repository.workspace = true
 [features]
 default = ["git"]
 zfs = ["dep:ah-fs-snapshots-daemon"]
-btrfs = []
+btrfs = ["dep:ah-fs-snapshots-daemon"]
 git = []
 agentfs = [
   "dep:ah-fs-snapshots-daemon",

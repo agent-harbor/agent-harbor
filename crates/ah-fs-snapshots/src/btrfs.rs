@@ -3,22 +3,34 @@
 
 //! Btrfs snapshot provider implementation for Agent Harbor.
 
+use ah_fs_snapshots_daemon::client::DaemonClient;
 use ah_fs_snapshots_traits::{
     FsSnapshotProvider, PreparedWorkspace, ProviderCapabilities, Result, SnapshotProviderKind,
     SnapshotRef, WorkingCopyMode,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 /// Btrfs snapshot provider implementation.
-#[derive(Default)]
-pub struct BtrfsProvider;
+///
+/// Delegates privileged operations (subvolume create/snapshot/delete) to the
+/// ah-fs-snapshots-daemon via its Unix socket client, same as [`ZfsProvider`].
+pub struct BtrfsProvider {
+    daemon_client: DaemonClient,
+}
+
+impl Default for BtrfsProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl BtrfsProvider {
     /// Create a new Btrfs provider.
     pub fn new() -> Self {
-        Self
+        Self {
+            daemon_client: DaemonClient::new(),
+        }
     }
 
     /// Check if Btrfs is available on this system.
@@ -83,25 +95,6 @@ impl BtrfsProvider {
         }
     }
 
-    /// Execute a Btrfs command.
-    fn execute_btrfs_command(&self, args: &[&str]) -> Result<String> {
-        let output = std::process::Command::new("btrfs")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                "Btrfs command failed: {}",
-                stderr
-            )));
-        }
-
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-    }
-
     /// Generate a unique identifier for Btrfs resources.
     fn generate_unique_id(&self) -> String {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -155,17 +148,11 @@ impl FsSnapshotProvider for BtrfsProvider {
                     )));
                 }
 
-                // Verify it's actually a btrfs subvolume
-                let output = std::process::Command::new("btrfs")
-                    .args(["subvolume", "show"])
-                    .arg(&path)
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
-                    .output()?;
-
-                if !output.status.success() {
+                // Verify it's actually on a btrfs filesystem (subvolume check
+                // requires root, which the daemon handles).
+                if Self::fs_type(&path).map(|t| t != "btrfs").unwrap_or(true) {
                     return Err(ah_fs_snapshots_traits::Error::provider(format!(
-                        "Path '{}' is not a Btrfs subvolume",
+                        "Path '{}' is not on a Btrfs filesystem",
                         branch_id
                     )));
                 }
@@ -259,15 +246,18 @@ impl FsSnapshotProvider for BtrfsProvider {
             WorkingCopyMode::CowOverlay => {
                 // Btrfs CoW overlay mode: create a writable subvolume snapshot that
                 // the agent can mutate while leaving the source tree untouched.
+                // Uses the daemon for privileged btrfs operations.
                 let unique_id = ah_fs_snapshots_traits::generate_unique_id();
                 let workspace_path = repo.with_file_name(format!("ah_workspace_{}", unique_id));
 
-                self.execute_btrfs_command(&[
-                    "subvolume",
-                    "snapshot",
-                    repo.to_str().unwrap(),
-                    workspace_path.to_str().unwrap(),
-                ])?;
+                self.daemon_client
+                    .clone_btrfs(repo.to_str().unwrap(), workspace_path.to_str().unwrap())
+                    .map_err(|e| {
+                        ah_fs_snapshots_traits::Error::provider(format!(
+                            "Btrfs daemon clone failed: {}",
+                            e
+                        ))
+                    })?;
 
                 Ok(PreparedWorkspace {
                     exec_path: workspace_path.clone(),
@@ -291,14 +281,18 @@ impl FsSnapshotProvider for BtrfsProvider {
         let snapshot_path =
             ws.exec_path.with_file_name(format!("ah_session_snapshot_{}", unique_id));
 
-        // Create readonly snapshot of the current workspace
-        self.execute_btrfs_command(&[
-            "subvolume",
-            "snapshot",
-            "-r",
-            ws.exec_path.to_str().unwrap(),
-            snapshot_path.to_str().unwrap(),
-        ])?;
+        // Create readonly snapshot of the current workspace via daemon.
+        self.daemon_client
+            .snapshot_btrfs(
+                ws.exec_path.to_str().unwrap(),
+                snapshot_path.to_str().unwrap(),
+            )
+            .map_err(|e| {
+                ah_fs_snapshots_traits::Error::provider(format!(
+                    "Btrfs daemon snapshot failed: {}",
+                    e
+                ))
+            })?;
 
         let mut meta = HashMap::new();
         meta.insert(
@@ -351,13 +345,18 @@ impl FsSnapshotProvider for BtrfsProvider {
                     .map(|p| Path::new(p).with_file_name(format!("ah_branch_{}", unique_id)))
                     .unwrap_or_else(|| PathBuf::from(format!("ah_branch_{}", unique_id)));
 
-                // Create a writable snapshot from the readonly snapshot
-                self.execute_btrfs_command(&[
-                    "subvolume",
-                    "snapshot",
-                    snap.meta.get("snapshot_path").unwrap(),
-                    branch_path.to_str().unwrap(),
-                ])?;
+                // Create a writable snapshot from the readonly snapshot via daemon.
+                self.daemon_client
+                    .clone_btrfs(
+                        snap.meta.get("snapshot_path").unwrap(),
+                        branch_path.to_str().unwrap(),
+                    )
+                    .map_err(|e| {
+                        ah_fs_snapshots_traits::Error::provider(format!(
+                            "Btrfs daemon clone failed: {}",
+                            e
+                        ))
+                    })?;
 
                 Ok(PreparedWorkspace {
                     exec_path: branch_path.clone(),
@@ -437,8 +436,7 @@ impl FsSnapshotProvider for BtrfsProvider {
             let path = Path::new(snapshot_path);
 
             if path.exists() {
-                // Delete the subvolume
-                let _ = self.execute_btrfs_command(&["subvolume", "delete", snapshot_path]);
+                let _ = self.daemon_client.delete_btrfs(snapshot_path);
             }
             Ok(())
         } else if token.starts_with("btrfs:branch:") {
@@ -447,8 +445,7 @@ impl FsSnapshotProvider for BtrfsProvider {
             let path = Path::new(branch_path);
 
             if path.exists() {
-                // Delete the subvolume
-                let _ = self.execute_btrfs_command(&["subvolume", "delete", branch_path]);
+                let _ = self.daemon_client.delete_btrfs(branch_path);
             }
             Ok(())
         } else if token.starts_with("btrfs:reuse:") {
