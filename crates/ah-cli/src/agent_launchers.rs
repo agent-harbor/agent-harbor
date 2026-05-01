@@ -6,6 +6,17 @@
 //! Each command is a thin wrapper around [`AgentStartArgs`] that presets the
 //! agent type and exposes a simplified flag surface.
 //!
+//! ## Session recording
+//!
+//! By default, launcher commands wrap agent execution with AHR session
+//! recording (equivalent to `ah agent record -- <cmd>`). This can be
+//! disabled with `--no-record`. The `--no-viewer` flag keeps recording
+//! active but disables the TUI session viewer overlay (headless mode).
+//!
+//! When recording is enabled, the launcher re-invokes itself as a child
+//! process with `--no-record` appended, wrapped inside a `RecordArgs`
+//! session. The `--no-record` flag prevents infinite recursion.
+//!
 //! ## Refactoring Plan (M6)
 //!
 //! These commands are designed to replace the inner command in the existing
@@ -30,11 +41,61 @@
 //! - Unified E2E test (tests/unified-e2e/) passes with the new flow
 //! - `ah agent start --agent codex` continues to work (backward compatibility)
 
+use std::path::PathBuf;
+
 use clap::Args;
 
 use ah_domain_types::AgentSoftware;
 
 use crate::common_agent_flags::CommonAgentFlags;
+
+/// Compute an auto-generated AHR recording output path.
+///
+/// Recordings are stored under `<data_dir>/agent-harbor/recordings/YYYY/MM/<session_id>.ahr`.
+fn compute_ahr_path(session_id: Option<&str>) -> Option<PathBuf> {
+    let id = session_id
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let now = chrono::Utc::now();
+    let recordings_dir = dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("agent-harbor")
+        .join("recordings")
+        .join(now.format("%Y").to_string())
+        .join(now.format("%m").to_string());
+    std::fs::create_dir_all(&recordings_dir).ok()?;
+    Some(recordings_dir.join(format!("{}.ahr", id)))
+}
+
+/// Build a child command line from the current process's arguments, inserting
+/// `--no-record` to prevent infinite recursion.
+///
+/// Returns `(program, args)` suitable for `RecordArgs`.
+fn build_no_record_command() -> (String, Vec<String>) {
+    let mut env_args: Vec<String> = std::env::args().collect();
+
+    // The first element is the program name (the `ah` binary).
+    let program = if env_args.is_empty() {
+        // Fallback: resolve from current exe
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| Some(p.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "ah".to_string())
+    } else {
+        env_args.remove(0)
+    };
+
+    // Insert --no-record right after the subcommand name.
+    // env_args[0] is the subcommand (e.g., "claude", "codex").
+    // We insert --no-record at position 1 (after the subcommand).
+    if !env_args.is_empty() {
+        env_args.insert(1, "--no-record".to_string());
+    } else {
+        env_args.push("--no-record".to_string());
+    }
+
+    (program, env_args)
+}
 
 /// Generate a direct-launcher Args struct for a specific agent.
 macro_rules! define_agent_launcher {
@@ -55,6 +116,17 @@ macro_rules! define_agent_launcher {
 
         impl $struct_name {
             pub async fn run(self) -> anyhow::Result<()> {
+                // Check recording flags before consuming self
+                let should_record = !self.common.no_record;
+                let headless = self.common.no_viewer;
+
+                if should_record {
+                    // Wrap execution with the recorder: re-invoke ourselves
+                    // with --no-record as a child of RecordArgs.
+                    return self.run_with_recording(headless).await;
+                }
+
+                // No recording — run the agent directly
                 let mut args = self.common.into_agent_start_args($agent)?;
                 if let Some(p) = self.prompt {
                     args.prompt = Some(p);
@@ -67,6 +139,54 @@ macro_rules! define_agent_launcher {
                     });
                 }
                 args.run().await
+            }
+
+            async fn run_with_recording(self, headless: bool) -> anyhow::Result<()> {
+                let (command, args) = build_no_record_command();
+                let session_id = uuid::Uuid::new_v4().to_string();
+                let out_file = compute_ahr_path(Some(&session_id));
+
+                let record_args = ah_tui::record::RecordArgs {
+                    command,
+                    args,
+                    env_vars: Vec::new(),
+                    out_file,
+                    brotli_q: 4,
+                    repo: None,
+                    cols: None,
+                    session_id: Some(session_id),
+                    rows: None,
+                    headless,
+                    overlay_key: 2,
+                    gutter: ah_tui::record::CliGutterPosition::Left,
+                    line_numbers: false,
+                    agent_activity_ui: false,
+                    task_manager_socket: None,
+                    passthrough: false,
+                    cmd: None,
+                    session_socket: None,
+                    parent_recorder_socket: None,
+                };
+
+                if headless {
+                    // Headless mode: use the simpler passthrough API that
+                    // doesn't need TuiDependencies.
+                    ah_tui::record::execute_with_passthrough_api(record_args).await
+                } else {
+                    // Full viewer mode: need TuiDependencies.
+                    // Use the headless recording dependencies to avoid the
+                    // expensive full TUI dependency chain (multiplexer, task
+                    // manager, etc.) that requires a running dashboard.
+                    // The recorder creates its own lightweight TUI.
+                    let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
+                        None, // repo
+                        None, // experimental_features
+                        None, // repositories config
+                        Default::default(), // tui config
+                    )
+                    .await?;
+                    ah_tui::record::execute(deps, record_args).await
+                }
             }
         }
     };

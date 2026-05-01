@@ -269,6 +269,14 @@ pub struct CommonAgentFlags {
     )]
     pub task_executor: TaskExecutorEngine,
 
+    /// Disable AHR session recording (recording is ON by default)
+    #[arg(long)]
+    pub no_record: bool,
+
+    /// Disable the session viewer overlay (viewer is ON by default)
+    #[arg(long)]
+    pub no_viewer: bool,
+
     /// MCP convenience flags (--puppeteer, --github, --context7, etc.)
     #[command(flatten)]
     pub mcp: McpConvenienceFlags,
@@ -373,6 +381,8 @@ impl CommonAgentFlags {
             use_desktop_skill: self.use_desktop_skill,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: mcp_servers,
+            no_record: self.no_record,
+            no_viewer: self.no_viewer,
         })
     }
 }
@@ -413,6 +423,8 @@ mod tests {
             from_snapshot: None,
             starting_point: None,
             task_executor: TaskExecutorEngine::Native,
+            no_record: false,
+            no_viewer: false,
             mcp: McpConvenienceFlags::default(),
         }
     }
