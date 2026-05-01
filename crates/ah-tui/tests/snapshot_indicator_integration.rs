@@ -334,6 +334,7 @@ impl TestHarness {
         // 2. Theme picker: "Choose the text style that looks best"
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut dialog_dismissed = false;
+        let mut prompt_submitted = false;
         let mut pty_closed = false;
         loop {
             let bytes = self.recorder.drain_output(1000).await.unwrap_or(0);
@@ -465,6 +466,23 @@ impl TestHarness {
                 || screen.contains("Do you want to use this API key")
                 || screen.contains("Choose the text style")
                 || screen.contains("Let's get started");
+
+            // Claude Code in interactive mode shows the prompt in the input
+            // field but waits for Enter to submit. Detect the prompt echoed
+            // on screen and send Enter to submit it.
+            if !pty_closed && !prompt_submitted
+                && screen.contains("Create a file")
+                && screen.contains("bypass permissions")
+            {
+                eprintln!("Claude prompt visible, submitting with Enter...");
+                if self.recorder.send("\r").await.is_err() {
+                    pty_closed = true;
+                } else {
+                    prompt_submitted = true;
+                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                    continue;
+                }
+            }
 
             if !has_dialog && screen.contains("Snapshots:") {
                 // Check if Claude content is visible (not just blank + status bar)

@@ -1,0 +1,45 @@
+---
+source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+assertion_line: 545
+expression: normalized
+---
+  ╭─── Claude Code v2.1.77 ──────────────────────────────────────────────────────────────────────────────╮              
+  │                                  │ Tips for getting started                                          │              
+  │           Welcome back!          │ Run /init to create a CLAUDE.md file with instructions for Claude │              
+  │                                  │ ───────────────────────────────────────────────────────────────── │              
+  │              ▐▛███▜▌             │ Recent activity                                                   │              
+  │             ▝▜█████▛▘            │ No recent activity                                                │              
+  │               ▘▘ ▝▝              │                                                                   │              
+  │                                  │                                                                   │              
+  │   Opus 4.6 · API Usage Billing   │                                                                   │              
+  │    /…/T/.tmpl6lQmz/workspace     │                                                                   │              
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────────╯              
+                                                                                                                        
+  ❯ "Create a file named test.txt with content hello"                                                                   
+                                                                                                                        
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
+  ❯                                                                                                                     
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
+    ⏵⏵ bypass permissions on (shift+tab to cyc… ✓ Anthropic marketplace installed · /plugin to see available plu…       
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+  Scroll: 135/135 • Snapshots: 0 • NORMAL
