@@ -15,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 
 /// Lexically normalize a path by resolving `.` and `..` components without touching the filesystem.
 /// This is different from `canonicalize()` which requires the path to exist.
-fn normalize_path(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut components: Vec<Component> = Vec::new();
     for component in path.components() {
         match component {

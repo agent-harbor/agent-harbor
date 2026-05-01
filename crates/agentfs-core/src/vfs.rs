@@ -4205,6 +4205,12 @@ impl FsCore {
                                 let parent = path.parent().unwrap_or(Path::new("/"));
                                 parent.join(target)
                             };
+                            // Lexically normalize `..` and `.` components. Without this,
+                            // the recursive call would carry the unresolved components
+                            // through to upper_path construction, and the backstore disk
+                            // does not contain the intermediate directories that POSIX
+                            // path resolution would traverse.
+                            let target_path = crate::overlay::normalize_path(&target_path);
                             drop(nodes);
                             return self.fd_open_inner(
                                 pid,
