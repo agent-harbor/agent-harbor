@@ -174,16 +174,45 @@ impl TestHarness {
         let workspace = temp_dir.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
-        // Pre-create Claude Code config to skip the first-run onboarding
-        // screen. Without this, Claude shows the ASCII art setup wizard
-        // and waits for user input instead of processing the prompt.
+        // Pre-create Claude Code config to:
+        // 1. Skip the first-run onboarding screen
+        // 2. Install PostToolUse hooks that trigger `ah agent fs snapshot`
+        //    after every file-modifying tool call (Bash, Write, Edit, etc.)
+        //
+        // Without hooks, no snapshots are created because `ah agent record`
+        // wraps the agent as a raw command and doesn't go through the
+        // ClaudeAgent::start() path that normally installs hooks.
         let claude_dir = temp_dir.path().join(".claude");
         std::fs::create_dir_all(&claude_dir)?;
+
+        // Build the snapshot command using the ah binary path.
+        // Use --fs-snapshots git so the git provider creates snapshots
+        // (git commits) without needing AgentFS or ZFS/Btrfs backing.
+        let snapshot_cmd = format!(
+            "{} agent fs snapshot --fs-snapshots git 2>/dev/null || true",
+            ah_bin.display()
+        );
+        let settings = serde_json::json!({
+            "permissions": {"allow": [], "deny": []},
+            "hooks": {
+                "PostToolUse": [
+                    {
+                        "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
+                        "hooks": [
+                            {
+                                "type": "command",
+                                "command": snapshot_cmd,
+                                "timeout": 30
+                            }
+                        ]
+                    }
+                ]
+            }
+        });
         std::fs::write(
             claude_dir.join("settings.json"),
-            r#"{"permissions":{"allow":[],"deny":[]}}"#,
+            serde_json::to_string_pretty(&settings)?,
         )?;
-        // Mark that onboarding is complete
         std::fs::write(claude_dir.join("statsig_cache.json"), "{}")?;
         std::process::Command::new("git")
             .args(["init", "--initial-branch=main"])
@@ -260,8 +289,21 @@ impl TestHarness {
     }
 
     /// Wait for the status bar to appear (contains "Snapshots:").
+    ///
+    /// Also dismisses Claude Code's first-run theme picker if it appears
+    /// (sends Enter to accept the default theme).
     async fn wait_for_status_bar(&mut self) -> anyhow::Result<()> {
         self.recorder.wait_for_render(15_000, 200).await?;
+
+        // Claude Code v2.1.77 shows a theme picker on first run even with
+        // pre-seeded settings.json. Dismiss it by pressing Enter.
+        let screen = self.recorder.screen_text();
+        if screen.contains("Choose the text style") || screen.contains("Let's get started") {
+            self.recorder.send("\r").await?;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+            self.recorder.drain_output(500).await?;
+        }
+
         self.recorder
             .wait_for_text("Snapshots:", Duration::from_secs(30))
             .await?;
