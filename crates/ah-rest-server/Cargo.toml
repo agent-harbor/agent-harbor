@@ -14,7 +14,6 @@ repository.workspace = true
 default = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
-git = ["ah-fs-snapshots/git"]
 
 [dependencies]
 
@@ -32,9 +31,7 @@ ah-agents = { workspace = true }
 ah-command-trace-proto = { workspace = true }
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
-ah-fs-snapshots = { workspace = true, default-features = false, features = [
-  "git",
-] }
+ah-fs-snapshots = { workspace = true }
 ah-ipc = { workspace = true }
 
 # Database

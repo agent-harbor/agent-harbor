@@ -4,26 +4,26 @@
 
 use anyhow::Context;
 use ci_skip_tracker::skip_in_ci_result;
-#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
 #[cfg(feature = "btrfs")]
 use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 #[cfg(feature = "zfs")]
 use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use std::path::PathBuf;
 use std::process::Command as StdCommand;
 use tracing::info;
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use tracing::warn;
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use ah_fs_snapshots_daemon::client::{AgentfsFuseState, DaemonClient};
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use fs_snapshots_test_harness::agentfs;
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn configure_agentfs_env(
     command: &mut StdCommand,
     driver_path: &std::path::Path,
@@ -248,7 +248,7 @@ fn git_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
 }
 
 /// Verifies AgentFS FUSE daemon is running and control file exists.
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn agentfs_fuse_daemon_readiness_check() -> anyhow::Result<()> {
     let harness = match agentfs::FuseHarness::new() {
@@ -469,7 +469,7 @@ fn btrfs_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
 }
 
 /// Shared validation logic for AgentFS provider-matrix subprocess results.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn validate_agentfs_matrix_result(
     result: fs_snapshots_test_harness::SubprocessResult,
     label: &str,
@@ -532,7 +532,7 @@ fn validate_agentfs_matrix_result(
 /// subprocess.  The FSKit transport gets its own test
 /// (`agentfs_fskit_provider_matrix_runs_successfully`) which launches a separate
 /// subprocess **without** the shim so that FSKit syscalls are not intercepted.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
@@ -608,7 +608,7 @@ fn agentfs_provider_matrix_runs_successfully() -> anyhow::Result<()> {
 ///
 /// This test spawns the driver binary **without** `DYLD_INSERT_LIBRARIES` so
 /// that FSKit setup syscalls are not intercepted by the interpose shim.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
@@ -644,7 +644,7 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
 
 /// Verifies AgentFS FUSE provider matrix exits successfully on Linux.
 /// On Linux this may still skip internally when the FUSE daemon is unavailable.
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
     skip_in_ci_result!("AgentFS FUSE daemon not available in CI");
@@ -669,7 +669,7 @@ fn agentfs_fuse_provider_matrix_linux() -> anyhow::Result<()> {
 
 /// Verifies AgentFS interpose provider matrix exits successfully on Linux.
 /// Skips if the interpose shim library is not built.
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[test]
 fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
     skip_in_ci_result!("AgentFS interpose shim not available in CI");
@@ -717,7 +717,7 @@ fn agentfs_interpose_provider_matrix_linux() -> anyhow::Result<()> {
 }
 
 /// Verifies AgentFS provider matrix on Windows through a WinFSP control path.
-#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 #[test]
 fn agentfs_provider_matrix_windows() -> anyhow::Result<()> {
     use std::path::PathBuf;

@@ -84,16 +84,8 @@ fn health_from_provider(provider: &dyn FsSnapshotProvider, path: &Path) -> FsSna
 fn explicit_provider(provider_type: &FsSnapshotsType) -> Option<Box<dyn FsSnapshotProvider>> {
     match provider_type {
         FsSnapshotsType::Git => {
-            #[cfg(feature = "git")]
-            {
-                debug!("Using explicitly selected Git provider");
-                Some(Box::new(ah_fs_snapshots::GitProvider::new()))
-            }
-            #[cfg(not(feature = "git"))]
-            {
-                debug!("Git provider requested but feature not enabled");
-                None
-            }
+            debug!("Using explicitly selected Git provider");
+            Some(Box::new(ah_fs_snapshots::GitProvider::new()))
         }
         FsSnapshotsType::Zfs => {
             #[cfg(feature = "zfs")]
@@ -335,7 +327,6 @@ mod tests {
     }
 
     /// Verifies that explicit provider selection bypasses auto-detection scoring.
-    #[cfg(feature = "git")]
     #[test]
     fn test_explicit_git_provider_selection() {
         let path = std::env::current_dir().unwrap();

@@ -1,7 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::AgentfsFuseStatusData;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -11,11 +11,11 @@ use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use fs_snapshots_test_harness::{assert_driver_exists, scenarios};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::env;
-#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 use tracing::info;
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use fs_snapshots_test_harness::agentfs::{BackstoreSpec, FuseHarness};
 
 #[derive(Parser, Debug)]
@@ -98,7 +98,7 @@ fn run_provider_matrix(provider: String) -> Result<()> {
     if provider == "agentfs" {
         match agentfs::requested_transport() {
             Transport::Interpose => {
-                #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
                     // Check if the interpose shim is already configured by the test harness.
                     // When launched from the test with the preload env var already set,
@@ -138,44 +138,34 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                     }
                 }
 
-                #[cfg(not(all(
-                    feature = "agentfs",
-                    any(target_os = "macos", target_os = "linux")
-                )))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 {
                     info!("AgentFS interpose transport unavailable on this platform");
                     return Ok(());
                 }
             }
             Transport::Fuse => {
-                #[cfg(all(
-                    feature = "agentfs",
-                    any(target_os = "linux", target_os = "macos", target_os = "windows")
-                ))]
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
                 {
                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                     run_agentfs_fuse_matrix()?;
 
                     #[cfg(target_os = "windows")]
                     {
-                        std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
                         scenarios::provider_matrix("agentfs")?;
                     }
 
                     return Ok(());
                 }
 
-                #[cfg(not(all(
-                    feature = "agentfs",
-                    any(target_os = "linux", target_os = "macos", target_os = "windows")
-                )))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
                 {
                     info!("AgentFS FUSE transport unavailable on this platform");
                     return Ok(());
                 }
             }
             Transport::FSKit => {
-                #[cfg(all(feature = "agentfs", target_os = "macos"))]
+                #[cfg(target_os = "macos")]
                 {
                     // FSKit transport doesn't use a daemon or backstore matrix.
                     // Just enable the provider and run the provider matrix directly.
@@ -188,21 +178,21 @@ fn run_provider_matrix(provider: String) -> Result<()> {
                     info!("Running provider matrix with FSKit transport");
                 }
 
-                #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
+                #[cfg(not(target_os = "macos"))]
                 {
                     info!("AgentFS FSKit transport unavailable on this platform");
                     return Ok(());
                 }
             }
             Transport::WinFsp => {
-                #[cfg(all(feature = "agentfs", target_os = "windows"))]
+                #[cfg(target_os = "windows")]
                 {
                     std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
                     std::env::set_var(agentfs::ENV_TRANSPORT, "winfsp");
                     info!("Running provider matrix with WinFSP transport");
                 }
 
-                #[cfg(not(all(feature = "agentfs", target_os = "windows")))]
+                #[cfg(not(target_os = "windows"))]
                 {
                     info!("AgentFS WinFSP transport unavailable on this platform");
                     return Ok(());
@@ -214,7 +204,7 @@ fn run_provider_matrix(provider: String) -> Result<()> {
     scenarios::provider_matrix(&provider)
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_agentfs_fuse_matrix() -> Result<()> {
     use tracing::error;
 
@@ -337,7 +327,7 @@ fn run_agentfs_fuse_matrix() -> Result<()> {
 
 /// Write mount failure details to a log file in the target/tests directory.
 /// Returns the path to the log file if successfully written.
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std::path::PathBuf> {
     use std::io::Write;
 
@@ -374,7 +364,7 @@ fn write_mount_failure_log(backstore: &str, error: &anyhow::Error) -> Option<std
     Some(log_path)
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn log_fuse_status(backstore: &BackstoreSpec, status: &AgentfsFuseStatusData) {
     let mount_point = String::from_utf8_lossy(&status.mount_point);
     let log_path = String::from_utf8_lossy(&status.log_path);

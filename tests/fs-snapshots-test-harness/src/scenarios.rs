@@ -56,13 +56,10 @@ use crate::{btrfs_available, btrfs_is_root};
 #[cfg(feature = "btrfs")]
 use ah_fs_snapshots_btrfs::BtrfsProvider;
 
-#[cfg(all(
-    feature = "agentfs",
-    any(target_os = "macos", target_os = "linux", target_os = "windows")
-))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use ah_fs_snapshots::AgentFsProvider;
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::agentfs;
 
 struct MatrixOutcome {
@@ -254,7 +251,7 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
             tracing::info!("Skipping ZFS provider matrix: zfs feature disabled");
             Ok(())
         }
-        #[cfg(feature = "agentfs")]
+
         "agentfs" => {
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
@@ -370,18 +367,13 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                 Ok(())
             }
         }
-        #[cfg(not(feature = "agentfs"))]
-        "agentfs" => {
-            tracing::info!("Skipping AgentFS provider matrix: agentfs feature disabled");
-            Ok(())
-        }
         other => bail!("unsupported provider '{}' for matrix run", other),
     }
 }
 
 /// AgentFS provider matrix for WinFSP mode (Windows).
 /// Requires AGENTFS control path to point at a live WinFSP mount control file.
-#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 fn agentfs_provider_matrix_winfsp() -> Result<()> {
     use ah_fs_snapshots::FsSnapshotProvider;
 
@@ -484,7 +476,7 @@ fn provider_matrix_git() -> Result<MatrixOutcome> {
 
 /// AgentFS provider matrix for FUSE mode (Linux and macOS).
 /// Creates the test repo inside the FUSE mount point.
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn agentfs_provider_matrix_fuse() -> Result<()> {
     use std::env;
 
