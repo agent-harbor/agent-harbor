@@ -6,7 +6,7 @@
 //! providers are validated through the same launch path the CLI will use.
 
 use fs_snapshots_test_harness::assert_driver_exists;
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;
 use std::io::{self, Write};
 use std::process::Command as StdCommand;
@@ -16,7 +16,7 @@ use fs_snapshots_test_harness::{btrfs_available, btrfs_is_root};
 #[cfg(all(feature = "zfs", any(target_os = "linux", target_os = "macos")))]
 use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn configure_agentfs_env(
     command: &mut StdCommand,
     _driver_path: &std::path::Path,
@@ -320,7 +320,7 @@ fn test_btrfs_provider_matrix() {
 }
 
 /// Tests AgentFS provider matrix via harness driver on macOS.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn test_agentfs_provider_matrix() {
@@ -411,7 +411,7 @@ fn test_agentfs_provider_matrix() {
 }
 
 /// Tests AgentFS provider matrix via harness driver on Windows through WinFSP control path.
-#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 #[test]
 fn test_agentfs_provider_matrix_windows() {
     use std::path::PathBuf;

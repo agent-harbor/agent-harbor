@@ -1,20 +1,14 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(feature = "agentfs")]
 use crate::transport::{
     ControlTransport, build_branch_create_request, build_branch_list_request,
     build_interpose_get_request, build_interpose_set_request, build_snapshot_list_request,
     send_control_request,
 };
-#[cfg(feature = "agentfs")]
 use agentfs_proto::*;
-#[cfg(feature = "agentfs")]
-use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider};
-use ah_fs_snapshots::{ProviderCapabilities, provider_for};
-use anyhow::Result;
-#[cfg(feature = "agentfs")]
-use anyhow::anyhow; // Needed for anyhow! macro used in interpose operations
+use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider, ProviderCapabilities, provider_for};
+use anyhow::{Result, anyhow};
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -59,7 +53,6 @@ struct FsStatusJson {
     filesystem_type: String,
     mount_point: Option<String>,
     selected: ProviderStatusJson,
-    #[cfg(feature = "agentfs")]
     agentfs: Option<ProviderStatusJson>,
 }
 
@@ -176,7 +169,6 @@ pub enum BranchCommands {
     },
 }
 
-#[cfg(feature = "agentfs")]
 #[derive(Subcommand, Clone)]
 pub enum InterposeCommands {
     /// Get current interpose configuration
@@ -226,7 +218,6 @@ pub enum AgentFsCommands {
     },
 
     /// Interpose configuration operations
-    #[cfg(feature = "agentfs")]
     Interpose {
         #[command(subcommand)]
         subcommand: InterposeCommands,
@@ -253,7 +244,6 @@ impl AgentFsCommands {
                     command,
                 } => Self::branch_enter(branch_id, mount, command).await,
             },
-            #[cfg(feature = "agentfs")]
             AgentFsCommands::Interpose { subcommand } => match subcommand {
                 InterposeCommands::Get { mount } => Self::interpose_get(mount).await,
                 InterposeCommands::Set {
@@ -278,10 +268,8 @@ impl AgentFsCommands {
         let provider = provider_for(&path)?;
         let capabilities = provider.detect_capabilities(&path);
         let selected_status = build_provider_status(&capabilities);
-        #[cfg(feature = "agentfs")]
         let selected_is_agentfs = selected_status.name == "AgentFs";
 
-        #[cfg(feature = "agentfs")]
         let agentfs_status = {
             let caps = AgentFsProvider::new().detect_capabilities(&path);
             Some(build_provider_status(&caps))
@@ -294,7 +282,6 @@ impl AgentFsCommands {
                     filesystem_type: Self::detect_filesystem_type(&path),
                     mount_point: Self::detect_mount_point(&path),
                     selected: selected_status.clone(),
-                    #[cfg(feature = "agentfs")]
                     agentfs: agentfs_status.clone(),
                 };
                 #[allow(clippy::disallowed_methods)]
@@ -308,7 +295,6 @@ impl AgentFsCommands {
                     tracing::info!(target: "ah-cli", "Mount point: {}", mount);
                 }
                 Self::print_provider_status("Selected provider", &selected_status, opts.verbose);
-                #[cfg(feature = "agentfs")]
                 if let Some(agentfs) = &agentfs_status {
                     tracing::info!(target: "ah-cli", "");
                     Self::print_provider_status("AgentFS provider (experimental)", agentfs, true);
@@ -323,7 +309,6 @@ impl AgentFsCommands {
                 filesystem_type: Self::detect_filesystem_type(&path),
                 mount_point: Self::detect_mount_point(&path),
                 selected: selected_status.clone(),
-                #[cfg(feature = "agentfs")]
                 agentfs: agentfs_status.clone(),
             };
             #[allow(clippy::disallowed_methods)]
@@ -341,7 +326,6 @@ impl AgentFsCommands {
 
         Self::print_provider_status("Selected provider", &selected_status, opts.verbose);
 
-        #[cfg(feature = "agentfs")]
         if let Some(agentfs) = &agentfs_status {
             if !selected_is_agentfs {
                 tracing::info!(target: "ah-cli", "");
@@ -465,79 +449,66 @@ impl AgentFsCommands {
     }
 
     async fn list_snapshots(opts: SnapshotsOptions) -> Result<()> {
-        #[cfg(feature = "agentfs")]
-        {
-            let mount_point = Self::get_mount_point(opts.mount);
-            let control_path = mount_point.join(".agentfs").join("control");
+        let mount_point = Self::get_mount_point(opts.mount);
+        let control_path = mount_point.join(".agentfs").join("control");
 
-            if !control_path.exists() {
-                return Err(anyhow!(
-                    "AgentFS control file not found at {:?}. Is the filesystem mounted?",
-                    control_path
-                ));
-            }
-
-            let transport = ControlTransport::new(mount_point.clone())?;
-            let request = build_snapshot_list_request();
-
-            match send_control_request(transport, request).await {
-                Ok(Response::SnapshotList(list)) => {
-                    if opts.json {
-                        // JSON output
-                        let snapshots: Vec<serde_json::Value> = list
-                            .snapshots
-                            .iter()
-                            .map(|s| {
-                                let id = String::from_utf8_lossy(&s.id).into_owned();
-                                let name = s
-                                    .name
-                                    .as_ref()
-                                    .map(|n| String::from_utf8_lossy(n).into_owned());
-                                serde_json::json!({
-                                    "id": id,
-                                    "name": name
-                                })
-                            })
-                            .collect();
-                        #[allow(clippy::disallowed_methods)]
-                        {
-                            println!("{}", serde_json::to_string_pretty(&snapshots)?);
-                        }
-                    } else {
-                        // Human-readable output
-                        if list.snapshots.is_empty() {
-                            tracing::info!(target: "ah-cli", "No snapshots found");
-                        } else {
-                            tracing::info!(target: "ah-cli", "Snapshots:");
-                            for snapshot in &list.snapshots {
-                                let id = String::from_utf8_lossy(&snapshot.id);
-                                let name = snapshot
-                                    .name
-                                    .as_ref()
-                                    .map(|n| String::from_utf8_lossy(n).into_owned())
-                                    .unwrap_or_else(|| "-".to_string());
-                                tracing::info!(target: "ah-cli", "  SNAPSHOT\t{}\t{}", id, name);
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                Ok(Response::Error(err)) => Err(anyhow!(
-                    "snapshot_list failed: {} (errno={})",
-                    String::from_utf8_lossy(&err.error),
-                    err.code.unwrap_or_default()
-                )),
-                Ok(other) => Err(anyhow!("unexpected response: {:?}", other)),
-                Err(e) => Err(anyhow!("control request failed: {}", e)),
-            }
+        if !control_path.exists() {
+            return Err(anyhow!(
+                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                control_path
+            ));
         }
 
-        #[cfg(not(feature = "agentfs"))]
-        {
-            let _ = opts;
-            Err(anyhow::anyhow!(
-                "AgentFS support not compiled in; enable the 'agentfs' feature"
-            ))
+        let transport = ControlTransport::new(mount_point.clone())?;
+        let request = build_snapshot_list_request();
+
+        match send_control_request(transport, request).await {
+            Ok(Response::SnapshotList(list)) => {
+                if opts.json {
+                    // JSON output
+                    let snapshots: Vec<serde_json::Value> = list
+                        .snapshots
+                        .iter()
+                        .map(|s| {
+                            let id = String::from_utf8_lossy(&s.id).into_owned();
+                            let name =
+                                s.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned());
+                            serde_json::json!({
+                                "id": id,
+                                "name": name
+                            })
+                        })
+                        .collect();
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        println!("{}", serde_json::to_string_pretty(&snapshots)?);
+                    }
+                } else {
+                    // Human-readable output
+                    if list.snapshots.is_empty() {
+                        tracing::info!(target: "ah-cli", "No snapshots found");
+                    } else {
+                        tracing::info!(target: "ah-cli", "Snapshots:");
+                        for snapshot in &list.snapshots {
+                            let id = String::from_utf8_lossy(&snapshot.id);
+                            let name = snapshot
+                                .name
+                                .as_ref()
+                                .map(|n| String::from_utf8_lossy(n).into_owned())
+                                .unwrap_or_else(|| "-".to_string());
+                            tracing::info!(target: "ah-cli", "  SNAPSHOT\t{}\t{}", id, name);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ok(Response::Error(err)) => Err(anyhow!(
+                "snapshot_list failed: {} (errno={})",
+                String::from_utf8_lossy(&err.error),
+                err.code.unwrap_or_default()
+            )),
+            Ok(other) => Err(anyhow!("unexpected response: {:?}", other)),
+            Err(e) => Err(anyhow!("control request failed: {}", e)),
         }
     }
 
@@ -546,131 +517,107 @@ impl AgentFsCommands {
         name: Option<String>,
         mount: Option<PathBuf>,
     ) -> Result<()> {
-        #[cfg(feature = "agentfs")]
-        {
-            let mount_point = Self::get_mount_point(mount);
-            let control_path = mount_point.join(".agentfs").join("control");
+        let mount_point = Self::get_mount_point(mount);
+        let control_path = mount_point.join(".agentfs").join("control");
 
-            if !control_path.exists() {
-                return Err(anyhow!(
-                    "AgentFS control file not found at {:?}. Is the filesystem mounted?",
-                    control_path
-                ));
-            }
-
-            let transport = ControlTransport::new(mount_point.clone())?;
-            let request = build_branch_create_request(snapshot_id.clone(), name.clone());
-
-            match send_control_request(transport, request).await {
-                Ok(Response::BranchCreate(resp)) => {
-                    let branch_id = String::from_utf8_lossy(&resp.branch.id);
-                    let branch_name = resp
-                        .branch
-                        .name
-                        .as_ref()
-                        .map(|n| String::from_utf8_lossy(n).into_owned())
-                        .unwrap_or_else(|| "-".to_string());
-
-                    if branch_name != "-" {
-                        tracing::info!(target: "ah-cli", "BRANCH_ID={}\tNAME={}", branch_id, branch_name);
-                    } else {
-                        tracing::info!(target: "ah-cli", "BRANCH_ID={}", branch_id);
-                    }
-                    Ok(())
-                }
-                Ok(Response::Error(err)) => Err(anyhow!(
-                    "branch_create failed: {} (errno={})",
-                    String::from_utf8_lossy(&err.error),
-                    err.code.unwrap_or_default()
-                )),
-                Ok(other) => Err(anyhow!("unexpected response: {:?}", other)),
-                Err(e) => Err(anyhow!("control request failed: {}", e)),
-            }
+        if !control_path.exists() {
+            return Err(anyhow!(
+                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                control_path
+            ));
         }
 
-        #[cfg(not(feature = "agentfs"))]
-        {
-            let _ = (snapshot_id, name, mount);
-            Err(anyhow::anyhow!(
-                "AgentFS support not compiled in; enable the 'agentfs' feature"
-            ))
+        let transport = ControlTransport::new(mount_point.clone())?;
+        let request = build_branch_create_request(snapshot_id.clone(), name.clone());
+
+        match send_control_request(transport, request).await {
+            Ok(Response::BranchCreate(resp)) => {
+                let branch_id = String::from_utf8_lossy(&resp.branch.id);
+                let branch_name = resp
+                    .branch
+                    .name
+                    .as_ref()
+                    .map(|n| String::from_utf8_lossy(n).into_owned())
+                    .unwrap_or_else(|| "-".to_string());
+
+                if branch_name != "-" {
+                    tracing::info!(target: "ah-cli", "BRANCH_ID={}\tNAME={}", branch_id, branch_name);
+                } else {
+                    tracing::info!(target: "ah-cli", "BRANCH_ID={}", branch_id);
+                }
+                Ok(())
+            }
+            Ok(Response::Error(err)) => Err(anyhow!(
+                "branch_create failed: {} (errno={})",
+                String::from_utf8_lossy(&err.error),
+                err.code.unwrap_or_default()
+            )),
+            Ok(other) => Err(anyhow!("unexpected response: {:?}", other)),
+            Err(e) => Err(anyhow!("control request failed: {}", e)),
         }
     }
 
     async fn branch_list(mount: Option<PathBuf>, json: bool) -> Result<()> {
-        #[cfg(feature = "agentfs")]
-        {
-            let mount_point = Self::get_mount_point(mount);
-            let control_path = mount_point.join(".agentfs").join("control");
+        let mount_point = Self::get_mount_point(mount);
+        let control_path = mount_point.join(".agentfs").join("control");
 
-            if !control_path.exists() {
-                return Err(anyhow!(
-                    "AgentFS control file not found at {:?}. Is the filesystem mounted?",
-                    control_path
-                ));
-            }
-
-            let transport = ControlTransport::new(mount_point.clone())?;
-            let request = build_branch_list_request();
-
-            match send_control_request(transport, request).await {
-                Ok(Response::BranchList(list)) => {
-                    if json {
-                        // JSON output
-                        let branches: Vec<serde_json::Value> = list
-                            .branches
-                            .iter()
-                            .map(|b| {
-                                let id = String::from_utf8_lossy(&b.id).into_owned();
-                                let name = b
-                                    .name
-                                    .as_ref()
-                                    .map(|n| String::from_utf8_lossy(n).into_owned());
-                                serde_json::json!({
-                                    "id": id,
-                                    "name": name
-                                })
-                            })
-                            .collect();
-                        #[allow(clippy::disallowed_methods)]
-                        {
-                            println!("{}", serde_json::to_string_pretty(&branches)?);
-                        }
-                    } else {
-                        // Human-readable output
-                        if list.branches.is_empty() {
-                            tracing::info!(target: "ah-cli", "No branches found");
-                        } else {
-                            tracing::info!(target: "ah-cli", "Branches:");
-                            for branch in &list.branches {
-                                let id = String::from_utf8_lossy(&branch.id);
-                                let name = branch
-                                    .name
-                                    .as_ref()
-                                    .map(|n| String::from_utf8_lossy(n).into_owned())
-                                    .unwrap_or_else(|| "-".to_string());
-                                tracing::info!(target: "ah-cli", "  BRANCH\t{}\t{}", id, name);
-                            }
-                        }
-                    }
-                    Ok(())
-                }
-                Ok(Response::Error(err)) => Err(anyhow!(
-                    "branch_list failed: {} (errno={})",
-                    String::from_utf8_lossy(&err.error),
-                    err.code.unwrap_or_default()
-                )),
-                Ok(other) => Err(anyhow!("unexpected response: {:?}", other)),
-                Err(e) => Err(anyhow!("control request failed: {}", e)),
-            }
+        if !control_path.exists() {
+            return Err(anyhow!(
+                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                control_path
+            ));
         }
 
-        #[cfg(not(feature = "agentfs"))]
-        {
-            let _ = (mount, json);
-            Err(anyhow::anyhow!(
-                "AgentFS support not compiled in; enable the 'agentfs' feature"
-            ))
+        let transport = ControlTransport::new(mount_point.clone())?;
+        let request = build_branch_list_request();
+
+        match send_control_request(transport, request).await {
+            Ok(Response::BranchList(list)) => {
+                if json {
+                    // JSON output
+                    let branches: Vec<serde_json::Value> = list
+                        .branches
+                        .iter()
+                        .map(|b| {
+                            let id = String::from_utf8_lossy(&b.id).into_owned();
+                            let name =
+                                b.name.as_ref().map(|n| String::from_utf8_lossy(n).into_owned());
+                            serde_json::json!({
+                                "id": id,
+                                "name": name
+                            })
+                        })
+                        .collect();
+                    #[allow(clippy::disallowed_methods)]
+                    {
+                        println!("{}", serde_json::to_string_pretty(&branches)?);
+                    }
+                } else {
+                    // Human-readable output
+                    if list.branches.is_empty() {
+                        tracing::info!(target: "ah-cli", "No branches found");
+                    } else {
+                        tracing::info!(target: "ah-cli", "Branches:");
+                        for branch in &list.branches {
+                            let id = String::from_utf8_lossy(&branch.id);
+                            let name = branch
+                                .name
+                                .as_ref()
+                                .map(|n| String::from_utf8_lossy(n).into_owned())
+                                .unwrap_or_else(|| "-".to_string());
+                            tracing::info!(target: "ah-cli", "  BRANCH\t{}\t{}", id, name);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Ok(Response::Error(err)) => Err(anyhow!(
+                "branch_list failed: {} (errno={})",
+                String::from_utf8_lossy(&err.error),
+                err.code.unwrap_or_default()
+            )),
+            Ok(other) => Err(anyhow!("unexpected response: {:?}", other)),
+            Err(e) => Err(anyhow!("control request failed: {}", e)),
         }
     }
 
@@ -679,178 +626,166 @@ impl AgentFsCommands {
         mount: Option<PathBuf>,
         command: Vec<String>,
     ) -> Result<()> {
-        #[cfg(feature = "agentfs")]
+        if command.is_empty() {
+            return Err(anyhow!("No command specified to execute"));
+        }
+
+        let mount_point = Self::get_mount_point(mount);
+        let control_path = mount_point.join(".agentfs").join("control");
+
+        if !control_path.exists() {
+            return Err(anyhow!(
+                "AgentFS control file not found at {:?}. Is the filesystem mounted?",
+                control_path
+            ));
+        }
+
+        // M9: Use path-based access to the branch directory
+        // The branch directory is accessible at /mount/branches/<id>/
+        let branch_path = mount_point.join("branches").join(&branch_id);
+
+        if !branch_path.exists() {
+            return Err(anyhow!(
+                "Branch directory not found at {:?}. Does branch '{}' exist?",
+                branch_path,
+                branch_id
+            ));
+        }
+
+        // M12: Full sandbox integration for process isolation
+        // On Linux, use sandbox-core to create isolated namespaces
+        // On macOS, use ah-sandbox-macos for sandbox-exec integration
+        #[cfg(target_os = "linux")]
         {
-            if command.is_empty() {
-                return Err(anyhow!("No command specified to execute"));
-            }
+            use sandbox_core::namespaces::NamespaceConfig;
+            use sandbox_core::{ProcessConfig, Sandbox};
 
-            let mount_point = Self::get_mount_point(mount);
-            let control_path = mount_point.join(".agentfs").join("control");
+            debug!(
+                "Executing command in sandboxed branch: {:?} (branch_path: {:?})",
+                command, branch_path
+            );
 
-            if !control_path.exists() {
-                return Err(anyhow!(
-                    "AgentFS control file not found at {:?}. Is the filesystem mounted?",
-                    control_path
-                ));
-            }
+            // Configure the sandbox with namespace isolation
+            let namespace_config = NamespaceConfig {
+                user_ns: true,  // Enable user namespace for unprivileged operation
+                mount_ns: true, // Enable mount namespace for filesystem isolation
+                pid_ns: true,   // Enable PID namespace for process isolation
+                uts_ns: true,   // Enable UTS namespace for hostname isolation
+                ipc_ns: true,   // Enable IPC namespace for IPC isolation
+                net_ns: true,   // Enable network namespace for network isolation
+                time_ns: false, // Optional, not needed for branch isolation
+                uid_map: None,  // Use default mapping (current user -> root in ns)
+                gid_map: None,  // Use default mapping (current group -> root in ns)
+            };
 
-            // M9: Use path-based access to the branch directory
-            // The branch directory is accessible at /mount/branches/<id>/
-            let branch_path = mount_point.join("branches").join(&branch_id);
+            // Configure the process to run with the branch directory as working directory
+            let process_config = ProcessConfig {
+                command: command.clone(),
+                working_dir: Some(branch_path.to_string_lossy().to_string()),
+                env: std::env::vars().collect(), // Inherit environment variables
+                tmpfs_size: Some("256m".to_string()), // Isolated /tmp
+                net_isolation: true,             // Enable network isolation
+                allow_internet: false,           // No internet by default
+                agentfs_overlay: None,           // Branch path is already the AgentFS mount
+                allow_containers: false,         // Container workloads disabled by default
+                init_files: vec![],
+            };
 
-            if !branch_path.exists() {
-                return Err(anyhow!(
-                    "Branch directory not found at {:?}. Does branch '{}' exist?",
-                    branch_path,
-                    branch_id
-                ));
-            }
+            // Create and execute the sandbox
+            let mut sandbox = Sandbox::with_namespace_config(namespace_config)
+                .with_process_config(process_config);
 
-            // M12: Full sandbox integration for process isolation
-            // On Linux, use sandbox-core to create isolated namespaces
-            // On macOS, use ah-sandbox-macos for sandbox-exec integration
-            #[cfg(target_os = "linux")]
-            {
-                use sandbox_core::namespaces::NamespaceConfig;
-                use sandbox_core::{ProcessConfig, Sandbox};
+            // Execute the process in the sandbox
+            // This will fork, create namespaces, and exec the command
+            sandbox
+                .exec_process()
+                .await
+                .map_err(|e| anyhow!("Sandbox execution failed: {}", e))?;
 
-                debug!(
-                    "Executing command in sandboxed branch: {:?} (branch_path: {:?})",
-                    command, branch_path
-                );
+            Ok(())
+        }
 
-                // Configure the sandbox with namespace isolation
-                let namespace_config = NamespaceConfig {
-                    user_ns: true,  // Enable user namespace for unprivileged operation
-                    mount_ns: true, // Enable mount namespace for filesystem isolation
-                    pid_ns: true,   // Enable PID namespace for process isolation
-                    uts_ns: true,   // Enable UTS namespace for hostname isolation
-                    ipc_ns: true,   // Enable IPC namespace for IPC isolation
-                    net_ns: true,   // Enable network namespace for network isolation
-                    time_ns: false, // Optional, not needed for branch isolation
-                    uid_map: None,  // Use default mapping (current user -> root in ns)
-                    gid_map: None,  // Use default mapping (current group -> root in ns)
-                };
+        #[cfg(target_os = "macos")]
+        {
+            use ah_sandbox_macos::SbplBuilder;
+            use std::process::Command;
 
-                // Configure the process to run with the branch directory as working directory
-                let process_config = ProcessConfig {
-                    command: command.clone(),
-                    working_dir: Some(branch_path.to_string_lossy().to_string()),
-                    env: std::env::vars().collect(), // Inherit environment variables
-                    tmpfs_size: Some("256m".to_string()), // Isolated /tmp
-                    net_isolation: true,             // Enable network isolation
-                    allow_internet: false,           // No internet by default
-                    agentfs_overlay: None,           // Branch path is already the AgentFS mount
-                    allow_containers: false,         // Container workloads disabled by default
-                    init_files: vec![],
-                };
+            debug!(
+                "Executing command with macOS sandbox in branch: {:?} (branch_path: {:?})",
+                command, branch_path
+            );
 
-                // Create and execute the sandbox
-                let mut sandbox = Sandbox::with_namespace_config(namespace_config)
-                    .with_process_config(process_config);
+            // Build Seatbelt profile for macOS sandboxing
+            // Allow read/write access to the branch directory
+            let _profile = SbplBuilder::new()
+                .allow_read_subpath(branch_path.to_string_lossy().to_string())
+                .allow_write_subpath(branch_path.to_string_lossy().to_string())
+                .allow_exec_subpath("/bin")
+                .allow_exec_subpath("/usr/bin")
+                .allow_process_fork()
+                .allow_sysctl_read(true)
+                .build();
 
-                // Execute the process in the sandbox
-                // This will fork, create namespaces, and exec the command
-                sandbox
-                    .exec_process()
-                    .await
-                    .map_err(|e| anyhow!("Sandbox execution failed: {}", e))?;
+            // Apply the sandbox profile before executing the command
+            // Note: This requires the ah-macos-launcher binary for proper sandbox-exec integration
+            // For now, we fall back to simple execution with cwd set to branch directory
+            // Full sandbox-exec integration is tracked in the sandbox implementation
 
+            let program = &command[0];
+            let args = if command.len() > 1 {
+                &command[1..]
+            } else {
+                &[]
+            };
+
+            // TODO: Integrate with ah-macos-launcher for full sandbox-exec support
+            // For M12, we use basic process isolation with working directory
+            let status = Command::new(program)
+                .args(args)
+                .current_dir(&branch_path)
+                .status()
+                .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
+
+            if status.success() {
                 Ok(())
-            }
-
-            #[cfg(target_os = "macos")]
-            {
-                use ah_sandbox_macos::SbplBuilder;
-                use std::process::Command;
-
-                debug!(
-                    "Executing command with macOS sandbox in branch: {:?} (branch_path: {:?})",
-                    command, branch_path
-                );
-
-                // Build Seatbelt profile for macOS sandboxing
-                // Allow read/write access to the branch directory
-                let _profile = SbplBuilder::new()
-                    .allow_read_subpath(branch_path.to_string_lossy().to_string())
-                    .allow_write_subpath(branch_path.to_string_lossy().to_string())
-                    .allow_exec_subpath("/bin")
-                    .allow_exec_subpath("/usr/bin")
-                    .allow_process_fork()
-                    .allow_sysctl_read(true)
-                    .build();
-
-                // Apply the sandbox profile before executing the command
-                // Note: This requires the ah-macos-launcher binary for proper sandbox-exec integration
-                // For now, we fall back to simple execution with cwd set to branch directory
-                // Full sandbox-exec integration is tracked in the sandbox implementation
-
-                let program = &command[0];
-                let args = if command.len() > 1 {
-                    &command[1..]
-                } else {
-                    &[]
-                };
-
-                // TODO: Integrate with ah-macos-launcher for full sandbox-exec support
-                // For M12, we use basic process isolation with working directory
-                let status = Command::new(program)
-                    .args(args)
-                    .current_dir(&branch_path)
-                    .status()
-                    .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
-
-                if status.success() {
-                    Ok(())
-                } else {
-                    let code = status.code().unwrap_or(1);
-                    Err(anyhow!("command exited with status {}", code))
-                }
-            }
-
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            {
-                use std::process::Command;
-
-                // On other platforms, fall back to simple execution
-                debug!(
-                    "Executing command without sandbox (unsupported platform): {:?}",
-                    command
-                );
-
-                let program = &command[0];
-                let args = if command.len() > 1 {
-                    &command[1..]
-                } else {
-                    &[]
-                };
-
-                let status = Command::new(program)
-                    .args(args)
-                    .current_dir(&branch_path)
-                    .status()
-                    .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
-
-                if status.success() {
-                    Ok(())
-                } else {
-                    let code = status.code().unwrap_or(1);
-                    Err(anyhow!("command exited with status {}", code))
-                }
+            } else {
+                let code = status.code().unwrap_or(1);
+                Err(anyhow!("command exited with status {}", code))
             }
         }
 
-        #[cfg(not(feature = "agentfs"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
-            let _ = (branch_id, mount, command);
-            Err(anyhow::anyhow!(
-                "AgentFS support not compiled in; enable the 'agentfs' feature"
-            ))
+            use std::process::Command;
+
+            // On other platforms, fall back to simple execution
+            debug!(
+                "Executing command without sandbox (unsupported platform): {:?}",
+                command
+            );
+
+            let program = &command[0];
+            let args = if command.len() > 1 {
+                &command[1..]
+            } else {
+                &[]
+            };
+
+            let status = Command::new(program)
+                .args(args)
+                .current_dir(&branch_path)
+                .status()
+                .map_err(|e| anyhow!("failed to execute command '{}': {}", program, e))?;
+
+            if status.success() {
+                Ok(())
+            } else {
+                let code = status.code().unwrap_or(1);
+                Err(anyhow!("command exited with status {}", code))
+            }
         }
     }
 
-    #[cfg(feature = "agentfs")]
     async fn interpose_get(mount: Option<PathBuf>) -> Result<()> {
         let mount_point =
             mount.ok_or_else(|| anyhow!("Mount point is required for interpose operations"))?;
@@ -888,7 +823,6 @@ impl AgentFsCommands {
         Ok(())
     }
 
-    #[cfg(feature = "agentfs")]
     async fn interpose_set(
         mount: Option<PathBuf>,
         enabled: Option<bool>,

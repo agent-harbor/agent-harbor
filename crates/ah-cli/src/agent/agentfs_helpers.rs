@@ -55,7 +55,6 @@ pub struct BranchInfo {
 }
 
 /// Fetch the list of branches from the AgentFS daemon.
-#[cfg(feature = "agentfs")]
 pub async fn fetch_branch_list(mount: Option<PathBuf>) -> Result<Vec<BranchInfo>> {
     use crate::transport::{ControlTransport, build_branch_list_request, send_control_request};
 
@@ -85,13 +84,6 @@ pub async fn fetch_branch_list(mount: Option<PathBuf>) -> Result<Vec<BranchInfo>
         Ok(other) => Err(anyhow::anyhow!("unexpected response: {:?}", other)),
         Err(e) => Err(anyhow::anyhow!("control request failed: {}", e)),
     }
-}
-
-#[cfg(not(feature = "agentfs"))]
-pub async fn fetch_branch_list(_mount: Option<PathBuf>) -> Result<Vec<BranchInfo>> {
-    Err(anyhow::anyhow!(
-        "AgentFS support not compiled in; enable the 'agentfs' feature"
-    ))
 }
 
 /// Resolve the branch directory path within the AgentFS mount.

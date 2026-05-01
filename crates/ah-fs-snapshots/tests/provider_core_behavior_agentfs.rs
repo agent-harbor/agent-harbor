@@ -6,16 +6,16 @@
 //! interpose shim is active by launching the harness driver in a child
 //! process.
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use ah_logging::test_utils::strip_ansi_codes;
 // FuseHarness is now available on both Linux and macOS
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use fs_snapshots_test_harness::agentfs;
-#[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_driver_exists;
 use std::io::{self, Write};
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use {
     fs_snapshots_test_harness::assert_interpose_shim_exists,
     std::env,
@@ -23,10 +23,10 @@ use {
     std::process::Command as StdCommand,
 };
 
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 use {std::env, std::process::Command as StdCommand};
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempfile::TempDir {
     use ah_fs_snapshots_daemon::client::DaemonClient;
     use tracing::{info, warn};
@@ -75,7 +75,7 @@ fn configure_agentfs_env(command: &mut StdCommand, _driver_path: &Path) -> tempf
 }
 
 /// Tests AgentFS provider core behavior via subprocess harness on macOS.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn provider_core_behavior_agentfs() {
@@ -240,7 +240,7 @@ fn provider_core_behavior_agentfs() {
 }
 
 /// Tests AgentFS provider core behavior via FUSE harness on Linux.
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn provider_core_behavior_agentfs() {
@@ -334,7 +334,7 @@ fn provider_core_behavior_agentfs() {
 /// - File read/write on the control file to pass framed messages
 ///
 /// Until an alternative is implemented, use interpose mode on macOS instead.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs_fuse)]
 #[test]
 fn provider_core_behavior_agentfs_fuse() {
@@ -507,12 +507,12 @@ fn provider_core_behavior_agentfs_fuse() {
 }
 
 /// Stub for AgentFS provider core test on unsupported platforms.
-#[cfg(not(all(feature = "agentfs", any(target_os = "macos", target_os = "linux"))))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[test]
 fn provider_core_behavior_agentfs() {
     let _ = writeln!(
         io::stdout(),
-        "Skipping AgentFS provider core behaviour test: agentfs feature disabled or unsupported platform"
+        "Skipping AgentFS provider core behaviour test: unsupported platform"
     );
 }
 
@@ -522,7 +522,7 @@ fn provider_core_behavior_agentfs() {
 /// The control path is resolved from:
 /// 1. `AGENTFS_CONTROL_PATH` env var
 /// 2. `<cwd>\\.agentfs\\control`
-#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 #[test]
 fn provider_core_behavior_agentfs_windows() {
     use ah_fs_snapshots::{AgentFsProvider, FsSnapshotProvider};
@@ -594,7 +594,7 @@ Set AGENTFS_CONTROL_PATH or run inside a WinFSP AgentFS mount.",
         .expect("cleanup should succeed for initial workspace");
 }
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn extract_path_from_line(line: &str) -> PathBuf {
     let path_str = line
         .split_once(':')
@@ -604,7 +604,7 @@ fn extract_path_from_line(line: &str) -> PathBuf {
     PathBuf::from(path_str)
 }
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 fn is_directory_empty(path: &Path) -> bool {
     match std::fs::read_dir(path) {
         Ok(mut entries) => entries.next().is_none(),

@@ -1524,9 +1524,6 @@ pub async fn prepare_workspace_with_fallback(
     agentfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
 ) -> Result<PreparedWorkspace> {
-    #[cfg(not(feature = "agentfs"))]
-    let _ = (agentfs_socket, branch_id);
-
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
     match fs_provider {
@@ -1540,226 +1537,155 @@ pub async fn prepare_workspace_with_fallback(
             });
         }
         FsProviderArg::Agentfs => {
-            #[cfg(feature = "agentfs")]
+            // F16: Enhanced telemetry for AgentFS provider selection
+            tracing::info!(
+                target: "ah::sandbox::agentfs",
+                provider_requested = "agentfs",
+                workspace_path = %workspace_path.display(),
+                platform = std::env::consts::OS,
+                "AgentFS provider explicitly requested for sandbox"
+            );
+
+            let provider = ah_fs_snapshots::AgentFsProvider::new();
+
+            // Hint the interpose daemon to place its runtime/socket inside the prepared
+            // Create a workspace-local runtime directory for any auxiliary files, but do NOT
+            // create a symlink for the socket or override AGENTFS_INTERPOSE_SOCKET.
+            // macOS has a 104-character limit on Unix domain socket paths, and workspace-
+            // local paths often exceed this limit. We preserve the actual daemon socket path.
+            #[cfg(target_os = "macos")]
             {
-                // F16: Enhanced telemetry for AgentFS provider selection
-                tracing::info!(
-                    target: "ah::sandbox::agentfs",
-                    provider_requested = "agentfs",
-                    workspace_path = %workspace_path.display(),
-                    platform = std::env::consts::OS,
-                    "AgentFS provider explicitly requested for sandbox"
-                );
-
-                let provider = ah_fs_snapshots::AgentFsProvider::new();
-
-                // Hint the interpose daemon to place its runtime/socket inside the prepared
-                // Create a workspace-local runtime directory for any auxiliary files, but do NOT
-                // create a symlink for the socket or override AGENTFS_INTERPOSE_SOCKET.
-                // macOS has a 104-character limit on Unix domain socket paths, and workspace-
-                // local paths often exceed this limit. We preserve the actual daemon socket path.
-                #[cfg(target_os = "macos")]
-                {
-                    use std::fs;
-                    let hinted_runtime = workspace_path.join(".agentfs-runtime");
-                    if let Err(err) = fs::create_dir_all(&hinted_runtime) {
-                        tracing::warn!(
-                            error = %err,
-                            path = %hinted_runtime.display(),
-                            "Failed to create AgentFS runtime directory"
-                        );
-                    } else {
-                        // Only set runtime dir, NOT socket path (preserve actual daemon socket)
-                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
-                        if let Ok(socket) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
-                            tracing::info!(
-                                runtime_dir = %hinted_runtime.display(),
-                                socket = %socket,
-                                socket_len = socket.len(),
-                                "Using actual socket path (no symlink, avoids 104-char limit)"
-                            );
-                        }
-                    }
-                }
-
-                if let Some(socket_path) = agentfs_socket {
-                    let effective_socket: PathBuf = socket_path.to_path_buf();
-
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        // Export the supplied socket so downstream steps (hints, shim) see it.
-                        std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
-                        if let Some(parent) = effective_socket.parent() {
-                            std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
-                        }
-                    }
-                    let effective_socket =
-                        normalize_agentfs_control_endpoint(workspace_path, &effective_socket);
-
-                    #[cfg(target_os = "windows")]
-                    {
-                        std::env::set_var("AGENTFS_CONTROL_PATH", &effective_socket);
-                    }
-
-                    // Use existing daemon socket
-                    tracing::info!(
-                        target: "ah::sandbox::agentfs",
-                        socket = %effective_socket.display(),
-                        transport = if cfg!(target_os = "linux") {
-                            "fuse"
-                        } else if cfg!(target_os = "windows") {
-                            "winfsp"
-                        } else {
-                            "interpose"
-                        },
-                        "Connecting to existing AgentFS control endpoint"
+                use std::fs;
+                let hinted_runtime = workspace_path.join(".agentfs-runtime");
+                if let Err(err) = fs::create_dir_all(&hinted_runtime) {
+                    tracing::warn!(
+                        error = %err,
+                        path = %hinted_runtime.display(),
+                        "Failed to create AgentFS runtime directory"
                     );
-                    let mode = WorkingCopyMode::CowOverlay; // Default for socket reuse
-                    match provider.prepare_writable_workspace_with_socket(
-                        workspace_path,
-                        mode,
-                        &effective_socket,
-                    ) {
-                        Ok(workspace) => {
-                            // Propagate the actual socket/runtime into the parent env so the
-                            // shim sees it even if the original env lacked these vars.
-                            #[cfg(not(target_os = "windows"))]
-                            {
-                                if effective_socket != socket_path {
-                                    std::env::set_var(
-                                        "AGENTFS_INTERPOSE_SOCKET",
-                                        &effective_socket,
-                                    );
-                                }
-                                if let Some(parent) = effective_socket.parent() {
-                                    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
-                                }
-                            }
-                            tracing::info!(
-                                target: "ah::sandbox::agentfs",
-                                provider = "AgentFS",
-                                mode = ?mode,
-                                agentfs_socket = %socket_path.display(),
-                                exec_path = %workspace.exec_path.display(),
-                                cleanup_token = %workspace.cleanup_token,
-                                transport = if cfg!(target_os = "linux") {
-                                    "fuse"
-                                } else if cfg!(target_os = "windows") {
-                                    "winfsp"
-                                } else {
-                                    "interpose"
-                                },
-                                "Successfully prepared AgentFS workspace with existing control endpoint"
-                            );
-                            return Ok(workspace);
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                target: "ah::sandbox::agentfs",
-                                socket = %socket_path.display(),
-                                error = %e,
-                                "Failed to prepare AgentFS workspace with existing daemon"
-                            );
-                        }
-                    }
                 } else {
-                    // Auto-discover daemon or start new one
-                    tracing::debug!(
-                        target: "ah::sandbox::agentfs",
-                        "Detecting AgentFS capabilities for workspace"
-                    );
-                    let capabilities = provider.detect_capabilities(workspace_path);
-
-                    tracing::info!(
-                        target: "ah::sandbox::agentfs",
-                        capability_score = capabilities.score,
-                        supports_cow_overlay = capabilities.supports_cow_overlay,
-                        notes = ?capabilities.notes,
-                        "AgentFS capability detection completed"
-                    );
-
-                    if capabilities.score > 0 {
-                        let mode = WorkingCopyMode::Isolated;
-                        tracing::debug!(
-                            target: "ah::sandbox::agentfs",
-                            mode = ?mode,
-                            branch_id = ?branch_id,
-                            "Trying AgentFS workspace preparation mode"
+                    // Only set runtime dir, NOT socket path (preserve actual daemon socket)
+                    std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", &hinted_runtime);
+                    if let Ok(socket) = std::env::var("AGENTFS_INTERPOSE_SOCKET") {
+                        tracing::info!(
+                            runtime_dir = %hinted_runtime.display(),
+                            socket = %socket,
+                            socket_len = socket.len(),
+                            "Using actual socket path (no symlink, avoids 104-char limit)"
                         );
-
-                        // Use branch reuse if a branch_id was provided
-                        let result = if let Some(existing_branch) = branch_id {
-                            tracing::info!(
-                                target: "ah::sandbox::agentfs",
-                                branch_id = %existing_branch,
-                                "Reusing existing AgentFS branch for persistence"
-                            );
-                            provider.prepare_writable_workspace_with_branch(
-                                workspace_path,
-                                mode,
-                                existing_branch,
-                            )
-                        } else {
-                            provider.prepare_writable_workspace(workspace_path, mode)
-                        };
-
-                        match result {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    target: "ah::sandbox::agentfs",
-                                    provider = "AgentFS",
-                                    mode = ?workspace.working_copy,
-                                    exec_path = %workspace.exec_path.display(),
-                                    cleanup_token = %workspace.cleanup_token,
-                                    transport = if cfg!(target_os = "linux") {
-                                        "fuse"
-                                    } else if cfg!(target_os = "windows") {
-                                        "winfsp"
-                                    } else {
-                                        "interpose"
-                                    },
-                                    branch_reused = branch_id.is_some(),
-                                    "Successfully prepared AgentFS sandbox workspace"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                return Err(anyhow::anyhow!("AgentFS provider failed: {err}"));
-                            }
-                        }
                     }
                 }
-                return Err(anyhow::anyhow!(
-                    "AgentFS provider explicitly requested but not available or failed to initialize. \
-                     Check that an AgentFS control endpoint is available for this platform \
-                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentfs\\control)."
-                ));
             }
-            #[cfg(not(feature = "agentfs"))]
-            {
-                return Err(anyhow::anyhow!(
-                    "AgentFS provider requested but not compiled (missing 'agentfs' feature)"
-                ));
-            }
-        }
-        FsProviderArg::AgentfsFuse => {
-            #[cfg(feature = "agentfs")]
-            {
+
+            if let Some(socket_path) = agentfs_socket {
+                let effective_socket: PathBuf = socket_path.to_path_buf();
+
+                #[cfg(not(target_os = "windows"))]
+                {
+                    // Export the supplied socket so downstream steps (hints, shim) see it.
+                    std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                    if let Some(parent) = effective_socket.parent() {
+                        std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                    }
+                }
+                let effective_socket =
+                    normalize_agentfs_control_endpoint(workspace_path, &effective_socket);
+
+                #[cfg(target_os = "windows")]
+                {
+                    std::env::set_var("AGENTFS_CONTROL_PATH", &effective_socket);
+                }
+
+                // Use existing daemon socket
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
-                    provider_requested = "agentfs-fuse",
-                    workspace_path = %workspace_path.display(),
-                    platform = std::env::consts::OS,
-                    "AgentFS FUSE mode explicitly requested for sandbox"
+                    socket = %effective_socket.display(),
+                    transport = if cfg!(target_os = "linux") {
+                        "fuse"
+                    } else if cfg!(target_os = "windows") {
+                        "winfsp"
+                    } else {
+                        "interpose"
+                    },
+                    "Connecting to existing AgentFS control endpoint"
                 );
-
-                let provider =
-                    ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+                let mode = WorkingCopyMode::CowOverlay; // Default for socket reuse
+                match provider.prepare_writable_workspace_with_socket(
+                    workspace_path,
+                    mode,
+                    &effective_socket,
+                ) {
+                    Ok(workspace) => {
+                        // Propagate the actual socket/runtime into the parent env so the
+                        // shim sees it even if the original env lacked these vars.
+                        #[cfg(not(target_os = "windows"))]
+                        {
+                            if effective_socket != socket_path {
+                                std::env::set_var("AGENTFS_INTERPOSE_SOCKET", &effective_socket);
+                            }
+                            if let Some(parent) = effective_socket.parent() {
+                                std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", parent);
+                            }
+                        }
+                        tracing::info!(
+                            target: "ah::sandbox::agentfs",
+                            provider = "AgentFS",
+                            mode = ?mode,
+                            agentfs_socket = %socket_path.display(),
+                            exec_path = %workspace.exec_path.display(),
+                            cleanup_token = %workspace.cleanup_token,
+                            transport = if cfg!(target_os = "linux") {
+                                "fuse"
+                            } else if cfg!(target_os = "windows") {
+                                "winfsp"
+                            } else {
+                                "interpose"
+                            },
+                            "Successfully prepared AgentFS workspace with existing control endpoint"
+                        );
+                        return Ok(workspace);
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "ah::sandbox::agentfs",
+                            socket = %socket_path.display(),
+                            error = %e,
+                            "Failed to prepare AgentFS workspace with existing daemon"
+                        );
+                    }
+                }
+            } else {
+                // Auto-discover daemon or start new one
+                tracing::debug!(
+                    target: "ah::sandbox::agentfs",
+                    "Detecting AgentFS capabilities for workspace"
+                );
                 let capabilities = provider.detect_capabilities(workspace_path);
 
+                tracing::info!(
+                    target: "ah::sandbox::agentfs",
+                    capability_score = capabilities.score,
+                    supports_cow_overlay = capabilities.supports_cow_overlay,
+                    notes = ?capabilities.notes,
+                    "AgentFS capability detection completed"
+                );
+
                 if capabilities.score > 0 {
-                    let mode = WorkingCopyMode::CowOverlay;
+                    let mode = WorkingCopyMode::Isolated;
+                    tracing::debug!(
+                        target: "ah::sandbox::agentfs",
+                        mode = ?mode,
+                        branch_id = ?branch_id,
+                        "Trying AgentFS workspace preparation mode"
+                    );
+
+                    // Use branch reuse if a branch_id was provided
                     let result = if let Some(existing_branch) = branch_id {
+                        tracing::info!(
+                            target: "ah::sandbox::agentfs",
+                            branch_id = %existing_branch,
+                            "Reusing existing AgentFS branch for persistence"
+                        );
                         provider.prepare_writable_workspace_with_branch(
                             workspace_path,
                             mode,
@@ -1773,40 +1699,87 @@ pub async fn prepare_workspace_with_fallback(
                         Ok(workspace) => {
                             tracing::info!(
                                 target: "ah::sandbox::agentfs",
-                                provider = "AgentFS-FUSE",
-                                mode = ?mode,
+                                provider = "AgentFS",
+                                mode = ?workspace.working_copy,
                                 exec_path = %workspace.exec_path.display(),
-                                "Successfully prepared AgentFS FUSE workspace"
+                                cleanup_token = %workspace.cleanup_token,
+                                transport = if cfg!(target_os = "linux") {
+                                    "fuse"
+                                } else if cfg!(target_os = "windows") {
+                                    "winfsp"
+                                } else {
+                                    "interpose"
+                                },
+                                branch_reused = branch_id.is_some(),
+                                "Successfully prepared AgentFS sandbox workspace"
                             );
                             return Ok(workspace);
                         }
                         Err(err) => {
-                            tracing::error!(
-                                target: "ah::sandbox::agentfs",
-                                error = %err,
-                                "AgentFS FUSE mode failed"
-                            );
+                            return Err(anyhow::anyhow!("AgentFS provider failed: {err}"));
                         }
                     }
                 }
-                return Err(anyhow::anyhow!(
-                    "AgentFS FUSE mode explicitly requested but failed. \
+            }
+            return Err(anyhow::anyhow!(
+                "AgentFS provider explicitly requested but not available or failed to initialize. \
+                     Check that an AgentFS control endpoint is available for this platform \
+                     (for Windows WinFSP mounts, this is typically <drive>:\\.agentfs\\control)."
+            ));
+        }
+        FsProviderArg::AgentfsFuse => {
+            tracing::info!(
+                target: "ah::sandbox::agentfs",
+                provider_requested = "agentfs-fuse",
+                workspace_path = %workspace_path.display(),
+                platform = std::env::consts::OS,
+                "AgentFS FUSE mode explicitly requested for sandbox"
+            );
+
+            let provider =
+                ah_fs_snapshots::AgentFsProvider::with_mode(ah_fs_snapshots::AgentFsMode::Fuse);
+            let capabilities = provider.detect_capabilities(workspace_path);
+
+            if capabilities.score > 0 {
+                let mode = WorkingCopyMode::CowOverlay;
+                let result = if let Some(existing_branch) = branch_id {
+                    provider.prepare_writable_workspace_with_branch(
+                        workspace_path,
+                        mode,
+                        existing_branch,
+                    )
+                } else {
+                    provider.prepare_writable_workspace(workspace_path, mode)
+                };
+
+                match result {
+                    Ok(workspace) => {
+                        tracing::info!(
+                            target: "ah::sandbox::agentfs",
+                            provider = "AgentFS-FUSE",
+                            mode = ?mode,
+                            exec_path = %workspace.exec_path.display(),
+                            "Successfully prepared AgentFS FUSE workspace"
+                        );
+                        return Ok(workspace);
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            target: "ah::sandbox::agentfs",
+                            error = %err,
+                            "AgentFS FUSE mode failed"
+                        );
+                    }
+                }
+            }
+            return Err(anyhow::anyhow!(
+                "AgentFS FUSE mode explicitly requested but failed. \
                      On macOS, ensure macFUSE is installed and a FUSE mount is active. \
                      On Linux, ensure libfuse is available."
-                ));
-            }
-            #[cfg(not(feature = "agentfs"))]
-            {
-                return Err(anyhow::anyhow!(
-                    "AgentFS FUSE provider requested but not compiled (missing 'agentfs' feature)"
-                ));
-            }
+            ));
         }
         FsProviderArg::AgentfsInterpose => {
-            #[cfg(all(
-                feature = "agentfs",
-                any(target_os = "macos", target_os = "linux", target_os = "windows")
-            ))]
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             {
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
@@ -1857,24 +1830,15 @@ pub async fn prepare_workspace_with_fallback(
                      Ensure the AgentFS daemon is running: just start-ah-fs-snapshots-daemon"
                 ));
             }
-            #[cfg(all(
-                feature = "agentfs",
-                not(any(target_os = "macos", target_os = "linux", target_os = "windows"))
-            ))]
+            #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
                 return Err(anyhow::anyhow!(
                     "AgentFS interpose mode is not supported on this platform."
                 ));
             }
-            #[cfg(not(feature = "agentfs"))]
-            {
-                return Err(anyhow::anyhow!(
-                    "AgentFS interpose provider requested but not compiled (missing 'agentfs' feature)"
-                ));
-            }
         }
         FsProviderArg::AgentfsFskit => {
-            #[cfg(all(feature = "agentfs", target_os = "macos"))]
+            #[cfg(target_os = "macos")]
             {
                 tracing::info!(
                     target: "ah::sandbox::agentfs",
@@ -1926,17 +1890,11 @@ pub async fn prepare_workspace_with_fallback(
                      in System Settings → General → Login Items & Extensions → File System Extensions."
                 ));
             }
-            #[cfg(all(feature = "agentfs", not(target_os = "macos")))]
+            #[cfg(not(target_os = "macos"))]
             {
                 return Err(anyhow::anyhow!(
                     "AgentFS FSKit mode is only supported on macOS 15.4+. \
                      Use --fs-snapshots=agentfs-fuse on Linux."
-                ));
-            }
-            #[cfg(not(feature = "agentfs"))]
-            {
-                return Err(anyhow::anyhow!(
-                    "AgentFS FSKit provider requested but not compiled (missing 'agentfs' feature)"
                 ));
             }
         }
@@ -2124,7 +2082,6 @@ pub async fn prepare_workspace_with_fallback(
                 "Auto-detecting best available filesystem snapshot provider"
             );
 
-            #[cfg(feature = "agentfs")]
             {
                 tracing::debug!(
                     target: "ah::sandbox::agentfs",
@@ -3968,7 +3925,6 @@ fn derive_mount_point_from_socket(socket: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Normalize an AgentFS control endpoint path for the current platform.
-#[cfg(feature = "agentfs")]
 fn normalize_agentfs_control_endpoint(workspace_path: &Path, endpoint: &Path) -> PathBuf {
     #[cfg(target_os = "linux")]
     {

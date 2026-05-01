@@ -12,7 +12,6 @@ use std::path::Path;
 
 pub mod fs_snapshots_config;
 
-#[cfg(feature = "agentfs")]
 mod agentfs;
 
 #[cfg(all(feature = "zfs", unix))]
@@ -26,7 +25,6 @@ mod btrfs;
 #[cfg(feature = "git")]
 mod git;
 
-#[cfg(feature = "agentfs")]
 pub use agentfs::{AgentFsMode, AgentFsProvider};
 
 #[cfg(all(feature = "zfs", unix))]
@@ -49,8 +47,7 @@ pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
     let mut best_provider: Option<Box<dyn FsSnapshotProvider>> = None;
     let mut best_score = 0;
 
-    // Check AgentFS provider if feature is enabled
-    #[cfg(feature = "agentfs")]
+    // Check AgentFS provider
     {
         let agentfs_provider = AgentFsProvider::new();
         let capabilities = agentfs_provider.detect_capabilities(path);
@@ -136,18 +133,7 @@ pub fn provider_for_kind(
                 ));
             }
         }
-        SnapshotProviderKind::AgentFs => {
-            #[cfg(feature = "agentfs")]
-            {
-                Box::new(AgentFsProvider::new())
-            }
-            #[cfg(not(feature = "agentfs"))]
-            {
-                return Err(Error::provider(
-                    "AgentFS provider is not enabled in this build",
-                ));
-            }
-        }
+        SnapshotProviderKind::AgentFs => Box::new(AgentFsProvider::new()),
         SnapshotProviderKind::Git => {
             #[cfg(feature = "git")]
             {
