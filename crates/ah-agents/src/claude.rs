@@ -626,13 +626,28 @@ impl ClaudeAgent {
             .map(|v| v.version)
             .unwrap_or_else(|_| "1.0.0".to_string());
 
+        // Canonicalize repo_dir so the project key matches what Claude Code
+        // resolves internally. On macOS, /var/folders → /private/var/folders
+        // and a non-canonical key means the trust dialog still appears.
+        let canonical_repo_dir = repo_dir
+            .canonicalize()
+            .unwrap_or_else(|_| repo_dir.to_path_buf());
+
+        // Include the actual API key in the approved list so Claude Code
+        // doesn't show the "Do you want to use this API key?" dialog.
+        let config_api_key_approved: Vec<String> = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+            .map(|k| vec![k])
+            .unwrap_or_default();
+
         // Create comprehensive configuration matching manual-test-agent-start.py
         let config = serde_json::json!({
             "numStartups": 2,
             "installMethod": "unknown",
             "autoUpdates": false,
             "customApiKeyResponses": {
-                "approved": ["sk-your-api-key"],
+                "approved": config_api_key_approved,
                 "rejected": []
             },
             "promptQueueUseCount": 3,
@@ -643,7 +658,7 @@ impl ClaudeAgent {
             "firstStartTime": timestamp_iso,
             "userID": "",
             "projects": {
-                repo_dir.to_string_lossy().to_string(): {
+                canonical_repo_dir.to_string_lossy().to_string(): {
                     "allowedTools": [],
                     "history": [{
                         "display": "print the current time",
