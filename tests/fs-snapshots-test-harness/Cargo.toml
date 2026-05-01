@@ -15,9 +15,9 @@ path = "src/bin/driver.rs"
 
 [features]
 default = ["git"]
-zfs = ["ah-fs-snapshots-zfs"]
-btrfs = ["ah-fs-snapshots-btrfs"]
-git = ["ah-fs-snapshots-git"]
+git = []
+zfs = []
+btrfs = []
 
 [dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
@@ -54,20 +54,8 @@ path = "../../crates/agentfs-interpose-shim"
 [dependencies.ah-fs-snapshots]
 path = "../../crates/ah-fs-snapshots"
 
-[dependencies.ah-fs-snapshots-btrfs]
-path = "../../crates/ah-fs-snapshots-btrfs"
-optional = true
-
-[dependencies.ah-fs-snapshots-git]
-path = "../../crates/ah-fs-snapshots-git"
-optional = true
-
 [dependencies.ah-fs-snapshots-traits]
 path = "../../crates/ah-fs-snapshots-traits"
-
-[dependencies.ah-fs-snapshots-zfs]
-path = "../../crates/ah-fs-snapshots-zfs"
-optional = true
 
 [dev-dependencies]
 ah-logging = { workspace = true, features = ["test-utils"] }

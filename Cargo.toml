@@ -58,11 +58,8 @@ members = [
   "crates/ah-fleetctl",
   "crates/ah-followerd",
   "crates/ah-fs-snapshots",
-  "crates/ah-fs-snapshots-btrfs",
   "crates/ah-fs-snapshots-daemon",
-  "crates/ah-fs-snapshots-git",
   "crates/ah-fs-snapshots-traits",
-  "crates/ah-fs-snapshots-zfs",
   # Hang diagnosis for anti-halting system
   "crates/ah-hang-diag",
   # Test fixtures for hang diagnosis calibration
@@ -247,11 +244,8 @@ ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }
 ah-fleetctl = { path = "./crates/ah-fleetctl" }
 ah-followerd = { path = "./crates/ah-followerd" }
 ah-fs-snapshots = { path = "./crates/ah-fs-snapshots", default-features = false }
-ah-fs-snapshots-btrfs = { path = "./crates/ah-fs-snapshots-btrfs" }
 ah-fs-snapshots-daemon = { path = "./crates/ah-fs-snapshots-daemon" }
-ah-fs-snapshots-git = { path = "./crates/ah-fs-snapshots-git" }
 ah-fs-snapshots-traits = { path = "./crates/ah-fs-snapshots-traits" }
-ah-fs-snapshots-zfs = { path = "./crates/ah-fs-snapshots-zfs" }
 ah-hang-diag = { path = "./crates/ah-hang-diag" }
 ah-hang-diag-fixtures = { path = "./crates/ah-hang-diag-fixtures" }
 ah-harness-local = { path = "./tests/fleet-connectivity-harness-local" }

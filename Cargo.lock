@@ -739,11 +739,8 @@ dependencies = [
  "ah-fleetctl",
  "ah-followerd",
  "ah-fs-snapshots",
- "ah-fs-snapshots-btrfs",
  "ah-fs-snapshots-daemon",
- "ah-fs-snapshots-git",
  "ah-fs-snapshots-traits",
- "ah-fs-snapshots-zfs",
  "ah-identity-provider",
  "ah-ipc",
  "ah-lib-loader",
@@ -1264,13 +1261,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-fs-snapshots-btrfs"
-version = "0.2.0"
-dependencies = [
- "ah-fs-snapshots",
-]
-
-[[package]]
 name = "ah-fs-snapshots-daemon"
 version = "0.2.0"
 dependencies = [
@@ -1304,13 +1294,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ah-fs-snapshots-git"
-version = "0.2.0"
-dependencies = [
- "ah-fs-snapshots",
-]
-
-[[package]]
 name = "ah-fs-snapshots-traits"
 version = "0.2.0"
 dependencies = [
@@ -1322,13 +1305,6 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
-]
-
-[[package]]
-name = "ah-fs-snapshots-zfs"
-version = "0.2.0"
-dependencies = [
- "ah-fs-snapshots",
 ]
 
 [[package]]
@@ -5979,11 +5955,8 @@ dependencies = [
  "agentfs-e2e-tests",
  "agentfs-interpose-shim",
  "ah-fs-snapshots",
- "ah-fs-snapshots-btrfs",
  "ah-fs-snapshots-daemon",
- "ah-fs-snapshots-git",
  "ah-fs-snapshots-traits",
- "ah-fs-snapshots-zfs",
  "ah-logging",
  "ah-repo",
  "anyhow",
