@@ -255,19 +255,70 @@ impl TestHarness {
     async fn wait_for_status_bar(&mut self) -> anyhow::Result<()> {
         self.recorder.wait_for_render(15_000, 200).await?;
 
-        // Claude Code v2.1.77 shows a theme picker on first run even with
-        // pre-seeded settings.json. Dismiss it by pressing Enter.
-        let screen = self.recorder.screen_text();
-        if screen.contains("Choose the text style") || screen.contains("Let's get started") {
-            self.recorder.send("\r").await?;
-            tokio::time::sleep(Duration::from_millis(1000)).await;
-            self.recorder.drain_output(500).await?;
-        }
+        // Wait for Claude Code to actually produce output through the recorder.
+        // The status bar renders immediately but Claude's content takes a few
+        // seconds to start. We wait for ANY of: trust dialog, theme picker,
+        // or actual agent output (indicated by scroll position > 40 or non-blank lines).
+        //
+        // Claude Code shows interactive dialogs that need dismissing:
+        // 1. Workspace trust: "Do you trust the files in this folder?"
+        // 2. Theme picker: "Choose the text style that looks best"
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut dialog_dismissed = false;
+        loop {
+            self.recorder.drain_output(1000).await?;
+            let screen = self.recorder.screen_text();
 
-        self.recorder
-            .wait_for_text("Snapshots:", Duration::from_secs(30))
-            .await?;
-        Ok(())
+            // Dismiss workspace trust dialog ("Yes, I trust this folder")
+            if screen.contains("trust this folder") || screen.contains("Security guide") {
+                self.recorder.send("1\r").await?;
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                dialog_dismissed = true;
+                continue;
+            }
+
+            // Dismiss bypass permissions confirmation ("Yes, I accept")
+            if screen.contains("Bypass Permissions") || screen.contains("Yes, I accept") {
+                self.recorder.send("2\r").await?;
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                dialog_dismissed = true;
+                continue;
+            }
+
+            // Dismiss theme picker
+            if screen.contains("Choose the text style") || screen.contains("Let's get started") {
+                self.recorder.send("\r").await?;
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                dialog_dismissed = true;
+                continue;
+            }
+
+            // After dialogs are dismissed, wait for the Snapshots counter
+            if dialog_dismissed && screen.contains("Snapshots:") {
+                return Ok(());
+            }
+
+            // Also accept if we see Snapshots without dialog (already configured)
+            if screen.contains("Snapshots:") {
+                // Check if Claude content is visible (not just blank + status bar)
+                let non_blank_lines = screen.lines()
+                    .filter(|l| !l.trim().is_empty() && !l.contains("Scroll:"))
+                    .count();
+                if non_blank_lines > 2 || dialog_dismissed {
+                    return Ok(());
+                }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                anyhow::bail!(
+                    "Claude content not found within 60s. dialog_dismissed={}\nScreen:\n{}",
+                    dialog_dismissed,
+                    &screen[..screen.len().min(1000)]
+                );
+            }
+
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     /// Monitor the status bar region and wait until the snapshot counter changes.
