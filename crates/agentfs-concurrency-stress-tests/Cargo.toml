@@ -14,7 +14,7 @@ repository.workspace = true
 agentfs = { workspace = true }
 agentfs-client = { workspace = true }
 agentfs-core = { workspace = true }
-ah-fs-snapshots = { workspace = true, features = ["agentfs"] }
+ah-fs-snapshots = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 anyhow = { workspace = true }
 proptest = "1.5"

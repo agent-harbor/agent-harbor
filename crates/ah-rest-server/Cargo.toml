@@ -15,7 +15,6 @@ default = []
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
 git = ["ah-fs-snapshots/git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
 
 [dependencies]
 

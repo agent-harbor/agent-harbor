@@ -11,22 +11,16 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["git", "agentfs"]
-zfs = ["dep:ah-fs-snapshots-daemon"]
-btrfs = ["dep:ah-fs-snapshots-daemon"]
+default = ["git"]
+zfs = []
+btrfs = []
 git = []
-agentfs = [
-  "dep:ah-fs-snapshots-daemon",
-  "dep:agentfs-daemon",
-  "dep:agentfs-proto",
-  "dep:agentfs-e2e-tests",
-]
 
 [dependencies]
 
-agentfs-daemon = { workspace = true, optional = true }
-agentfs-e2e-tests = { workspace = true, optional = true }
-agentfs-proto = { workspace = true, optional = true }
+agentfs-daemon = { workspace = true }
+agentfs-e2e-tests = { workspace = true }
+agentfs-proto = { workspace = true }
 ah-domain-types = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"
@@ -59,7 +53,6 @@ fs-snapshots-test-harness = { workspace = true, features = [
   "git",
   "zfs",
   "btrfs",
-  "agentfs",
 ] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
@@ -75,7 +68,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-fs-snapshots-test-harness = { workspace = true, features = ["git", "agentfs"] }
+fs-snapshots-test-harness = { workspace = true, features = ["git"] }
 
 [target.'cfg(unix)'.dependencies]
-ah-fs-snapshots-daemon = { workspace = true, optional = true }
+ah-fs-snapshots-daemon = { workspace = true }
