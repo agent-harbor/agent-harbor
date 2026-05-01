@@ -301,7 +301,6 @@ const HISTORY_PRESETS: Record<PlaygroundArgs['rateHistoryShape'], number[] | und
 };
 
 export const Playground: StoryObj<PlaygroundArgs> = {
-  name: 'Playground',
   argTypes: {
     activeAgents: { control: { type: 'range', min: 0, max: 12, step: 1 } },
     tokensPerSec: { control: { type: 'range', min: 0, max: 300, step: 1 } },

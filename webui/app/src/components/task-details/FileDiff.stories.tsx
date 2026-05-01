@@ -215,7 +215,6 @@ export const WithNavigation: Story = {
  * onLoadFullFile callback with the file object.
  */
 export const LoadFullFile: Story = {
-  name: 'Load Full File',
   args: {
     file: modifiedFile,
     index: 0,
