@@ -1,0 +1,302 @@
+### Overview
+
+Implementation tracker for [Auto-Daemonization](Auto-Daemonization.md). Each
+milestone is sized so an implementation agent can complete it in a single
+focused pass, and every milestone has an automated acceptance checklist that a
+review agent can verify before merging.
+
+Workflow rules (per the conversation that produced this plan):
+
+- Implementation agents do **not** make commits; they edit and update this
+  status file.
+- A separate review agent verifies tests, runs the full suite (`just check`
+  and `just test-rust`), confirms no regressions, and produces the commit
+  for the milestone.
+- Only one sub-agent edits the working tree at a time. Each fix becomes its
+  own commit before the next fix begins.
+
+### Milestones
+
+#### M0 — Plan committed (this document)
+
+- Status doc landed; milestone scopes locked.
+- ☑ Done with the commit that introduced this file.
+
+#### M1 — Extract daemon lifecycle helper into `ah-daemon` crate
+
+Scope: port the `setsid()` spawn, `tokio::select!` accept-vs-idle loop, and
+`SocketCleanup` Drop guard from `crates/ah-cli/src/acp.rs:1148–1249` into a
+new reusable crate. **No functional changes** to `ah acp`; it must keep
+working. The new crate exposes:
+
+- `ah_daemon::lifecycle::run(config: DaemonConfig, accept_handler) -> Result<()>`
+  driving the accept-vs-idle loop with a configurable idle timeout.
+- `ah_daemon::lifecycle::SocketCleanup` Drop guard.
+- `ah_daemon::spawn::spawn_detached(args, env) -> Result<()>` doing the
+  `setsid()` + null-stdio detach.
+
+`ah acp` is rewired to call these helpers; its existing tests pass unchanged.
+
+Acceptance checklist (M1):
+
+- [ ] A1 New crate `crates/ah-daemon` exists, builds in the workspace, and
+      has SPDX headers per the existing project convention.
+- [ ] A2 `acp.rs` no longer contains its own copy of `run_access_point_daemon`,
+      `spawn_access_point_daemon`, or `SocketCleanup`; it calls the helpers in
+      `ah-daemon` instead.
+- [ ] A3 Unit tests in `ah-daemon` cover: (a) idle timeout fires when no
+      connection arrives within the window; (b) idle timer resets on each
+      accepted connection; (c) `SocketCleanup` removes the socket file on
+      drop.
+- [ ] A4 The full ACP test suite (`just test-rust-package ah-cli` and any
+      affected integration tests) passes.
+- [ ] A5 `just check` and `just test-rust` pass with no new warnings.
+
+#### M2 — `ah daemon serve` skeleton + PID file
+
+Scope: introduce a new internal subcommand `ah daemon serve` that uses the M1
+helper. It writes the documented PID file (JSON with `pid`, `version`,
+`started_at`, `control_sock`), binds a control UDS, idles out, and removes
+the PID file + socket on exit. The control socket has no business logic yet
+(connections are accepted and immediately closed); subsequent milestones
+will graft handlers onto it.
+
+A companion `ah daemon status` command prints the PID file contents and
+verifies the daemon process is alive.
+
+Acceptance checklist (M2):
+
+- [ ] B1 `ah daemon serve --idle-timeout <secs>` writes the JSON PID file at
+      the platform-specific path documented in Auto-Daemonization.md
+      §_PID file_, atomically (write `.tmp`, rename).
+- [ ] B2 PID file contains `pid`, `version`, `started_at` (ISO 8601),
+      `control_sock` (absolute path).
+- [ ] B3 Control socket is created with `0o600` permissions on Unix.
+- [ ] B4 Idle timeout exits the daemon and removes both the PID file and
+      socket.
+- [ ] B5 SIGTERM/SIGINT triggers graceful shutdown (≤5s drain) and removes
+      the PID file and socket.
+- [ ] B6 Stale PID file (process not alive) at startup is detected and
+      replaced.
+- [ ] B7 `ah daemon status` prints `running` when the daemon is up and
+      `not running` when it isn't.
+- [ ] B8 Integration test exercises B1–B7 using the in-process test mode
+      (similar to `AH_ACP_TEST_INPROC_DAEMON`, generalized to
+      `AH_DAEMON_INPROC`).
+
+#### M3 — CLI discovery + auto-spawn helper
+
+Scope: `ah_daemon::client::ensure_daemon_running()` implements the discovery
+sequence from Auto-Daemonization.md §_Discovery sequence (CLI side)_:
+
+1. Read PID file.
+2. `kill(pid, 0)` to verify liveness.
+3. Connect to `control_sock`.
+4. On `ECONNREFUSED`/`ENOENT` (stale): unlink, spawn, retry.
+5. On missing PID file: spawn, wait for it to appear (5 s).
+
+The helper returns a connected `UnixStream`. Behavior parity with the
+existing `forward_uds()` retry logic in `acp.rs`.
+
+Acceptance checklist (M3):
+
+- [ ] C1 Cold case: no PID file → spawns daemon, returns a connected stream.
+- [ ] C2 Warm case: live PID file + responsive socket → returns stream
+      without spawning.
+- [ ] C3 Stale-PID case: PID file points at a dead process → file is
+      unlinked, daemon is spawned.
+- [ ] C4 Stale-socket case: PID file present but socket refuses connection
+      → respawn-once-then-retry behavior.
+- [ ] C5 Integration test covers C1–C4 using the `AH_DAEMON_INPROC` flag
+      so spawn does not actually fork.
+- [ ] C6 `just check` and `just test-rust` pass.
+
+#### M4 — TaskManager RPC over the control socket
+
+Scope: the daemon hosts a `LocalTaskManager` and serves a thin RPC over the
+control socket. The CLI gains an `RpcTaskManager` client implementing the
+existing `TaskManager` trait
+(`crates/ah-core/src/task_manager.rs:1325–1423`). The wire format extends
+`TaskManagerMessage` (or adds a sister enum
+`ControlPlaneMessage`) using the existing length-prefixed SSZ framing in
+`crates/ah-core/src/task_manager_wire.rs`.
+
+The minimum RPC surface is: `LaunchTask`, `ListTasks`, `GetSession`,
+`StopTask`, `ClearTask`, `SaveDraft`. Other `TaskManager` methods may be
+stubbed with `Unimplemented` errors and TODO markers; subsequent milestones
+fill them in.
+
+Acceptance checklist (M4):
+
+- [ ] D1 Wire-format additions land in `task_manager_wire.rs` with
+      round-trip tests covering every new variant.
+- [ ] D2 `RpcTaskManager` implements `TaskManager`. Unsupported methods
+      return a typed `Unimplemented` error rather than panic.
+- [ ] D3 End-to-end test: spawn an in-process daemon (M2/M3), construct an
+      `RpcTaskManager` client, call `launch_task` with a mock multiplexer,
+      observe the `LocalTaskManager` inside the daemon receiving the call
+      and producing matching `SessionEvent`s.
+- [ ] D4 `RpcTaskManager` event subscriptions (`task_events_receiver`) yield
+      the same events as a direct `LocalTaskManager` for an equivalent
+      workload.
+- [ ] D5 `just check` and `just test-rust` pass.
+
+#### M5 — Daemon hosts the REST/SSE server
+
+Scope: `ah daemon serve` binds the existing axum REST server (the one
+`ah webui` runs today, `crates/ah-cli/src/webui.rs`) on a discovered TCP
+port. The PID file gains `rest: { host, port }`. `ah webui` becomes a thin
+alias that calls `ensure_daemon_running` and then opens
+`http://host:port/`.
+
+During the deprecation window the daemon also writes the legacy
+`webui.pid` file (JSON shape unchanged from
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_PID File Format_) so the
+Electron GUI's existing process discovery keeps working.
+
+Acceptance checklist (M5):
+
+- [ ] E1 `GET /api/health` answers against the daemon-hosted REST server.
+- [ ] E2 PID file contains `rest.host` and `rest.port`; daemon also writes
+      a compatible `webui.pid` shim.
+- [ ] E3 `ah webui` (without `--daemon-child`) discovers the daemon, prints
+      the URL, and exits without spawning a separate webui server when one
+      is already up.
+- [ ] E4 Existing `crates/ah-cli/src/webui.rs` integration tests pass after
+      being rewired to the daemon path (or are migrated to
+      `crates/ah-daemon/tests/`).
+- [ ] E5 `just check` and `just test-rust` pass.
+
+#### M6 — Daemon hosts the ACP UDS
+
+Scope: the unified daemon binds `acp_sock` (the existing
+`ah_acp_bridge::default_uds_path()`). `ah acp server` (without
+`--daemon-child`) becomes a thin client that ensures the daemon is up and
+bridges stdio to `acp_sock`. The standalone ACP daemon spawning path is
+removed; its tests are rewired to the unified daemon.
+
+Acceptance checklist (M6):
+
+- [ ] F1 With no daemon running, `ah acp server` from a fresh shell auto-
+      spawns the unified daemon and successfully bridges an ACP session
+      end-to-end.
+- [ ] F2 The legacy `ah acp server --daemon-child` code path is removed (or
+      becomes a thin shim that delegates to `ah daemon serve`).
+- [ ] F3 The full `acp.rs` test module passes against the unified daemon.
+- [ ] F4 `just check` and `just test-rust` pass.
+
+#### M7 — Foreground recorder → daemon for AHR aggregation
+
+Scope: foreground recorders connect to the daemon's `task_manager_sock`
+(unchanged path from `task_manager_socket_path()`). The daemon receives
+`TaskManagerMessage::SessionEvent`/`PtyData`/`PtyResize`/etc. and writes
+`events.ahr` via the existing `AhrEventWriterRegistry`
+(`crates/ah-rest-server/src/ahr_events.rs:39–142`). Requires no recorder-
+side changes if the socket path is already the daemon's; verify and add
+explicit wiring if not.
+
+Acceptance checklist (M7):
+
+- [ ] G1 With the unified daemon running, a session launched through any
+      `ah agent record`-based path produces an `events.ahr` in the daemon's
+      recordings dir whose content matches a control LocalTaskManager run
+      (byte-for-byte, modulo timestamps).
+- [ ] G2 If no daemon is running when the recorder starts, the recorder
+      auto-spawns one (via M3's helper) before opening the
+      `task_manager_sock`.
+- [ ] G3 Integration test: launch a mock agent, verify per-event counts in
+      the resulting `events.ahr` match the scenario.
+- [ ] G4 `just check` and `just test-rust` pass.
+
+#### M8 — Tray data SSE endpoint
+
+Scope: new axum route `GET /api/v1/metrics/tokens` (SSE) emitting
+`TrayActivity`-shaped frames at 2-second cadence.
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Data source_ defines the
+shape. The daemon aggregates `activeAgents`, `tokensPerSec`,
+`rateHistory`, and `idleSinceMs` from per-session ring buffers fed by
+`TaskManagerMessage::SessionEvent` token deltas.
+
+Acceptance checklist (M8):
+
+- [ ] H1 `GET /api/v1/metrics/tokens` returns
+      `Content-Type: text/event-stream` and emits one frame within 3 s.
+- [ ] H2 With two simulated active sessions emitting `n` token deltas in
+      the last 30 s, `tokensPerSec` is within ±10 % of `n / 30`.
+- [ ] H3 When `activeAgents` falls to 0, `idleSinceMs` is set to the
+      transition timestamp and is `null` while sessions are active.
+- [ ] H4 Integration test covers H1–H3 against the daemon.
+- [ ] H5 `just check` and `just test-rust` pass.
+
+#### M9 — Foreground reconnection on daemon restart
+
+Scope: the recorder retries on `task_manager_sock` write failure with
+exponential backoff capped at 5 s, and uses an idempotent
+`TaskManagerMessage::RegisterSession { session_id, last_event_seq }`
+opening message so a freshly-spawned daemon adopts the session by reading
+SQLite + the partial `events.ahr` and resuming aggregation from the last
+`event_seq`. No agent state is lost across daemon restarts.
+
+Acceptance checklist (M9):
+
+- [ ] I1 Idempotent `RegisterSession` variant lands in `task_manager_wire.rs`
+      with round-trip and last-seq-resume tests.
+- [ ] I2 Recorder retries on UDS write failure and reconnects within 5 s.
+- [ ] I3 Integration test: launch session, kill daemon mid-session, verify
+      next event respawns the daemon and the resulting `events.ahr` is
+      contiguous (no duplicate or missing events).
+- [ ] I4 `just check` and `just test-rust` pass.
+
+#### M10 — AHR upstream streaming
+
+Scope: REST contract additions in `ah-rest-api-contract`:
+
+- `POST /api/v1/sessions/{id}/recording/append` — body is one or more
+  length-prefixed SSZ AHR frames (matching the on-disk block format
+  documented in [ah-agent-record.md](ah-agent-record.md)).
+- `POST /api/v1/sessions/{id}/recording/finalize` — closes the upload.
+
+Daemon background uploader: when `remote-server` is configured, batches
+records every N (default 32) or T ms (default 250 ms), uploads with
+exponential-backoff retry, marks records as uploaded on ACK, replays from
+last-acknowledged offset on reconnect.
+
+Acceptance checklist (M10):
+
+- [ ] J1 OpenAPI / contract types updated; client + server agree on framing.
+- [ ] J2 Mock-server integration test: run a 100-event session, verify all
+      events arrive at `append` in order.
+- [ ] J3 Network-drop test: kill the mock server mid-session, restart it,
+      verify the daemon resumes from the last-acknowledged offset and the
+      upstream final state is contiguous and complete.
+- [ ] J4 `just check` and `just test-rust` pass.
+
+#### M11 — `ah daemon footprint` benchmark
+
+Scope: a new `ah daemon footprint` subcommand that emits JSON measuring
+RSS, file descriptors, threads, and idle CPU at three load points (cold,
+warm-after-1, post-load-after-10). Cross-platform using `sysinfo`. The
+output feeds the Regime A vs Regime B decision in
+Auto-Daemonization.md §_Memory footprint and idle strategy_.
+
+Acceptance checklist (M11):
+
+- [ ] K1 `ah daemon footprint --json` produces a JSON object with
+      `rss_bytes`, `fds`, `threads`, `idle_cpu_pct` keys at each of
+      `cold`, `warm`, `post_load`.
+- [ ] K2 Smoke test verifies the command runs, exits 0, and produces JSON
+      that round-trips through serde.
+- [ ] K3 `just check` and `just test-rust` pass.
+
+#### M12 — Tauri Tier-1 prototype (gated on M11 outcome)
+
+Conditional. Only proceeds if M11 measurements push the design toward
+Regime B (full daemon idle RSS materially above the Regime A threshold).
+Until then this milestone is parked.
+
+Scope, when activated: a small Tauri 2 binary (`crates/ah-tier1`) that
+pre-creates a hidden InstructionsCard window and shows it on a global
+shortcut. Includes a TTFP measurement harness. Reuses Solid components
+from `webui/app/`.
+
+Acceptance checklist (M12) — to be detailed if/when activated.
