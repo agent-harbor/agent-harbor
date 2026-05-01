@@ -161,7 +161,7 @@ pub struct AgentStartArgs {
     pub llm_api_proxy_url: Option<String>,
 
     /// Working copy mode
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, default_value = "isolated")]
     pub working_copy: WorkingCopyMode,
 
     /// Filesystem snapshot provider to use
@@ -585,7 +585,7 @@ impl AgentStartArgs {
             "in-place" => WorkingCopyMode::InPlace,
             _ => {
                 tracing::warn!(
-                    "Unknown working copy mode '{}', defaulting to Auto",
+                    "Unknown working copy mode '{}', defaulting to Isolated",
                     workspace_output.working_copy
                 );
                 WorkingCopyMode::Isolated

@@ -37,7 +37,7 @@ pub enum WorkspaceCommands {
 #[derive(Args, Clone)]
 pub struct WorkspacePrepareArgs {
     /// Working copy mode
-    #[arg(long, value_enum, default_value = "auto")]
+    #[arg(long, value_enum, default_value = "isolated")]
     pub working_copy: WorkingCopyMode,
 
     /// Filesystem snapshot provider to use
