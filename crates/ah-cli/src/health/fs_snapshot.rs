@@ -120,14 +120,14 @@ fn explicit_provider(provider_type: &FsSnapshotsType) -> Option<Box<dyn FsSnapsh
             }
         }
         FsSnapshotsType::Agentfs | FsSnapshotsType::AgentfsFuse => {
-            #[cfg(all(target_os = "linux", feature = "agentfs"))]
+            #[cfg(target_os = "linux")]
             {
                 debug!("Using explicitly selected AgentFS provider");
                 Some(Box::new(ah_fs_snapshots::AgentFsProvider::new()))
             }
-            #[cfg(not(all(target_os = "linux", feature = "agentfs")))]
+            #[cfg(not(target_os = "linux"))]
             {
-                debug!("AgentFS provider requested but feature not enabled or not on Linux");
+                debug!("AgentFS provider requested but not on Linux");
                 None
             }
         }

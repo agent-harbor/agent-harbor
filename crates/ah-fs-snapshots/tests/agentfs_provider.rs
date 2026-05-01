@@ -4,25 +4,25 @@
 // Bring in the external `agentfs` crate under an unambiguous name.
 // The `ah-fs-snapshots` crate has an internal private module also named `agentfs`,
 // which can cause name resolution issues in integration tests.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 extern crate agentfs as agentfs_crate;
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots::AgentFsMode;
 use ah_fs_snapshots::AgentFsProvider;
 use ah_fs_snapshots_traits::{FsSnapshotProvider, SnapshotProviderKind, WorkingCopyMode};
 use anyhow::Result;
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 use tempfile::TempDir;
 
 // FuseHarness is now available on both Linux and macOS
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use fs_snapshots_test_harness::agentfs;
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tracing::info;
 
 /// Tests the full AgentFS snapshot/branch/cleanup lifecycle on macOS.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
@@ -75,7 +75,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
 /// Test AgentFS provider with explicit FUSE mode on Linux.
 /// This test uses FuseHarness to prepare a workspace within the FUSE mount point
 /// and verifies the full snapshot/branch/cleanup lifecycle.
-#[cfg(all(feature = "agentfs", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
@@ -162,7 +162,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 /// This test uses FuseHarness to prepare a workspace within the macFUSE mount point
 /// (default: /tmp/agentfs-fuse) and verifies the full snapshot/branch/cleanup lifecycle.
 /// Requires macFUSE to be installed and the ah-fs-snapshots-daemon to be running with FUSE enabled.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs_fuse)]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
@@ -253,7 +253,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
 ///
 /// Only tests workspace preparation and cleanup - snapshot/branch operations
 /// are not yet supported in FSKit mode and will be added in a future milestone.
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 #[serial_test::file_serial(agentfs_fskit)]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
@@ -296,7 +296,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
 }
 
 /// Tests the full AgentFS lifecycle on Windows using an explicit WinFSP control path.
-#[cfg(all(feature = "agentfs", target_os = "windows"))]
+#[cfg(target_os = "windows")]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_winfsp() -> Result<()> {
     use std::path::PathBuf;

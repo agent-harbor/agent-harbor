@@ -396,7 +396,6 @@ fn format_bytes(bytes: u64) -> String {
 // --- Transport helpers (delegate to low-level control protocol) ---
 
 /// Fetch list of snapshots via control transport.
-#[cfg(feature = "agentfs")]
 async fn fetch_snapshot_list(mount: Option<PathBuf>) -> Result<Vec<(String, Option<String>)>> {
     use crate::transport::{ControlTransport, build_snapshot_list_request, send_control_request};
 
@@ -429,15 +428,7 @@ async fn fetch_snapshot_list(mount: Option<PathBuf>) -> Result<Vec<(String, Opti
     }
 }
 
-#[cfg(not(feature = "agentfs"))]
-async fn fetch_snapshot_list(_mount: Option<PathBuf>) -> Result<Vec<(String, Option<String>)>> {
-    Err(anyhow::anyhow!(
-        "AgentFS support not compiled in; enable the 'agentfs' feature"
-    ))
-}
-
 /// Create a branch via control transport. Returns (branch_id, branch_name).
-#[cfg(feature = "agentfs")]
 async fn create_branch_via_transport(
     mount: Option<PathBuf>,
     snapshot_id: &str,
@@ -467,19 +458,7 @@ async fn create_branch_via_transport(
     }
 }
 
-#[cfg(not(feature = "agentfs"))]
-async fn create_branch_via_transport(
-    _mount: Option<PathBuf>,
-    _snapshot_id: &str,
-    _name: Option<String>,
-) -> Result<(String, Option<String>)> {
-    Err(anyhow::anyhow!(
-        "AgentFS support not compiled in; enable the 'agentfs' feature"
-    ))
-}
-
 /// Delete a branch via control transport. Returns bytes reclaimed.
-#[cfg(feature = "agentfs")]
 async fn delete_branch_via_transport(
     mount: Option<PathBuf>,
     branch_id: &str,
@@ -503,15 +482,4 @@ async fn delete_branch_via_transport(
         Ok(other) => Err(anyhow::anyhow!("unexpected response: {:?}", other)),
         Err(e) => Err(anyhow::anyhow!("control request failed: {}", e)),
     }
-}
-
-#[cfg(not(feature = "agentfs"))]
-async fn delete_branch_via_transport(
-    _mount: Option<PathBuf>,
-    _branch_id: &str,
-    _force: bool,
-) -> Result<u64> {
-    Err(anyhow::anyhow!(
-        "AgentFS support not compiled in; enable the 'agentfs' feature"
-    ))
 }

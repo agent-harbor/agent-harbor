@@ -13,9 +13,7 @@ use std::process::Command;
 use tempfile::NamedTempFile;
 
 // Use structured logging instead of println!/eprintln! which are disallowed by clippy.
-#[cfg(feature = "agentfs")]
-use tracing::error;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 // Initialize tracing subscriber once for the test module.
 fn init_tracing() {
@@ -586,13 +584,6 @@ fn test_sandbox_agentfs_daemon_reuse() {
     // Skip in CI
     skip_in_ci!("AgentFS daemon reuse test not available in CI environment");
 
-    // Check if agentfs feature is enabled
-    if !cfg!(feature = "agentfs") {
-        warn!("Skipping AgentFS daemon reuse test (requires agentfs feature)");
-        return;
-    }
-
-    #[cfg(feature = "agentfs")]
     {
         // Helper function to capture directory contents recursively
         fn capture_directory_contents(
@@ -924,12 +915,6 @@ fn test_sandbox_workspace_agentfs_managed() {
     // Skip in CI
     skip_in_ci!("AgentFS managed sandbox test not available in CI environment");
 
-    if !cfg!(feature = "agentfs") {
-        warn!("Skipping AgentFS managed sandbox test (requires agentfs feature)");
-        return;
-    }
-
-    #[cfg(feature = "agentfs")]
     {
         use std::process::Command;
 

@@ -1,14 +1,12 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#[cfg(feature = "agentfs")]
 use agentfs_proto::messages::{Request, Response};
 use anyhow::{Result, anyhow};
-#[cfg(feature = "agentfs")]
 use ssz::{Decode, Encode};
-#[cfg(all(feature = "agentfs", unix))]
+#[cfg(unix)]
 use std::os::fd::AsRawFd; // for as_raw_fd on opened control file
-#[cfg(all(feature = "agentfs", windows))]
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::PathBuf;
 
@@ -24,43 +22,36 @@ fn bytes_to_string(bytes: Vec<u8>) -> Result<String> {
     String::from_utf8(bytes).map_err(|e| anyhow!("Invalid UTF-8 in response: {}", e))
 }
 
-#[cfg(feature = "agentfs")]
 /// Build a snapshot create request
 pub fn build_snapshot_create_request(name: Option<String>) -> agentfs_proto::Request {
     agentfs_proto::Request::snapshot_create(name, None)
 }
 
-#[cfg(feature = "agentfs")]
 /// Build a snapshot list request
 pub fn build_snapshot_list_request() -> agentfs_proto::Request {
     agentfs_proto::Request::snapshot_list()
 }
 
-#[cfg(feature = "agentfs")]
 /// Build a branch create request
 pub fn build_branch_create_request(from: String, name: Option<String>) -> agentfs_proto::Request {
     agentfs_proto::Request::branch_create(from, name)
 }
 
-#[cfg(feature = "agentfs")]
 /// Build a branch list request
 pub fn build_branch_list_request() -> agentfs_proto::Request {
     agentfs_proto::Request::branch_list()
 }
 
-#[cfg(feature = "agentfs")]
 /// Build a branch delete request
 pub fn build_branch_delete_request(branch: String, force: bool) -> agentfs_proto::Request {
     agentfs_proto::Request::branch_delete(branch, force)
 }
 
-#[cfg(feature = "agentfs")]
 /// Build an interpose get request
 pub fn build_interpose_get_request(key: String) -> agentfs_proto::Request {
     agentfs_proto::Request::interpose_setget(key, None)
 }
 
-#[cfg(feature = "agentfs")]
 /// Build an interpose set request
 pub fn build_interpose_set_request(key: String, value: String) -> agentfs_proto::Request {
     agentfs_proto::Request::interpose_setget(key, Some(value))
@@ -109,7 +100,6 @@ impl ControlTransport {
 }
 
 /// Send a control request to the AgentFS adapter
-#[cfg(feature = "agentfs")]
 pub async fn send_control_request(
     transport: ControlTransport,
     request: Request,
@@ -130,7 +120,7 @@ pub async fn send_control_request(
     }
 }
 
-#[cfg(all(feature = "agentfs", unix))]
+#[cfg(unix)]
 async fn send_fuse_control_request(
     mount_point: PathBuf,
     request: Request,
@@ -221,7 +211,7 @@ async fn send_fuse_control_request(
     Ok(response)
 }
 
-#[cfg(all(feature = "agentfs", target_os = "macos"))]
+#[cfg(target_os = "macos")]
 async fn send_fskit_control_request(
     mount_point: PathBuf,
     request: Request,
@@ -325,7 +315,7 @@ async fn send_fskit_control_request(
         .map_err(|e| anyhow!("Failed to decode SSZ response: {:?}", e))
 }
 
-#[cfg(all(feature = "agentfs", windows))]
+#[cfg(windows)]
 async fn send_winfsp_control_request(
     volume_path: String,
     request: Request,

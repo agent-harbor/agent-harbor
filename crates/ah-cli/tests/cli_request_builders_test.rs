@@ -1,8 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-#![cfg(feature = "agentfs")]
-
 //! T15.3 Schema Validation Tests
 //!
 //! This module validates that the CLI's request builders in `crates/ah-cli/src/transport.rs`
