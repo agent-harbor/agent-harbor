@@ -757,6 +757,18 @@ impl SandboxRunArgs {
 
                     // Use original workspace path as working directory
                     (workspace_path.clone(), config)
+                } else if provider_kind == SnapshotProviderKind::Git {
+                    // Git worktrees are self-contained directories with a .git file
+                    // pointing to the parent repo. Use the worktree directly as the
+                    // working directory — don't bind-mount, or the .git reference
+                    // chain breaks and snapshot_now can't find the common directory.
+                    tracing::info!(
+                        target: "ah::sandbox::snapshot",
+                        worktree = %exec_dir.display(),
+                        provider = ?provider_kind,
+                        "Using git worktree directly as working directory"
+                    );
+                    (exec_dir.clone(), None)
                 } else {
                     tracing::info!(
                         target: "ah::sandbox::snapshot",
@@ -768,7 +780,7 @@ impl SandboxRunArgs {
                         workspace_path.display()
                     );
 
-                    // For ZFS/Btrfs/Git, use the same bind-mount approach:
+                    // For ZFS/Btrfs, use the bind-mount approach:
                     // The snapshot mount is treated like a "branch view" that gets
                     // bind-mounted to the original workspace path.
                     let config = Some(AgentFsOverlayConfig {
