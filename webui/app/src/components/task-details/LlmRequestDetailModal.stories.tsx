@@ -58,7 +58,7 @@ export const SessionTiedRequest: Story = {
     model: 'claude-opus-4-20250514',
     messageCount: 12,
     responseSummary:
-      'I\'ll analyze the codebase structure and implement the authentication module. Let me start by reading the existing configuration files and understanding the project layout.',
+      "I'll analyze the codebase structure and implement the authentication module. Let me start by reading the existing configuration files and understanding the project layout.",
     hasToolCalls: true,
     inputTokens: 8432,
     outputTokens: 1256,

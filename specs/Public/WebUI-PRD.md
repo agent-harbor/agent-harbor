@@ -1185,6 +1185,7 @@ classified as:
   process a message). These do NOT produce session file entries.
 
 **Display rules**:
+
 - Session-tied requests render as normal activity cards with model, token
   counts, response summary, and tool-call indicators.
 - Auxiliary requests render as a **single compact inline row** (not a full

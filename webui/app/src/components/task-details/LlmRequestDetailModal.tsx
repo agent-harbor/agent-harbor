@@ -97,9 +97,7 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
             <span class="font-mono text-primary">{props.model}</span>
 
             <span class="text-muted">Type</span>
-            <span class="text-primary">
-              {props.isSessionTied ? 'Session-tied' : 'Auxiliary'}
-            </span>
+            <span class="text-primary">{props.isSessionTied ? 'Session-tied' : 'Auxiliary'}</span>
 
             <span class="text-muted">Messages</span>
             <span class="text-primary">
@@ -109,7 +107,8 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
             <span class="text-muted">Tokens</span>
             <span class="text-primary">
               {props.inputTokens.toLocaleString('en-US')} in /{' '}
-              {props.outputTokens.toLocaleString('en-US')} out ({totalTokens().toLocaleString('en-US')} total)
+              {props.outputTokens.toLocaleString('en-US')} out (
+              {totalTokens().toLocaleString('en-US')} total)
             </span>
 
             <span class="text-muted">Tool Calls</span>

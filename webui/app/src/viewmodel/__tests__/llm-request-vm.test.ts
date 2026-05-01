@@ -241,9 +241,7 @@ describe('LlmRequestVM', () => {
 
   describe('responseSummary', () => {
     it('returns short summary unchanged', () => {
-      const vm = new LlmRequestVM(
-        createLlmRequestEvent({ responseSummary: 'Short response.' }),
-      );
+      const vm = new LlmRequestVM(createLlmRequestEvent({ responseSummary: 'Short response.' }));
       expect(vm.responseSummary).toBe('Short response.');
     });
 

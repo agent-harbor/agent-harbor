@@ -141,7 +141,7 @@ export const CompleteActivityFeed: StoryObj = {
         innerEventType="spawned"
         innerEventSummary="Write integration tests for OAuth2 flow"
         timestamp="10:21:00"
-        onDrillDown={(id) => console.log('Navigate to sub-agent:', id)}
+        onDrillDown={id => console.log('Navigate to sub-agent:', id)}
       />
 
       {/* 8. Session-tied LLM request */}

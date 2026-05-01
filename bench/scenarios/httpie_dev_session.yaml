@@ -9,7 +9,7 @@
 # while worktrees must reinstall all deps.
 
 name: httpie_dev_session
-description: "Benchmark: HTTPie multi-step development with reads, grep, tests"
+description: 'Benchmark: HTTPie multi-step development with reads, grep, tests'
 tags: [benchmark, httpie, python, multi-step]
 
 server:
@@ -70,7 +70,7 @@ timeline:
       toolCallId: bench-read-output
       args:
         path: httpie/output/formatting.py
-      result: "File read successfully"
+      result: 'File read successfully'
       status: ok
 
   # Step 4: Read output init
@@ -79,7 +79,7 @@ timeline:
       toolCallId: bench-read-output-init
       args:
         path: httpie/output/__init__.py
-      result: "File read successfully"
+      result: 'File read successfully'
       status: ok
 
   # Step 5: Grep for existing formatters
@@ -122,7 +122,7 @@ timeline:
       toolCallId: bench-read-models
       args:
         path: httpie/models.py
-      result: "File read successfully"
+      result: 'File read successfully'
       status: ok
 
   # Step 8: Add truncation function
@@ -145,7 +145,7 @@ timeline:
           ''')
           print('Function added')
           "
-      result: "Function added"
+      result: 'Function added'
       status: ok
 
   - agentEdits:
@@ -171,7 +171,7 @@ timeline:
           assert truncate_header_value('x' * 100).endswith('...')
           print('Import and basic tests OK')
           "
-      result: "Import and basic tests OK"
+      result: 'Import and basic tests OK'
       status: ok
 
   # Step 10: Run existing tests
@@ -179,7 +179,7 @@ timeline:
       toolName: runCmd
       toolCallId: bench-run-tests
       args:
-        command: ".venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5"
+        command: '.venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5'
       result: |
         4 passed in 0.42s
       status: ok
@@ -244,7 +244,7 @@ timeline:
               f.write(content)
           print('Function improved')
           "
-      result: "Function improved"
+      result: 'Function improved'
       status: ok
 
   - agentEdits:
@@ -257,7 +257,7 @@ timeline:
       toolName: runCmd
       toolCallId: bench-rerun-tests
       args:
-        command: ".venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5"
+        command: '.venv/bin/python -m pytest tests/test_output.py -x -q --tb=short --no-header -p no:cacheprovider 2>&1 | tail -5'
       result: |
         4 passed in 0.38s
       status: ok
@@ -278,7 +278,7 @@ timeline:
           assert v.endswith('...')
           print('All verifications passed')
           "
-      result: "All verifications passed"
+      result: 'All verifications passed'
       status: ok
 
   - llmResponse:

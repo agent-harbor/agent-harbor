@@ -128,7 +128,7 @@ export const SubAgentWithDrillDown: SubAgentStory = {
       innerEventType="tool_use"
       innerEventSummary="Running integration tests for API module"
       timestamp="10:28:00"
-      onDrillDown={(id) => console.log('Drill down to sub-agent:', id)}
+      onDrillDown={id => console.log('Drill down to sub-agent:', id)}
     />
   ),
 };
@@ -146,7 +146,7 @@ export const ParallelSubAgents: SubAgentStory = {
         innerEventType="tool_use"
         innerEventSummary="Writing src/auth/oauth2.ts"
         timestamp="10:23:00"
-        onDrillDown={(id) => console.log('Drill down to sub-agent:', id)}
+        onDrillDown={id => console.log('Drill down to sub-agent:', id)}
       />
       <SubAgentActivityCard
         subAgentId="sess-api-002"
@@ -154,7 +154,7 @@ export const ParallelSubAgents: SubAgentStory = {
         innerEventType="spawned"
         innerEventSummary="Implement REST API endpoints"
         timestamp="10:23:05"
-        onDrillDown={(id) => console.log('Drill down to sub-agent:', id)}
+        onDrillDown={id => console.log('Drill down to sub-agent:', id)}
       />
       <SubAgentActivityCard
         subAgentId="sess-ui-003"
@@ -162,7 +162,7 @@ export const ParallelSubAgents: SubAgentStory = {
         innerEventType="completed"
         innerEventSummary="Dashboard component ready, all 18 tests passing"
         timestamp="10:25:00"
-        onDrillDown={(id) => console.log('Drill down to sub-agent:', id)}
+        onDrillDown={id => console.log('Drill down to sub-agent:', id)}
       />
     </div>
   ),

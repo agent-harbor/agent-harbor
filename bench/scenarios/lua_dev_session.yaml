@@ -20,7 +20,7 @@
 #  10. Run final verification
 
 name: lua_dev_session
-description: "Benchmark: Lua multi-step development with reads, grep, builds"
+description: 'Benchmark: Lua multi-step development with reads, grep, builds'
 tags: [benchmark, lua, multi-step]
 
 server:
@@ -58,7 +58,7 @@ timeline:
       toolName: runCmd
       toolCallId: bench-ls
       args:
-        command: "ls *.c *.h makefile Makefile 2>/dev/null | head -30"
+        command: 'ls *.c *.h makefile Makefile 2>/dev/null | head -30'
       result: |
         lapi.c lcode.c ldebug.c ldo.c ldump.c lfunc.c lgc.c llex.c
         lmem.c lobject.c lopcodes.c lparser.c lstate.c lstring.c
@@ -80,7 +80,7 @@ timeline:
       toolCallId: bench-read-makefile
       args:
         path: makefile
-      result: "File read successfully"
+      result: 'File read successfully'
       status: ok
 
   - llmResponse:
@@ -97,7 +97,7 @@ timeline:
       toolCallId: bench-read-strlib
       args:
         path: lstrlib.c
-      result: "File read successfully"
+      result: 'File read successfully'
       status: ok
 
   # Step 5: Grep for string function patterns
@@ -136,7 +136,7 @@ timeline:
       toolCallId: bench-read-mathlib
       args:
         path: lmathlib.c
-      result: "File read successfully"
+      result: 'File read successfully'
       status: ok
 
   # Step 7: Grep for registration pattern
@@ -180,7 +180,7 @@ timeline:
           }
           ENDOFCODE
           echo "Function appended"
-      result: "Function appended"
+      result: 'Function appended'
       status: ok
 
   - agentEdits:
@@ -214,8 +214,8 @@ timeline:
       toolName: runCmd
       toolCallId: bench-verify-1
       args:
-        command: "./lua -e \"print('Build OK, version: ' .. _VERSION)\""
-      result: "Build OK, version: Lua 5.4"
+        command: './lua -e "print(''Build OK, version: '' .. _VERSION)"'
+      result: 'Build OK, version: Lua 5.4'
       status: ok
 
   # Step 11: Run comprehensive string tests
@@ -232,7 +232,7 @@ timeline:
           assert(string.sub('hello', 2, 4) == 'ell')
           print('All string tests passed')
           "
-      result: "All string tests passed"
+      result: 'All string tests passed'
       status: ok
 
   - llmResponse:
@@ -301,7 +301,7 @@ timeline:
               f.write(content)
           print('Function optimized')
           "
-      result: "Function optimized"
+      result: 'Function optimized'
       status: ok
 
   - agentEdits:
@@ -336,7 +336,7 @@ timeline:
           assert(string.upper('test') == 'TEST')
           print('All verifications passed')
           "
-      result: "All verifications passed"
+      result: 'All verifications passed'
       status: ok
 
   - llmResponse:

@@ -327,7 +327,9 @@
               ratioClass = 'ratio-baseline';
 
             // Use agent-vanilla as baseline for agent configs, vanilla for sandbox configs.
-            const baselineMedian = configName.startsWith('agent-') ? agentVanillaMedian : vanillaMedian;
+            const baselineMedian = configName.startsWith('agent-')
+              ? agentVanillaMedian
+              : vanillaMedian;
             if (!isVanilla && !isInPlace && baselineMedian) {
               const ratio = median / baselineMedian;
               ratioStr = ratio.toFixed(2) + 'x';

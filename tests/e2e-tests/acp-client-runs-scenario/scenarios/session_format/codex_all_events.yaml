@@ -40,7 +40,7 @@ server:
       llmApiStyle: openai
     sub_agent:
       llmApiStyle: openai
-      promptContains: "sub-agent"
+      promptContains: 'sub-agent'
 
 timeline:
   # =============================================================

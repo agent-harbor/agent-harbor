@@ -70,7 +70,7 @@ export const SessionTiedWithToolCalls: Story = {
     model: 'claude-opus-4-20250514',
     messageCount: 12,
     responseSummary:
-      'I\'ll analyze the codebase structure and implement the authentication module. Let me start by reading the existing files.',
+      "I'll analyze the codebase structure and implement the authentication module. Let me start by reading the existing files.",
     hasToolCalls: true,
     inputTokens: 8432,
     outputTokens: 1256,
@@ -192,8 +192,7 @@ export const Dimmed: Story = {
   args: {
     model: 'claude-opus-4-20250514',
     messageCount: 8,
-    responseSummary:
-      'This request was made before the fork point and is now dimmed.',
+    responseSummary: 'This request was made before the fork point and is now dimmed.',
     hasToolCalls: true,
     inputTokens: 5600,
     outputTokens: 1800,
