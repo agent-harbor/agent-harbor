@@ -355,6 +355,9 @@ fn convert_codex_entry(
                 ah_core::observed_events::AgentType::Codex,
             ));
         }
+        CodexRolloutItem::FunctionCallOutput { .. } => {
+            // Function call outputs are handled as part of tool results elsewhere
+        }
     }
 
     events

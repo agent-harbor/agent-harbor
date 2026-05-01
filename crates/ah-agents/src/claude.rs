@@ -629,9 +629,7 @@ impl ClaudeAgent {
         // Canonicalize repo_dir so the project key matches what Claude Code
         // resolves internally. On macOS, /var/folders → /private/var/folders
         // and a non-canonical key means the trust dialog still appears.
-        let canonical_repo_dir = repo_dir
-            .canonicalize()
-            .unwrap_or_else(|_| repo_dir.to_path_buf());
+        let canonical_repo_dir = repo_dir.canonicalize().unwrap_or_else(|_| repo_dir.to_path_buf());
 
         // Include the actual API key in the approved list so Claude Code
         // doesn't show the "Do you want to use this API key?" dialog.

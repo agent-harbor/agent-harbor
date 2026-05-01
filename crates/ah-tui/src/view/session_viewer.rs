@@ -532,6 +532,7 @@ fn render_terminal_content(
 /// state by absolute line number to determine if a gutter indicator (like snapshot marker)
 /// should be displayed at a particular line. This ensures snapshot positioning remains consistent
 /// and meaningful regardless of scrolling.
+#[allow(clippy::too_many_arguments)]
 fn render_gutter_item_for_line_with_suppression(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -552,10 +553,7 @@ fn render_gutter_item_for_line_with_suppression(
             snapshot_char,
             Style::default().fg(theme.surface).bg(theme.warning),
         ));
-        spans.push(Span::styled(
-            " ",
-            Style::default().bg(theme.warning),
-        ));
+        spans.push(Span::styled(" ", Style::default().bg(theme.warning)));
 
         let line = Line::from(spans);
         let gutter_widget = Paragraph::new(line)

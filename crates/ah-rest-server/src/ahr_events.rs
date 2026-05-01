@@ -294,7 +294,7 @@ mod tests {
             EventStoragePolicy::SqliteIndexed,
         );
 
-        let events_in = vec![
+        let events_in = [
             SessionEvent::status(SessionStatus::Queued, 1000),
             SessionEvent::status(SessionStatus::Running, 2000),
             SessionEvent::thought("Analyzing the code".into(), None, 3000),

@@ -542,6 +542,7 @@ pub async fn stream_session_pty(
 }
 
 /// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
+#[allow(dead_code)]
 fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
     history.iter().any(|event| {
         if let SessionEvent::Status(ref status_event) = event {

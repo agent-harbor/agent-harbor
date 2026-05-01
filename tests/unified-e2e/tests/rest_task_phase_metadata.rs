@@ -142,6 +142,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
 }
 
 /// Look up the task_id for a session from the database.
+#[allow(dead_code)]
 async fn get_task_id_from_db(db_path: &Path, session_id: &str) -> String {
     let db_url = format!("sqlite:{}", db_path.display());
     let db = Database::open(&db_url, &PoolConfig::default())
@@ -179,11 +180,11 @@ async fn test_get_task_with_loop_state_metadata() {
         .try_init();
 
     // 1. Start server
-    let (server_addr, _abort_handles, db_path) =
+    let (server_addr, _abort_handles, _db_path) =
         start_rest_server().await.expect("Failed to start REST server");
 
     let base_url: url::Url = format!("http://{}", server_addr).parse().unwrap();
-    let rest_client = RestClient::new(base_url.clone(), AuthConfig::None);
+    let rest_client = RestClient::new(base_url.clone(), AuthConfig::with_api_key("test"));
 
     // 2. Prepare workspace with loop-state.json
     let temp_dir = tempfile::TempDir::new().expect("Failed to create temp dir");
@@ -250,7 +251,7 @@ async fn test_get_task_without_loop_state() {
         start_rest_server().await.expect("Failed to start REST server");
 
     let base_url: url::Url = format!("http://{}", server_addr).parse().unwrap();
-    let rest_client = RestClient::new(base_url.clone(), AuthConfig::None);
+    let rest_client = RestClient::new(base_url.clone(), AuthConfig::with_api_key("test"));
 
     // 2. Prepare workspace WITHOUT loop-state.json
     let temp_dir = tempfile::TempDir::new().expect("Failed to create temp dir");
@@ -301,7 +302,7 @@ async fn test_create_task_response_has_phase_fields() {
         start_rest_server().await.expect("Failed to start REST server");
 
     let base_url: url::Url = format!("http://{}", server_addr).parse().unwrap();
-    let rest_client = RestClient::new(base_url.clone(), AuthConfig::None);
+    let rest_client = RestClient::new(base_url.clone(), AuthConfig::with_api_key("test"));
 
     // 2. Prepare workspace
     let temp_dir = tempfile::TempDir::new().expect("Failed to create temp dir");

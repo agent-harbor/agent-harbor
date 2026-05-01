@@ -315,7 +315,7 @@ fn ahr_events_to_codex_rollout_lines(
 
                 let call_id = format!(
                     "call_{}",
-                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    &Uuid::new_v4().to_string().replace('-', "")[..24]
                 );
                 let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
 
@@ -674,6 +674,7 @@ async fn cross_client_resume_claude_to_codex() -> Result<()> {
             CodexRolloutItem::Message { .. } => "message",
             CodexRolloutItem::LocalShellCall { .. } => "local_shell_call",
             CodexRolloutItem::FunctionCall { .. } => "function_call",
+            CodexRolloutItem::FunctionCallOutput { .. } => "function_call_output",
             CodexRolloutItem::EventMsg { .. } => "event_msg",
         };
         *type_counts.entry(type_name.to_string()).or_insert(0) += 1;

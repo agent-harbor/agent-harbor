@@ -991,7 +991,7 @@ impl TaskExecutor {
         // This watches the agent's native session file (e.g., Claude Code's .jsonl)
         // and emits SessionFileEvents to the session store.
         let workspace_path = PathBuf::from(&internal_session.session.workspace.mount_path);
-        let agent_software = internal_session.session.agent.agent.software.clone();
+        let agent_software = internal_session.session.agent.agent.software;
         if let Err(e) = self
             .start_session_file_watcher(session_id, &agent_software, &workspace_path)
             .await
@@ -1901,7 +1901,7 @@ impl TaskExecutor {
         let session_id_owned = session_id.to_string();
         let session_store = Arc::clone(&self.session_store) as Arc<dyn SessionStore>;
         let running_tasks = Arc::clone(&self.running_tasks);
-        let agent_sw = agent_software.clone();
+        let agent_sw = *agent_software;
 
         tokio::spawn(async move {
             debug!(
