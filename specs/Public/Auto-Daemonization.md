@@ -1,0 +1,882 @@
+---
+title: Auto-Daemonization — Unified Per-User Daemon for the AH CLI
+status: Draft, Needs-Implementation
+last_updated: 2026-05-01
+---
+
+## Summary
+
+The `ah` CLI grows a single, unified per-user daemon that hosts the
+TaskManager, the REST/SSE surface (today served by `ah webui`), the ACP
+gateway (today served by `ah acp server`), session-recording aggregation,
+and the data feed for the GUI tray icon. CLI commands always talk to this
+daemon. The daemon is **spawned on demand** by the first `ah` invocation
+that needs it, and **shuts down after an inactivity timeout** when no
+client (CLI, WebUI, GUI tray, ACP client) has been connected for a while.
+
+The lifecycle (on-demand spawn, idle shutdown, socket discovery, stale-
+socket recovery) reuses the mechanism already implemented for
+`ah acp --daemonize=auto` — see
+[`crates/ah-cli/src/acp.rs:1148–1249`](../../crates/ah-cli/src/acp.rs).
+Locally launched agent processes continue to run **in the foreground of
+the user's terminal** and inherit its environment, but they **report**
+session events to the local daemon through the existing
+`TaskManagerMessage` IPC protocol — exactly the same protocol shape that
+remote executors use to report to a remote `ah serve` (see
+[Executor Enrollment](Executor-Enrollment.md) and
+[Multi-OS Testing](Multi-OS-Testing.md)).
+
+## Motivation
+
+Agent Harbor today exposes several largely-independent execution and
+service surfaces:
+
+- **Local mode** ([Local-Mode.md](Local-Mode.md)): the CLI mutates a
+  per-user SQLite database directly
+  ([State-Persistence.md](State-Persistence.md)) and spawns agents inline
+  via `LocalTaskManager`
+  ([`crates/ah-core/src/local_task_manager.rs`](../../crates/ah-core/src/local_task_manager.rs)).
+- **Remote mode** ([Remote-Mode.md](Remote-Mode.md)): the CLI talks to a
+  remote `ah serve` over REST via `GenericRestTaskManager`
+  ([`crates/ah-core/src/rest_task_manager.rs`](../../crates/ah-core/src/rest_task_manager.rs)).
+- **`ah webui`** ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)): runs in
+  the foreground, writes a PID file, allocates a port, hosts the REST API
+  and WebUI assets — but has no idle-shutdown story
+  ([`crates/ah-cli/src/webui.rs`](../../crates/ah-cli/src/webui.rs)).
+- **`ah acp server`** ([ACP.md](ACP.md)): auto-detaches via
+  `setsid()`, listens on a Unix-domain socket, idles out after 24 h,
+  forwards JSON-RPC to a downstream agent or remote server.
+
+Three problems follow:
+
+1. **Surface duplication.** Both `ah webui` and `ah acp server` are
+   long-lived per-user services that hold session state. Their PID files,
+   discovery logic, and shutdown handling have diverged.
+2. **No central place for cross-session bookkeeping.** The newly-added
+   tray icon ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §
+   _Animated Tray Icon_) needs aggregate active-agent and token-rate
+   data. Today this can only come from the REST server, which means the
+   GUI must keep `ah webui` alive at all times. CLI-only users who never
+   open the GUI have no equivalent aggregator.
+3. **State-persistence design drift.** [State-Persistence.md](State-Persistence.md)
+   §_Relationship to Prior Drafts_ explicitly disclaims a local daemon
+   ("These are no longer part of the design"), but ACP already
+   reintroduced one for its own purposes, and the tray-icon work needs
+   another. Each addition makes the architecture harder to reason about.
+
+The proposal here removes the duplication: **one daemon, spawned on
+demand, with the same lifecycle that `ah acp` already proves out**.
+
+## Goals
+
+- **Single per-user daemon** that hosts the REST API, the ACP gateway,
+  the TaskManager, and the recording-event aggregator.
+- **On-demand spawn**: any `ah` invocation that needs the daemon spawns
+  it transparently if the existing PID file/socket is missing or stale.
+  No service supervisor (systemd / launchd) is required.
+- **Idle shutdown**: daemon exits after a configurable inactivity window
+  (default 24 h, matching today's `--idle-timeout` for ACP).
+- **Foreground agents**: agent processes (`ah claude`, `ah codex`,
+  `ah agent start`, `ah acp client`, …) continue to run in the user's
+  terminal, inherit its environment, and attach to the user's
+  multiplexer pane. They **report** to the daemon via UDS using the
+  existing `TaskManagerMessage` framing
+  ([`crates/ah-core/src/task_manager_wire.rs`](../../crates/ah-core/src/task_manager_wire.rs)).
+- **Streaming AHR upstream**: when a remote server is configured, the
+  daemon streams recording events to the server as they are produced,
+  rather than batching them at session end.
+- **Single source of truth for liveness**: one PID file, one health
+  endpoint; the GUI's existing process-discovery logic
+  ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_PID File and Port
+  Discovery_) extends naturally.
+
+## Non-goals
+
+- **Replacing remote mode.** When `remote-server` is configured, the
+  local daemon still runs; it forwards CLI/agent traffic upstream
+  through `GenericRestTaskManager`. Remote-mode behavior is preserved.
+- **Multi-user / shared daemons.** One daemon per OS user. Permissions
+  on the UDS remain `0o600` as in
+  [`acp.rs:1161`](../../crates/ah-cli/src/acp.rs).
+- **System-level service installation.** No automatic systemd unit,
+  launchd plist, or Windows service. Spawning is the CLI's job.
+- **Changing the REST contract.** This spec adds endpoints (AHR
+  streaming) and clarifies who hosts them; it does not redesign
+  [REST-Service/API.md](REST-Service/API.md).
+
+## Architecture
+
+### Components
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ User terminal                                                        │
+│                                                                      │
+│  ┌─────────────────┐   stdin/stdout   ┌──────────────────────────┐   │
+│  │ ah CLI command  │ ◄──────────────► │ Foreground agent process │   │
+│  │ (ah task, …)    │                  │ (ah claude / ah codex /  │   │
+│  └────────┬────────┘                  │  ah acp client / …)      │   │
+│           │ thin RPC                  └──────────┬───────────────┘   │
+│           │ (UDS, JSON/SSZ)                      │ TaskManagerMessage│
+│           │                                      │ (UDS, SSZ)        │
+└───────────┼──────────────────────────────────────┼───────────────────┘
+            ▼                                      ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ ah daemon (one per user, detached)                                   │
+│                                                                      │
+│  ┌─────────────────────────────────────────────────────────────┐     │
+│  │ TaskManager (LocalTaskManager OR GenericRestTaskManager)    │     │
+│  └─────────────────┬───────────────────────────────────────────┘     │
+│                    │                                                 │
+│  ┌─────────────────▼─────────┐  ┌────────────────────────────────┐   │
+│  │ Recording aggregator      │  │ REST + SSE + ACP gateway       │   │
+│  │ (events.ahr, fusion)      │  │ (Axum server on localhost:TCP) │   │
+│  └─────────────┬─────────────┘  └───────────┬────────────────────┘   │
+│                │                            │                        │
+│  ┌─────────────▼────────────────────────────▼──────────────────┐     │
+│  │ Local SQLite (state.db)                                     │     │
+│  └─────────────────────────────────────────────────────────────┘     │
+│                                                                      │
+└─────────┬─────────────────────────────────────────────┬──────────────┘
+          │ HTTPS/SSE                                   │ HTTPS/QUIC
+          ▼                                             ▼
+   ┌────────────────────┐                    ┌──────────────────────┐
+   │ Electron GUI /     │                    │ Remote ah serve      │
+   │ tray icon / WebUI  │                    │ (when remote-server  │
+   │ (browser tab)      │                    │  is configured)      │
+   └────────────────────┘                    └──────────────────────┘
+```
+
+### What the daemon owns
+
+| Responsibility           | Today                                                                                                                                    | Under auto-daemonization                                                   |
+| ------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| TaskManager hosting      | CLI/TUI process owns it directly (`tui.rs:2475–2607`)                                                                                    | Daemon owns it; CLI talks to it via thin RPC                               |
+| REST + SSE               | `ah webui` foreground process                                                                                                            | Daemon process                                                             |
+| ACP gateway (UDS bridge) | `ah acp server` daemon (separate process)                                                                                                | Same daemon process                                                        |
+| Recording event sink     | Recorder writes to recorder-owned `events.ahr`; REST server keeps a parallel registry (`crates/ah-rest-server/src/ahr_events.rs:39–142`) | Daemon is the single sink; recorder streams to it via `TaskManagerMessage` |
+| Tray data aggregation    | Not implemented (today the tray spec assumes a future `/api/v1/metrics/tokens` endpoint)                                                 | Daemon owns the aggregation                                                |
+| Local DB writes          | CLI writes directly                                                                                                                      | Daemon writes; CLI requests are RPCs                                       |
+
+### What the daemon does _not_ own
+
+- **Foreground agent execution.** Agents continue to run as child
+  processes of the user's terminal (or its multiplexer). They are
+  spawned by the CLI (or by the daemon on the CLI's behalf using the
+  user's tty/env, see _Spawning model_ below) and inherit the active
+  environment. The daemon never adopts orphaned agent stdio — the
+  same way an `ah serve` server never adopts an enrolled executor's
+  local processes.
+
+## Daemon identity, sockets, and discovery
+
+### PID file
+
+A single PID file replaces today's `webui.pid` for unified discovery:
+
+| Platform | Path                                                        |
+| -------- | ----------------------------------------------------------- |
+| Linux    | `${XDG_STATE_HOME:-~/.local/state}/agent-harbor/daemon.pid` |
+| macOS    | `~/Library/Application Support/agent-harbor/daemon.pid`     |
+| Windows  | `%LOCALAPPDATA%\agent-harbor\daemon.pid`                    |
+
+The path is overridden by `AH_HOME` analogous to the local DB
+([State-Persistence.md](State-Persistence.md) §_DB Locations_).
+
+JSON contents extend the structure already used for `webui.pid`
+([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_PID File Format_):
+
+```json
+{
+  "pid": 12345,
+  "version": "1.4.0",
+  "started_at": "2026-05-01T10:30:00Z",
+  "rest": { "host": "127.0.0.1", "port": 3001 },
+  "control_sock": "/run/user/1000/agentharbor/daemon.sock",
+  "task_manager_sock": "/run/user/1000/ah/task-manager.sock",
+  "acp_sock": "/run/user/1000/agentharbor/acp.sock"
+}
+```
+
+Atomic write, stale-detection, and cleanup-on-shutdown follow
+`webui.rs:211–238` and `acp.rs:1190–1197` (`SocketCleanup` Drop impl).
+
+### Sockets and ports
+
+- **Control socket** (`control_sock`): a per-user UDS dedicated to
+  CLI-initiated RPC. The CLI's `TaskManager` client connects here.
+  Path follows `ah_acp_bridge::default_uds_path()` conventions
+  ([`crates/ah-acp-bridge/src/lib.rs:1041–1066`](../../crates/ah-acp-bridge/src/lib.rs))
+  but uses filename `daemon.sock`.
+- **Task-manager socket** (`task_manager_sock`): the existing
+  recorder-IPC UDS (`task_manager_socket_path()` in
+  [`task_manager_wire.rs:156`](../../crates/ah-core/src/task_manager_wire.rs)).
+  Foreground agent processes (recorders) write
+  `TaskManagerMessage::SessionEvent`/`PtyData`/… here.
+- **ACP socket** (`acp_sock`): the existing
+  `ah_acp_bridge::default_uds_path()` path. Reserved for ACP-aware
+  IDEs/CLIs; behavior is unchanged from today's
+  [ACP.md](ACP.md).
+- **REST + SSE TCP port**: the existing `ah webui` port-discovery
+  algorithm (default 3001, sequential probe up to +99) is reused
+  ([`webui.rs:95–174`](../../crates/ah-cli/src/webui.rs)).
+
+> **Why three UDSs and one TCP port?** Each protocol family already has
+> a stable path/port and well-tested clients. Consolidating them into
+> a single transport would require non-trivial protocol multiplexing.
+> Keeping them separate lets the new daemon be implemented as a thin
+> recomposition of code that already exists.
+
+### Discovery sequence (CLI side)
+
+```
+1. Read PID file. If missing → spawn (see Spawning).
+2. kill(pid, 0) — verify process is alive.
+   If not alive → unlink PID file → spawn.
+3. Connect to control_sock.
+   If ECONNREFUSED or ENOENT → unlink PID file → spawn → retry.
+4. (Optional) GET /api/health on rest.{host,port} for paranoid clients
+   such as the Electron GUI.
+```
+
+This is the same probe→spawn→retry pattern implemented by
+`forward_uds()` in
+[`acp.rs:1015–1130`](../../crates/ah-cli/src/acp.rs); we generalize it
+into a daemon-discovery helper.
+
+## Daemon lifecycle
+
+### On-demand spawn
+
+The `ah acp` implementation already specifies and tests the spawn
+mechanism that this design adopts wholesale
+([`acp.rs:1199–1249`](../../crates/ah-cli/src/acp.rs)):
+
+```rust
+unsafe { cmd.pre_exec(|| { libc::setsid(); Ok(()) }); }
+cmd.envs(std::env::vars())     // forward env so PATH / agent
+                               // discovery / proxies work
+   .stdin(Stdio::null())
+   .stdout(Stdio::null())
+   .stderr(Stdio::null());
+```
+
+The new spawn path uses the same primitives. Differences:
+
+- Subcommand becomes `ah daemon serve --pid-file <path>
+--control-sock <path> --task-manager-sock <path> --acp-sock <path>
+--rest-host 127.0.0.1 --idle-timeout <secs>` (a single new
+  internal subcommand replaces both `ah acp server --daemon-child` and
+  the foreground `ah webui`).
+- A daemon-mode log file (`ah_logging::get_standard_log_path_for_component("daemon")`)
+  receives stderr.
+- The CLI waits up to `wait_secs` (default 5s) for the PID file to
+  appear and the control socket to accept a connection, then proceeds.
+- On Windows, `setsid()` is not available; we use the same fallback
+  used today by ACP — return a clear error and require manual
+  start, until a `CREATE_NEW_PROCESS_GROUP`-based equivalent lands.
+
+### Activity and idle shutdown
+
+The daemon's main loop is the same accept-vs-idle-timer
+`tokio::select!` already at
+[`acp.rs:1163–1184`](../../crates/ah-cli/src/acp.rs):
+
+```rust
+let idle = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
+tokio::pin!(idle);
+loop {
+    tokio::select! {
+        accepted = listener.accept()                => { /* reset idle, handle */ }
+        accepted = task_manager_listener.accept()   => { /* reset idle, handle */ }
+        accepted = acp_listener.accept()            => { /* reset idle, handle */ }
+        rest_event = rest_axum.recv()               => { /* reset idle, handle */ }
+        _ = &mut idle                               => { break; }
+    }
+}
+```
+
+**What counts as activity** (any one resets the timer to a fresh
+`idle_timeout_secs`):
+
+- A new connection on any of the four endpoints.
+- A REST request received (including SSE keep-alive ticks from a
+  long-lived tray client).
+- A foreground agent reporting via `task_manager_sock`.
+- An active recording write.
+
+**Default timeout**: 86 400 s (24 h), matching ACP today
+([`acp.rs:184`](../../crates/ah-cli/src/acp.rs)). Configurable via
+`daemon.idleTimeoutSecs` (Configuration.md key, see
+[Configuration.md](Configuration.md)). The right _policy_ default
+(short timeout, infinite, or split-tier) depends on the daemon's
+measured resident-set size — see _Memory footprint and idle
+strategy_ below.
+
+**GUI behavior**: the Electron tray (
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Data source_) holds a
+long-lived SSE subscription to the daemon. Each SSE event (or
+keep-alive ping) resets the idle timer, so the daemon stays warm as
+long as the GUI is open. This is the desired interaction.
+
+### Graceful shutdown
+
+On `SIGTERM` / `SIGINT` (or idle-timeout expiry):
+
+1. Stop accepting new connections.
+2. Drain in-flight RPCs / SSE flushes for up to 5 seconds, mirroring
+   `ah webui`'s connection-draining policy
+   ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Server-side shutdown_).
+3. Close active recordings cleanly: the daemon flushes any pending
+   `events.ahr` blocks (the recorder format already flushes per record;
+   this is belt-and-suspenders) and persists final session status to
+   SQLite.
+4. Unlink PID file and all owned UDSs (the existing `SocketCleanup`
+   Drop guard, [`acp.rs:1190–1197`](../../crates/ah-cli/src/acp.rs)).
+5. Foreground agent processes are **not killed**. They keep running
+   attached to the user's terminal; they will reconnect to the next
+   daemon spawned for them. (See _Foreground reconnection_ below.)
+
+## Foreground agents and the executor-enrollment analogy
+
+### The two-process model
+
+The central architectural insight: a foreground agent is to the local
+daemon what an enrolled executor is to a remote server.
+
+| Concept                                    | Remote (`ah executor enroll`)                                                | Local (under auto-daemonization)                                                                                                          |
+| ------------------------------------------ | ---------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| Long-lived coordinator                     | `ah serve` on a remote host                                                  | `ah daemon` on the user's machine                                                                                                         |
+| Foreground worker                          | Executor process; runs jobs the server dispatches                            | Foreground agent (`ah claude`, `ah codex`, …) running in the user's terminal                                                              |
+| Coordinator → worker control               | QUIC streams ([Multi-OS Testing](Multi-OS-Testing.md) §_Connectivity Layer_) | `TaskManagerMessage::InjectInput`, `Signal`, … (already in [`task_manager_wire.rs:23–47`](../../crates/ah-core/src/task_manager_wire.rs)) |
+| Worker → coordinator events                | Heartbeats + RPC ([Executor-Enrollment.md](Executor-Enrollment.md))          | `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` / `ExitStatus`                                                               |
+| Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                           |
+| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                                  |
+
+The wire format already exists. ACP's "TaskManager Event Pipeline"
+([ACP.md](ACP.md):101–148) describes exactly this flow for ACP-aware
+agents: `--task-manager-socket <path>` plumbs a UDS through to the
+agent, and the recorder/agent emits `TaskManagerMessage::SessionEvent`
+records. The new design generalizes this from "ACP agents only" to
+**"every foreground agent reports this way"**.
+
+### Spawning model
+
+Two valid topologies; both supported.
+
+**(a) CLI-spawned, daemon-attached (recommended for terminal use):**
+
+1. User types `ah claude "fix the failing test"` in their shell.
+2. The CLI ensures the daemon is up (discovery + on-demand spawn).
+3. The CLI registers a new session with the daemon over
+   `control_sock` and receives a `task_manager_sock` path + session
+   ID.
+4. The CLI execs the agent in-process (multiplexer pane in the
+   user's tty), passing `--task-manager-socket <path>
+--session-id <id>`. The agent inherits the terminal env.
+5. The agent's recorder streams events to the daemon over the
+   task-manager socket as they happen.
+6. The daemon writes `events.ahr`, updates SQLite, and (if a remote
+   server is configured) streams events upstream.
+7. When the agent exits, the recorder closes its socket; the daemon
+   marks the session `succeeded`/`failed` and (if applicable) flushes
+   the upstream stream.
+
+This preserves the "agents run in the foreground of the terminal that
+launched them" expectation. The daemon is **invisible** to the user
+during normal terminal use; it is just where bookkeeping happens.
+
+**(b) Daemon-spawned (for WebUI/GUI-initiated tasks):**
+
+When the user creates a task from the WebUI, there is no inheriting
+terminal. The daemon spawns the agent itself using the same
+recording infrastructure as `ah agent record`: the recorder
+allocates a PTY pair via `portable_pty::native_pty_system().openpty(...)`
+([`crates/ah-recorder/src/pty.rs:116–126`](../../crates/ah-recorder/src/pty.rs))
+and runs the agent attached to the slave side. The agent therefore
+has a real TTY, isatty() returns true, line discipline and signal
+delivery work normally — it runs "as if" in a terminal even though
+no user terminal is involved. The daemon owns the master fd and
+streams output through the same `TaskManagerMessage::PtyData` /
+`PtyResize` path that recorders use in case (a). No multiplexer is
+needed in this mode; followers (e.g. the WebUI's terminal panel,
+later attachments via `ah show-sandbox-execution`) connect to the
+daemon's session socket and replay the live stream + backlog as
+described in [ACP.md](ACP.md) §_Command Execution & Terminals_ and
+[Command-Execution-Tracing.md](Command-Execution-Tracing.md).
+
+### Foreground reconnection (daemon restart)
+
+If the daemon idle-times-out or is killed while a foreground agent is
+still running, the recorder's UDS connection closes. The recorder
+falls back to writing the AHR file locally (it already opens a local
+file per its existing contract — see
+[ah-agent-record.md](ah-agent-record.md)), and on its next event
+attempts to reconnect to `task_manager_sock`. The act of reconnecting
+spawns a fresh daemon (per _Discovery sequence_), which adopts the
+session by reading SQLite + the partial `events.ahr` and resumes
+event aggregation. No agent state is lost. (Implementation: extend
+the recorder's existing socket-write code with a connect-retry loop
+and an idempotent `RegisterSession` opening message.)
+
+## Remote-mode integration
+
+### Daemon as local proxy to the remote server
+
+When the user has `remote-server` configured
+([State-Persistence.md](State-Persistence.md) §_Backend Selection_),
+the daemon:
+
+1. Constructs a `GenericRestTaskManager` pointed at the remote URL
+   (using `RestClient::from_url`,
+   [`crates/ah-rest-client`](../../crates/ah-rest-client/)).
+2. Serves CLI control RPCs by translating to remote REST calls — the
+   same way `ah acp server --remote-server <url>` already bridges
+   today via `run_rest_bridge_with_client`
+   ([`acp.rs:1303`](../../crates/ah-cli/src/acp.rs)).
+3. **Still hosts the local task-manager socket.** Foreground agents
+   continue to report locally; the daemon then re-emits their events
+   to the remote server. This is critical because:
+   - The local terminal/multiplexer is the right place for the
+     foreground agent regardless of remote/local mode.
+   - The daemon's local recording aggregator can buffer events
+     during transient remote outages.
+
+### AHR streaming upstream
+
+The current branch (`smart-daemonize`) finalized local AHR persistence
+via the recorder's `events.ahr` and the REST server's
+`AhrEventWriterRegistry`
+([`crates/ah-rest-server/src/ahr_events.rs:39–142`](../../crates/ah-rest-server/src/ahr_events.rs)).
+Upstream streaming is the next gap.
+
+**Required REST contract additions** (to be specified in
+[REST-Service/API.md](REST-Service/API.md), out of scope here):
+
+- `POST /api/v1/sessions/{id}/recording/append` — append a batch of
+  AHR records (length-prefixed SSZ frames matching the on-disk AHR
+  block format documented in
+  [ah-agent-record.md](ah-agent-record.md)).
+- `POST /api/v1/sessions/{id}/recording/finalize` — mark a recording
+  complete; server may run integrity verification and indexing.
+- (Alternative, preferred for high-throughput SSE-friendly clients:
+  bidirectional WebSocket at
+  `WS /api/v1/sessions/{id}/recording`. Same framing.)
+
+**Daemon behavior when remote-server is configured:**
+
+1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
+   records arrive on `task_manager_sock`, the daemon writes them
+   locally (to its own `recordings_dir/{session_id}/events.ahr`)
+   **and** appends them to an in-memory upstream buffer.
+2. A background uploader flushes the buffer to the remote server
+   every N records or T milliseconds (whichever first), using
+   exponential-backoff retry on network errors.
+3. Upon remote acknowledgement, records are marked uploaded; the
+   local file is kept until session finalization for
+   diff-recovery. After finalization + ack, the daemon deletes the
+   local file unless `daemon.recordings.keepLocalCopy` is true.
+4. On daemon restart, any unfinalized session's local
+   `events.ahr` is replayed to the upstream from the last
+   acknowledged offset.
+
+This mirrors the executor-enrollment streaming model: a worker
+produces events locally; a long-lived coordinator forwards them
+reliably to the central authority.
+
+## Tray-icon data feed
+
+The tray icon spec ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
+§_Data source_) defines a `TrayActivity` snapshot consumer. With the
+unified daemon:
+
+- `activeAgents` and `tokensPerSec` are aggregated **inside the
+  daemon** by the recording aggregator. Every
+  `TaskManagerMessage::SessionEvent` carrying a token-count delta
+  feeds a per-session ring buffer; the daemon exposes a fleet rollup
+  at `GET /api/v1/metrics/tokens` (SSE, 2 s sample period) — the
+  endpoint the GUI spec already anticipates.
+- `idleSinceMs` is computed by the daemon from the timestamp at which
+  `activeAgents` last fell to 0.
+- Because the daemon is per-user and per-host, this is true even
+  when no remote server is configured. The GUI works the same way in
+  local-only and remote modes.
+
+## Memory footprint and idle strategy
+
+The 24 h idle-shutdown default above is borrowed from `ah acp` without
+empirical justification. The right policy depends on the daemon's
+actual resident-set size when nothing is running, which we do not yet
+have numbers for. Two regimes deserve different treatment, and the
+spec leaves the choice between them as an explicit
+**measurement-driven decision**.
+
+### Regime A — low resident memory (single-tier daemon)
+
+If idle RSS is comparable to other always-on developer tools (rust-
+analyzer, Dropbox client, language servers), keeping the daemon alive
+indefinitely is essentially free, and idle shutdown only buys
+user-visible cold-start latency on the next CLI invocation.
+
+In this regime:
+
+- `daemon.idleTimeoutSecs` defaults to `0` (never idle-shut down)
+  rather than 24 h. Users who want a hard timeout set it
+  explicitly.
+- The tray icon is **visually hidden** — not the daemon process —
+  after a prolonged calm period (proposed: 30 minutes; this matches
+  the `idleCalm` decay threshold already specified in
+  [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Activity states_,
+  where `idleCalm` is "user is away — quiet"). The daemon keeps
+  serving REST/SSE so any return invocation is instantaneous.
+- This is the simpler architecture: one process, one lifecycle, no
+  cold-start path on the hot loop.
+
+### Regime B — substantial resident memory (split-tier daemon)
+
+If the daemon's idle footprint is large enough that always-on cost
+outweighs the convenience (hundreds of MiB, or anything that would
+register on a memory-pressure dashboard), the always-on
+responsibilities are factored out into a separate, very small
+process.
+
+#### Tier 1 — the _shortcut daemon_ (always alive)
+
+A minimal long-lived process whose only jobs are:
+
+- Hold the global keyboard shortcut and the
+  [`agent-harbor://`](Handling-AH-URL-Scheme.md) URL-scheme
+  registration.
+- Render a _static_ tray icon — the AH constellation in a fixed
+  state, with no per-session aggregation. The activity-driven
+  rendering described in [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
+  §_Animated Tray Icon_ only kicks in when the full daemon is
+  awake.
+- Render the _fast task-entry UI_ described below when the shortcut
+  fires.
+- Spawn the full daemon (per _On-demand spawn_ above) when the user
+  submits a task, opens the WebUI, runs an `ah` CLI command, or
+  follows an `agent-harbor://` link.
+
+Memory budget target: **sub-50 MiB RSS** on macOS and Linux,
+**sub-120 MiB RSS** on Windows (the WebView2 floor; see _Framework
+selection_ below). This rules out a full Electron BrowserWindow as
+the Tier-1 implementation. The remaining viable family is a system-
+webview wrapper (Tauri 2, Wails 3, Dioxus desktop), a Rust-native
+toolkit (Slint, iced, egui), or a per-OS native stack (SwiftUI/AppKit
+on macOS, GTK4 on Linux, WinUI 3 on Windows).
+
+#### Tier 2 — the _full daemon_ (spawned on demand)
+
+Identical lifecycle to _Daemon lifecycle_ above: spawned on demand,
+idles out (here a short timeout, e.g. 5–15 minutes, makes sense
+because tier 1 covers the gap). Hosts the TaskManager, REST/SSE,
+ACP gateway, recording aggregator, and live tray data feed.
+Foreground agents and the GUI Electron app continue to talk to
+tier 2; tier 1 is invisible to them.
+
+#### Fast task-entry UI
+
+A Spotlight / Raycast / Alfred-style overlay invoked by the global
+shortcut:
+
+- A single text field for the task prompt. `Esc` dismisses, `Enter`
+  submits.
+- Inline selectors for agent, repository, and branch — prefilled
+  from the user's most recent task (read from SQLite `kv` keys
+  `tui.last_agents`, `tui.last_repository`, `tui.last_branch` per
+  [State-Persistence.md](State-Persistence.md) §_TUI State
+  Persistence_).
+- Submission flow: tier 1 ensures tier 2 is running (spawning if
+  necessary), forwards the task over the daemon's control RPC,
+  then closes itself. Target time-to-dismiss: ~50 ms even on a
+  cold spawn — the user's prior focus is restored quickly.
+- Explicitly **not** the WebUI. The full Electron WebUI remains
+  for timeline browsing, diff review, multi-agent arena, and
+  settings; the fast UI is a _launcher_, not a replacement.
+
+#### Framework selection for the fast task-entry UI
+
+The dialog above is **not** a single text field. It must reproduce
+the InstructionsCard from [WebUI-PRD.md](WebUI-PRD.md) §_Task Entry
+Card (InstructionsCard)_: a multi-line textarea with `@`/`/` fuzzy-
+search autocomplete and inline ghost-text suggestions, a multi-agent
+selector with arena modes and per-agent instance counters, repo and
+branch dropdowns with live validation states, and an Advanced
+Options modal — all keyboard-driven per the bindings in
+[TUI-PRD.md](TUI-PRD.md) §_Agent Multi-Selector Modal_. Reimplement-
+ing this in a non-webview toolkit is a large engineering investment.
+
+Survey of viable frameworks as of 2026-05 (numbers are
+reference-app-derived where indirect benchmarks exist; commit only
+after the prototype work in _What to measure_ below):
+
+| Framework                                    | TTFP (warm window-show)                    | Idle RSS                                           | Wayland global hotkey                                                                                               | Rich-input ergonomics                                                                                                 | Reuse `webui/app/` Solid components    |
+| -------------------------------------------- | ------------------------------------------ | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------- |
+| **Tauri 2 + Solid** (system webview)         | ~10–40 ms macOS / X11; 50–150 ms Win/GNOME | 30–80 MiB mac/Linux; 80–120 MiB Windows (WebView2) | Partial: KDE & Hyprland portal works; GNOME portal not yet shipped (gnome/xdg-desktop-portal-gnome#47); X11 is fine | Excellent — native HTML controls; ghost text via overlaid spans; existing Solid code drops in unchanged               | **Yes — direct reuse**                 |
+| **GTK4 + gtk4-layer-shell**                  | ~30–80 ms                                  | 50–120 MiB with libadwaita                         | Best on Linux: native layer-shell; portal hotkey works on KDE/Hyprland today                                        | Native rich textview; ghost-text + autocomplete need bespoke widgets                                                  | None — full rewrite                    |
+| **GPUI (Zed)**                               | Sub-frame on Apple Silicon                 | 60–120 MiB                                         | macOS-only in production; Linux/Windows ports rough                                                                 | Best-in-class but you write text input, autocomplete, and dropdowns from scratch                                      | None — full rewrite                    |
+| **Slint**                                    | ~20–60 ms                                  | 20–50 MiB (winit/Skia backend)                     | None built-in; wire `global-hotkey` yourself                                                                        | Custom DSL; rich-text exists but ghost-text + autocomplete require widget work                                        | None — full rewrite                    |
+| **iced / egui**                              | ~10–30 ms                                  | 20–60 MiB                                          | None built-in                                                                                                       | Possible but awkward for autocomplete popovers + focus management; immediate-mode (egui) especially fights this model | None — full rewrite                    |
+| **Electron** (baseline)                      | 50–100 ms warm; 1–3 s cold                 | 150–300 MiB minimum                                | Same Wayland gap as Tauri                                                                                           | Excellent                                                                                                             | Yes (but defeats the Tier-1 size goal) |
+| **Per-OS native** (SwiftUI / WinUI 3 / GTK4) | Sub-frame on macOS; 30–80 ms elsewhere     | 30–80 MiB                                          | Native APIs per OS, no portal complexity                                                                            | Native rich-text widgets per OS                                                                                       | None — three rewrites                  |
+
+**Recommendation: Tauri 2 with the existing Solid frontend.** The
+form complexity makes any non-webview pick effectively a rewrite of
+working code, and the standard Tauri "Spotlight" pattern (pre-create
+a hidden window at `(-10000, -10000)` and `set_position` + `show` on
+hotkey, see e.g. [`tauri-macos-spotlight-example`](https://github.com/ahkohd/tauri-macos-spotlight-example),
+[`tauri-nspanel`](https://github.com/ahkohd/tauri-nspanel),
+[`tauri-plugin-spotlight`](https://github.com/zzzze/tauri-plugin-spotlight))
+puts warm-show TTFP in the tens of milliseconds on macOS and X11 —
+within the perceived-instant target. Reference apps demonstrating
+this pattern in production: [Asyar](https://github.com/Xoshbin/asyar),
+[Flare](https://github.com/ByteAtATime/flare),
+[hydroid7/raycast-linux](https://github.com/hydroid7/raycast-linux),
+[taurishell](https://github.com/spy16/taurishell). On macOS the
+overlay should use `NSWindowStyleMaskNonactivatingPanel` via
+`tauri-nspanel` so it floats over fullscreen apps and does not steal
+focus from the menu bar — the same primitive Spotlight, Alfred, and
+Raycast use.
+
+Two cross-platform risks the prototype must validate before this
+choice is locked in:
+
+1. **Wayland global shortcuts on GNOME.** The freedesktop
+   `org.freedesktop.portal.GlobalShortcuts` portal is the standard
+   API but is not shipped in `xdg-desktop-portal-gnome` as of
+   2026-05 ([upstream issue #47](https://gitlab.gnome.org/GNOME/xdg-desktop-portal-gnome/-/issues/47)).
+   `tauri-plugin-global-shortcut` and the underlying `global-hotkey`
+   crate have a portal-based Wayland implementation in flight
+   ([global-hotkey PR #162](https://github.com/tauri-apps/global-hotkey/pulls))
+   that works today on KDE Plasma 6 and Hyprland. The **GNOME
+   fallback plan** must be documented up front: ship the same
+   binary, but instruct GNOME-Wayland users to bind the daemon's
+   show-overlay command (`ah daemon show-launcher`) to a custom
+   GNOME keybinding via `gsettings` until GNOME ships the portal.
+   This is a worse experience than KDE/Hyprland but is the same
+   compromise every other launcher (Espanso, Walker, Ulauncher)
+   currently makes.
+2. **Windows WebView2 idle RSS.** Published numbers consistently
+   put a small WebView2 window in the 80–120 MiB range
+   ([tauri/tauri#5889](https://github.com/tauri-apps/tauri/issues/5889),
+   [johal.in 2026 Tauri vs Electron](https://johal.in/you-use-tauri-20-electron-300-desktop-apps/)),
+   above the 50 MiB target the rest of the spec assumes. The Tier-1
+   RSS budget on Windows is therefore relaxed to 120 MiB; if that
+   turns out to be unacceptable, the Windows-specific fallback is to
+   replace the Tier-1 binary with a WinUI 3 / WPF re-implementation
+   of the InstructionsCard. That is a real engineering cost; the
+   spec's recommendation is to accept the higher Windows footprint
+   unless data shows it matters.
+
+For the global-hotkey layer specifically, the implementation should
+use the cross-platform [`global-hotkey`](https://crates.io/crates/global-hotkey)
+crate (used by Tauri's plugin internally), which on macOS already
+calls Carbon's `RegisterEventHotKey` (no Accessibility-permission
+prompt; same API Raycast and Alfred use), on Windows calls
+`RegisterHotKey` (no UAC), and on Linux selects between X11 grabs
+and the freedesktop GlobalShortcuts portal at runtime.
+
+### What to measure before deciding
+
+The choice between Regime A and Regime B should be made on data, not
+intuition. Required measurements, taken on a clean install on each
+target platform:
+
+1. RSS of the full daemon at three load points:
+   - **Cold idle** — just spawned, no sessions ever started.
+   - **Warm idle** — one session ran to completion and finalized;
+     daemon is now sitting with no active work.
+   - **Post-load** — after running ten substantial sessions in
+     sequence, to surface retained allocations and any per-session
+     leaks.
+2. File-descriptor and thread counts at the same three points.
+3. Idle CPU usage. The accept-vs-idle-timer `tokio::select!` should
+   wake at ~0 Hz; verify there are no spurious wakeups.
+4. Baseline comparison: the Electron `ah webui` foreground process
+   today, since GUI users already accept its footprint.
+5. Repeat (1)–(3) with the WebUI assets and ACP gateway disabled in
+   turn, to apportion the budget between subsystems and identify
+   the cheapest possible Tier-1 carve-out if Regime B turns out to
+   be necessary.
+6. **Tauri Tier-1 prototype.** Build a ~200-line Tauri 2 binary
+   that pre-creates a hidden InstructionsCard window at
+   `(-10000, -10000)` and on global hotkey calls `set_position` +
+   `show` + `set_focus`. Measure perceived TTFP with a high-speed
+   camera or `xdotool`/macOS screen-recording timestamps on:
+   - macOS (Apple Silicon) — expect ≤ 30 ms.
+   - Windows 11 (WebView2 warm) — expect 50–100 ms.
+   - GNOME Wayland (WebKitGTK) — risky; expect 50–150 ms.
+   - KDE Plasma 6 / Hyprland (WebKitGTK) — expect 30–80 ms.
+     Compare against Raycast (macOS) and Walker (Linux) on the same
+     hardware. Verify NSPanel behavior on macOS (over fullscreen
+     apps, no menu-bar focus theft) using `tauri-nspanel`.
+7. **Wayland portal verification.** With the prototype from (6),
+   confirm `tauri-plugin-global-shortcut` + portal-aware
+   `global-hotkey` works on KDE Plasma 6 and Hyprland; document
+   the GNOME `gsettings` fallback explicitly.
+
+If the answers come in clearly under the "tens of MiB" range, this
+spec collapses to Regime A and the tier-1 work never happens. If
+they don't, the tier-1/tier-2 split here is the design we adopt.
+Either way, the _protocol_ surface (PID file, control socket,
+TaskManagerMessage IPC, REST contract) is unchanged — the split is a
+process-topology change, not an interface change.
+
+## Effect on related specs
+
+This spec **augments** rather than replaces existing documents.
+Required updates (out of scope here, listed for traceability):
+
+- **[Local-Mode.md](Local-Mode.md)** — short revision: "All `ah`
+  commands talk to a per-user daemon (see Auto-Daemonization). The
+  daemon owns SQLite writes, REST hosting, and recording aggregation;
+  the CLI invokes a thin RPC client."
+- **[Remote-Mode.md](Remote-Mode.md)** — short revision: "Remote
+  mode does not bypass the local daemon; the daemon proxies
+  TaskManager calls to the remote server and aggregates locally
+  produced recording events for upstream streaming."
+- **[State-Persistence.md](State-Persistence.md) §_Relationship to
+  Prior Drafts_** — must be revised. The local daemon is back, but
+  in a different role: SQLite remains the canonical source of truth;
+  the daemon is the **sole writer** to it. CLI processes that
+  previously wrote directly now do so via the daemon's RPC.
+- **[ACP.md](ACP.md)** — the _Roles and Transports_ and _Logging &
+  Clean Shutdown_ sections currently describe daemon spawn/idle
+  behavior specific to `ah acp`. Those mechanics now live in this
+  document; ACP.md should retain the protocol-level content and
+  reference Auto-Daemonization for the daemon lifecycle.
+- **[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_WebUI Process
+  Management_** — `ah webui` becomes an alias / thin wrapper that
+  delegates to `ah daemon serve`; the PID-file path moves to
+  `daemon.pid` (with a deprecation period accepting `webui.pid` as
+  fallback for older GUI builds).
+- **[REST-Service/API.md](REST-Service/API.md)** — add the AHR
+  streaming endpoints described above and the
+  `GET /api/v1/metrics/tokens` SSE endpoint already anticipated by
+  the tray spec.
+
+## Compatibility and migration
+
+- **`ah acp server`** is preserved as a thin alias: it does the
+  daemon discovery + spawn + bridge that today's command does, but
+  the spawned process is the unified daemon. The CLI flags
+  (`--daemonize`, `--idle-timeout`, `--remote-server`,
+  `--endpoint`) keep their current meaning. Test fixture
+  `AH_ACP_TEST_INPROC_DAEMON` ([`acp.rs:1205`](../../crates/ah-cli/src/acp.rs))
+  is generalized to `AH_DAEMON_INPROC` so the same in-process
+  test pattern applies to all daemon-bearing tests.
+- **`ah webui`** continues to work for users / GUIs that depend on
+  the `webui.pid` location. The new daemon writes both
+  `daemon.pid` and (during the deprecation window) a compatible
+  `webui.pid` shim with the same JSON shape.
+- **CLI behavior change**: commands that previously made direct
+  SQLite writes now route through the daemon. For most users this
+  is invisible; for tests and tooling that opened the SQLite file
+  directly, an explicit `--no-daemon` escape hatch is provided
+  (errors loudly and writes to SQLite directly, in a single-writer
+  guard mode).
+- **Version skew**: the PID file's `version` field lets the CLI
+  detect a stale daemon spawned by an older `ah` binary. Policy: if
+  CLI and daemon major versions differ, the CLI requests a graceful
+  daemon shutdown (a control-socket `Shutdown` RPC) and respawns
+  itself. Within a major version, forward compatibility is
+  required.
+
+## Testing
+
+The ACP spec already exercises the daemon-spawn pattern this design
+inherits. The new spec inherits and extends those tests:
+
+- **In-process daemon for tests**: the existing
+  `AH_ACP_TEST_INPROC_DAEMON` flag becomes `AH_DAEMON_INPROC`. When
+  set, the CLI launches the daemon's main loop in-process via
+  `tokio::spawn` instead of `setsid()`-detaching. This makes
+  end-to-end tests deterministic without requiring real subprocesses.
+- **Spawn / discovery / stale-socket cases**: port the existing
+  `acp.rs` test patterns to a `daemon.rs` unit-test module. Each of
+  `Auto`/`Never`/`Disabled` `DaemonizeMode` variants is tested for
+  the "missing socket", "stale socket (ECONNREFUSED)", and "valid
+  daemon already running" cases.
+- **Idle-timeout integration test**: spawn the daemon with
+  `--idle-timeout=2s`, send one task, verify `ah daemon status`
+  reports `running`, idle for 2 s, verify the daemon exits and
+  cleans up the PID file + sockets.
+- **Foreground reconnection**: launch a long-running mock agent
+  reporting `TaskManagerMessage::SessionEvent`s, kill the daemon
+  mid-stream, observe the recorder retry, observe the next event
+  spawn a new daemon, verify the session is adopted with no loss.
+- **AHR upstream streaming**: with a mock remote server, run a
+  session and verify every event reaches the remote append endpoint
+  in order; kill the network mid-session and verify the daemon
+  resumes from the last acknowledged offset on reconnect.
+- **Tray feed**: with two simulated active sessions emitting token
+  events, verify `GET /api/v1/metrics/tokens` (SSE) emits a snapshot
+  matching the tray's `TrayActivity` shape every ~2 s.
+- **Cross-platform**: Linux is the reference; macOS uses the same
+  paths; Windows is documented as "named-pipe equivalent + manual
+  daemon start" until the `setsid()` equivalent lands (matching
+  today's ACP coverage, [`acp.rs:1071–1079`](../../crates/ah-cli/src/acp.rs)).
+
+## Open questions
+
+1. **Two PID files during deprecation.** Should the daemon write
+   both `daemon.pid` and `webui.pid` (compatible-shape) or only
+   `daemon.pid` while the GUI Electron code is updated? Lean
+   toward the dual-write because the GUI's existing PID-file logic
+   ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Process Discovery
+   and Spawning_) is content with finding _any_ live process at
+   `webui.pid`'s recorded port.
+2. **Per-tenant daemons in shared environments.** On a multi-user
+   workstation each user gets their own daemon, fine. On a build
+   server invoked via `sudo -u ci ah …`, the CI user gets their own
+   daemon. Edge case: containers where the home directory is
+   ephemeral — should we prefer `/tmp/ah-<uid>/daemon.sock` in
+   detected ephemeral environments? Defer to follow-up.
+3. **Graceful daemon upgrade.** A new `ah` binary is installed while
+   the old daemon is running. Today the CLI version-bumps cause a
+   shutdown + respawn. Could we instead support hot-handoff where
+   the new daemon binds replacement sockets and the old daemon
+   forwards one final batch? Almost certainly out of scope until
+   demand is clear.
+4. **Regime A vs Regime B (memory-driven).** _Resolution depends on
+   measurement, not design taste._ See _Memory footprint and idle
+   strategy_ above. Until numbers exist for the three load points
+   on Linux/macOS/Windows, the spec keeps the 24 h idle-shutdown
+   default (cheap to back out of) and defers the tier-1/tier-2 work
+   behind a feature flag. A short benchmarking task should be
+   scheduled before any Tier-1 implementation begins.
+5. **Streaming AHR through the remote-mode daemon when the
+   client is also remote.** If a user runs `ah` on machine A
+   pointing at `ah serve` on machine B, the local daemon on A is
+   still useful for tray data and crash buffering. Confirm the
+   protocol doesn't accidentally produce two recording streams (one
+   from A's daemon, one from the agent on B). Resolution: in
+   remote mode, foreground agents always run on B (the executor);
+   A's daemon does not aggregate their events, only proxies CLI
+   RPCs.
+
+## References
+
+- Existing implementation: ACP daemon
+  [`crates/ah-cli/src/acp.rs:1148–1249`](../../crates/ah-cli/src/acp.rs)
+  (spawn, idle loop, socket cleanup).
+- Existing implementation: webui PID file + port discovery
+  [`crates/ah-cli/src/webui.rs:95–238`](../../crates/ah-cli/src/webui.rs).
+- Existing implementation: TaskManagerMessage wire format
+  [`crates/ah-core/src/task_manager_wire.rs:18–168`](../../crates/ah-core/src/task_manager_wire.rs).
+- TaskManager trait
+  [`crates/ah-core/src/task_manager.rs:1325–1423`](../../crates/ah-core/src/task_manager.rs).
+- Local vs remote construction sites in TUI
+  [`crates/ah-cli/src/tui.rs:2474–2607`](../../crates/ah-cli/src/tui.rs).
+- AHR event recording
+  [`crates/ah-rest-server/src/ahr_events.rs:39–142`](../../crates/ah-rest-server/src/ahr_events.rs)
+  and the format spec [ah-agent-record.md](ah-agent-record.md).
+- Executor / coordinator analogue:
+  [Executor-Enrollment.md](Executor-Enrollment.md),
+  [Multi-OS-Testing.md](Multi-OS-Testing.md)
+  §_Connectivity Layer — QUIC Control + SSH over CONNECT_.
+- Tray icon contract: [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)
+  §_Animated Tray Icon_ and §_Data source_.
+- Today's ACP daemon contract: [ACP.md](ACP.md)
+  §_Logging & Clean Shutdown_ and §_TaskManager Event Pipeline_.

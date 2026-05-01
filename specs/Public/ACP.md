@@ -9,6 +9,11 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 - **Server:** `ah server` (launched directly or via `ah acp --daemonize auto`) exposes ACP over Unix domain socket and stdio. It routes sessions to downstream ACP agents (`--acp-agent-cmd` / standard agents) and rewrites model lists with per-agent prefixes.
 - **Client tunnel:** `ah acp` is a thin stdio ↔ UDS/WebSocket tunnel used by IDEs/CLIs; it must keep stdout JSON-only and log to files.
 
+> **Daemon lifecycle (spawn / idle shutdown / discovery)** is shared with the
+> rest of the CLI under [Auto-Daemonization](Auto-Daemonization.md). The ACP
+> server reuses the same per-user daemon, sockets, and idle-timer logic
+> described there; this document only specifies ACP protocol-level behavior.
+
 ---
 
 ## Session Creation & Workspace Preparation
@@ -69,6 +74,9 @@ This document captures how Agent Harbor implements the Agent Client Protocol (AC
 ## Logging & Clean Shutdown
 
 - Server and daemon log to the standard Harbor log location (file) by default; stdout is reserved for JSON-RPC only.
+- Daemon spawn, idle timeout, PID file, and socket cleanup are specified by
+  [Auto-Daemonization](Auto-Daemonization.md). On idle timeout or graceful
+  shutdown, the daemon also performs the ACP-specific teardown below.
 - On client disconnect or idle timeout:
   - All sandboxed terminals/processes for the session are terminated.
   - `cleanup_prepared_workspace` is called with the stored `cleanup_token`.
