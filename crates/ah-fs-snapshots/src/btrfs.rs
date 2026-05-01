@@ -276,12 +276,13 @@ impl FsSnapshotProvider for BtrfsProvider {
                     cleanup_token: format!("btrfs:cow:{}", workspace_path.display()),
                 })
             }
-            WorkingCopyMode::Worktree | WorkingCopyMode::Isolated => {
-                // Fall back to worktree mode for Btrfs (simpler implementation)
-                Err(ah_fs_snapshots_traits::Error::provider(
-                    "Btrfs worktree mode not implemented - use CowOverlay",
-                ))
+            WorkingCopyMode::Isolated => {
+                // Isolated maps to CowOverlay for Btrfs (snapshot subvolume).
+                self.prepare_writable_workspace(repo, WorkingCopyMode::CowOverlay)
             }
+            WorkingCopyMode::Worktree => Err(ah_fs_snapshots_traits::Error::provider(
+                "Btrfs worktree mode not implemented - use CowOverlay or Isolated",
+            )),
         }
     }
 

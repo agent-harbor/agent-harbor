@@ -858,13 +858,13 @@ impl FsSnapshotProvider for ZfsProvider {
                     cleanup_token: format!("zfs:cow:{}:{}", snapshot_name, clone_name),
                 })
             }
-            WorkingCopyMode::Worktree | WorkingCopyMode::Isolated => {
-                // Fall back to worktree mode for ZFS (simpler implementation)
-                // In practice, ZFS would typically use CoW overlay
-                Err(ah_fs_snapshots_traits::Error::provider(
-                    "ZFS worktree mode not implemented - use CowOverlay",
-                ))
+            WorkingCopyMode::Isolated => {
+                // Isolated maps to CowOverlay for ZFS (CoW clone).
+                self.prepare_writable_workspace(repo, WorkingCopyMode::CowOverlay)
             }
+            WorkingCopyMode::Worktree => Err(ah_fs_snapshots_traits::Error::provider(
+                "ZFS worktree mode not implemented - use CowOverlay or Isolated",
+            )),
         }
     }
 

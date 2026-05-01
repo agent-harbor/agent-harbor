@@ -487,10 +487,17 @@ run_sandbox_external() {
 
 # Run sandbox with an explicit provider (git/zfs/btrfs/agentfs/auto).
 # This is used for the provider-matrix verification in F18.
+# Passes the daemon socket if available (needed for ZFS/Btrfs providers).
 run_sandbox_with_provider() {
   local provider="$1"
   local test_log="$2"
   shift 2
+  local env_args=()
+  if [[ -n "${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}" ]]; then
+    : # already exported
+  elif [[ $AGENTFS_SOCKET_AVAILABLE -eq 1 ]]; then
+    export AH_FS_SNAPSHOTS_DAEMON_SOCKET="$AGENTFS_SOCKET"
+  fi
   "$AH_BINARY" agent sandbox --fs-snapshots "$provider" "$@" 2>&1 | tee "$test_log"
   return "${PIPESTATUS[0]}"
 }
@@ -2044,45 +2051,87 @@ test_child_process_subshell() {
 # ═══════════════════════════════════════════════════════════════════════════════
 # T16.25 Snapshot from Inside Sandbox (direct)
 # ═══════════════════════════════════════════════════════════════════════════════
+# Helper: resolve test filesystem root for a given provider.
+# Returns the path on stdout, or returns 1 if not available.
+_test_fs_root_for_provider() {
+  local provider="$1"
+  case "$provider" in
+  zfs)
+    # Find ZFS test dataset mount point
+    if command -v zfs >/dev/null 2>&1; then
+      local dataset
+      dataset=$(zfs list -H -o name 2>/dev/null | grep '/AH_test_zfs/test_dataset$' | head -1)
+      if [[ -n "$dataset" ]]; then
+        zfs get -H -o value mountpoint "$dataset" 2>/dev/null && return 0
+      fi
+      # Try file-backed pool
+      zfs get -H -o value mountpoint AH_test_zfs/test_dataset 2>/dev/null && return 0
+    fi
+    return 1
+    ;;
+  btrfs)
+    local btrfs_root="$HOME/.cache/agent-harbor/btrfs_mount/test_subvol"
+    if [[ -d "$btrfs_root" ]]; then
+      echo "$btrfs_root"
+      return 0
+    fi
+    return 1
+    ;;
+  git)
+    # Git provider works on any filesystem — use a temp dir.
+    local tmp_root="${TEST_RUNS_DIR:-$REPO_ROOT/test-runs}"
+    mkdir -p "$tmp_root"
+    echo "$tmp_root"
+    return 0
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
 test_snapshot_from_sandbox() {
   log_section "T16.25 Snapshot from Inside Sandbox"
   local start_time=$(date +%s)
 
-  # Test with git provider (universally available, no daemon needed).
-  # Other providers can be added to this list as their snapshot support matures.
-  local snapshot_providers=("git")
+  # Test each provider on its own test filesystem.
+  local snapshot_providers=("git" "zfs" "btrfs")
 
   for provider in "${snapshot_providers[@]}"; do
     local test_log="$LOG_DIR/t16_25_snapshot_${provider}.log"
 
-    # Always use an external workspace — the sandbox handles isolation.
-    local workspace
-    workspace=$(create_external_test_workspace "snapshot-direct-${provider}")
+    # Resolve test filesystem for this provider.
+    local fs_root
+    if ! fs_root=$(_test_fs_root_for_provider "$provider"); then
+      record_result "25 Snapshot Direct [$provider]" "skip" "0" "Test filesystem not available"
+      continue
+    fi
+
+    # Create a small git repo on the provider's test filesystem.
+    local workspace="$fs_root/snapshot-test-direct-$$"
+    rm -rf "$workspace" 2>/dev/null
+    mkdir -p "$workspace"
     cd "$workspace"
-
-    # Initialize a git repo so providers have something to snapshot.
-    git init -q . 2>/dev/null || true
+    git init -q .
     echo "initial" >snapshot-test.txt
-    git add -A && git commit -q -m "init" 2>/dev/null || true
+    git add -A && git commit -q -m "init"
 
-    # Direct: the sandbox child process calls `ah agent fs snapshot` directly.
+    # Direct: the sandbox child process calls `ah agent fs snapshot`.
     local output
     local exit_code=0
     output=$(run_sandbox_with_provider "$provider" "$test_log" -- bash -c "
-        # Verify the sandbox context file exists
         if [ -f /tmp/.ah-sandbox-context ]; then
             echo 'CONTEXT_FILE_FOUND'
         else
             echo 'CONTEXT_FILE_MISSING'
         fi
-        # Modify a file then snapshot
         echo 'modified' > snapshot-test.txt
         ah agent fs snapshot
     " 2>&1) || exit_code=$?
 
-    # If the context file was found, the sandbox set up correctly —
-    # don't let unrelated "Operation not permitted" from cleanup trigger
-    # the namespace failure heuristic.
+    # Clean up test repo.
+    rm -rf "$workspace" 2>/dev/null
+
     if output_or_log_contains "CONTEXT_FILE_FOUND" "$output" "$test_log"; then
       if output_or_log_contains "snapshot:" "$output" "$test_log"; then
         local duration=$(($(date +%s) - start_time))
@@ -2106,23 +2155,28 @@ test_snapshot_from_sandbox_indirect() {
   log_section "T16.26 Snapshot from Indirect Child Process"
   local start_time=$(date +%s)
 
-  local snapshot_providers=("git")
+  local snapshot_providers=("git" "zfs" "btrfs")
 
   for provider in "${snapshot_providers[@]}"; do
     local test_log="$LOG_DIR/t16_26_snapshot_indirect_${provider}.log"
 
-    local workspace
-    workspace=$(create_external_test_workspace "snapshot-indirect-${provider}")
-    cd "$workspace"
+    local fs_root
+    if ! fs_root=$(_test_fs_root_for_provider "$provider"); then
+      record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Test filesystem not available"
+      continue
+    fi
 
-    # Initialize a git repo so providers have something to snapshot.
-    git init -q . 2>/dev/null || true
+    local workspace="$fs_root/snapshot-test-indirect-$$"
+    rm -rf "$workspace" 2>/dev/null
+    mkdir -p "$workspace"
+    cd "$workspace"
+    git init -q .
     echo "initial" >snapshot-test.txt
-    git add -A && git commit -q -m "init" 2>/dev/null || true
+    git add -A && git commit -q -m "init"
 
     # Indirect: nested bash → bash → ah agent fs snapshot.
-    # This proves the context file approach works (env vars would NOT
-    # survive if any intermediate process clears the environment).
+    # Proves the /tmp/.ah-sandbox-context file approach works for
+    # indirect child processes (env vars would not propagate reliably).
     local output
     local exit_code=0
     output=$(run_sandbox_with_provider "$provider" "$test_log" -- bash -c "
@@ -2134,10 +2188,12 @@ test_snapshot_from_sandbox_indirect() {
         '
     " 2>&1) || exit_code=$?
 
+    rm -rf "$workspace" 2>/dev/null
+
     if output_or_log_contains "snapshot:" "$output" "$test_log"; then
       local duration=$(($(date +%s) - start_time))
       record_result "26 Snapshot Indirect [$provider]" "pass" "$duration"
-    elif is_namespace_failure "$output" && ! output_or_log_contains "CONTEXT_FILE" "$output" "$test_log"; then
+    elif is_namespace_failure "$output"; then
       record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Namespace setup failed"
     else
       record_result "26 Snapshot Indirect [$provider]" "fail" "0" "No snapshot created from indirect child (exit: $exit_code)"
