@@ -3,9 +3,10 @@
 
 //! PTY-level integration test for snapshot indicators in the Session Viewer TUI.
 //!
-//! This test launches the production session recorder (`ah agent record`) wrapping
-//! a real Claude Code binary driven by the mock LLM server, and verifies that
-//! snapshot indicators (`▶`) appear at the correct terminal lines.
+//! This test launches `ah claude` directly (which internally sets up AHR
+//! recording and the session viewer overlay), driven by the mock LLM server,
+//! and verifies that snapshot indicators (`▶`) appear at the correct terminal
+//! lines.
 //!
 //! # Architecture
 //!
@@ -14,10 +15,10 @@
 //! │  Integration Test (tui-testing crate)                              │
 //! │                                                                     │
 //! │  1. Start llm-api-proxy test-server (scenario mode)                 │
-//! │  2. Start `ah agent record` wrapping `claude` binary                │
-//! │     - ANTHROPIC_BASE_URL -> mock proxy                              │
-//! │     - Overlay mode (not headless) so TUI renders                    │
-//! │     - Gutter on left for indicator markers                          │
+//! │  2. Start `ah claude --llm-api ... --no-sandbox "prompt"`           │
+//! │     - Internally sets up AHR recording + session viewer             │
+//! │     - ClaudeAgent::start() installs PostToolUse snapshot hooks      │
+//! │     - Hooks fire `ah agent fs snapshot` (auto-detects git provider) │
 //! │  3. Monitor status bar region for "Snapshots: N" counter changes    │
 //! │     via wait_for_region_change() on the bottom status bar           │
 //! │  4. At each change, capture golden screenshot via insta             │
@@ -134,11 +135,12 @@ fn normalize_screen(content: &str) -> String {
 
 // ── Test infrastructure ─────────────────────────────────────────────────
 
-/// Shared setup: start proxy + recorder, return handles.
+/// Shared setup: start proxy + `ah claude`, return handles.
 ///
-/// The recorder wraps the agent in interactive mode (no --print) so the
-/// agent's own TUI renders inside our recorder's PTY. This is essential for
-/// testing indicator placement against agent-specific visual boundaries.
+/// `ah claude` internally sets up AHR recording and the session viewer
+/// overlay. The agent's own TUI renders inside the recorder's PTY, and
+/// the recorder adds the gutter with snapshot indicators. PostToolUse
+/// hooks are installed automatically by `ClaudeAgent::start()`.
 struct TestHarness {
     recorder: tui_testing::TuiTestRunner,
     proxy: tokio::process::Child,
@@ -151,7 +153,7 @@ struct TestHarness {
 impl TestHarness {
     async fn start_claude(width: u16, height: u16) -> anyhow::Result<Self> {
         let ah_bin = find_binary("ah").ok_or_else(|| anyhow::anyhow!("ah not found"))?;
-        let claude_bin =
+        let _claude_bin =
             find_binary("claude").ok_or_else(|| anyhow::anyhow!("claude not found"))?;
         let proxy_bin =
             find_binary("llm-api-proxy").ok_or_else(|| anyhow::anyhow!("proxy not found"))?;
@@ -169,51 +171,17 @@ impl TestHarness {
         );
         anyhow::ensure!(scenario.exists(), "Scenario not found: {}", scenario.display());
 
-        // Temp workspace with git repo + pre-seeded Claude config
+        // Temp workspace with git repo
         let temp_dir = tempfile::tempdir()?;
         let workspace = temp_dir.path().join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
-        // Pre-create Claude Code config to:
-        // 1. Skip the first-run onboarding screen
-        // 2. Install PostToolUse hooks that trigger `ah agent fs snapshot`
-        //    after every file-modifying tool call (Bash, Write, Edit, etc.)
-        //
-        // Without hooks, no snapshots are created because `ah agent record`
-        // wraps the agent as a raw command and doesn't go through the
-        // ClaudeAgent::start() path that normally installs hooks.
+        // Pre-seed an empty statsig cache to avoid network fetches during test.
         let claude_dir = temp_dir.path().join(".claude");
         std::fs::create_dir_all(&claude_dir)?;
-
-        // Build the snapshot command using the ah binary path.
-        // Use --fs-snapshots git so the git provider creates snapshots
-        // (git commits) without needing AgentFS or ZFS/Btrfs backing.
-        let snapshot_cmd = format!(
-            "{} agent fs snapshot --fs-snapshots git 2>/dev/null || true",
-            ah_bin.display()
-        );
-        let settings = serde_json::json!({
-            "permissions": {"allow": [], "deny": []},
-            "hooks": {
-                "PostToolUse": [
-                    {
-                        "matcher": "^(Bash|Write|Edit|NotebookEdit|MultiEdit)$",
-                        "hooks": [
-                            {
-                                "type": "command",
-                                "command": snapshot_cmd,
-                                "timeout": 30
-                            }
-                        ]
-                    }
-                ]
-            }
-        });
-        std::fs::write(
-            claude_dir.join("settings.json"),
-            serde_json::to_string_pretty(&settings)?,
-        )?;
         std::fs::write(claude_dir.join("statsig_cache.json"), "{}")?;
+
+        // Initialize a git repo so the snapshot provider auto-detects git.
         std::process::Command::new("git")
             .args(["init", "--initial-branch=main"])
             .current_dir(&workspace)
@@ -247,33 +215,25 @@ impl TestHarness {
 
         wait_for_proxy_health(port, Duration::from_secs(10)).await?;
 
-        // Spawn recorder wrapping Claude Code in interactive mode (no --print).
-        // The agent's own TUI renders inside our PTY, and our recorder adds
-        // the gutter with snapshot indicators.
+        // Spawn `ah claude` which internally handles recording + session viewer.
+        // ClaudeAgent::start() installs PostToolUse hooks automatically.
+        // The --llm-api and --llm-api-key flags are translated to
+        // ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY by the agent launcher.
+        let port_str = format!("http://127.0.0.1:{}", port);
         let recorder = tui_testing::TestedTerminalProgram::new(ah_bin.to_str().unwrap())
             .args([
-                "agent",
-                "record",
-                "--gutter",
-                "left",
-                "--cols",
-                &width.to_string(),
-                "--rows",
-                &height.to_string(),
-                "--",
-                claude_bin.to_str().unwrap(),
-                "--dangerously-skip-permissions",
-                "--no-chrome",
+                "claude",
+                "--llm-api", &port_str,
+                "--llm-api-key", "test-snapshot-indicator-key",
+                "--no-sandbox",
+                "--cwd", workspace.to_str().unwrap(),
                 "Create a utils module with helper functions",
             ])
             .width(width)
             .height(height)
-            .env("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{}", port))
-            .env("ANTHROPIC_API_KEY", "test-snapshot-indicator-key")
-            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-            .env("AH_TUI_MINIMAL_TERMINAL", "1")
             .env("HOME", temp_dir.path().to_str().unwrap())
-            .env("AH_REPO_PATH", workspace.to_str().unwrap())
+            .env("AH_TUI_MINIMAL_TERMINAL", "1")
+            .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
             .spawn()
             .await?;
 
@@ -365,7 +325,7 @@ impl TestHarness {
 
 /// Main integration test: snapshot indicators with Claude Code via mock LLM.
 ///
-/// Spawns the full stack (mock proxy → real Claude Code → our recorder TUI),
+/// Spawns the full stack (mock proxy → `ah claude` with integrated recorder),
 /// waits for snapshot counter changes in the status bar, and captures golden
 /// screenshots at each increment. The golden snapshots serve as the ground
 /// truth for indicator placement — if the `▶` moves to the wrong line, the
