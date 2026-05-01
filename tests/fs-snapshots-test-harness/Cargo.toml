@@ -14,11 +14,10 @@ name = "fs-snapshots-harness-driver"
 path = "src/bin/driver.rs"
 
 [features]
-default = ["git", "agentfs"]
+default = ["git"]
 zfs = ["ah-fs-snapshots-zfs"]
 btrfs = ["ah-fs-snapshots-btrfs"]
 git = ["ah-fs-snapshots-git"]
-agentfs = ["ah-fs-snapshots/agentfs"]
 
 [dependencies]
 ah-fs-snapshots-daemon = { workspace = true }

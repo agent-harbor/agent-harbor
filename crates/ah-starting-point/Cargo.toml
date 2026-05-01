@@ -55,17 +55,11 @@ ah-fs-snapshots = { workspace = true, features = ["git"] }
 # for integration tests. The test code uses runtime availability checks to
 # gracefully skip when the required infrastructure is absent.
 [target.'cfg(unix)'.dev-dependencies]
-ah-fs-snapshots = { workspace = true, features = [
-  "git",
-  "zfs",
-  "btrfs",
-  "agentfs",
-] }
+ah-fs-snapshots = { workspace = true, features = ["git", "zfs", "btrfs"] }
 fs-snapshots-test-harness = { workspace = true, features = [
   "git",
   "zfs",
   "btrfs",
-  "agentfs",
 ] }
 
 # Integration test that exercises the HostFsStartingPointProvider
