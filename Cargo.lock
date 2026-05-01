@@ -2119,6 +2119,7 @@ dependencies = [
  "ratatui 0.29.0",
  "ratatui-image",
  "regex",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "similar",
@@ -2140,6 +2141,7 @@ dependencies = [
  "url",
  "uuid",
  "vt100",
+ "which 7.0.3",
 ]
 
 [[package]]
