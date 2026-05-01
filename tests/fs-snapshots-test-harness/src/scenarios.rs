@@ -32,7 +32,7 @@ const EDQUOT: i32 = -1;
 use std::process::Command;
 
 #[cfg(feature = "git")]
-use ah_fs_snapshots_git::GitProvider;
+use ah_fs_snapshots::GitProvider;
 
 #[cfg(feature = "git")]
 use ah_repo::test_helpers::{git_available, initialize_git_repo};
@@ -46,7 +46,7 @@ use crate::{zfs_available, zfs_is_root};
 use ah_fs_snapshots_traits::SnapshotProviderKind;
 
 #[cfg(feature = "zfs")]
-use ah_fs_snapshots_zfs::ZfsProvider;
+use ah_fs_snapshots::ZfsProvider;
 
 #[cfg(feature = "btrfs")]
 use crate::btrfs::TestBtrfsChildSubvol;
@@ -54,7 +54,7 @@ use crate::btrfs::TestBtrfsChildSubvol;
 use crate::{btrfs_available, btrfs_is_root};
 
 #[cfg(feature = "btrfs")]
-use ah_fs_snapshots_btrfs::BtrfsProvider;
+use ah_fs_snapshots::BtrfsProvider;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use ah_fs_snapshots::AgentFsProvider;
