@@ -2509,7 +2509,7 @@ where
 
             // Construct the workspace prepare command with --json flag for machine-readable output
             let working_copy_arg = match params.working_copy_mode() {
-                crate::WorkingCopyMode::Auto => "auto",
+                crate::WorkingCopyMode::Isolated => "isolated",
                 crate::WorkingCopyMode::CowOverlay => "cow-overlay",
                 crate::WorkingCopyMode::Worktree => "worktree",
                 crate::WorkingCopyMode::InPlace => "in-place",
@@ -2660,7 +2660,7 @@ where
             }
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
                 // For filesystem snapshots, always use auto mode
-                (crate::WorkingCopyMode::Auto, Some(snapshot_id.clone()))
+                (crate::WorkingCopyMode::Isolated, Some(snapshot_id.clone()))
             }
         };
 
@@ -3506,7 +3506,7 @@ where
                 (crate::WorkingCopyMode::InPlace, None)
             }
             crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
-                (crate::WorkingCopyMode::Auto, Some(snapshot_id.clone()))
+                (crate::WorkingCopyMode::Isolated, Some(snapshot_id.clone()))
             }
         };
 

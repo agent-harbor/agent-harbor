@@ -41,7 +41,12 @@ Applies to commands that need to determine the snapshot provider for a path (e.g
 
 4. Working copy strategy
 
-- The selected provider integrates with the requested working copy mode (`auto|cow-overlay|worktree|in-place`). Providers may map unsupported modes to supported ones (e.g., in‑place only). The CLI records the resolved `working_copy` and the selected `provider`.
+- The selected provider integrates with the requested working copy mode. Available modes:
+  - `isolated` (default): Guarantees source repo isolation. The provider tries CoW overlay first, falling back to worktree. Never falls back to in‑place.
+  - `cow-overlay`: Explicit CoW overlay (provider‑specific: ZFS clone, btrfs snapshot, AgentFS branch).
+  - `worktree`: Explicit git worktree or separate directory.
+  - `in-place`: Execute directly in the original working copy (no isolation). Must be explicitly requested.
+- Providers map unsupported modes to supported ones (e.g., Git maps `cow-overlay` and `isolated` to `worktree`). The CLI records the resolved `working_copy` and the selected `provider`.
 
 ### Error semantics
 

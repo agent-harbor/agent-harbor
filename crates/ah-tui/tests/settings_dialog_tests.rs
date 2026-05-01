@@ -1799,7 +1799,7 @@ fn test_load_mcp_config_path_from_toml() {
 
     let toml_content = r#"[agent]
 sandbox-profile = "local"
-working-copy-mode = "auto"
+working-copy-mode = "isolated"
 fs-snapshots-provider = "auto"
 output-format = "text"
 output-flavor = "native"
@@ -1850,7 +1850,7 @@ fn test_load_mcp_config_path_none_from_toml() {
 
     let toml_content = r#"[agent]
 sandbox-profile = "local"
-working-copy-mode = "auto"
+working-copy-mode = "isolated"
 fs-snapshots-provider = "auto"
 output-format = "text"
 output-flavor = "native"

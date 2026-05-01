@@ -171,11 +171,11 @@ impl SessionStore for InMemorySessionStore {
                     agent: agent_config.clone(),
                     runtime: request.runtime.clone(),
                     workspace: WorkspaceInfo {
-                        // Use working_copy_mode from request, default to "auto" if not specified
+                        // Use working_copy_mode from request, default to "isolated" if not specified
                         snapshot_provider: request
                             .working_copy_mode
                             .clone()
-                            .unwrap_or_else(|| "auto".to_string()),
+                            .unwrap_or_else(|| "isolated".to_string()),
                         mount_path: request
                             .workspace_path
                             .clone()
@@ -706,11 +706,11 @@ impl SessionStore for DatabaseSessionStore {
                         agent: agent_config.clone(),
                         runtime: request.runtime.clone(),
                         workspace: WorkspaceInfo {
-                            // Use working_copy_mode from request, default to "auto" if not specified
+                            // Use working_copy_mode from request, default to "isolated" if not specified
                             snapshot_provider: request
                                 .working_copy_mode
                                 .clone()
-                                .unwrap_or_else(|| "auto".to_string()),
+                                .unwrap_or_else(|| "isolated".to_string()),
                             mount_path: request
                                 .workspace_path
                                 .clone()

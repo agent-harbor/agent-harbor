@@ -284,7 +284,7 @@ impl AgentFsProvider {
         branch_id: Option<&str>,
     ) -> Result<PreparedWorkspace> {
         let requested_mode = match mode {
-            WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+            WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
             other => return Self::unsupported_mode(other),
         };
 
@@ -660,7 +660,9 @@ impl FsSnapshotProvider for AgentFsProvider {
 
             // Use interpose mode
             let requested_mode = match mode {
-                WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+                WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                    WorkingCopyMode::CowOverlay
+                }
                 other => return Self::unsupported_mode(other),
             };
 
@@ -1162,7 +1164,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                 snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
 
             let requested_mode = match mode {
-                WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+                WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                    WorkingCopyMode::CowOverlay
+                }
                 other => return Self::unsupported_mode(other),
             };
 
@@ -1316,7 +1320,9 @@ impl FsSnapshotProvider for AgentFsProvider {
                 snap.meta.get(META_SNAPSHOT_ID).cloned().unwrap_or_else(|| snap.id.clone());
 
             let requested_mode = match mode {
-                WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+                WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                    WorkingCopyMode::CowOverlay
+                }
                 other => return Self::unsupported_mode(other),
             };
 
@@ -2034,7 +2040,7 @@ impl AgentFsProvider {
         mode: WorkingCopyMode,
     ) -> Result<PreparedWorkspace> {
         let requested_mode = match mode {
-            WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+            WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
             other => return Self::unsupported_mode(other),
         };
 
@@ -2207,7 +2213,9 @@ impl AgentFsProvider {
         #[cfg(all(feature = "agentfs", any(target_os = "macos", target_os = "linux")))]
         {
             let requested_mode = match mode {
-                WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+                WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                    WorkingCopyMode::CowOverlay
+                }
                 other => return Self::unsupported_mode(other),
             };
 
@@ -2227,7 +2235,9 @@ impl AgentFsProvider {
         #[cfg(all(feature = "agentfs", target_os = "windows"))]
         {
             let requested_mode = match mode {
-                WorkingCopyMode::Auto | WorkingCopyMode::CowOverlay => WorkingCopyMode::CowOverlay,
+                WorkingCopyMode::Isolated | WorkingCopyMode::CowOverlay => {
+                    WorkingCopyMode::CowOverlay
+                }
                 other => return Self::unsupported_mode(other),
             };
 

@@ -275,7 +275,7 @@ fn test_parse_working_copy_mode_from_string() {
 
     // Test string to enum conversion
     let test_cases = vec![
-        ("auto", WorkingCopyMode::Auto),
+        ("isolated", WorkingCopyMode::Isolated),
         ("in-place", WorkingCopyMode::InPlace),
         ("cow-overlay", WorkingCopyMode::CowOverlay),
         ("worktree", WorkingCopyMode::Worktree),
@@ -285,11 +285,11 @@ fn test_parse_working_copy_mode_from_string() {
         writeln!(log, "Testing: '{}' -> {:?}", input, expected).unwrap();
 
         let parsed = match input {
-            "auto" => WorkingCopyMode::Auto,
+            "isolated" => WorkingCopyMode::Isolated,
             "in-place" => WorkingCopyMode::InPlace,
             "cow-overlay" => WorkingCopyMode::CowOverlay,
             "worktree" => WorkingCopyMode::Worktree,
-            _ => WorkingCopyMode::Auto,
+            _ => WorkingCopyMode::Isolated,
         };
 
         assert_eq!(

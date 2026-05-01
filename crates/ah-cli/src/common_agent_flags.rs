@@ -408,7 +408,7 @@ mod tests {
             vm_name: None,
             allow_desktop_sharing: false,
             use_desktop_skill: false,
-            working_copy: ah_fs_snapshots::WorkingCopyMode::Auto,
+            working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
             fs_snapshots: FsSnapshotsType::Auto,
             from_snapshot: None,
             starting_point: None,

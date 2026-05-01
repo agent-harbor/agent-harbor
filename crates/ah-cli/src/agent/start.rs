@@ -527,7 +527,7 @@ impl AgentStartArgs {
         cmd.arg("agent").arg("workspace").arg("prepare").arg("--json");
 
         // Add working copy mode if not auto
-        if self.working_copy != WorkingCopyMode::Auto {
+        if self.working_copy != WorkingCopyMode::Isolated {
             cmd.arg("--working-copy").arg(self.working_copy.as_str());
         }
 
@@ -579,7 +579,7 @@ impl AgentStartArgs {
         // Convert the output back to PreparedWorkspace struct
         // Note: working_copy field uses kebab-case strings to match WorkingCopyMode::as_str()
         let working_copy = match workspace_output.working_copy.as_str() {
-            "auto" => WorkingCopyMode::Auto,
+            "isolated" => WorkingCopyMode::Isolated,
             "cow-overlay" => WorkingCopyMode::CowOverlay,
             "worktree" => WorkingCopyMode::Worktree,
             "in-place" => WorkingCopyMode::InPlace,
@@ -588,7 +588,7 @@ impl AgentStartArgs {
                     "Unknown working copy mode '{}', defaulting to Auto",
                     workspace_output.working_copy
                 );
-                WorkingCopyMode::Auto
+                WorkingCopyMode::Isolated
             }
         };
 
@@ -2063,7 +2063,7 @@ impl AgentStartArgs {
                 ah_domain_types::WorkingCopyMode::CowOverlay => "overlay",
                 ah_domain_types::WorkingCopyMode::Worktree => "worktree",
                 ah_domain_types::WorkingCopyMode::InPlace => "in_place",
-                ah_domain_types::WorkingCopyMode::Auto => "auto",
+                ah_domain_types::WorkingCopyMode::Isolated => "isolated",
             };
             let provider = format!("{:?}", ws.provider).to_lowercase();
             let _ = event_tx.send((
@@ -3886,7 +3886,7 @@ mod tests {
             llm_api: None,
             llm_api_key: None,
             llm_api_proxy_url: None,
-            working_copy: WorkingCopyMode::Auto,
+            working_copy: WorkingCopyMode::Isolated,
             fs_snapshots: FsSnapshotsType::Auto,
             cwd: None,
             acp_agent_cmd: None,
@@ -3984,7 +3984,7 @@ mod tests {
             llm_api: None,
             llm_api_key: None,
             llm_api_proxy_url: None,
-            working_copy: WorkingCopyMode::Auto,
+            working_copy: WorkingCopyMode::Isolated,
             fs_snapshots: FsSnapshotsType::Auto,
             cwd: None,
             acp_agent_cmd: None,

@@ -1667,65 +1667,52 @@ pub async fn prepare_workspace_with_fallback(
                     );
 
                     if capabilities.score > 0 {
-                        let modes_to_try = if capabilities.supports_cow_overlay {
-                            vec![WorkingCopyMode::CowOverlay]
+                        let mode = WorkingCopyMode::Isolated;
+                        tracing::debug!(
+                            target: "ah::sandbox::agentfs",
+                            mode = ?mode,
+                            branch_id = ?branch_id,
+                            "Trying AgentFS workspace preparation mode"
+                        );
+
+                        // Use branch reuse if a branch_id was provided
+                        let result = if let Some(existing_branch) = branch_id {
+                            tracing::info!(
+                                target: "ah::sandbox::agentfs",
+                                branch_id = %existing_branch,
+                                "Reusing existing AgentFS branch for persistence"
+                            );
+                            provider.prepare_writable_workspace_with_branch(
+                                workspace_path,
+                                mode,
+                                existing_branch,
+                            )
                         } else {
-                            vec![WorkingCopyMode::InPlace]
+                            provider.prepare_writable_workspace(workspace_path, mode)
                         };
 
-                        for mode in modes_to_try {
-                            tracing::debug!(
-                                target: "ah::sandbox::agentfs",
-                                mode = ?mode,
-                                branch_id = ?branch_id,
-                                "Trying AgentFS workspace preparation mode"
-                            );
-
-                            // Use branch reuse if a branch_id was provided
-                            let result = if let Some(existing_branch) = branch_id {
+                        match result {
+                            Ok(workspace) => {
                                 tracing::info!(
                                     target: "ah::sandbox::agentfs",
-                                    branch_id = %existing_branch,
-                                    "Reusing existing AgentFS branch for persistence"
+                                    provider = "AgentFS",
+                                    mode = ?workspace.working_copy,
+                                    exec_path = %workspace.exec_path.display(),
+                                    cleanup_token = %workspace.cleanup_token,
+                                    transport = if cfg!(target_os = "linux") {
+                                        "fuse"
+                                    } else if cfg!(target_os = "windows") {
+                                        "winfsp"
+                                    } else {
+                                        "interpose"
+                                    },
+                                    branch_reused = branch_id.is_some(),
+                                    "Successfully prepared AgentFS sandbox workspace"
                                 );
-                                provider.prepare_writable_workspace_with_branch(
-                                    workspace_path,
-                                    mode,
-                                    existing_branch,
-                                )
-                            } else {
-                                provider.prepare_writable_workspace(workspace_path, mode)
-                            };
-
-                            match result {
-                                Ok(workspace) => {
-                                    tracing::info!(
-                                        target: "ah::sandbox::agentfs",
-                                        provider = "AgentFS",
-                                        mode = ?mode,
-                                        exec_path = %workspace.exec_path.display(),
-                                        cleanup_token = %workspace.cleanup_token,
-                                        transport = if cfg!(target_os = "linux") {
-                                            "fuse"
-                                        } else if cfg!(target_os = "windows") {
-                                            "winfsp"
-                                        } else {
-                                            "interpose"
-                                        },
-                                        branch_reused = branch_id.is_some(),
-                                        "Successfully prepared AgentFS sandbox workspace"
-                                    );
-                                    return Ok(workspace);
-                                }
-                                Err(err) => {
-                                    tracing::debug!(
-                                        target: "ah::sandbox::agentfs",
-                                        mode = ?mode,
-                                        error = %err,
-                                        "AgentFS provider failed in this mode"
-                                    );
-                                    continue;
-                                }
+                                return Ok(workspace);
+                            }
+                            Err(err) => {
+                                return Err(anyhow::anyhow!("AgentFS provider failed: {err}"));
                             }
                         }
                     }
@@ -1949,48 +1936,42 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    let modes_to_try = if capabilities.supports_cow_overlay {
-                        vec![WorkingCopyMode::CowOverlay]
+                    let mode = WorkingCopyMode::Isolated;
+                    tracing::debug!(
+                        mode = ?mode,
+                        branch_id = ?branch_id,
+                        "Trying ZFS workspace preparation mode"
+                    );
+
+                    // Use branch reuse if a branch_id was provided
+                    let result = if let Some(existing_branch) = branch_id {
+                        tracing::info!(
+                            branch_id = %existing_branch,
+                            "Reusing existing ZFS clone for persistence"
+                        );
+                        provider.prepare_writable_workspace_with_branch(
+                            workspace_path,
+                            mode,
+                            existing_branch,
+                        )
                     } else {
-                        vec![WorkingCopyMode::InPlace]
+                        provider.prepare_writable_workspace(workspace_path, mode)
                     };
 
-                    for mode in modes_to_try {
-                        tracing::debug!(
-                            mode = ?mode,
-                            branch_id = ?branch_id,
-                            "Trying ZFS workspace preparation mode"
-                        );
-
-                        // Use branch reuse if a branch_id was provided
-                        let result = if let Some(existing_branch) = branch_id {
+                    match result {
+                        Ok(workspace) => {
                             tracing::info!(
-                                branch_id = %existing_branch,
-                                "Reusing existing ZFS clone for persistence"
+                                provider = "ZFS",
+                                mode = ?workspace.working_copy,
+                                branch_reused = branch_id.is_some(),
+                                "Successfully prepared ZFS workspace"
                             );
-                            provider.prepare_writable_workspace_with_branch(
-                                workspace_path,
-                                mode,
-                                existing_branch,
-                            )
-                        } else {
-                            provider.prepare_writable_workspace(workspace_path, mode)
-                        };
-
-                        match result {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    provider = "ZFS",
-                                    mode = ?mode,
-                                    branch_reused = branch_id.is_some(),
-                                    "Successfully prepared ZFS workspace"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!("ZFS provider failed in {:?} mode: {}", mode, err);
-                                continue;
-                            }
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            return Err(anyhow::anyhow!(
+                                "ZFS provider explicitly requested but failed: {err}"
+                            ));
                         }
                     }
                 }
@@ -2013,52 +1994,42 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    let modes_to_try = if capabilities.supports_cow_overlay {
-                        vec![WorkingCopyMode::CowOverlay]
+                    let mode = WorkingCopyMode::Isolated;
+                    tracing::debug!(
+                        mode = ?mode,
+                        branch_id = ?branch_id,
+                        "Trying Btrfs workspace preparation mode"
+                    );
+
+                    // Use branch reuse if a branch_id was provided
+                    let result = if let Some(existing_branch) = branch_id {
+                        tracing::info!(
+                            branch_id = %existing_branch,
+                            "Reusing existing Btrfs subvolume for persistence"
+                        );
+                        provider.prepare_writable_workspace_with_branch(
+                            workspace_path,
+                            mode,
+                            existing_branch,
+                        )
                     } else {
-                        vec![WorkingCopyMode::InPlace]
+                        provider.prepare_writable_workspace(workspace_path, mode)
                     };
 
-                    for mode in modes_to_try {
-                        tracing::debug!(
-                            mode = ?mode,
-                            branch_id = ?branch_id,
-                            "Trying Btrfs workspace preparation mode"
-                        );
-
-                        // Use branch reuse if a branch_id was provided
-                        let result = if let Some(existing_branch) = branch_id {
+                    match result {
+                        Ok(workspace) => {
                             tracing::info!(
-                                branch_id = %existing_branch,
-                                "Reusing existing Btrfs subvolume for persistence"
+                                provider = "Btrfs",
+                                mode = ?workspace.working_copy,
+                                branch_reused = branch_id.is_some(),
+                                "Successfully prepared Btrfs workspace"
                             );
-                            provider.prepare_writable_workspace_with_branch(
-                                workspace_path,
-                                mode,
-                                existing_branch,
-                            )
-                        } else {
-                            provider.prepare_writable_workspace(workspace_path, mode)
-                        };
-
-                        match result {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    provider = "Btrfs",
-                                    mode = ?mode,
-                                    branch_reused = branch_id.is_some(),
-                                    "Successfully prepared Btrfs workspace"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    "Btrfs provider failed in {:?} mode: {}",
-                                    mode,
-                                    err
-                                );
-                                continue;
-                            }
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            return Err(anyhow::anyhow!(
+                                "Btrfs provider explicitly requested but failed: {err}"
+                            ));
                         }
                     }
                 }
@@ -2090,7 +2061,7 @@ pub async fn prepare_workspace_with_fallback(
                 if capabilities.score > 0 {
                     // Let the provider map Auto to its best supported mode.
                     // The spec says providers handle mode mapping internally.
-                    let mode = WorkingCopyMode::Auto;
+                    let mode = WorkingCopyMode::Isolated;
                     let result = if let Some(existing_branch) = branch_id {
                         tracing::info!(
                             branch_id = %existing_branch,
@@ -2158,41 +2129,32 @@ pub async fn prepare_workspace_with_fallback(
                 );
 
                 if capabilities.score > 0 {
-                    let modes_to_try = if capabilities.supports_cow_overlay {
-                        vec![WorkingCopyMode::CowOverlay]
-                    } else {
-                        vec![WorkingCopyMode::InPlace]
-                    };
-
-                    for mode in modes_to_try {
-                        tracing::debug!(
-                            target: "ah::sandbox::agentfs",
-                            mode = ?mode,
-                            "Trying AgentFS workspace preparation mode"
-                        );
-                        match provider.prepare_writable_workspace(workspace_path, mode) {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    target: "ah::sandbox::agentfs",
-                                    provider = "AgentFS",
-                                    mode = ?mode,
-                                    exec_path = %workspace.exec_path.display(),
-                                    cleanup_token = %workspace.cleanup_token,
-                                    transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
-                                    agentfs_socket = ?agentfs_socket,
-                                    "Successfully auto-selected AgentFS provider for sandbox"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    target: "ah::sandbox::agentfs",
-                                    mode = ?mode,
-                                    error = %err,
-                                    "AgentFS provider failed in this mode (auto-detect will try next provider)"
-                                );
-                                continue;
-                            }
+                    let mode = WorkingCopyMode::Isolated;
+                    tracing::debug!(
+                        target: "ah::sandbox::agentfs",
+                        mode = ?mode,
+                        "Trying AgentFS workspace preparation mode"
+                    );
+                    match provider.prepare_writable_workspace(workspace_path, mode) {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                target: "ah::sandbox::agentfs",
+                                provider = "AgentFS",
+                                mode = ?workspace.working_copy,
+                                exec_path = %workspace.exec_path.display(),
+                                cleanup_token = %workspace.cleanup_token,
+                                transport = if cfg!(target_os = "linux") { "fuse" } else { "interpose" },
+                                agentfs_socket = ?agentfs_socket,
+                                "Successfully auto-selected AgentFS provider for sandbox"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                target: "ah::sandbox::agentfs",
+                                error = %err,
+                                "AgentFS provider failed (auto-detect will try next provider)"
+                            );
                         }
                     }
                 }
@@ -2205,27 +2167,19 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    let modes_to_try = if capabilities.supports_cow_overlay {
-                        vec![WorkingCopyMode::CowOverlay]
-                    } else {
-                        vec![WorkingCopyMode::InPlace]
-                    };
-
-                    for mode in modes_to_try {
-                        tracing::debug!(mode = ?mode, "Trying ZFS workspace preparation mode");
-                        match provider.prepare_writable_workspace(workspace_path, mode) {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    provider = "ZFS",
-                                    mode = ?mode,
-                                    "Successfully prepared ZFS workspace (auto-selected)"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!("ZFS provider failed in {:?} mode: {}", mode, err);
-                                continue;
-                            }
+                    let mode = WorkingCopyMode::Isolated;
+                    tracing::debug!(mode = ?mode, "Trying ZFS workspace preparation mode");
+                    match provider.prepare_writable_workspace(workspace_path, mode) {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                provider = "ZFS",
+                                mode = ?workspace.working_copy,
+                                "Successfully prepared ZFS workspace (auto-selected)"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::debug!("ZFS provider failed: {}", err);
                         }
                     }
                 }
@@ -2238,31 +2192,19 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    let modes_to_try = if capabilities.supports_cow_overlay {
-                        vec![WorkingCopyMode::CowOverlay]
-                    } else {
-                        vec![WorkingCopyMode::InPlace]
-                    };
-
-                    for mode in modes_to_try {
-                        tracing::debug!(mode = ?mode, "Trying Btrfs workspace preparation mode");
-                        match provider.prepare_writable_workspace(workspace_path, mode) {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    provider = "Btrfs",
-                                    mode = ?mode,
-                                    "Successfully prepared Btrfs workspace (auto-selected)"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!(
-                                    "Btrfs provider failed in {:?} mode: {}",
-                                    mode,
-                                    err
-                                );
-                                continue;
-                            }
+                    let mode = WorkingCopyMode::Isolated;
+                    tracing::debug!(mode = ?mode, "Trying Btrfs workspace preparation mode");
+                    match provider.prepare_writable_workspace(workspace_path, mode) {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                provider = "Btrfs",
+                                mode = ?workspace.working_copy,
+                                "Successfully prepared Btrfs workspace (auto-selected)"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::debug!("Btrfs provider failed: {}", err);
                         }
                     }
                 }
@@ -2275,7 +2217,8 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    match provider.prepare_writable_workspace(workspace_path, WorkingCopyMode::Auto)
+                    match provider
+                        .prepare_writable_workspace(workspace_path, WorkingCopyMode::Isolated)
                     {
                         Ok(workspace) => {
                             tracing::info!(
