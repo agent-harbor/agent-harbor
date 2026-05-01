@@ -295,7 +295,7 @@ impl Default for AgentSettingsTabState {
             selected_field: 0,
             field_count: 9, // sandbox, working_copy, fs_snapshots, output_format, agent_ui_style, allow_network, record_sessions, arena_non_interactive, mcp_config_path
             sandbox_profile: "local".to_string(),
-            working_copy_mode: "auto".to_string(),
+            working_copy_mode: "isolated".to_string(),
             fs_snapshots_provider: "auto".to_string(),
             // Default to native agent UI style (agents run with their native TUI)
             output_format: DEFAULT_OUTPUT_FORMAT_STR.to_string(),

@@ -38,7 +38,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
     let provider = AgentFsProvider::new();
 
     let workspace =
-        match provider.prepare_writable_workspace(temp_repo.path(), WorkingCopyMode::Auto) {
+        match provider.prepare_writable_workspace(temp_repo.path(), WorkingCopyMode::Isolated) {
             Ok(ws) => ws,
             Err(err) => {
                 // Skip test if daemon is not available (graceful degradation on macOS)
@@ -57,7 +57,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
     assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(snapshot.label.as_deref(), Some("initial-checkpoint"));
 
-    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
+    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Isolated)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(branch_workspace.exec_path, temp_repo.path());
     assert!(
@@ -121,7 +121,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     // Use explicit FUSE mode
     let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
 
-    let workspace = provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Auto)?;
+    let workspace = provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Isolated)?;
     assert_eq!(workspace.provider, SnapshotProviderKind::AgentFs);
     // In FUSE mode, the workspace lives in a branch subtree (/branches/<id>/...)
     // rather than at the repo root path. Verify the path exists and is a branch path.
@@ -139,7 +139,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(snapshot.label.as_deref(), Some("initial-checkpoint"));
 
-    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
+    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Isolated)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
     // Branch workspace should also be a branch path, different from the original workspace.
     assert!(
@@ -207,7 +207,9 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     // Use explicit FUSE mode on macOS
     let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
 
-    let workspace = match provider.prepare_writable_workspace(repo.path(), WorkingCopyMode::Auto) {
+    let workspace = match provider
+        .prepare_writable_workspace(repo.path(), WorkingCopyMode::Isolated)
+    {
         Ok(ws) => ws,
         Err(err) => {
             info!(
@@ -229,7 +231,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fuse() -> Result<()> {
     assert_eq!(snapshot.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(snapshot.label.as_deref(), Some("initial-checkpoint"));
 
-    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Auto)?;
+    let branch_workspace = provider.branch_from_snapshot(&snapshot, WorkingCopyMode::Isolated)?;
     assert_eq!(branch_workspace.provider, SnapshotProviderKind::AgentFs);
     assert_eq!(branch_workspace.exec_path, repo.path());
     assert!(
@@ -274,7 +276,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
     let provider = AgentFsProvider::with_mode(AgentFsMode::FSKit);
 
     let workspace =
-        match provider.prepare_writable_workspace(temp_repo.path(), WorkingCopyMode::Auto) {
+        match provider.prepare_writable_workspace(temp_repo.path(), WorkingCopyMode::Isolated) {
             Ok(ws) => ws,
             Err(err) => {
                 // Skip if FSKit setup fails (e.g., extension not properly configured,
@@ -369,7 +371,7 @@ fn agentfs_invalid_repo_path_rejected() -> Result<()> {
 
     let provider = AgentFsProvider::new();
     let invalid_repo = std::path::Path::new("/nonexistent/provider-matrix-invalid-repo");
-    let result = provider.prepare_writable_workspace(invalid_repo, WorkingCopyMode::Auto);
+    let result = provider.prepare_writable_workspace(invalid_repo, WorkingCopyMode::Isolated);
     assert!(
         result.is_err(),
         "AgentFS provider should reject invalid repository paths"

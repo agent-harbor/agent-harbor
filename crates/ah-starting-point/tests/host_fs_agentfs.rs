@@ -223,7 +223,7 @@ async fn test_host_fs_provider_prepare_workspace_agentfs() {
 
     // AgentFS FUSE natively uses CowOverlay mode; use Auto which resolves to
     // the provider's preferred mode.
-    let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::Auto).await.unwrap();
+    let workspace = provider.prepare_workspace(&sp, WorkingCopyMode::Isolated).await.unwrap();
 
     assert!(
         workspace.exec_path.exists(),

@@ -323,9 +323,9 @@ impl AgentExecutor {
 
         // Add working copy mode
         match working_copy_mode {
-            WorkingCopyMode::Auto => {
+            WorkingCopyMode::Isolated => {
                 agent_args.push("--working-copy".to_string());
-                agent_args.push("auto".to_string());
+                agent_args.push("isolated".to_string());
             }
             WorkingCopyMode::CowOverlay => {
                 agent_args.push("--working-copy".to_string());

@@ -38,27 +38,27 @@ use uuid;
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
 /// Supports the following modes:
-/// - "auto" / "Auto" → WorkingCopyMode::Auto
+/// - "isolated" → WorkingCopyMode::Isolated
 /// - "in_place" / "in-place" / "InPlace" → WorkingCopyMode::InPlace
 /// - "git_worktree" / "worktree" / "Worktree" → WorkingCopyMode::Worktree
 /// - "overlay" / "cow_overlay" / "cow-overlay" / "CowOverlay" → WorkingCopyMode::CowOverlay
-/// - Any other value defaults to Auto
+/// - Any other value defaults to Isolated
 fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
     match mode_str.to_lowercase().as_str() {
-        "auto" => WorkingCopyMode::Auto,
+        "isolated" => WorkingCopyMode::Isolated,
         "in_place" | "in-place" | "inplace" => WorkingCopyMode::InPlace,
         "git_worktree" | "git-worktree" | "worktree" => WorkingCopyMode::Worktree,
         "overlay" | "cow_overlay" | "cow-overlay" | "cowoverlay" | "overlay_fskit"
         | "overlay-fskit" | "overlay_interpose" | "overlay-interpose" => {
             WorkingCopyMode::CowOverlay
         }
-        "snapshot" => WorkingCopyMode::Auto, // Snapshot is handled by Auto with ZFS/Btrfs
+        "snapshot" => WorkingCopyMode::Isolated, // Snapshot is handled by Auto with ZFS/Btrfs
         _ => {
             warn!(
                 "Unknown working_copy_mode '{}', defaulting to Auto",
                 mode_str
             );
-            WorkingCopyMode::Auto
+            WorkingCopyMode::Isolated
         }
     }
 }

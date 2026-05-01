@@ -298,7 +298,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         // Step 1: Create a writable workspace from the repository.
         let workspace = self
             .fs_provider
-            .prepare_writable_workspace(repo_path, WorkingCopyMode::Auto)
+            .prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated)
             .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
 
         // Step 2: Checkout the specified commit in the workspace.
@@ -385,7 +385,7 @@ impl StartingPointProvider for HostFsStartingPointProvider {
         // Create a writable workspace.
         let workspace = self
             .fs_provider
-            .prepare_writable_workspace(repo_path, WorkingCopyMode::Auto)
+            .prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated)
             .map_err(|e| anyhow::anyhow!("failed to create workspace from {repo_url}: {e}"))?;
 
         // Checkout the specified commit.

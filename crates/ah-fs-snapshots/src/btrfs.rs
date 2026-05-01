@@ -276,7 +276,7 @@ impl FsSnapshotProvider for BtrfsProvider {
                     cleanup_token: format!("btrfs:cow:{}", workspace_path.display()),
                 })
             }
-            WorkingCopyMode::Worktree | WorkingCopyMode::Auto => {
+            WorkingCopyMode::Worktree | WorkingCopyMode::Isolated => {
                 // Fall back to worktree mode for Btrfs (simpler implementation)
                 Err(ah_fs_snapshots_traits::Error::provider(
                     "Btrfs worktree mode not implemented - use CowOverlay",

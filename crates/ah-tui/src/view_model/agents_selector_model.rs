@@ -1903,10 +1903,10 @@ impl ViewModel {
                     "in-place" => ah_core::WorkingCopyMode::InPlace,
                     "cow-overlay" => ah_core::WorkingCopyMode::CowOverlay,
                     "worktree" => ah_core::WorkingCopyMode::Worktree,
-                    _ => ah_core::WorkingCopyMode::Auto, // Default to auto for unknown values
+                    _ => ah_core::WorkingCopyMode::Isolated, // Default to auto for unknown values
                 }
             } else {
-                working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Auto) // Safe default
+                working_copy_mode.unwrap_or(ah_core::WorkingCopyMode::Isolated) // Safe default
             };
 
             let mut builder = ah_core::task_manager::TaskLaunchParams::builder()
@@ -4189,7 +4189,7 @@ pub enum LaunchOptionsColumn {
 pub struct AdvancedLaunchOptions {
     // Sandbox & Environment
     pub sandbox_profile: String,
-    /// Working copy mode: "auto" (isolated workspace), "worktree" (git worktree),
+    /// Working copy mode: "isolated" (isolated workspace), "worktree" (git worktree),
     /// "cow-overlay" (copy-on-write), "in-place" (⚠️ NOT isolated - modifies current workspace)
     pub working_copy_mode: String,
     pub fs_snapshots: String,

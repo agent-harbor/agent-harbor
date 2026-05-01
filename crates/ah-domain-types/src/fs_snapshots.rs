@@ -32,8 +32,9 @@ pub enum SnapshotProviderKind {
 #[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
 #[serde(rename_all = "kebab-case")]
 pub enum WorkingCopyMode {
-    /// Auto-detect the best working copy mode.
-    Auto,
+    /// Guarantee source repo isolation: try CoW overlay, fall back to worktree.
+    /// Never falls back to in-place. This is the default.
+    Isolated,
     /// Use copy-on-write overlay mounting to preserve path stability.
     CowOverlay,
     /// Use a separate worktree directory.
@@ -46,7 +47,7 @@ impl WorkingCopyMode {
     /// Convert to the kebab-case string representation used by clap and CLI arguments.
     pub fn as_str(&self) -> &'static str {
         match self {
-            WorkingCopyMode::Auto => "auto",
+            WorkingCopyMode::Isolated => "isolated",
             WorkingCopyMode::CowOverlay => "cow-overlay",
             WorkingCopyMode::Worktree => "worktree",
             WorkingCopyMode::InPlace => "in-place",

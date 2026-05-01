@@ -298,7 +298,7 @@ impl DaemonHarness {
         let provider = AgentFsProvider::new();
 
         let _workspace = provider
-            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Auto)
+            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Isolated)
             .context("failed to prepare AgentFS workspace")?;
 
         // Get socket path from environment (set by prepare_writable_workspace)
@@ -368,7 +368,7 @@ impl DaemonHarness {
         let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);
 
         let workspace = provider
-            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Auto)
+            .prepare_writable_workspace(&working_dir, WorkingCopyMode::Isolated)
             .context("failed to prepare AgentFS FUSE workspace")?;
 
         // For FUSE mode, the workspace path is the mount point

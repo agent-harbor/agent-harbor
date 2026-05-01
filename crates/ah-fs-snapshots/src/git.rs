@@ -597,7 +597,7 @@ impl FsSnapshotProvider for GitProvider {
         branch_id: &str,
     ) -> Result<PreparedWorkspace> {
         match mode {
-            WorkingCopyMode::Worktree | WorkingCopyMode::CowOverlay | WorkingCopyMode::Auto => {
+            WorkingCopyMode::Worktree | WorkingCopyMode::CowOverlay | WorkingCopyMode::Isolated => {
                 // For Git, the branch_id is the path to an existing worktree
                 let path = PathBuf::from(branch_id);
 
@@ -763,7 +763,7 @@ impl FsSnapshotProvider for GitProvider {
                     cleanup_token: format!("git:worktree:{}:main", session_id),
                 })
             }
-            WorkingCopyMode::CowOverlay | WorkingCopyMode::Auto => {
+            WorkingCopyMode::CowOverlay | WorkingCopyMode::Isolated => {
                 // Fall back to worktree mode for Git
                 self.prepare_writable_workspace(repo, WorkingCopyMode::Worktree)
             }
@@ -1121,7 +1121,7 @@ mod tests {
         let provider = GitProvider::new();
         let repo_path = Path::new("/tmp/test_repo");
 
-        let result = provider.prepare_writable_workspace(repo_path, WorkingCopyMode::Auto);
+        let result = provider.prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated);
 
         // Should fail (same as worktree without real repo)
         assert!(result.is_err());

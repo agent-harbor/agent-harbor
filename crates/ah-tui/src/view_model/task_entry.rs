@@ -375,7 +375,7 @@ impl TaskEntryViewModel {
     fn parse_working_copy_mode(&self) -> Option<ah_core::WorkingCopyMode> {
         self.advanced_options.as_ref().and_then(|opts| {
             match opts.working_copy_mode.as_str() {
-                "auto" => Some(ah_core::WorkingCopyMode::Auto),
+                "isolated" => Some(ah_core::WorkingCopyMode::Isolated),
                 "cow-overlay" => Some(ah_core::WorkingCopyMode::CowOverlay),
                 "worktree" => Some(ah_core::WorkingCopyMode::Worktree),
                 "in-place" => Some(ah_core::WorkingCopyMode::InPlace),

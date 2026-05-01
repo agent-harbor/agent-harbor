@@ -858,7 +858,7 @@ impl FsSnapshotProvider for ZfsProvider {
                     cleanup_token: format!("zfs:cow:{}:{}", snapshot_name, clone_name),
                 })
             }
-            WorkingCopyMode::Worktree | WorkingCopyMode::Auto => {
+            WorkingCopyMode::Worktree | WorkingCopyMode::Isolated => {
                 // Fall back to worktree mode for ZFS (simpler implementation)
                 // In practice, ZFS would typically use CoW overlay
                 Err(ah_fs_snapshots_traits::Error::provider(
@@ -1226,7 +1226,7 @@ mod tests {
         let provider = ZfsProvider::new();
         let repo_path = Path::new("/tmp/test_repo");
 
-        let result = provider.prepare_writable_workspace(repo_path, WorkingCopyMode::Auto);
+        let result = provider.prepare_writable_workspace(repo_path, WorkingCopyMode::Isolated);
 
         // Should fail with not implemented error (same as worktree)
         assert!(result.is_err());

@@ -1219,7 +1219,7 @@ impl TaskCreateArgs {
     fn map_working_copy_mode(mode: ah_fs_snapshots::WorkingCopyMode) -> WorkingCopyMode {
         match mode {
             ah_fs_snapshots::WorkingCopyMode::InPlace => WorkingCopyMode::InPlace,
-            _ => WorkingCopyMode::Auto,
+            _ => WorkingCopyMode::Isolated,
         }
     }
 
