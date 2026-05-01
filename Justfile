@@ -1755,7 +1755,7 @@ test-agentfs-cli-failure-injection:
 # CLI SSZ schema validation tests (F15/T15.3)
 # Validates CLI request builders against agentfs-control.request.logical.json
 test-agentfs-cli-schema:
-    cargo test -p ah-cli --test cli_request_builders_test --features agentfs
+    cargo test -p ah-cli --test cli_request_builders_test
 
 # Run all F15 CLI control plane tests
 test-agentfs-cli-all: test-agentfs-cli-parity test-agentfs-cli-failure-injection test-agentfs-cli-schema
@@ -1763,7 +1763,7 @@ test-agentfs-cli-all: test-agentfs-cli-parity test-agentfs-cli-failure-injection
 # F16 AgentFS sandbox integration tests
 # Requires: AgentFS daemon running (just start-ah-fs-snapshots-daemon)
 test-agentfs-sandbox:
-    cargo build -p ah-cli --features agentfs
+    cargo build -p ah-cli
     ./scripts/test-agentfs-sandbox.sh
 
 # macOS Approach 1 E2E tests (requires running daemon)
