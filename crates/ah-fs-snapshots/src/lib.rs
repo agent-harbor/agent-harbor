@@ -22,7 +22,6 @@ mod zfs_stub;
 #[cfg(feature = "btrfs")]
 mod btrfs;
 
-#[cfg(feature = "git")]
 mod git;
 
 pub use agentfs::{AgentFsMode, AgentFsProvider};
@@ -35,7 +34,6 @@ pub use zfs_stub::ZfsProvider;
 #[cfg(feature = "btrfs")]
 pub use btrfs::BtrfsProvider;
 
-#[cfg(feature = "git")]
 pub use git::GitProvider;
 
 /// Auto-detect and return the appropriate provider for a given path.
@@ -79,8 +77,7 @@ pub fn provider_for(path: &Path) -> Result<Box<dyn FsSnapshotProvider>> {
         }
     }
 
-    // Check Git provider if feature is enabled (fallback for portability)
-    #[cfg(feature = "git")]
+    // Check Git provider (fallback for portability)
     {
         let git_provider = GitProvider::new();
         let capabilities = git_provider.detect_capabilities(path);
@@ -134,16 +131,7 @@ pub fn provider_for_kind(
             }
         }
         SnapshotProviderKind::AgentFs => Box::new(AgentFsProvider::new()),
-        SnapshotProviderKind::Git => {
-            #[cfg(feature = "git")]
-            {
-                Box::new(GitProvider::new())
-            }
-            #[cfg(not(feature = "git"))]
-            {
-                return Err(Error::provider("Git provider is not enabled in this build"));
-            }
-        }
+        SnapshotProviderKind::Git => Box::new(GitProvider::new()),
         SnapshotProviderKind::Disable => {
             return Err(Error::provider("Snapshots are disabled"));
         }
@@ -297,7 +285,6 @@ mod tests {
     /// 4. Git (always available as fallback for git repos)
     #[tokio::test]
     async fn test_provider_selection_git_fallback() {
-        #[cfg(feature = "git")]
         {
             use ah_fs_snapshots_traits::SnapshotProviderKind;
             use ah_repo::test_helpers::create_git_repo;
@@ -334,12 +321,6 @@ mod tests {
                 capabilities.score > 0,
                 "Selected provider should have positive score"
             );
-        }
-
-        #[cfg(not(feature = "git"))]
-        {
-            // If git feature is not enabled, this test should be skipped
-            tracing::info!("Git feature not enabled, skipping git provider test");
         }
     }
 

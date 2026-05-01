@@ -149,19 +149,8 @@ impl WorkspacePrepareArgs {
         // Select the snapshot provider based on fs_snapshots setting
         let provider: Box<dyn FsSnapshotProvider> = match self.fs_snapshots {
             FsSnapshotsType::Git => {
-                #[cfg(feature = "git")]
-                {
-                    tracing::debug!("Selected Git provider");
-                    Box::new(ah_fs_snapshots::GitProvider::new())
-                }
-                #[cfg(not(feature = "git"))]
-                {
-                    tracing::error!("Git provider not available - feature not enabled");
-                    anyhow::bail!(
-                        "Provider 'git' is not available (feature not compiled in). \
-                         Try --fs-snapshots=auto"
-                    );
-                }
+                tracing::debug!("Selected Git provider");
+                Box::new(ah_fs_snapshots::GitProvider::new())
             }
             FsSnapshotsType::Zfs => {
                 #[cfg(feature = "zfs")]

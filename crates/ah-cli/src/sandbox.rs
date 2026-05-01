@@ -2022,57 +2022,46 @@ pub async fn prepare_workspace_with_fallback(
             }
         }
         FsProviderArg::Git => {
-            #[cfg(feature = "git")]
-            {
-                tracing::info!("Trying Git provider (explicitly requested)");
-                let provider = ah_fs_snapshots::GitProvider::new();
-                let capabilities = provider.detect_capabilities(workspace_path);
+            tracing::info!("Trying Git provider (explicitly requested)");
+            let provider = ah_fs_snapshots::GitProvider::new();
+            let capabilities = provider.detect_capabilities(workspace_path);
 
-                if capabilities.score > 0 {
-                    // Let the provider map Auto to its best supported mode.
-                    // The spec says providers handle mode mapping internally.
-                    let mode = WorkingCopyMode::Isolated;
-                    let result = if let Some(existing_branch) = branch_id {
+            if capabilities.score > 0 {
+                let mode = WorkingCopyMode::Isolated;
+                let result = if let Some(existing_branch) = branch_id {
+                    tracing::info!(
+                        branch_id = %existing_branch,
+                        "Reusing existing Git worktree for persistence"
+                    );
+                    provider.prepare_writable_workspace_with_branch(
+                        workspace_path,
+                        mode,
+                        existing_branch,
+                    )
+                } else {
+                    provider.prepare_writable_workspace(workspace_path, mode)
+                };
+
+                match result {
+                    Ok(workspace) => {
                         tracing::info!(
-                            branch_id = %existing_branch,
-                            "Reusing existing Git worktree for persistence"
+                            provider = "Git",
+                            mode = ?workspace.working_copy,
+                            branch_reused = branch_id.is_some(),
+                            "Successfully prepared Git workspace"
                         );
-                        provider.prepare_writable_workspace_with_branch(
-                            workspace_path,
-                            mode,
-                            existing_branch,
-                        )
-                    } else {
-                        provider.prepare_writable_workspace(workspace_path, mode)
-                    };
-
-                    match result {
-                        Ok(workspace) => {
-                            tracing::info!(
-                                provider = "Git",
-                                mode = ?workspace.working_copy,
-                                branch_reused = branch_id.is_some(),
-                                "Successfully prepared Git workspace"
-                            );
-                            return Ok(workspace);
-                        }
-                        Err(err) => {
-                            return Err(anyhow::anyhow!(
-                                "Git provider explicitly requested but failed: {err}"
-                            ));
-                        }
+                        return Ok(workspace);
+                    }
+                    Err(err) => {
+                        return Err(anyhow::anyhow!(
+                            "Git provider explicitly requested but failed: {err}"
+                        ));
                     }
                 }
-                return Err(anyhow::anyhow!(
-                    "Git provider explicitly requested but not available"
-                ));
             }
-            #[cfg(not(feature = "git"))]
-            {
-                return Err(anyhow::anyhow!(
-                    "Git provider requested but not compiled (missing 'git' feature)"
-                ));
-            }
+            return Err(anyhow::anyhow!(
+                "Git provider explicitly requested but not available"
+            ));
         }
         FsProviderArg::Auto => {
             // Auto mode: Try providers in order of preference: AgentFS -> ZFS -> Btrfs -> Git
@@ -2179,7 +2168,6 @@ pub async fn prepare_workspace_with_fallback(
                 }
             }
 
-            #[cfg(feature = "git")]
             {
                 tracing::debug!("Trying Git provider (auto mode)");
                 let provider = ah_fs_snapshots::GitProvider::new();

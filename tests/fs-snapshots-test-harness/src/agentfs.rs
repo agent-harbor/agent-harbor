@@ -16,41 +16,41 @@ pub use agentfs::{AgentFsError, AgentFsMode, Capability, CommandOutput, ModeConf
 // for converting to daemon protocol types. Use agentfs::BackstoreSpec for the
 // crate-level BackstoreSpec type, or the local one for test harness use.
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use tracing::info;
 
 // FUSE support is available on both Linux (libfuse) and macOS (macFUSE)
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use anyhow::{Context, Result, anyhow};
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use ah_fs_snapshots_daemon::client::{
     AgentfsFuseBackstore, AgentfsFuseMountRequest, AgentfsFuseState, AgentfsFuseStatusData,
     AgentfsHostFsBackstore, AgentfsRamDiskBackstore, DaemonClient, get_default_mount_point,
     get_default_socket_path,
 };
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use uuid::Uuid;
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENV_SOCKET_PATH: &str = "AH_FS_SNAPSHOTS_DAEMON_SOCKET";
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENV_BACKSTORE_MATRIX: &str = "AGENTFS_BACKSTORE_MATRIX";
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENV_HOSTFS_ROOT: &str = "AGENTFS_HOSTFS_ROOT";
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENV_RAMDISK_SIZE_MB: &str = "AGENTFS_RAMDISK_SIZE_MB";
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENV_REPO_PARENT: &str = "AGENTFS_FUSE_REPO_ROOT";
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const ENV_MOUNT_POINT: &str = "AGENTFS_FUSE_MOUNT_POINT";
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const DEFAULT_RAMDISK_MB: u32 = 1024;
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Debug, Clone)]
 pub enum BackstoreSpec {
     InMemory,
@@ -58,7 +58,7 @@ pub enum BackstoreSpec {
     RamDisk { size_mb: u32 },
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl BackstoreSpec {
     pub fn label(&self) -> &'static str {
         match self {
@@ -89,7 +89,7 @@ impl BackstoreSpec {
     }
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn parse_backstore_matrix() -> Vec<BackstoreSpec> {
     let raw =
         std::env::var(ENV_BACKSTORE_MATRIX).unwrap_or_else(|_| "inmemory,hostfs,ramdisk".into());
@@ -120,14 +120,14 @@ pub fn parse_backstore_matrix() -> Vec<BackstoreSpec> {
         .collect()
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn hostfs_root_path() -> PathBuf {
     std::env::var_os(ENV_HOSTFS_ROOT)
         .map(PathBuf::from)
         .unwrap_or_else(|| std::env::temp_dir().join("agentfs-hostfs"))
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn ramdisk_size() -> u32 {
     std::env::var(ENV_RAMDISK_SIZE_MB)
         .ok()
@@ -136,7 +136,7 @@ fn ramdisk_size() -> u32 {
         .unwrap_or(DEFAULT_RAMDISK_MB)
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct FuseHarness {
     client: DaemonClient,
     socket_path: PathBuf,
@@ -144,7 +144,7 @@ pub struct FuseHarness {
     repo_root: PathBuf,
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FuseHarness {
     pub fn new() -> Result<Self> {
         let socket_path = std::env::var_os(ENV_SOCKET_PATH)
@@ -385,12 +385,12 @@ impl FuseHarness {
 ///
 /// - Linux: XDG_RUNTIME_DIR/agentfs[-worktree-<hash>] or /run/user/<uid>/agentfs[-worktree-<hash>]
 /// - macOS: /tmp/agentfs-fuse[-worktree-<hash>]
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn default_mount_point() -> PathBuf {
     PathBuf::from(get_default_mount_point())
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn create_dir_resilient(path: &Path) -> Result<()> {
     match std::fs::create_dir_all(path) {
         Ok(_) => Ok(()),
@@ -398,20 +398,20 @@ fn create_dir_resilient(path: &Path) -> Result<()> {
     }
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub struct FuseRepoGuard {
     path: PathBuf,
     mount_point: PathBuf,
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl FuseRepoGuard {
     pub fn path(&self) -> &Path {
         &self.path
     }
 }
 
-#[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "macos")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Drop for FuseRepoGuard {
     fn drop(&mut self) {
         if self.path.starts_with(&self.mount_point) {

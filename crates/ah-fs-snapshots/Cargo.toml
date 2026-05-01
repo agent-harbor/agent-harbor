@@ -11,10 +11,9 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["git"]
+default = []
 zfs = []
 btrfs = []
-git = []
 
 [dependencies]
 
@@ -68,7 +67,7 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
-fs-snapshots-test-harness = { workspace = true, features = ["git"] }
+fs-snapshots-test-harness = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 ah-fs-snapshots-daemon = { workspace = true }

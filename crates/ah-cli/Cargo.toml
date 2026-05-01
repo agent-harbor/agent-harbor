@@ -21,11 +21,10 @@ path = "src/main.rs"
 # - agentfs: Linux (FUSE), macOS (interpose), Windows (WinFSP)
 # - zfs: Linux, macOS (where ZFS is installed)
 # - btrfs: Linux only (where Btrfs is available)
-default = ["git", "zfs", "btrfs"]
+default = ["zfs", "btrfs"]
 local-whisper = ["ah-voice/local-whisper"]
 zfs = ["ah-fs-snapshots/zfs"]
 btrfs = ["ah-fs-snapshots/btrfs"]
-git = ["ah-fs-snapshots/git"]
 
 [dependencies]
 
