@@ -11,7 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = ["git"]
+default = ["git", "agentfs"]
 zfs = ["dep:ah-fs-snapshots-daemon"]
 btrfs = ["dep:ah-fs-snapshots-daemon"]
 git = []
