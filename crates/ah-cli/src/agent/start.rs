@@ -383,6 +383,21 @@ pub struct AgentStartArgs {
     /// well-known MCP servers without writing a temporary config file.
     #[arg(skip)]
     pub extra_mcp_servers: Vec<ah_domain_types::mcp::McpServerConfig>,
+
+    /// Disable AHR session recording (recording is ON by default for launcher commands).
+    ///
+    /// When set, the agent runs directly without being wrapped in an `ah agent record`
+    /// session. This flag is also used internally to prevent infinite recursion when the
+    /// launcher command re-invokes itself as a child of the recorder.
+    #[arg(long)]
+    pub no_record: bool,
+
+    /// Disable the session viewer overlay (viewer is ON by default).
+    ///
+    /// When recording is active, this flag puts the recorder in headless mode so
+    /// the agent's native TUI renders directly without the session viewer overlay.
+    #[arg(long)]
+    pub no_viewer: bool,
 }
 
 /// AH-internal env vars that must not leak to agent-spawned child processes.
@@ -3921,6 +3936,8 @@ mod tests {
             use_desktop_skill: false,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
+            no_record: true,
+            no_viewer: false,
         };
 
         let result = args
@@ -4019,6 +4036,8 @@ mod tests {
             use_desktop_skill: false,
             ah_lib: ah_lib_loader::AhLib::default(),
             extra_mcp_servers: vec![],
+            no_record: true,
+            no_viewer: false,
         };
 
         let result = args

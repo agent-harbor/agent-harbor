@@ -82,6 +82,8 @@ fn test_args() -> ah_cli::agent::start::AgentStartArgs {
         use_desktop_skill: false,
         ah_lib: ah_lib_loader::AhLib::default(),
         extra_mcp_servers: vec![],
+        no_record: true,
+        no_viewer: false,
     }
 }
 
