@@ -662,6 +662,35 @@ impl AgentExecutor for CodexAgent {
             cmd.env("OPENAI_API_BASE", api_server);
             cmd.env("OPENAI_BASE_URL", api_server);
             cmd.env("CODEX_API_BASE", api_server);
+
+            // Codex 0.118 honored `OPENAI_BASE_URL` (with a deprecation
+            // warning); codex 0.125+ removed that env var entirely and only
+            // reads `openai_base_url` from config.toml. Pass it as a CLI
+            // override so we work across both versions without depending on
+            // a writable session config file. The value is parsed as TOML —
+            // `=value` works for plain strings without spaces.
+            cmd.arg("-c");
+            cmd.arg(format!("openai_base_url=\"{}\"", api_server));
+
+            // Routing through a custom API server (e.g. test mock or proxy)
+            // requires Codex to use ApiKey auth, not ChatGPT OAuth — the
+            // ChatGPT auth path uses fixed endpoints and ignores the base
+            // URL override, so without this it would still hit OpenAI.
+            // Remove any copied OAuth auth.json from the session CODEX_HOME
+            // and ensure OPENAI_API_KEY is set so Codex selects ApiKey mode.
+            let auth_path = codex_home.join("auth.json");
+            if auth_path.exists() {
+                if let Err(e) = std::fs::remove_file(&auth_path) {
+                    debug!(
+                        "Failed to remove session auth.json before launching with custom API server: {}",
+                        e
+                    );
+                }
+            }
+            if config.api_key.is_none() {
+                cmd.env("OPENAI_API_KEY", "ah-mock-api-key");
+                cmd.env("CODEX_API_KEY", "ah-mock-api-key");
+            }
         }
 
         // Add API key if specified

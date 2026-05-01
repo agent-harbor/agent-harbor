@@ -129,16 +129,35 @@ fn resolve_latest_codex_on_path(binary_name: &str) -> Option<String> {
         return Some(candidates[first_local_idx].to_string_lossy().to_string());
     }
 
-    // Fall back to Nix store binaries if no local install is available.
-    if let Some(best_index) = select_best_version_index(&candidates, |_| true) {
-        return Some(candidates[best_index].to_string_lossy().to_string());
+    // Among Nix-store candidates, prefer the Agent Harbor pinned build
+    // (path contains the `-ah` suffix on the package name) over generic
+    // nixpkgs builds. The AH-pinned codex is the version the rest of the
+    // stack (e.g. llm-api-proxy) is tested against, so picking a newer
+    // Nix-profile codex from elsewhere on PATH would silently break
+    // protocol compatibility. The AH_CODEX_BINARY env var still wins.
+    if let Some(idx) = first_matching_index(&candidates, is_ah_pinned_nix_path) {
+        return Some(candidates[idx].to_string_lossy().to_string());
     }
 
+    // Otherwise use the first PATH entry (matching `which` semantics).
+    // The previous behaviour of "highest version among all Nix candidates"
+    // overrode the user's PATH ordering and broke pinned dev-shell setups.
     Some(candidates[0].to_string_lossy().to_string())
 }
 
+fn is_ah_pinned_nix_path(path: &Path) -> bool {
+    // Profile entries (e.g. `~/.nix-profile/bin/codex`) are symlinks into
+    // /nix/store; resolve them so we can inspect the package name segment.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = resolved.to_string_lossy();
+    // Match the Nix store package name segment (e.g. ".../nix/store/HASH-codex-rs-0.118.0-ah/bin/codex").
+    s.contains("/nix/store/") && s.contains("-ah/")
+}
+
 fn is_nix_store_path(path: &Path) -> bool {
-    path.to_string_lossy().contains("/nix/store/")
+    // Resolve symlinks so we don't classify nix-profile entries as non-Nix.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    resolved.to_string_lossy().contains("/nix/store/")
 }
 
 fn first_matching_index<F>(candidates: &[PathBuf], mut predicate: F) -> Option<usize>
