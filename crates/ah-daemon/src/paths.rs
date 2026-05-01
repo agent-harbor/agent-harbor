@@ -1,0 +1,135 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Platform-specific default paths for the unified daemon's PID file and
+//! control socket. Mirrors the discovery locations documented in
+//! `specs/Public/Auto-Daemonization.md` §_Daemon identity, sockets, and
+//! discovery_.
+
+use std::path::{Path, PathBuf};
+
+/// Returns the default path for the unified daemon PID file.
+///
+/// Honors the `AH_HOME` override (placing the file at
+/// `$AH_HOME/daemon.pid`); otherwise falls back to the documented
+/// platform-specific location.
+pub fn default_pid_file_path() -> PathBuf {
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        return PathBuf::from(ah_home).join("daemon.pid");
+    }
+
+    platform_default_pid_path()
+}
+
+#[cfg(target_os = "linux")]
+fn platform_default_pid_path() -> PathBuf {
+    // ${XDG_STATE_HOME:-~/.local/state}/agent-harbor/daemon.pid
+    let base = std::env::var("XDG_STATE_HOME").map(PathBuf::from).unwrap_or_else(|_| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join(".local")
+            .join("state")
+    });
+    base.join("agent-harbor").join("daemon.pid")
+}
+
+#[cfg(target_os = "macos")]
+fn platform_default_pid_path() -> PathBuf {
+    let base = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Library")
+        .join("Application Support");
+    base.join("agent-harbor").join("daemon.pid")
+}
+
+#[cfg(target_os = "windows")]
+fn platform_default_pid_path() -> PathBuf {
+    let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\\tmp"));
+    base.join("agent-harbor").join("daemon.pid")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+fn platform_default_pid_path() -> PathBuf {
+    let base = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    base.join(".agent-harbor").join("daemon.pid")
+}
+
+/// Returns the default path for the unified daemon control socket.
+///
+/// Linux prefers `${XDG_RUNTIME_DIR}/agentharbor/daemon.sock`, with
+/// `dirs::data_local_dir()` as fallback. macOS uses
+/// `~/Library/Caches/io.agentharbor/daemon.sock`. Windows uses
+/// `%LOCALAPPDATA%/AgentHarbor/daemon.sock`.
+pub fn default_control_socket_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library")
+            .join("Caches")
+            .join("io.agentharbor")
+            .join("daemon.sock")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| PathBuf::from(r"C:\\tmp"))
+            .join("AgentHarbor")
+            .join("daemon.sock")
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        dirs::runtime_dir()
+            .or_else(dirs::data_local_dir)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("agentharbor")
+            .join("daemon.sock")
+    }
+}
+
+/// Ensure the parent directory of `path` exists with `0o700` permissions on
+/// Unix. Mirrors `ah_acp_bridge::ensure_uds_parent`. Errors are returned for
+/// directory creation failures; permission tightening is best-effort.
+pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AH_HOME override resolves to `$AH_HOME/daemon.pid` on every platform.
+    #[test]
+    #[serial_test::serial]
+    fn ah_home_overrides_pid_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let prev = std::env::var("AH_HOME").ok();
+        std::env::set_var("AH_HOME", dir.path());
+        let p = default_pid_file_path();
+        assert_eq!(p, dir.path().join("daemon.pid"));
+        match prev {
+            Some(v) => std::env::set_var("AH_HOME", v),
+            None => std::env::remove_var("AH_HOME"),
+        }
+    }
+
+    /// `ensure_parent_dir` creates the parent directory and tolerates
+    /// repeated calls.
+    #[test]
+    fn ensure_parent_dir_creates_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("nested").join("deep").join("file.sock");
+        ensure_parent_dir(&target).unwrap();
+        assert!(target.parent().unwrap().is_dir());
+        // Idempotent.
+        ensure_parent_dir(&target).unwrap();
+    }
+}

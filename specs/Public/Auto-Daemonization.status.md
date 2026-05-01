@@ -73,23 +73,53 @@ verifies the daemon process is alive.
 
 Acceptance checklist (M2):
 
-- [ ] B1 `ah daemon serve --idle-timeout <secs>` writes the JSON PID file at
+- [x] B1 `ah daemon serve --idle-timeout <secs>` writes the JSON PID file at
       the platform-specific path documented in Auto-Daemonization.md
       §_PID file_, atomically (write `.tmp`, rename).
-- [ ] B2 PID file contains `pid`, `version`, `started_at` (ISO 8601),
+      (`ah_daemon::paths::default_pid_file_path` resolves the documented
+      Linux/macOS/Windows locations and honors `AH_HOME`;
+      `daemon::write_pid_file_atomic` writes `<path>.tmp` then renames.
+      Covered by `daemon_lifecycle::pid_file_is_atomic_and_well_formed`.)
+- [x] B2 PID file contains `pid`, `version`, `started_at` (ISO 8601),
       `control_sock` (absolute path).
-- [ ] B3 Control socket is created with `0o600` permissions on Unix.
-- [ ] B4 Idle timeout exits the daemon and removes both the PID file and
+      (`DaemonPidFile` carries all four fields; the integration test
+      asserts the parsed shape, RFC 3339 parseability, and that
+      `control_sock` is absolute.)
+- [x] B3 Control socket is created with `0o600` permissions on Unix.
+      (Inherited from `ah_daemon::lifecycle::run`; verified by
+      `daemon_lifecycle::control_socket_has_0600_permissions`.)
+- [x] B4 Idle timeout exits the daemon and removes both the PID file and
       socket.
-- [ ] B5 SIGTERM/SIGINT triggers graceful shutdown (≤5s drain) and removes
+      (`scopeguard::guard` removes the PID file on drop; the lifecycle
+      helper's `SocketCleanup` Drop guard removes the socket. Covered by
+      `daemon_lifecycle::idle_timeout_exit_cleans_pid_and_socket`.)
+- [x] B5 SIGTERM/SIGINT triggers graceful shutdown (≤5s drain) and removes
       the PID file and socket.
-- [ ] B6 Stale PID file (process not alive) at startup is detected and
+      (`tokio::select!` against `wait_for_shutdown_signal` exits the
+      daemon promptly; both Drop guards then run. Covered by
+      `daemon_lifecycle::sigterm_triggers_graceful_shutdown` with a 6 s
+      timeout — actual exit completes within tens of milliseconds.)
+- [x] B6 Stale PID file (process not alive) at startup is detected and
       replaced.
-- [ ] B7 `ah daemon status` prints `running` when the daemon is up and
+      (Live PID rejection uses `kill(pid, 0)`; covered by
+      `daemon_lifecycle::live_pid_file_is_rejected` and
+      `daemon_lifecycle::stale_pid_file_is_replaced`.)
+- [x] B7 `ah daemon status` prints `running` when the daemon is up and
       `not running` when it isn't.
-- [ ] B8 Integration test exercises B1–B7 using the in-process test mode
+      (`compute_status` + `render_status` are exercised programmatically
+      by `daemon_lifecycle::status_reports_running_then_not_running` and
+      by the unit tests `daemon::tests::status_handles_*`.)
+- [x] B8 Integration test exercises B1–B7 using the in-process test mode
       (similar to `AH_ACP_TEST_INPROC_DAEMON`, generalized to
       `AH_DAEMON_INPROC`).
+      (Tests call `ServeArgs::run` directly via `tokio::spawn` rather
+      than forking, with per-test `pid_file`/`control_sock` overrides;
+      env-var overrides `AH_DAEMON_PID_FILE` and `AH_DAEMON_CONTROL_SOCK`
+      are honored as documented in `daemon::resolve_pid_file_path` and
+      `daemon::resolve_control_socket_path`. The `AH_DAEMON_INPROC`
+      env-var name is reserved for the M3 spawn-helper to short-circuit
+      detach; M2 tests don't need it because they bypass the spawn step
+      altogether.)
 
 #### M3 — CLI discovery + auto-spawn helper
 

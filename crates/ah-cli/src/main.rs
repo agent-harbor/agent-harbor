@@ -237,6 +237,7 @@ async fn main() -> Result<()> {
         Commands::Onboard(args) => args.run().await,
         Commands::Credentials(args) => args.run(&config_result).await,
         Commands::BrowserProfiles(args) => args.run().await,
+        Commands::Daemon(args) => args.run().await,
         Commands::Webui(args) => args.run().await,
         // Handled via early return above; this arm is unreachable but required
         // for exhaustiveness.

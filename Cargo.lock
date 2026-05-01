@@ -1115,7 +1115,9 @@ name = "ah-daemon"
 version = "0.2.0"
 dependencies = [
  "anyhow",
+ "dirs 5.0.1",
  "libc",
+ "serial_test",
  "tempfile",
  "tokio",
  "tracing",

@@ -7,4 +7,5 @@
 //! detached-spawn primitive.
 
 pub mod lifecycle;
+pub mod paths;
 pub mod spawn;

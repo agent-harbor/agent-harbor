@@ -22,6 +22,7 @@ pub mod completions;
 pub mod config;
 pub mod config_commands;
 pub mod credentials;
+pub mod daemon;
 pub(crate) mod display_session;
 pub mod executor;
 pub mod gc;
@@ -182,6 +183,8 @@ pub enum Commands {
     /// Browser profile management commands
     #[command(name = "browser-profiles")]
     BrowserProfiles(browser_profiles::BrowserProfilesArgs),
+    /// Unified daemon lifecycle commands (`serve`, `status`).
+    Daemon(daemon::DaemonArgs),
     /// Start the Agent Harbor WebUI server
     Webui(webui::WebuiArgs),
     /// Generate shell completions for the ah CLI
@@ -381,6 +384,7 @@ impl Cli {
             Commands::Onboard(_) => {}
             Commands::Credentials(_) => {}
             Commands::BrowserProfiles(_) => {}
+            Commands::Daemon(_) => {}
             Commands::Webui(_) => {}
             Commands::Completions(_) => {}
             Commands::Repo(_) => {}
