@@ -270,18 +270,73 @@ The **SessionViewer UI** is the unified interface displayed by `ah agent record`
 During live recording mode, the terminal content is displayed without a frame to provide an immersive, full-screen experience.
 
 - **Gutter system:** The viewer supports an optional gutter column (`agent.record.gutter: <left|right|none>`) that displays snapshot indicators. Snapshot markers appear in the gutter at positions corresponding to when snapshots were taken during recording. The position is determined by the TerminalState's vt100 parser state.
-- **Task Entry UI:** The instruction entry UI (task_entry) follows the shared **Task Entry TUI** specification (see [`Task-Entry-TUI-PRD.md`](./Task-Entry-TUI-PRD.md)). Its behavior differs between live and replay modes:
-  - **Live mode:** The instruction entry UI is **not shown by default** while the recording UI is being displayed. It is activated by pressing `keys:move-to-previous-snapshot` (default `Ctrl+Shift+Up`), which creates the instruction entry UI at the position of the latest snapshot. Subsequent presses of `keys:move-to-previous-snapshot` move the instruction entry dialog to the previous snapshot, while `keys:move-to-next-snapshot` (default `Ctrl+Shift+Down`) moves it to the next snapshot.
-  - **Replay mode:** When the SessionViewer UI is launched on a completed session, the task entry UI is shown immediately at the very bottom of the session. When the session ends, this automatically creates a final snapshot, allowing users to immediately add instructions for branching from the session's end state.
-- **Task Entry Movement Rules:**
-  - If the target snapshot was already visible on screen before the move and there is enough room to fit the task entry box (i.e., the snapshot line is visible and there are sufficient lines after it in the viewport to accommodate the task entry height), the screen should not scroll and the snapshot position in the gutter should stay the same.
-  - If the target snapshot was not visible on screen or there is not enough room to fit the task entry box, the screen centers around the snapshot. The task entry is displayed such that the spans of lines above it (before_task_entry) and below it (after_task_entry) are roughly balanced, with the height difference between them at most 1 (the span below may have one more line than the one above).
-  - **Auto-follow suppression:** When the task entry UI is displayed over a snapshot, auto-follow behavior is disabled. New terminal output lines do not cause automatic scrolling, allowing the user to maintain their view of the snapshot and task entry. Manual scrolling (keyboard or mouse) will move the entire display including the task entry widget attached to its snapshot.
-- **Dynamic UI injection:** When snapshots are created during recording, the viewer can dynamically inject instruction UI elements. Clicking on a gutter marker inserts the instruction overlay between the relevant lines of the original program output. The gutter indicator remains visible next to the inserted UI.
-- **Overlay/annotations:**
-  - Click (or key) maps to a terminal line; TerminalState provides the snapshot associated with that line (if any).
-  - If a snapshot exists for the clicked line, the instruction UI is inserted at that position.
-  - The standard new draft task UI is inserted after the clicked line and before the ones that follow. The following lines are dimmed to signify that they won't be taken into consideration once the session is branched from the snapshot moment. Additional UI elements expand the viewer's layout while preserving the original terminal viewport.
+
+### 6.0.1 Snapshot Indicator Design (Simplified)
+
+The snapshot indicator line uses a **visually distinctive background color** to stand
+out from the third-party agent's own terminal output. When the user navigates to a
+snapshot, the viewer:
+
+1. **Rewinds the AHR recording** to the snapshot's byte offset, replaying terminal
+   data through the vt100 parser to reconstruct the exact screen state at that moment.
+   This is the "how the agent's TUI looked at that time" view.
+
+2. **Renders the snapshot indicator** as a full-width highlighted line at the snapshot's
+   position in the gutter. The line has:
+   - A distinct background color (e.g., amber/warning theme color) that is visually
+     separate from the agent's own UI chrome
+   - Horizontal padding on both sides of the message
+   - Text: `"The agent session will be branched here"`
+
+3. **Keeps the instructions box at the bottom** of the screen (fixed position). The
+   instructions box does NOT move to the snapshot position — this simplifies the UI
+   significantly compared to the previous design where the instructions box would be
+   injected between terminal lines. The user types their branching prompt in the
+   fixed bottom box while viewing the agent's historical state above.
+
+```
+┌──────────────────────────────────────────────────────────────────────────────────┐
+│▶│ $ cargo build                                                                │
+│ │    Compiling foo v0.1.0                                                      │
+│ │    Compiling bar v0.2.0                                                      │
+│ │     Finished in 2.3s                                                         │
+│▶│ $ cargo test                                                                 │
+│ │ running 5 tests                                                              │
+│ │ test test_a ... ok                                                           │
+│ │                                                                              │
+│ │ ░░░░░ The agent session will be branched here ░░░░░                          │
+│ │                                                                              │
+│ │ test test_b ... ok   ← dimmed: lines after the branch point                 │
+│ │ test test_c ... ok                                                           │
+│ │ ...                                                                          │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│ Scroll: 42/61 • Snapshots: 5 • Last snapshot at line 42 • NORMAL              │
+├──────────────────────────────────────────────────────────────────────────────────┤
+│ > Enter branching instructions here...                                         │
+│                                                                                │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+**AHR Rewind API:** The viewer calls `TerminalState::rewind_to_snapshot(snapshot_id)`
+which replays the AHR file from the beginning up to the snapshot's byte offset,
+reconstructing the exact terminal state at that moment. This is the core primitive
+that enables time-travel through agent sessions. The API returns the terminal screen
+contents at the snapshot point, which the viewer renders in the main viewport.
+
+**Navigation:**
+- `Ctrl+Shift+Up` / `Ctrl+Shift+Down`: Move to previous/next snapshot
+- Clicking a gutter `▶` marker: Jump to that snapshot
+- Lines after the current snapshot are dimmed to indicate they won't be part of the branch
+- The instructions box at the bottom always stays visible
+
+- **Task Entry UI:** The instruction entry UI (task_entry) is a fixed-position box at
+  the bottom of the screen, following the **Task Entry TUI** specification (see
+  [`Task-Entry-TUI-PRD.md`](./Task-Entry-TUI-PRD.md)). It is visible in both live and
+  replay modes:
+  - **Live mode:** Shown at the bottom. The user can type branching instructions while
+    the agent continues working above.
+  - **Replay mode:** Shown immediately. The user navigates to a snapshot and types
+    instructions to branch from that point.
 
 - **No storage tailing:** The viewer never reads `.ahr` during a live session.
 - **Keyboard handling:** The SessionViewer processes keyboard input through the `settings.rs` approach, allowing all shortcuts to be remapped. It handles `KeyboardOperations` defined in the settings system, ensuring consistent and customizable key bindings across both live and replay modes.
