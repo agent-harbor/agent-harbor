@@ -26,8 +26,6 @@ use tracing::info;
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
-    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
-
     let temp_repo = TempDir::new()?;
     std::fs::write(
         temp_repo.path().join("README.md"),
@@ -265,8 +263,6 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
         return Ok(());
     }
 
-    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
-
     let temp_repo = TempDir::new()?;
     std::fs::write(
         temp_repo.path().join("README.md"),
@@ -304,8 +300,6 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_fskit() -> Result<()> {
 #[test]
 fn agentfs_prepare_snapshot_and_cleanup_cycle_winfsp() -> Result<()> {
     use std::path::PathBuf;
-
-    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
 
     let cwd = std::env::current_dir()?;
     let control_path = std::env::var("AGENTFS_CONTROL_PATH")
@@ -367,8 +361,6 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle_winfsp() -> Result<()> {
 #[serial_test::file_serial(agentfs)]
 #[test]
 fn agentfs_invalid_repo_path_rejected() -> Result<()> {
-    std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
-
     let provider = AgentFsProvider::new();
     let invalid_repo = std::path::Path::new("/nonexistent/provider-matrix-invalid-repo");
     let result = provider.prepare_writable_workspace(invalid_repo, WorkingCopyMode::Isolated);

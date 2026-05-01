@@ -232,17 +232,7 @@ impl AgentFsProvider {
     }
 
     fn experimental_flag_enabled() -> bool {
-        #[cfg(all(feature = "agentfs", any(target_os = "linux", target_os = "windows")))]
-        {
-            true
-        }
-
-        #[cfg(not(all(feature = "agentfs", any(target_os = "linux", target_os = "windows"))))]
-        {
-            std::env::var("AH_ENABLE_AGENTFS_PROVIDER")
-                .map(|value| value != "0")
-                .unwrap_or(false)
-        }
+        true
     }
 
     #[cfg(feature = "agentfs")]
@@ -372,7 +362,7 @@ impl AgentFsProvider {
 
         if !Self::experimental_flag_enabled() {
             return Err(Error::provider(
-                "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                "AgentFS provider is not available on this platform",
             ));
         }
 
@@ -436,16 +426,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                     // On macOS with FSKit, don't suggest the experimental env var
                     #[cfg(all(feature = "agentfs", target_os = "macos"))]
                     if !agentfs::modes::supports_fskit() {
-                        notes.push(
-                            "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
-                                .into(),
-                        );
+                        notes.push("AgentFS provider is not available on this platform.".into());
                     }
                     #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
-                    notes.push(
-                        "Set AH_ENABLE_AGENTFS_PROVIDER=1 to opt into AgentFS provider experiments."
-                            .into(),
-                    );
+                    notes.push("AgentFS provider is not available on this platform.".into());
                 }
 
                 let mut score = 0;
@@ -544,14 +528,14 @@ impl FsSnapshotProvider for AgentFsProvider {
                     tracing::info!("FSKit available on macOS 15.4+, bypassing experimental gate");
                 } else {
                     return Err(Error::provider(
-                        "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                        "AgentFS provider is not available on this platform",
                     ));
                 }
             }
             #[cfg(not(all(feature = "agentfs", target_os = "macos")))]
             {
                 return Err(Error::provider(
-                    "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                    "AgentFS provider is not available on this platform",
                 ));
             }
         }
@@ -2178,7 +2162,7 @@ impl AgentFsProvider {
     ) -> Result<PreparedWorkspace> {
         if !Self::experimental_flag_enabled() {
             return Err(Error::provider(
-                "AgentFS provider is experimental; set AH_ENABLE_AGENTFS_PROVIDER=1 to enable it",
+                "AgentFS provider is not available on this platform",
             ));
         }
 

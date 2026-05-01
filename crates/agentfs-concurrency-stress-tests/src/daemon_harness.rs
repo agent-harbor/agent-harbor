@@ -291,7 +291,6 @@ impl DaemonHarness {
         );
 
         // Enable the experimental AgentFS provider
-        std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
 
         // Create AgentFS provider and prepare workspace
         // This will automatically launch the daemon via ah-fs-snapshots-daemon
@@ -362,7 +361,6 @@ impl DaemonHarness {
         );
 
         // Enable the experimental AgentFS provider
-        std::env::set_var("AH_ENABLE_AGENTFS_PROVIDER", "1");
 
         // Create AgentFS provider with FUSE mode
         let provider = AgentFsProvider::with_mode(AgentFsMode::Fuse);

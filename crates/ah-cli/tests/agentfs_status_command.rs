@@ -14,7 +14,6 @@ fn status_reports_agentfs_capabilities_in_json() {
         .arg("fs")
         .arg("status")
         .arg("--json")
-        .env("AH_ENABLE_AGENTFS_PROVIDER", "1")
         .env("AH_DISABLE_ANALYTICS", "1")
         .env("AH_SUPPRESS_TIPS", "1")
         .assert()

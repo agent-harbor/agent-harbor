@@ -155,11 +155,6 @@ fn derive_agentfs_socket_path() -> PathBuf {
 fn check_requirement(requirement: &str) -> Result<(), String> {
     match requirement {
         "agentfs-daemon" => {
-            let enabled = env::var("AH_ENABLE_AGENTFS_PROVIDER").ok().as_deref() == Some("1");
-            if !enabled {
-                return Err("AH_ENABLE_AGENTFS_PROVIDER=1 is not set".to_string());
-            }
-
             #[cfg(unix)]
             {
                 let socket_path = derive_agentfs_socket_path();

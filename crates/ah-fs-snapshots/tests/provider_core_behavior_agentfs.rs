@@ -417,7 +417,6 @@ fn provider_core_behavior_agentfs_fuse() {
         .arg("--provider")
         .arg("agentfs")
         .env(agentfs::ENV_TRANSPORT, "fuse")
-        .env("AH_ENABLE_AGENTFS_PROVIDER", "1")
         .output()
         .expect("failed to execute fs-snapshots harness provider-matrix agentfs (FUSE) scenario");
 
