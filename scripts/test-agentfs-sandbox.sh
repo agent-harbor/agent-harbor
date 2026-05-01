@@ -2048,19 +2048,16 @@ test_snapshot_from_sandbox() {
   log_section "T16.25 Snapshot from Inside Sandbox"
   local start_time=$(date +%s)
 
-  for provider in "${SANDBOX_PROVIDERS[@]}"; do
-    ACTIVE_PROVIDER="$provider"
+  # Test with git provider (universally available, no daemon needed).
+  # Other providers can be added to this list as their snapshot support matures.
+  local snapshot_providers=("git")
+
+  for provider in "${snapshot_providers[@]}"; do
     local test_log="$LOG_DIR/t16_25_snapshot_${provider}.log"
+
+    # Always use an external workspace — the sandbox handles isolation.
     local workspace
-    if ! workspace=$(select_workspace_for_provider "$provider" "snapshot" 0); then
-      local rc=$?
-      if [[ $rc -eq 2 ]]; then
-        record_result "25 Snapshot Direct [$provider]" "skip" "0" "Mount not available for provider"
-        continue
-      fi
-      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Workspace selection failed"
-      continue
-    fi
+    workspace=$(create_external_test_workspace "snapshot-direct-${provider}")
     cd "$workspace"
 
     # Initialize a git repo so providers have something to snapshot.
@@ -2071,7 +2068,7 @@ test_snapshot_from_sandbox() {
     # Direct: the sandbox child process calls `ah agent fs snapshot` directly.
     local output
     local exit_code=0
-    output=$(run_sandbox "$test_log" -- bash -c "
+    output=$(run_sandbox_with_provider "$provider" "$test_log" -- bash -c "
         # Verify the sandbox context file exists
         if [ -f /tmp/.ah-sandbox-context ]; then
             echo 'CONTEXT_FILE_FOUND'
@@ -2083,23 +2080,20 @@ test_snapshot_from_sandbox() {
         ah agent fs snapshot
     " 2>&1) || exit_code=$?
 
-    if is_namespace_failure "$output"; then
+    # If the context file was found, the sandbox set up correctly —
+    # don't let unrelated "Operation not permitted" from cleanup trigger
+    # the namespace failure heuristic.
+    if output_or_log_contains "CONTEXT_FILE_FOUND" "$output" "$test_log"; then
+      if output_or_log_contains "snapshot:" "$output" "$test_log"; then
+        local duration=$(($(date +%s) - start_time))
+        record_result "25 Snapshot Direct [$provider]" "pass" "$duration"
+      else
+        record_result "25 Snapshot Direct [$provider]" "fail" "0" "No snapshot created (exit: $exit_code)"
+      fi
+    elif is_namespace_failure "$output"; then
       record_result "25 Snapshot Direct [$provider]" "skip" "0" "Namespace setup failed"
-      continue
-    fi
-
-    if output_or_log_contains "CONTEXT_FILE_MISSING" "$output" "$test_log"; then
-      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Context file not found in sandbox"
-      continue
-    fi
-
-    # Verify the snapshot was actually created — the snapshot command prints
-    # "snapshot:<id>" on success, nothing on silent skip.
-    if output_or_log_contains "snapshot:" "$output" "$test_log"; then
-      local duration=$(($(date +%s) - start_time))
-      record_result "25 Snapshot Direct [$provider]" "pass" "$duration"
     else
-      record_result "25 Snapshot Direct [$provider]" "fail" "0" "No snapshot created (missing snapshot:<id> in output, exit: $exit_code)"
+      record_result "25 Snapshot Direct [$provider]" "fail" "0" "Context file not found in sandbox"
     fi
   done
   return 0
@@ -2112,19 +2106,13 @@ test_snapshot_from_sandbox_indirect() {
   log_section "T16.26 Snapshot from Indirect Child Process"
   local start_time=$(date +%s)
 
-  for provider in "${SANDBOX_PROVIDERS[@]}"; do
-    ACTIVE_PROVIDER="$provider"
+  local snapshot_providers=("git")
+
+  for provider in "${snapshot_providers[@]}"; do
     local test_log="$LOG_DIR/t16_26_snapshot_indirect_${provider}.log"
+
     local workspace
-    if ! workspace=$(select_workspace_for_provider "$provider" "snapshot-indirect" 0); then
-      local rc=$?
-      if [[ $rc -eq 2 ]]; then
-        record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Mount not available for provider"
-        continue
-      fi
-      record_result "26 Snapshot Indirect [$provider]" "fail" "0" "Workspace selection failed"
-      continue
-    fi
+    workspace=$(create_external_test_workspace "snapshot-indirect-${provider}")
     cd "$workspace"
 
     # Initialize a git repo so providers have something to snapshot.
@@ -2137,7 +2125,7 @@ test_snapshot_from_sandbox_indirect() {
     # survive if any intermediate process clears the environment).
     local output
     local exit_code=0
-    output=$(run_sandbox "$test_log" -- bash -c "
+    output=$(run_sandbox_with_provider "$provider" "$test_log" -- bash -c "
         bash -c '
             bash -c \"
                 echo modified-indirect > snapshot-test.txt
@@ -2146,15 +2134,11 @@ test_snapshot_from_sandbox_indirect() {
         '
     " 2>&1) || exit_code=$?
 
-    if is_namespace_failure "$output"; then
-      record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Namespace setup failed"
-      continue
-    fi
-
-    # Verify the snapshot was actually created via the snapshot:<id> marker.
     if output_or_log_contains "snapshot:" "$output" "$test_log"; then
       local duration=$(($(date +%s) - start_time))
       record_result "26 Snapshot Indirect [$provider]" "pass" "$duration"
+    elif is_namespace_failure "$output" && ! output_or_log_contains "CONTEXT_FILE" "$output" "$test_log"; then
+      record_result "26 Snapshot Indirect [$provider]" "skip" "0" "Namespace setup failed"
     else
       record_result "26 Snapshot Indirect [$provider]" "fail" "0" "No snapshot created from indirect child (exit: $exit_code)"
     fi

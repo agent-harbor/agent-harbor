@@ -130,8 +130,20 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
     let cleanup_token_for_blocking = cleanup_token.clone();
 
     let snapshot: SnapshotRef = spawn_blocking(move || -> Result<SnapshotRef> {
-        let provider = provider_for_kind(&workspace_path, provider_kind)
-            .context("select snapshot provider")?;
+        // When the provider kind is already known (e.g. from sandbox context),
+        // create the provider directly without capability detection. Detection
+        // may fail inside a sandbox where the bind-mounted workspace doesn't
+        // pass the provider's filesystem probes.
+        let provider = match provider_kind {
+            SnapshotProviderKind::Git => Box::new(ah_fs_snapshots::GitProvider::new())
+                as Box<dyn ah_fs_snapshots::FsSnapshotProvider>,
+            _ => {
+                // For other providers (ZFS, Btrfs, AgentFS, Auto), use
+                // capability detection since they need daemon access.
+                provider_for_kind(&workspace_path, provider_kind)
+                    .context("select snapshot provider")?
+            }
+        };
         let prepared = PreparedWorkspace {
             exec_path: workspace_path.clone(),
             working_copy,
