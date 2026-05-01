@@ -307,7 +307,7 @@ mod tests {
     /// capability scores. The order of preference is typically:
     /// 1. ZFS (if available on ZFS filesystem)
     /// 2. Btrfs (if available on Btrfs filesystem)
-    /// 3. AgentFS (if enabled via AH_ENABLE_AGENTFS_PROVIDER=1)
+    /// 3. AgentFS
     /// 4. Git (always available as fallback for git repos)
     #[tokio::test]
     async fn test_provider_selection_git_fallback() {

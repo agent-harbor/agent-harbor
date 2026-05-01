@@ -1033,15 +1033,14 @@ test-rust-rerun-failed *args: build-rust-test-binaries
     echo "Rerunning failed tests with filter:"
     echo "  $filter"
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" \
-        bash -c "AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
+        bash -c "CI_SKIP_TRACKER_WORKSPACE_ROOT={{root-dir}} {{CARGO_DEBUG_ENV}} cargo nextest run {{CARGO_BUILD_JOBS}} --profile single -E '$filter' {{args}}"
 
 # Run Rust tests
-# AH_ENABLE_AGENTFS_PROVIDER enables the experimental AgentFS provider for tests that need it
 test-rust *args: clean-ci-skipped-tests build-rust-test-binaries build-loop-driver
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --profile single {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
 test-rust-package pkg *args: clean-ci-skipped-tests
@@ -1058,14 +1057,14 @@ test-tui-integration *args: build-rust-test-binaries
     cargo nextest run --test dashboard_integration_tests -p ah-tui {{args}}
 # Run Rust tests with verbose output
 test-rust-verbose *args: clean-ci-skipped-tests build-rust-test-binaries
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --verbose {{args}}; status=$?; "{{root-dir}}/scripts/collect-skipped-tests.sh" --format=text 2>/dev/null || true; exit $status'
 
 # Run Rust tests with sharding (for CI parallelization)
 # Usage: just test-rust-shard <shard> <total>
 # Example: just test-rust-shard 1 3  (runs shard 1 of 3)
 # NOTE: For sharded CI, don't clean skipped tests here - clean once at start of CI run
 test-rust-shard shard total *args: build-rust-test-binaries
-    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'AH_ENABLE_AGENTFS_PROVIDER=1 CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/xvfb-run-test.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run {{NEXTEST_BUILD_JOBS}} {{RUST_TEST_SELECTOR_PLATFORM}} {{RUST_TEST_EXCLUDES_PLATFORM}} --partition hash:{{shard}}/{{total}} {{args}}'
 
 # Run ACP client-focused tests (Milestone 1 scaffold)
 test-acp-client:
@@ -1765,7 +1764,7 @@ test-agentfs-cli-all: test-agentfs-cli-parity test-agentfs-cli-failure-injection
 # Requires: AgentFS daemon running (just start-ah-fs-snapshots-daemon)
 test-agentfs-sandbox:
     cargo build -p ah-cli --features agentfs
-    AH_ENABLE_AGENTFS_PROVIDER=1 ./scripts/test-agentfs-sandbox.sh
+    ./scripts/test-agentfs-sandbox.sh
 
 # macOS Approach 1 E2E tests (requires running daemon)
 test-macos-interpose-e2e:
