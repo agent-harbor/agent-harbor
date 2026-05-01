@@ -494,10 +494,11 @@ It has no knowledge of repositories, commits, or builds. The trait is defined in
 [`crates/ah-fs-snapshots-traits/src/lib.rs`](../crates/ah-fs-snapshots-traits/src/lib.rs),
 with backend implementations in:
 
-- [`crates/ah-fs-snapshots-zfs/src/lib.rs`](../crates/ah-fs-snapshots-zfs/src/lib.rs) (ZFS)
-- [`crates/ah-fs-snapshots-btrfs/src/lib.rs`](../crates/ah-fs-snapshots-btrfs/src/lib.rs) (Btrfs)
-- [`crates/ah-fs-snapshots-git/src/lib.rs`](../crates/ah-fs-snapshots-git/src/lib.rs) (Git)
-- [`crates/ah-fs-snapshots/src/lib.rs`](../crates/ah-fs-snapshots/src/lib.rs) (unified dispatcher)
+- [`crates/ah-fs-snapshots/src/zfs.rs`](../crates/ah-fs-snapshots/src/zfs.rs) (ZFS)
+- [`crates/ah-fs-snapshots/src/btrfs.rs`](../crates/ah-fs-snapshots/src/btrfs.rs) (Btrfs)
+- [`crates/ah-fs-snapshots/src/git.rs`](../crates/ah-fs-snapshots/src/git.rs) (Git)
+- [`crates/ah-fs-snapshots/src/agentfs.rs`](../crates/ah-fs-snapshots/src/agentfs.rs) (AgentFS)
+- [`crates/ah-fs-snapshots/src/lib.rs`](../crates/ah-fs-snapshots/src/lib.rs) (provider selection)
 
 See also: [FS-Snapshots-Overview](../specs/Public/FS-Snapshots/FS-Snapshots-Overview.md)
 
