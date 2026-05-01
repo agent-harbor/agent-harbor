@@ -635,16 +635,9 @@ impl AgentStartArgs {
 
     /// Run the agent start command
     pub async fn run(self) -> anyhow::Result<()> {
-        // Debug: log entry into run()
-            use std::io::Write;
-            let _ = writeln!(f, "[ah-run] Entered run(), agent={:?} sandbox={} prompt={:?}", self.agent, self.sandbox, self.prompt);
-        }
         // Resolve credentials account if --account specified or defaults available
         let resolved_credentials = self.resolve_credentials().await?;
 
-            use std::io::Write;
-            let _ = writeln!(f, "[ah-run] credentials resolved");
-        }
         // Determine effective agent: account's agent type takes precedence if specified
         let agent_software = effective_agent_for_account(self.agent, &resolved_credentials);
 
@@ -1364,11 +1357,6 @@ impl AgentStartArgs {
                 if let Some(ref session_id) = self.session_id {
                     std::env::set_var("AH_SESSION_ID", session_id);
                 }
-            }
-            // Debug: log just before exec replaces the process
-                    use std::io::Write;
-                let _ = writeln!(f, "[ah-exec] About to exec agent, working_dir={:?} prompt={:?}",
-                    config.working_dir, config.prompt);
             }
             agent.exec(config).await?;
             unreachable!("exec() should replace the current process")

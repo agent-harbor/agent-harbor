@@ -15,7 +15,7 @@
 //! │  Integration Test (tui-testing crate)                              │
 //! │                                                                     │
 //! │  1. Start llm-api-proxy test-server (scenario mode)                 │
-//! │  2. Start `ah claude --llm-api ... --no-sandbox "prompt"`           │
+//! │  2. Start `ah claude --no-sandbox "prompt"` with ANTHROPIC_BASE_URL │
 //! │     - Internally sets up AHR recording + session viewer             │
 //! │     - ClaudeAgent::start() installs PostToolUse snapshot hooks      │
 //! │     - Hooks fire `ah agent fs snapshot` (auto-detects git provider) │
@@ -217,21 +217,20 @@ impl TestHarness {
 
         // Spawn `ah claude` which internally handles recording + session viewer.
         // ClaudeAgent::start() installs PostToolUse hooks automatically.
-        // The --llm-api and --llm-api-key flags are translated to
-        // ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY by the agent launcher.
-        let port_str = format!("http://127.0.0.1:{}", port);
+        // ANTHROPIC_BASE_URL and ANTHROPIC_API_KEY are passed as env vars so
+        // they propagate through run_with_recording() → agent.exec() → claude binary.
         let recorder = tui_testing::TestedTerminalProgram::new(ah_bin.to_str().unwrap())
             .args([
                 "claude",
-                "--llm-api", &port_str,
-                "--llm-api-key", "test-snapshot-indicator-key",
                 "--no-sandbox",
                 "--working-copy", "in-place",
                 "--cwd", workspace.to_str().unwrap(),
-                "Create a utils module with helper functions",
+                "Create a file named test.txt with content hello",
             ])
             .width(width)
             .height(height)
+            .env("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{}", port))
+            .env("ANTHROPIC_API_KEY", "test-snapshot-indicator-key")
             .env("HOME", temp_dir.path().to_str().unwrap())
             .env("AH_TUI_MINIMAL_TERMINAL", "1")
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
