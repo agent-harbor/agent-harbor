@@ -1118,6 +1118,8 @@ dependencies = [
  "anyhow",
  "dirs 5.0.1",
  "libc",
+ "serde",
+ "serde_json",
  "serial_test",
  "tempfile",
  "tokio",

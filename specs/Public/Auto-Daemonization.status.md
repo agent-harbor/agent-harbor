@@ -137,16 +137,53 @@ existing `forward_uds()` retry logic in `acp.rs`.
 
 Acceptance checklist (M3):
 
-- [ ] C1 Cold case: no PID file → spawns daemon, returns a connected stream.
-- [ ] C2 Warm case: live PID file + responsive socket → returns stream
+- [x] C1 Cold case: no PID file → spawns daemon, returns a connected stream.
+      (`ah_daemon::client::ensure_daemon_running` reads the PID file path
+      via `read_pid_file_opt`; on `Ok(None)` it skips the connect probe and
+      jumps straight to spawn. Covered by
+      `daemon_discovery::cold_spawns_daemon_and_returns_stream`, which
+      asserts the PID file appears, the in-process closure ran exactly
+      once, and the helper returned a connected `UnixStream` in under 1 s.)
+- [x] C2 Warm case: live PID file + responsive socket → returns stream
       without spawning.
-- [ ] C3 Stale-PID case: PID file points at a dead process → file is
+      (Discovery hits the `is_pid_alive` + `UnixStream::connect` happy
+      path. Covered by
+      `daemon_discovery::warm_returns_stream_without_spawning`: the test
+      pre-spawns the daemon by direct closure invocation (counter=1),
+      then `ensure_daemon_running_for_tests` connects without invoking
+      the closure again (counter still 1).)
+- [x] C3 Stale-PID case: PID file points at a dead process → file is
       unlinked, daemon is spawned.
-- [ ] C4 Stale-socket case: PID file present but socket refuses connection
+      (`is_pid_alive` returns false → `cleanup_stale` unlinks the PID
+      file and any leftover socket → spawn closure runs. Covered by
+      `daemon_discovery::stale_pid_replaces_file_and_spawns`: seeds
+      `pid = u32::MAX - 1`, asserts the PID file is replaced with the
+      test process's PID and the spawn closure ran once.)
+- [x] C4 Stale-socket case: PID file present but socket refuses connection
       → respawn-once-then-retry behavior.
-- [ ] C5 Integration test covers C1–C4 using the `AH_DAEMON_INPROC` flag
+      (Two test variants. `stale_socket_respawns_with_fresh_state` covers
+      the spec's explicit "stale-pid + leftover-socket" combination.
+      `live_pid_missing_socket_triggers_respawn` exercises the stricter
+      branch where `is_pid_alive` returns true but `UnixStream::connect`
+      returns `ENOENT`; the helper unlinks state and respawns once,
+      mirroring the `forward_uds` retry loop in `acp.rs`.)
+- [x] C5 Integration test covers C1–C4 using the `AH_DAEMON_INPROC` flag
       so spawn does not actually fork.
+      (All four C1–C4 tests live in `crates/ah-cli/tests/daemon_discovery.rs`
+      and use `ensure_daemon_running_for_tests` with an in-process
+      daemon closure that calls `ServeArgs::run` directly. The
+      production entry refuses to fork-spawn when `AH_DAEMON_INPROC` is
+      set; covered by `production_entry_refuses_when_inproc_env_set` and
+      a unit test of the same name in `ah_daemon::client::tests`.)
 - [ ] C6 `just check` and `just test-rust` pass.
+      (Deferred to the M3 review agent. M3's implementation passes
+      `cargo clippy -p ah-cli -p ah-daemon --all-targets -- -D warnings`
+      cleanly, `just test-rust-package ah-daemon` (10/10 passed), and
+      `just test-rust-package ah-cli` (1117 passed, 1 leaky, 7 skipped —
+      same baseline as M2). Per the implementation brief the full
+      `just test-rust` suite is the reviewer's responsibility; the M2
+      review confirmed the 9 pre-existing failures there are unrelated
+      to daemon work.)
 
 #### M4 — TaskManager RPC over the control socket
 
