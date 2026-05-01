@@ -1,6 +1,9 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+// Integration test: eprintln! is appropriate for test diagnostics
+#![allow(clippy::disallowed_methods)]
+
 //! PTY-level integration test for snapshot indicators in the Session Viewer TUI.
 //!
 //! This test launches `ah claude` directly (which internally sets up AHR
@@ -83,12 +86,10 @@ fn allocate_free_port() -> std::io::Result<u16> {
 async fn wait_for_proxy_health(port: u16, timeout: Duration) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + timeout;
     let url = format!("http://127.0.0.1:{}/health", port);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(2))
-        .build()?;
+    let client = reqwest::Client::builder().timeout(Duration::from_secs(2)).build()?;
 
     loop {
-        if client.get(&url).send().await.map_or(false, |r| r.status().is_success()) {
+        if client.get(&url).send().await.is_ok_and(|r| r.status().is_success()) {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
@@ -130,6 +131,23 @@ fn normalize_screen(content: &str) -> String {
         .unwrap()
         .replace_all(&s, "[RECORDING_FILE]")
         .to_string();
+    // Wrapped temp path fragments: when a long temp path wraps to the next
+    // line, only the tail (e.g., "rZ/workspace") appears. Normalize any
+    // short alphanum fragment followed by /workspace.
+    s = regex::Regex::new(r"\b[a-zA-Z0-9]{2}/workspace\b")
+        .unwrap()
+        .replace_all(&s, "[TMP]/workspace")
+        .to_string();
+    // Scroll position varies with terminal content
+    s = regex::Regex::new(r"Scroll: \d+/\d+")
+        .unwrap()
+        .replace_all(&s, "Scroll: [N]/[N]")
+        .to_string();
+    // Last snapshot line number varies
+    s = regex::Regex::new(r"Last snapshot at line \d+")
+        .unwrap()
+        .replace_all(&s, "Last snapshot at line [N]")
+        .to_string();
     s
 }
 
@@ -165,7 +183,11 @@ impl TestHarness {
             "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
              session_format/claude_code_all_events.yaml",
         );
-        anyhow::ensure!(scenario.exists(), "Scenario not found: {}", scenario.display());
+        anyhow::ensure!(
+            scenario.exists(),
+            "Scenario not found: {}",
+            scenario.display()
+        );
 
         // Temp workspace with git repo.
         // Canonicalize the temp dir path to resolve symlinks (on macOS,
@@ -193,41 +215,16 @@ impl TestHarness {
         std::fs::create_dir_all(&agent_claude_dir)?;
         std::fs::write(agent_claude_dir.join("statsig_cache.json"), "{}")?;
 
-        // Write .claude.json with trust accepted for both canonical and
-        // non-canonical workspace paths
-        let ws_str = workspace.to_string_lossy().to_string();
-        let mut projects = serde_json::Map::new();
-        let project_entry = serde_json::json!({
-            "allowedTools": [],
-            "hasTrustDialogAccepted": true,
-            "hasCompletedProjectOnboarding": true,
-            "hasClaudeMdExternalIncludesApproved": true,
-            "hasClaudeMdExternalIncludesWarningShown": true,
-            "projectOnboardingSeenCount": 1,
-        });
-        projects.insert(ws_str.clone(), project_entry.clone());
-        // Also add /private prefix variant for macOS
-        if !ws_str.starts_with("/private") {
-            projects.insert(format!("/private{}", ws_str), project_entry.clone());
-        }
-
-        // Pre-seed the onboarding config with API key approval so
-        // setup_onboarding_skip doesn't need to handle it separately.
-        let test_api_key = "test-snapshot-indicator";
-        let onboarding_config = serde_json::json!({
-            "numStartups": 2,
-            "hasCompletedOnboarding": true,
-            "bypassPermissionsModeAccepted": true,
-            "customApiKeyResponses": {
-                "approved": [test_api_key],
-                "rejected": []
-            },
-            "projects": projects,
-        });
-        std::fs::write(
-            agent_home.join(".claude.json"),
-            serde_json::to_string_pretty(&onboarding_config)?,
-        )?;
+        // NOTE: We don't pre-seed .claude.json here because setup_onboarding_skip()
+        // in ClaudeAgent::prepare_launch() will overwrite it anyway. That function
+        // reads ANTHROPIC_API_KEY from the environment and adds it to the approved
+        // list automatically.
+        //
+        // The API key MUST follow the "test-key-<role>" pattern (e.g., "test-key-main_agent")
+        // so the mock LLM server can identify which scenario role this session belongs to.
+        // Without the correct role, all role-tagged events are invisible and the server
+        // returns empty responses.
+        let test_api_key = "test-key-main_agent";
 
         // Initialize a git repo so the snapshot provider auto-detects git.
         std::process::Command::new("git")
@@ -238,9 +235,14 @@ impl TestHarness {
             .output()?;
         std::process::Command::new("git")
             .args([
-                "-c", "user.email=test@test.com",
-                "-c", "user.name=Test",
-                "commit", "--allow-empty", "-m", "init",
+                "-c",
+                "user.email=test@test.com",
+                "-c",
+                "user.name=Test",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
             ])
             .current_dir(&workspace)
             .stdout(Stdio::null())
@@ -273,30 +275,33 @@ impl TestHarness {
             .args([
                 "claude",
                 "--no-sandbox",
-                "--working-copy", "in-place",
-                "--cwd", workspace.to_str().unwrap(),
+                "--working-copy",
+                "in-place",
+                "--cwd",
+                workspace.to_str().unwrap(),
                 "Create a file named test.txt with content hello",
             ])
             .width(width)
             .height(height)
-            .env("ANTHROPIC_BASE_URL", &format!("http://127.0.0.1:{}", port))
-            .env("ANTHROPIC_API_KEY", "test-snapshot-indicator")
+            .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", port))
+            .env("ANTHROPIC_API_KEY", test_api_key)
             .env("HOME", temp_canonical.to_str().unwrap())
             // Override real-user-home resolution so prepare_session_claude_home
             // doesn't copy credentials from the real user's HOME.
             .env("_AH_TEST_HOME", temp_canonical.to_str().unwrap())
             .env("AH_TUI_MINIMAL_TERMINAL", "1")
             .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+            // Force git provider for snapshots — auto-detection on macOS selects
+            // AgentFS/FSKit (score 80) over Git (score 10), but AgentFS requires
+            // a registered workspace which doesn't exist in tests.
+            .env("AH_SNAPSHOT_PROVIDER", "git")
             .spawn()
             .await?;
 
         // Keep temp_dir alive by leaking it (cleaned up on process exit)
         std::mem::forget(temp_dir);
 
-        Ok(Self {
-            recorder,
-            proxy,
-        })
+        Ok(Self { recorder, proxy })
     }
 
     /// Wait for the status bar to appear (contains "Snapshots:").
@@ -316,7 +321,10 @@ impl TestHarness {
                 // Try to get whatever is on screen despite the error
                 let screen = self.recorder.screen_text();
                 if !screen.trim().is_empty() {
-                    eprintln!("Screen has content despite error:\n{}", &screen[..screen.len().min(500)]);
+                    eprintln!(
+                        "Screen has content despite error:\n{}",
+                        &screen[..screen.len().min(500)]
+                    );
                     // Continue — we have some content
                 } else {
                     return Err(e);
@@ -416,12 +424,8 @@ impl TestHarness {
                 && (screen.contains("Do you want to use this API key")
                     || screen.contains("custom API key"))
             {
-                let needs_up =
-                    screen.contains("\u{276F} 2.") || screen.contains("❯ 2.");
-                eprintln!(
-                    "Dismissing API key dialog (needs_up={})...",
-                    needs_up
-                );
+                let needs_up = screen.contains("\u{276F} 2.") || screen.contains("❯ 2.");
+                eprintln!("Dismissing API key dialog (needs_up={})...", needs_up);
                 if needs_up {
                     if self.recorder.send("\x1b[A").await.is_err() {
                         pty_closed = true;
@@ -470,7 +474,8 @@ impl TestHarness {
             // Claude Code in interactive mode shows the prompt in the input
             // field but waits for Enter to submit. Detect the prompt echoed
             // on screen and send Enter to submit it.
-            if !pty_closed && !prompt_submitted
+            if !pty_closed
+                && !prompt_submitted
                 && screen.contains("Create a file")
                 && screen.contains("bypass permissions")
             {
@@ -553,10 +558,7 @@ impl TestHarness {
     /// last known screen state.
     ///
     /// Returns `(max_snapshot_count, last_screen, pty_closed)`.
-    async fn poll_for_snapshots(
-        &mut self,
-        timeout: Duration,
-    ) -> (usize, String, bool) {
+    async fn poll_for_snapshots(&mut self, timeout: Duration) -> (usize, String, bool) {
         let deadline = Instant::now() + timeout;
         let mut max_snapshot_count: usize = 0;
         let mut last_screen = self.recorder.screen_text();
@@ -626,10 +628,7 @@ impl TestHarness {
                         format!("snapshot_indicator_claude_after_{}", count),
                         normalized
                     );
-                    eprintln!(
-                        "Captured golden screenshot at snapshot count {}",
-                        count
-                    );
+                    eprintln!("Captured golden screenshot at snapshot count {}", count);
                 }
             }
 
@@ -793,8 +792,7 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
 
     // Poll for at least one snapshot. Use the resilient polling approach
     // that handles PTY closure gracefully.
-    let (max_count, last_screen, _pty_closed) =
-        h.poll_for_snapshots(Duration::from_secs(90)).await;
+    let (max_count, last_screen, _pty_closed) = h.poll_for_snapshots(Duration::from_secs(90)).await;
 
     if max_count == 0 {
         eprintln!(

@@ -543,7 +543,10 @@ impl DatabaseSessionStore {
     }
 
     /// Create a new database session store with AHR event recording.
-    pub fn with_ahr_writers(db: Arc<Database>, ahr_event_writers: Arc<AhrEventWriterRegistry>) -> Self {
+    pub fn with_ahr_writers(
+        db: Arc<Database>,
+        ahr_event_writers: Arc<AhrEventWriterRegistry>,
+    ) -> Self {
         Self {
             db,
             events: tokio::sync::RwLock::new(HashMap::new()),
@@ -1001,17 +1004,16 @@ impl SessionStore for DatabaseSessionStore {
 
         // When filtering by task_id, first get the set of session IDs belonging to
         // that task from the DB, then restrict both cache and DB lookups to that set.
-        let task_session_ids: Option<std::collections::HashSet<String>> =
-            if let Some(ref task_id) = filters.task_id {
-                let tenant = ah_local_db::TenantContext::default();
-                let session_store = DbSessionStore::new(self.db.pool(), &tenant);
-                let records = session_store
-                    .list_by_task(&ah_local_db::TaskId(task_id.clone()))
-                    .await?;
-                Some(records.into_iter().map(|r| r.id).collect())
-            } else {
-                None
-            };
+        let task_session_ids: Option<std::collections::HashSet<String>> = if let Some(ref task_id) =
+            filters.task_id
+        {
+            let tenant = ah_local_db::TenantContext::default();
+            let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+            let records = session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?;
+            Some(records.into_iter().map(|r| r.id).collect())
+        } else {
+            None
+        };
 
         let mut sessions_map: std::collections::HashMap<String, Session> =
             std::collections::HashMap::new();
@@ -1032,9 +1034,7 @@ impl SessionStore for DatabaseSessionStore {
         let task_store = DbTaskStore::new(self.db.pool(), &tenant);
 
         let session_records = if let Some(ref task_id) = filters.task_id {
-            session_store
-                .list_by_task(&ah_local_db::TaskId(task_id.clone()))
-                .await?
+            session_store.list_by_task(&ah_local_db::TaskId(task_id.clone())).await?
         } else {
             session_store.list().await?
         };

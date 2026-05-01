@@ -14,7 +14,7 @@
 //! 4. Collect SSE events until the session completes
 //! 5. Verify:
 //!    a. Each prescribed `agentToolUse` with `toolName: X` has a matching
-//!       `tool_use` SSE event with the same tool name
+//!    `tool_use` SSE event with the same tool name
 //!    b. Total tool_use event count matches scenario prescription count
 //!    c. Thinking/thought events appear when scenario has `llmResponse.think` blocks
 //!    d. AHR file exists for the session
@@ -537,7 +537,7 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
     let captured_tools: Vec<String> = events
         .iter()
         .filter(|e| event_type(e) == "tool_use")
-        .filter_map(|e| extract_tool_name(e))
+        .filter_map(extract_tool_name)
         .collect();
 
     tracing::info!(

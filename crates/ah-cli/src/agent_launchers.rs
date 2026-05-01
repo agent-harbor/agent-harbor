@@ -79,7 +79,7 @@ fn build_no_record_command() -> (String, Vec<String>) {
         // Fallback: resolve from current exe
         std::env::current_exe()
             .ok()
-            .and_then(|p| Some(p.to_string_lossy().to_string()))
+            .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "ah".to_string())
     } else {
         env_args.remove(0)
@@ -179,9 +179,9 @@ macro_rules! define_agent_launcher {
                     // manager, etc.) that requires a running dashboard.
                     // The recorder creates its own lightweight TUI.
                     let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
-                        None, // repo
-                        None, // experimental_features
-                        None, // repositories config
+                        None,               // repo
+                        None,               // experimental_features
+                        None,               // repositories config
                         Default::default(), // tui config
                     )
                     .await?;

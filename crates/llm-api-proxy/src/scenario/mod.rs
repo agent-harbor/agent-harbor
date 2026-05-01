@@ -2457,7 +2457,7 @@ impl ScenarioSession {
                             "type": "tool_use",
                             "id": tool_call.id,
                             "name": tool_call.name,
-                            "input": serde_json::to_value(&tool_call.args).unwrap_or(serde_json::json!({}))
+                            "input": {}
                         }
                     });
                     sse_events.push(format!(
@@ -2465,7 +2465,26 @@ impl ScenarioSession {
                         content_block_start
                     ));
 
-                    // Tool use doesn't need deltas, just the block
+                    // Send tool input as input_json_delta events.
+                    // Claude Code (and other streaming clients) parse tool inputs
+                    // from delta events, NOT from content_block_start.input.
+                    let input_json = serde_json::to_string(
+                        &serde_json::to_value(&tool_call.args).unwrap_or(serde_json::json!({})),
+                    )
+                    .unwrap_or_else(|_| "{}".to_string());
+                    let input_delta = serde_json::json!({
+                        "type": "content_block_delta",
+                        "index": tool_index,
+                        "delta": {
+                            "type": "input_json_delta",
+                            "partial_json": input_json
+                        }
+                    });
+                    sse_events.push(format!(
+                        "event: content_block_delta\ndata: {}\n\n",
+                        input_delta
+                    ));
+
                     let content_block_stop = serde_json::json!({
                         "type": "content_block_stop",
                         "index": tool_index

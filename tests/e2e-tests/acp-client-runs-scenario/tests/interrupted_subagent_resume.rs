@@ -414,7 +414,7 @@ fn ahr_events_to_claude_session_entries(
 
                 let tool_id = format!(
                     "toolu_{}",
-                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    &Uuid::new_v4().to_string().replace('-', "")[..24]
                 );
 
                 let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
@@ -439,7 +439,7 @@ fn ahr_events_to_claude_session_entries(
                 let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
                     format!(
                         "toolu_{}",
-                        Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                        &Uuid::new_v4().to_string().replace('-', "")[..24]
                     )
                 });
 
@@ -1172,10 +1172,8 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
 
     // List session dir contents for debugging
     if let Ok(entries_iter) = std::fs::read_dir(&session_dir) {
-        for entry in entries_iter {
-            if let Ok(e) = entry {
-                tracing::info!("  Session dir entry: {}", e.path().display());
-            }
+        for e in entries_iter.flatten() {
+            tracing::info!("  Session dir entry: {}", e.path().display());
         }
     }
 

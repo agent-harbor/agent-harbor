@@ -2150,7 +2150,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     Some(pty_event) => {
                         needs_redraw = true;
-                        if let PtyEvent::Data(ref data) = pty_event {
+                        if let PtyEvent::Data(ref _data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
 
                         }
@@ -2323,7 +2323,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
 
         if needs_redraw {
-
             if let Some((view_model, viewer_config, terminal)) = &mut viewer_setup {
                 update_row_metadata_with_autofollow(view_model, viewer_config);
                 let recorded_dims = view_model.recording_dims();

@@ -414,6 +414,20 @@ impl AgentFsCommands {
                 std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", socket);
             }
         } else {
+            // Check AH_SNAPSHOT_PROVIDER env var for explicit provider selection.
+            // This is used by integration tests and the composable branch-agent
+            // workflow to override auto-detection (which may select AgentFS/FSKit
+            // over Git on macOS).
+            if let Ok(provider_str) = std::env::var("AH_SNAPSHOT_PROVIDER") {
+                request.provider = match provider_str.to_lowercase().as_str() {
+                    "git" => ah_fs_snapshots::SnapshotProviderKind::Git,
+                    "zfs" => ah_fs_snapshots::SnapshotProviderKind::Zfs,
+                    "btrfs" => ah_fs_snapshots::SnapshotProviderKind::Btrfs,
+                    "agentfs" => ah_fs_snapshots::SnapshotProviderKind::AgentFs,
+                    "disable" | "none" => ah_fs_snapshots::SnapshotProviderKind::Disable,
+                    _ => ah_fs_snapshots::SnapshotProviderKind::Auto,
+                };
+            }
             request.cleanup_token = Some(format!("test:inplace:{}", repo_path.display()));
         }
 

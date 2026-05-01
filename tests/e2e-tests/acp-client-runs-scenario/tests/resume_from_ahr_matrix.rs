@@ -426,7 +426,7 @@ fn ahr_events_to_claude_session_entries(
 
                 let tool_id = format!(
                     "toolu_{}",
-                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    &Uuid::new_v4().to_string().replace('-', "")[..24]
                 );
 
                 let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
@@ -451,7 +451,7 @@ fn ahr_events_to_claude_session_entries(
                 let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
                     format!(
                         "toolu_{}",
-                        Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                        &Uuid::new_v4().to_string().replace('-', "")[..24]
                     )
                 });
 
@@ -573,7 +573,7 @@ fn ahr_events_to_codex_rollout_lines(
 
                 let call_id = format!(
                     "call_{}",
-                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    &Uuid::new_v4().to_string().replace('-', "")[..24]
                 );
                 let exec_id = String::from_utf8_lossy(&tu.tool_execution_id).to_string();
 

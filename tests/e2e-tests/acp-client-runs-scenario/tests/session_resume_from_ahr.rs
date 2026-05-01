@@ -311,7 +311,7 @@ fn ahr_events_to_claude_session_entries(
 
                 let tool_id = format!(
                     "toolu_{}",
-                    Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                    &Uuid::new_v4().to_string().replace('-', "")[..24]
                 );
 
                 // Map the execution_id to our generated tool_id
@@ -337,7 +337,7 @@ fn ahr_events_to_claude_session_entries(
                 let tool_id = exec_id_to_tool_id.get(&exec_id).cloned().unwrap_or_else(|| {
                     format!(
                         "toolu_{}",
-                        Uuid::new_v4().to_string().replace('-', "")[..24].to_string()
+                        &Uuid::new_v4().to_string().replace('-', "")[..24]
                     )
                 });
 

@@ -819,7 +819,7 @@ mod tests {
         assert_eq!(output.records.len(), 2);
         match &output.records[0] {
             Record::Snapshot(snap) => {
-                assert_eq!(snap.expected_event_idx);
+                assert_eq!(snap.expected_event_idx, 0);
                 assert_eq!(snap.label, "unknown-tool");
             }
             other => panic!("Expected Snapshot, got {:?}", other),
