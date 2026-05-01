@@ -43,6 +43,7 @@ ah-config-types = { workspace = true }
 ah-connectivity = { workspace = true }
 ah-core = { workspace = true }
 ah-credentials = { workspace = true }
+ah-daemon = { workspace = true }
 ah-devcontainer = { workspace = true }
 ah-domain-types = { workspace = true, features = ["clap"] }
 ah-fleetctl = { workspace = true }

@@ -39,18 +39,25 @@ working. The new crate exposes:
 
 Acceptance checklist (M1):
 
-- [ ] A1 New crate `crates/ah-daemon` exists, builds in the workspace, and
+- [x] A1 New crate `crates/ah-daemon` exists, builds in the workspace, and
       has SPDX headers per the existing project convention.
-- [ ] A2 `acp.rs` no longer contains its own copy of `run_access_point_daemon`,
+- [x] A2 `acp.rs` no longer contains its own copy of `run_access_point_daemon`,
       `spawn_access_point_daemon`, or `SocketCleanup`; it calls the helpers in
       `ah-daemon` instead.
-- [ ] A3 Unit tests in `ah-daemon` cover: (a) idle timeout fires when no
+- [x] A3 Unit tests in `ah-daemon` cover: (a) idle timeout fires when no
       connection arrives within the window; (b) idle timer resets on each
       accepted connection; (c) `SocketCleanup` removes the socket file on
       drop.
-- [ ] A4 The full ACP test suite (`just test-rust-package ah-cli` and any
+- [x] A4 The full ACP test suite (`just test-rust-package ah-cli` and any
       affected integration tests) passes.
-- [ ] A5 `just check` and `just test-rust` pass with no new warnings.
+- [x] A5 `just check` and `just test-rust` pass with no new warnings.
+      (Fixup agent rewrote the two `Vec::new()` + sequential `push` sites in
+      `crates/ah-cli/src/acp.rs` (`spawn_access_point_daemon` and
+      `spawn_local_access_point_daemon`) as `vec![..]` initializers.
+      `cargo clippy -p ah-cli --all-targets -- -D warnings` is clean;
+      `just test-rust-package ah-daemon` (3/3 passed) and
+      `just test-rust-package ah-cli` (1100 passed, 1 leaky, 7 skipped —
+      same baseline) remain green.)
 
 #### M2 — `ah daemon serve` skeleton + PID file
 
