@@ -52,6 +52,7 @@ members = [
   # Credentials management
   "crates/ah-credentials",
   "crates/ah-credentials-tests",
+  "crates/ah-daemon",
   "crates/ah-devcontainer",
   "crates/ah-domain-types",
   "crates/ah-fleet-orchestrator",
@@ -239,6 +240,7 @@ ah-container-runtime = { path = "./crates/ah-container-runtime" }
 ah-core = { path = "./crates/ah-core" }
 ah-credentials = { path = "./crates/ah-credentials" }
 ah-credentials-tests = { path = "./crates/ah-credentials-tests" }
+ah-daemon = { path = "./crates/ah-daemon" }
 ah-devcontainer = { path = "./crates/ah-devcontainer" }
 ah-domain-types = { path = "./crates/ah-domain-types" }
 ah-fleet-orchestrator = { path = "./crates/ah-fleet-orchestrator" }

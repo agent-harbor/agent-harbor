@@ -8,8 +8,6 @@
 //! WebSocket/UDS selection flags aligned with the public CLI specification.
 
 use agent_client_protocol::SessionNotification;
-#[cfg(unix)]
-use ah_acp_bridge::ensure_uds_parent;
 use ah_acp_bridge::{
     default_uds_path, notification_envelope, session_event_to_notification,
     session_snapshot_to_notification,
@@ -39,16 +37,10 @@ use serde_json::{Value, json};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
-use std::{
-    os::unix::fs::PermissionsExt,
-    os::unix::process::CommandExt,
-    process::{Command, Stdio},
-};
 use tokio::io::AsyncRead;
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 #[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(unix)]
 use tokio::time::{Duration, Instant};
@@ -1151,49 +1143,23 @@ async fn run_access_point_daemon(
     upstream: DaemonUpstream,
     idle_timeout_secs: u64,
 ) -> Result<()> {
-    ensure_uds_parent(&path)?;
-    if path.exists() {
-        let _ = tokio::fs::remove_file(&path).await;
-    }
-
-    let listener = UnixListener::bind(&path)?;
-    let _cleanup = SocketCleanup(path.clone());
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-
-    let idle = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
-    tokio::pin!(idle);
-
-    loop {
-        tokio::select! {
-            res = listener.accept() => {
-                let (stream, _) = res?;
-                idle.as_mut().reset(Instant::now() + Duration::from_secs(idle_timeout_secs));
-                let upstream_clone = upstream.clone();
-                let auth = rest_auth_from_env();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_daemon_connection(stream, upstream_clone, auth, idle_timeout_secs).await {
-                        warn!(?err, "daemon connection closed");
-                    }
-                });
-            }
-            _ = &mut idle => {
-                warn!("ACP daemon idle timeout reached; shutting down");
-                break;
+    let config = ah_daemon::lifecycle::DaemonConfig {
+        socket_path: path,
+        idle_timeout: Duration::from_secs(idle_timeout_secs),
+    };
+    let upstream = std::sync::Arc::new(upstream);
+    ah_daemon::lifecycle::run(config, move |stream| {
+        let upstream = upstream.clone();
+        async move {
+            let auth = rest_auth_from_env();
+            if let Err(err) =
+                handle_daemon_connection(stream, (*upstream).clone(), auth, idle_timeout_secs).await
+            {
+                warn!(?err, "daemon connection closed");
             }
         }
-    }
-
-    Ok(())
-}
-
-#[cfg(unix)]
-struct SocketCleanup(PathBuf);
-
-#[cfg(unix)]
-impl Drop for SocketCleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+    })
+    .await
 }
 
 #[cfg(unix)]
@@ -1208,44 +1174,36 @@ async fn spawn_access_point_daemon(
     }
 
     let exe = std::env::current_exe().context("locating current executable")?;
-    let mut cmd = Command::new(exe);
     let log_file = get_standard_log_path_for_component("acp-access-point");
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Global flags must precede the subcommand for clap to parse them.
-    cmd.arg("--log-file")
-        .arg(&log_file)
-        .arg("acp")
-        .arg("server")
-        .arg("--daemon-child")
-        .arg("--uds")
-        .arg(path.to_string_lossy().to_string())
-        .arg("--idle-timeout")
-        .arg(idle_timeout_secs.to_string())
-        .envs(std::env::vars()) // forward env so PATH/etc are preserved for agent discovery
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
 
+    let mut args: Vec<std::ffi::OsString> = vec![
+        exe.into(),
+        "--log-file".into(),
+        log_file.into(),
+        "acp".into(),
+        "server".into(),
+        "--daemon-child".into(),
+        "--uds".into(),
+        path.into_os_string(),
+        "--idle-timeout".into(),
+        idle_timeout_secs.to_string().into(),
+    ];
     match upstream {
         DaemonUpstream::WebSocket(url) => {
-            cmd.arg("--remote-server").arg(url);
+            args.push("--remote-server".into());
+            args.push(url.into());
         }
         DaemonUpstream::Rest(base) => {
-            cmd.arg("--remote-server").arg(base);
+            args.push("--remote-server".into());
+            args.push(base.into());
         }
     }
 
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-
-    let _child = cmd.spawn().context("spawning access-point daemon")?;
-    Ok(())
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    ah_daemon::spawn::spawn_detached(args, env).context("spawning access-point daemon")
 }
 
 #[cfg(unix)]
@@ -1259,32 +1217,23 @@ async fn spawn_local_access_point_daemon(path: PathBuf) -> Result<()> {
     }
 
     let exe = std::env::current_exe().context("locating current executable")?;
-    let mut cmd = Command::new(exe);
     let log_file = get_standard_log_path_for_component("acp-access-point");
     if let Some(parent) = log_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    // Global flags must precede the subcommand for clap to parse them.
-    cmd.arg("--log-file")
-        .arg(&log_file)
-        .arg("agent")
-        .arg("access-point")
-        .arg("--acp-uds")
-        .arg(path.to_string_lossy().to_string())
-        .envs(std::env::vars())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
 
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
+    let args: Vec<std::ffi::OsString> = vec![
+        exe.into(),
+        "--log-file".into(),
+        log_file.into(),
+        "agent".into(),
+        "access-point".into(),
+        "--acp-uds".into(),
+        path.into_os_string(),
+    ];
 
-    let _child = cmd.spawn().context("spawning local access-point daemon")?;
-    Ok(())
+    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+    ah_daemon::spawn::spawn_detached(args, env).context("spawning local access-point daemon")
 }
 
 #[cfg(unix)]

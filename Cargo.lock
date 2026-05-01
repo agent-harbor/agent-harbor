@@ -734,6 +734,7 @@ dependencies = [
  "ah-core",
  "ah-credentials",
  "ah-credentials-tests",
+ "ah-daemon",
  "ah-devcontainer",
  "ah-domain-types",
  "ah-fleetctl",
@@ -1107,6 +1108,17 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "ah-daemon"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
