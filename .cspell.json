@@ -1787,6 +1787,7 @@
     "syscall",
     "syscalls",
     "sysfs",
+    "sysinfo",
     "systemextension",
     "systemextensionsctl",
     "systempreferences",
