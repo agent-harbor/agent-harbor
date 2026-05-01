@@ -17,11 +17,14 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use clap::{Args, Subcommand};
-use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+
+pub use ah_daemon::pidfile::{
+    DaemonPidFile, is_pid_alive, read_pid_file, read_pid_file_opt, write_pid_file_atomic,
+};
 
 /// Top-level `ah daemon` arguments.
 #[derive(Args, Debug, Clone)]
@@ -69,17 +72,6 @@ pub struct StatusArgs {
     /// Override the PID file path; mirrors the `ah daemon serve` flag.
     #[arg(long, hide = true)]
     pub pid_file: Option<PathBuf>,
-}
-
-/// Serialized contents of the daemon PID file. The shape is the M2 subset
-/// of the schema documented in `Auto-Daemonization.md` §_PID file_;
-/// later milestones add `rest`, `task_manager_sock`, and `acp_sock`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DaemonPidFile {
-    pub pid: u32,
-    pub version: String,
-    pub started_at: String,
-    pub control_sock: PathBuf,
 }
 
 impl DaemonArgs {
@@ -234,68 +226,6 @@ fn absolutize(path: &Path) -> PathBuf {
     }
 }
 
-/// Atomically write the PID file via `write <path>.tmp` + `rename`.
-pub fn write_pid_file_atomic(path: &Path, contents: &DaemonPidFile) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating PID file parent {}", parent.display()))?;
-    }
-    let json = serde_json::to_string_pretty(contents).context("serializing PID file")?;
-    let tmp = path.with_extension("pid.tmp");
-    fs::write(&tmp, json.as_bytes())
-        .with_context(|| format!("writing temporary PID file {}", tmp.display()))?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("renaming PID file into place {}", path.display()))?;
-    Ok(())
-}
-
-/// Read and parse the PID file. Returns an error when the file exists but
-/// cannot be parsed; returns `Ok(None)` when the file does not exist.
-pub fn read_pid_file_opt(path: &Path) -> Result<Option<DaemonPidFile>> {
-    match fs::read_to_string(path) {
-        Ok(s) => {
-            let parsed: DaemonPidFile = serde_json::from_str(&s)
-                .with_context(|| format!("parsing PID file {}", path.display()))?;
-            Ok(Some(parsed))
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading PID file {}", path.display())),
-    }
-}
-
-/// Strict variant: errors when the file is missing.
-pub fn read_pid_file(path: &Path) -> Result<DaemonPidFile> {
-    read_pid_file_opt(path)?.ok_or_else(|| anyhow!("PID file does not exist: {}", path.display()))
-}
-
-/// Liveness check via `kill(pid, 0)` on Unix. Treats `EPERM` as alive
-/// (the process exists; we just lack permission to signal it). On
-/// Windows, returns `true` unconditionally for now — the proper
-/// `OpenProcess`/`GetExitCodeProcess` check lands when Windows daemon
-/// support arrives.
-pub fn is_pid_alive(pid: u32) -> bool {
-    #[cfg(unix)]
-    {
-        if pid == 0 {
-            return false;
-        }
-        // `kill(pid, 0)` returns 0 on success, -1 on failure with errno set.
-        // Errno `ESRCH` means no such process; `EPERM` means alive but we
-        // can't signal it.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc == 0 {
-            return true;
-        }
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        errno == libc::EPERM
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        true
-    }
-}
-
 impl StatusArgs {
     pub async fn run(self) -> Result<()> {
         let path = resolve_pid_file_path(self.pid_file.as_deref());
@@ -386,23 +316,6 @@ pub fn render_status(outcome: &StatusOutcome) -> (String, i32) {
 mod tests {
     use super::*;
 
-    /// PID file round-trips through the atomic writer.
-    #[test]
-    fn pid_file_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("daemon.pid");
-        let contents = DaemonPidFile {
-            pid: 4242,
-            version: "0.0.0-test".into(),
-            started_at: Utc::now().to_rfc3339(),
-            control_sock: PathBuf::from("/tmp/test.sock"),
-        };
-        write_pid_file_atomic(&path, &contents).unwrap();
-        assert!(path.exists());
-        let parsed = read_pid_file(&path).unwrap();
-        assert_eq!(parsed, contents);
-    }
-
     /// Missing PID file is reported as not-running.
     #[test]
     fn status_handles_missing_file() {
@@ -459,24 +372,5 @@ mod tests {
         assert!(text.contains("control_sock=/tmp/sock"));
         assert!(text.contains("uptime="));
         assert_eq!(exit, 0);
-    }
-
-    /// `is_pid_alive` returns true for the current process.
-    #[cfg(unix)]
-    #[test]
-    fn is_pid_alive_for_self() {
-        assert!(is_pid_alive(std::process::id()));
-    }
-
-    /// `is_pid_alive` returns false for an obviously-dead PID.
-    #[cfg(unix)]
-    #[test]
-    fn is_pid_alive_rejects_invalid_pid() {
-        // Any errno other than EPERM should be considered dead. Pick an
-        // out-of-range PID that the kernel will report ESRCH for.
-        // u32::MAX exceeds `pid_t` max on every supported platform; the
-        // cast wraps to a negative value which `kill(2)` rejects with
-        // ESRCH.
-        assert!(!is_pid_alive(u32::MAX - 1));
     }
 }
