@@ -2088,46 +2088,37 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    // Never fall back to InPlace — it modifies the source repo
-                    // directly and cleanup is a no-op, defeating isolation.
-                    let modes_to_try = vec![WorkingCopyMode::CowOverlay, WorkingCopyMode::Worktree];
-
-                    for mode in modes_to_try {
-                        tracing::debug!(
-                            mode = ?mode,
-                            branch_id = ?branch_id,
-                            "Trying Git workspace preparation mode"
+                    // Let the provider map Auto to its best supported mode.
+                    // The spec says providers handle mode mapping internally.
+                    let mode = WorkingCopyMode::Auto;
+                    let result = if let Some(existing_branch) = branch_id {
+                        tracing::info!(
+                            branch_id = %existing_branch,
+                            "Reusing existing Git worktree for persistence"
                         );
+                        provider.prepare_writable_workspace_with_branch(
+                            workspace_path,
+                            mode,
+                            existing_branch,
+                        )
+                    } else {
+                        provider.prepare_writable_workspace(workspace_path, mode)
+                    };
 
-                        // Use branch reuse if a branch_id was provided
-                        let result = if let Some(existing_branch) = branch_id {
+                    match result {
+                        Ok(workspace) => {
                             tracing::info!(
-                                branch_id = %existing_branch,
-                                "Reusing existing Git worktree for persistence"
+                                provider = "Git",
+                                mode = ?workspace.working_copy,
+                                branch_reused = branch_id.is_some(),
+                                "Successfully prepared Git workspace"
                             );
-                            provider.prepare_writable_workspace_with_branch(
-                                workspace_path,
-                                mode,
-                                existing_branch,
-                            )
-                        } else {
-                            provider.prepare_writable_workspace(workspace_path, mode)
-                        };
-
-                        match result {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    provider = "Git",
-                                    mode = ?mode,
-                                    branch_reused = branch_id.is_some(),
-                                    "Successfully prepared Git workspace"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!("Git provider failed in {:?} mode: {}", mode, err);
-                                continue;
-                            }
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            return Err(anyhow::anyhow!(
+                                "Git provider explicitly requested but failed: {err}"
+                            ));
                         }
                     }
                 }
@@ -2284,25 +2275,18 @@ pub async fn prepare_workspace_with_fallback(
                 let capabilities = provider.detect_capabilities(workspace_path);
 
                 if capabilities.score > 0 {
-                    // Never fall back to InPlace — it modifies the source repo
-                    // directly and cleanup is a no-op, defeating isolation.
-                    let modes_to_try = vec![WorkingCopyMode::CowOverlay, WorkingCopyMode::Worktree];
-
-                    for mode in modes_to_try {
-                        tracing::debug!(mode = ?mode, "Trying Git workspace preparation mode");
-                        match provider.prepare_writable_workspace(workspace_path, mode) {
-                            Ok(workspace) => {
-                                tracing::info!(
-                                    provider = "Git",
-                                    mode = ?mode,
-                                    "Successfully prepared Git workspace (auto-selected)"
-                                );
-                                return Ok(workspace);
-                            }
-                            Err(err) => {
-                                tracing::debug!("Git provider failed in {:?} mode: {}", mode, err);
-                                continue;
-                            }
+                    match provider.prepare_writable_workspace(workspace_path, WorkingCopyMode::Auto)
+                    {
+                        Ok(workspace) => {
+                            tracing::info!(
+                                provider = "Git",
+                                mode = ?workspace.working_copy,
+                                "Successfully prepared Git workspace (auto-selected)"
+                            );
+                            return Ok(workspace);
+                        }
+                        Err(err) => {
+                            tracing::debug!("Git provider failed: {}", err);
                         }
                     }
                 }
