@@ -507,6 +507,191 @@ Leverage: high (unblocks the rest of the campaign).
     events?: unknown[];
     finalStatus?: string;
   }> {
+    // Direct-spawn mode bypasses the agent-harbor daemon entirely and runs
+    // the agent CLI as a subprocess. Useful for lightweight end-to-end
+    // validation of prompts and loop algorithm — no daemon required.
+    // The default daemon path remains for production use.
+    if (context.config.directSpawn) {
+      return this.runDirectClaude(context, dispatchPrompt);
+    }
+    return this.runViaDaemon(context, dispatchPrompt);
+  }
+
+  /**
+   * Runs the dispatched session by spawning the agent CLI directly as a
+   * subprocess. The agent runs in `--print` mode (single-turn,
+   * autonomously executing tools until it produces a final response or
+   * exits), with `bypassPermissions` so unattended runs don't stall on
+   * permission prompts. The agent's stream-json output is captured
+   * verbatim to disk and parsed into events for the meta-review
+   * metrics extractor.
+   */
+  private async runDirectClaude(
+    context: StrategyExecutionContext,
+    dispatchPrompt: string,
+  ): Promise<{
+    success: boolean;
+    sessionId: string;
+    error?: string;
+    events: unknown[];
+    finalStatus: string;
+  }> {
+    const { config, log, emit, recorder } = context;
+    const { spawn } = await import('node:child_process');
+
+    const sessionId = `direct-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'implementation',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(
+        sessionId,
+        'implementation',
+        context.state.iteration,
+      );
+      await recorder.recordSessionPrompt(sessionDir, dispatchPrompt);
+    }
+
+    const args = [
+      '--print',
+      '--permission-mode',
+      'bypassPermissions',
+      '--output-format',
+      'stream-json',
+      '--include-partial-messages',
+      '--no-session-persistence',
+    ];
+    if (config.model && config.model !== 'opencode/grok-code') {
+      args.push('--model', config.model);
+    }
+    args.push(dispatchPrompt);
+
+    log(`[direct] spawning ${config.claudeBinary} (cwd=${config.workspace})`);
+
+    const events: unknown[] = [];
+    let finalStatus = 'unknown';
+    let stderrBuf = '';
+
+    return new Promise(resolve => {
+      const child = spawn(config.claudeBinary, args, {
+        cwd: config.workspace,
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let stdoutBuf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        let nl = stdoutBuf.indexOf('\n');
+        while (nl !== -1) {
+          const line = stdoutBuf.slice(0, nl);
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (line.trim().length > 0) {
+            try {
+              const ev = JSON.parse(line);
+              events.push(ev);
+              if (recorder && sessionDir) {
+                recorder
+                  .recordSseEvent(ev as never)
+                  .catch((e: unknown) => log(`[direct] recordSseEvent failed: ${String(e)}`));
+                recorder
+                  .recordSessionTranscriptEvent(sessionDir, ev as never)
+                  .catch((e: unknown) =>
+                    log(`[direct] recordSessionTranscriptEvent failed: ${String(e)}`),
+                  );
+              }
+            } catch {
+              // Non-JSON line — keep raw
+              events.push({ type: 'raw', text: line, timestamp: Date.now() });
+            }
+          }
+          nl = stdoutBuf.indexOf('\n');
+        }
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrBuf += chunk.toString('utf8');
+      });
+
+      const timer = setTimeout(() => {
+        log(`[direct] timeout — killing claude after ${config.sessionTimeoutMs}ms`);
+        child.kill('SIGTERM');
+      }, config.sessionTimeoutMs);
+
+      child.on('close', async (code: number | null) => {
+        clearTimeout(timer);
+        finalStatus = code === 0 ? 'completed' : `failed (exit ${code})`;
+        if (stderrBuf) {
+          log(`[direct] stderr: ${stderrBuf.slice(0, 500)}`);
+        }
+
+        context.setActiveSessionId(null);
+        emit({
+          type: 'session_end',
+          loopId: context.state.loopId,
+          sessionId,
+          role: 'implementation',
+          status: finalStatus,
+          timestamp: new Date(),
+        });
+
+        if (recorder && sessionDir) {
+          await recorder.endSession(sessionDir, {
+            sessionId,
+            role: 'implementation',
+            iteration: context.state.iteration,
+            status: finalStatus,
+            startedAt: new Date().toISOString(),
+            endedAt: new Date().toISOString(),
+            ...(stderrBuf ? { error: stderrBuf.slice(0, 4000) } : {}),
+          });
+        }
+
+        resolve(
+          code === 0
+            ? { success: true, sessionId, events, finalStatus }
+            : { success: false, sessionId, error: stderrBuf || finalStatus, events, finalStatus },
+        );
+      });
+
+      child.on('error', (err: Error) => {
+        clearTimeout(timer);
+        log(`[direct] spawn error: ${err.message}`);
+        resolve({
+          success: false,
+          sessionId,
+          error: err.message,
+          events,
+          finalStatus: 'spawn_error',
+        });
+      });
+    });
+  }
+
+  /**
+   * Daemon-backed dispatch — the production path. Unchanged behaviour;
+   * runs through apiClient.createTask + collectSessionEvents.
+   */
+  private async runViaDaemon(
+    context: StrategyExecutionContext,
+    dispatchPrompt: string,
+  ): Promise<{
+    success: boolean;
+    sessionId?: string;
+    error?: string;
+    events?: unknown[];
+    finalStatus?: string;
+  }> {
     const { config, apiClient, recorder, emit } = context;
 
     const taskRequest = {
