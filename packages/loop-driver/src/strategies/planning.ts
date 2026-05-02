@@ -36,6 +36,13 @@ import {
   type Milestone,
 } from '@agent-harbor/status-file';
 import { buildPlanningPrompt } from '../prompts/planning-prompt.js';
+import { renderSynthesizerPrompt } from '../prompts/synthesizer-prompt.js';
+import {
+  readLearnedContext,
+  renderLearnedContextSection,
+  LEARNED_CONTEXT_RELATIVE_PATH,
+  LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
+} from '../learned-context.js';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
@@ -45,6 +52,10 @@ import type {
   CreateTaskRequest,
 } from '../types.js';
 import { parseAcpCmd } from './utils.js';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 // =============================================================================
 // Types
@@ -546,6 +557,18 @@ export class PlanningStrategy implements ExecutionStrategy {
           log(`Milestone ${currentMilestone.id} completed`);
           completedMilestones.push(currentMilestone.id);
 
+          // Run the Synthesizer between milestones to refresh
+          // .ah/learned-context.md with conventions / worked-example SHAs /
+          // pitfalls from this milestone. Best-effort — synthesizer failures
+          // do not block milestone advancement (the next milestone simply
+          // sees the prior learned-context, which is still useful).
+          try {
+            await this.executeSynthesizerPhase(context, currentMilestone);
+          } catch (synthErr) {
+            const synthMsg = synthErr instanceof Error ? synthErr.message : String(synthErr);
+            log(`Synthesizer phase failed (non-fatal): ${synthMsg}`);
+          }
+
           // Advance to next milestone in status file
           const updated = advanceToNextMilestone(currentStatusFile);
           if (updated) {
@@ -636,8 +659,19 @@ export class PlanningStrategy implements ExecutionStrategy {
   ): Promise<PhaseResult> {
     const { config, apiClient, recorder, emit } = context;
 
+    // Read learned-context once per implementation phase. It is rewritten
+    // only at milestone boundaries by the Synthesizer, so within a milestone
+    // each iteration sees the same content (cache-stable). An empty result
+    // means no carry-forward (first milestone, or feature disabled).
+    const learnedContext = await readLearnedContext(config.workspace);
+
     // Build implementation prompt
-    const prompt = this.buildImplementationPrompt(config.prompt, milestone, statusFile);
+    const prompt = this.buildImplementationPrompt(
+      config.prompt,
+      milestone,
+      statusFile,
+      learnedContext,
+    );
 
     // Create task
     const taskRequest = this.createTaskRequest(context, 'implementation', prompt);
@@ -1158,12 +1192,156 @@ export class PlanningStrategy implements ExecutionStrategy {
   }
 
   /**
+   * Synthesizer phase — runs once per MILESTONE_COMPLETE, before advancing
+   * to the next milestone. Spawns a brief agent session whose entire job is
+   * to rewrite `.ah/learned-context.md` so the next milestone benefits from
+   * conventions / worked-example commits / pitfalls discovered in the
+   * milestone that just completed.
+   *
+   * The synthesizer agent itself writes the file (via fs.writeFile). The
+   * loop driver's only responsibilities here are: gather the inputs, hand
+   * them to the agent, and verify the file changed afterward.
+   */
+  private async executeSynthesizerPhase(
+    context: StrategyExecutionContext,
+    completedMilestone: Milestone,
+  ): Promise<void> {
+    const { config, apiClient, recorder, emit, log } = context;
+
+    const priorLearnedContext = await readLearnedContext(config.workspace);
+
+    // Capture git log of the recent commits — bounded so the synthesizer
+    // doesn't choke on a huge history. The synthesizer is responsible for
+    // identifying which commits belong to the just-completed milestone vs
+    // earlier (commit messages typically carry milestone tags).
+    let gitLogOneline = '';
+    try {
+      const { stdout } = await execFileAsync('git', ['log', '--oneline', '-n', '50'], {
+        cwd: config.workspace,
+      });
+      gitLogOneline = stdout;
+    } catch {
+      gitLogOneline = '(git log failed — non-git workspace or no commits yet)';
+    }
+
+    const learnedContextPath = path.join(config.workspace, LEARNED_CONTEXT_RELATIVE_PATH);
+    const mtimeBefore = await fs
+      .stat(learnedContextPath)
+      .then(s => s.mtimeMs)
+      .catch(() => 0);
+
+    const synthPrompt = renderSynthesizerPrompt({
+      learnedContextRelPath: LEARNED_CONTEXT_RELATIVE_PATH,
+      priorLearnedContext,
+      milestoneId: completedMilestone.id,
+      milestoneName: completedMilestone.name,
+      gitLogOneline,
+      maxTokens: LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
+    });
+
+    const taskRequest = this.createTaskRequest(context, 'synthesizer', synthPrompt);
+
+    if (recorder) {
+      await recorder.recordApiRequest({ method: 'POST', url: '/tasks', body: taskRequest });
+    }
+    const response = await apiClient.createTask(taskRequest);
+    if (recorder) {
+      await recorder.recordApiResponse({
+        method: 'POST',
+        url: '/tasks',
+        status: 200,
+        body: response,
+      });
+    }
+
+    const sessionId = response.session_ids[0];
+    if (!sessionId) {
+      log('Synthesizer: no session ID returned, skipping');
+      return;
+    }
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'synthesizer',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(sessionId, 'synthesizer', context.state.iteration);
+      await recorder.recordSessionPrompt(sessionDir, synthPrompt);
+    }
+
+    const eventsUrl = apiClient.getSessionEventsUrl(sessionId);
+    const events = await collectSessionEvents(eventsUrl, config.sessionTimeoutMs);
+    const statusEvents = events.filter(e => e.type === 'status');
+    const finalStatus = statusEvents[statusEvents.length - 1]?.status ?? 'unknown';
+
+    context.setActiveSessionId(null);
+    emit({
+      type: 'session_end',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'synthesizer',
+      status: finalStatus,
+      timestamp: new Date(),
+    });
+
+    if (recorder && sessionDir) {
+      for (const event of events) {
+        await recorder.recordSseEvent(event);
+        await recorder.recordSessionTranscriptEvent(sessionDir, event);
+      }
+      await recorder.endSession(sessionDir, {
+        sessionId,
+        role: 'synthesizer',
+        iteration: context.state.iteration,
+        status: finalStatus,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    // Verify the synthesizer actually wrote the file. If it didn't, log a
+    // warning — the next milestone will still get the prior learned-context,
+    // it just won't reflect the milestone that just completed.
+    const mtimeAfter = await fs
+      .stat(learnedContextPath)
+      .then(s => s.mtimeMs)
+      .catch(() => 0);
+    if (mtimeAfter > mtimeBefore) {
+      log(
+        `Synthesizer updated ${LEARNED_CONTEXT_RELATIVE_PATH} for milestone ${completedMilestone.id}`,
+      );
+    } else {
+      log(
+        `Synthesizer did not modify ${LEARNED_CONTEXT_RELATIVE_PATH}; ` +
+          `next milestone will see the prior content unchanged.`,
+      );
+    }
+  }
+
+  /**
    * Builds the implementation prompt.
+   *
+   * If `learnedContext` is non-empty (i.e. the Synthesizer has run between at
+   * least one prior milestone and this one), it is injected as a STATIC
+   * section between the framework's invariant content and the milestone-
+   * specific dynamic content. The cache layout is:
+   *   [STATIC base] [STATIC learned-context] [DYNAMIC milestone+task]
+   * The learned-context block is rewritten only at milestone boundaries by
+   * the Synthesizer, so within a milestone it remains cache-stable.
    */
   private buildImplementationPrompt(
     taskPrompt: string,
     milestone: Milestone,
     _statusFile: StatusFile,
+    learnedContext = '',
   ): string {
     const deliverables = milestone.deliverables
       .map((d, i) => `${i + 1}. [${d.completed ? 'x' : ' '}] ${d.description}`)
@@ -1173,7 +1351,9 @@ export class PlanningStrategy implements ExecutionStrategy {
       .map(v => `- ${v.testName}: ${v.description} (${v.status})`)
       .join('\n');
 
-    return `# Implementation Task
+    const learnedSection = renderLearnedContextSection(learnedContext);
+
+    return `${learnedSection}# Implementation Task
 
 ## Original Task
 ${taskPrompt}
