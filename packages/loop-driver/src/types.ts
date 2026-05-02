@@ -227,6 +227,66 @@ export const LoopConfigSchema = z.object({
    *  by the loop driver include this ID so the REST server routes child events
    *  to the parent session. */
   parentSessionId: z.string().optional(),
+
+  /**
+   * Enables the cross-milestone learned-context supplement
+   * (Enhancement 2). When true, a Synthesizer agent runs after each
+   * MILESTONE_COMPLETE and rewrites `.ah/learned-context.md`; subsequent
+   * milestones' implementation prompts inject that content as a
+   * STATIC-for-one-milestone section between the framework base prompt
+   * and the dynamic milestone content.
+   */
+  learnedContext: z.boolean().default(true),
+
+  /** Soft cap for the learned-context file before the Synthesizer is told
+   *  to compress older entries. */
+  learnedContextMaxTokens: z.number().int().positive().default(10_000),
+
+  /**
+   * Enables the per-iteration / per-milestone process meta-reviewer
+   * (Enhancement 3). When true, the loop driver computes objective
+   * metrics from each session's transcript and appends them to
+   * `.ah/process-observations.md`. Reading the file does not block
+   * iteration progress; failures are non-fatal.
+   */
+  processMetaReview: z.boolean().default(true),
+
+  /**
+   * Opt-in: at end-of-task, an agent reads accumulated process
+   * observations + learned context and drafts framework-prompt
+   * improvements into `frameworkRepoPath`. Default off — only
+   * useful for Agent Harbor framework maintainers refining the
+   * loop driver's own prompts.
+   */
+  promptDistiller: z.boolean().default(false),
+
+  /** Path to a writable Agent Harbor checkout where the prompt
+   *  distiller writes its drafts. Required when `promptDistiller=true`. */
+  frameworkRepoPath: z.string().default(''),
+
+  /**
+   * Optional override: absolute path to an existing curated-backlog file
+   * to use INSTEAD OF `<workspace>/.ah/backlog.md`. Intended for testing
+   * the curated-backlog loop against a pre-prepared backlog (e.g. an
+   * existing migration handoff document). When set, the strategy reads
+   * AND APPENDS to this file directly.
+   */
+  curatedBacklogPath: z.string().optional(),
+
+  /**
+   * Optional override: absolute path to a file whose contents replace
+   * the per-iteration dispatch prompt. The same template substitutions
+   * (`${pickedItemId}`, `${nextIterationId}`, `${backlogRelPath}`,
+   * `${recentIterationNumbers}`) are applied. Intended for testing the
+   * curated-backlog loop with a pre-prepared dispatcher prompt.
+   */
+  curatedBacklogPromptOverridePath: z.string().optional(),
+
+  /**
+   * Optional cap on outer-restart loop iterations for the curated-backlog
+   * strategy. Defaults to 8 (production); set to 1 or 2 for testing.
+   */
+  outerMaxRestarts: z.number().int().nonnegative().optional(),
 });
 export type LoopConfig = z.infer<typeof LoopConfigSchema>;
 
@@ -400,7 +460,13 @@ export interface PlanningHints {
  */
 export interface CustomLoopConfig {
   /** Type of custom loop */
-  loopType: 'bug_hunt' | 'security_audit' | 'spec_validation' | 'performance_tuning' | 'custom';
+  loopType:
+    | 'bug_hunt'
+    | 'security_audit'
+    | 'spec_validation'
+    | 'performance_tuning'
+    | 'custom'
+    | 'curated_backlog';
 
   /** Maximum iterations before forced termination (required for safety) */
   maxIterations: number;
@@ -510,6 +576,7 @@ export const StartupDecisionSchema = z.object({
         'spec_validation',
         'performance_tuning',
         'custom',
+        'curated_backlog',
       ]),
       maxIterations: z.number().int().positive(),
       targetPath: z.string().optional(),

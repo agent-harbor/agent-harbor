@@ -109,6 +109,65 @@ Closed by commit \`zzz9999\`. lint exits 0.
     expect(parsed.highestIterationNumber).toBe(1);
   });
 
+  it('parses the plain-text "5. NEXT STEPS / OPEN ITEMS" format used by external handoff docs', async () => {
+    const backlogPath = path.join(tmpDir, 'plain.txt');
+    await writeFile(
+      backlogPath,
+      `=====
+0. MISSION
+=====
+
+Drain the migration backlog.
+
+=====
+5. NEXT STEPS / OPEN ITEMS
+=====
+
+5.1 GUI failures with high-leverage fixes
+-----------------------------------------
+
+Fix the panel that's blocking 3 tests.
+
+5.2 GUI failures requiring deeper product work
+----------------------------------------------
+
+(a) Sub-item — 3 tests
+(b) Sub-item — 2 tests
+
+5.3 IsoNim app shell beyond the per-panel views
+-----------------------------------------------
+
+Body text here.
+
+5.7 reload_reconnect (web mode) — CLOSED in 1.37
+------------------------------------------------
+
+Closed by 1.37.
+
+=====
+6. COMMANDS REFERENCE
+=====
+
+Some other content here.
+
+1.31 Earlier iteration entry
+1.32 Later iteration entry
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const parsed = await strategy.parseBacklog(backlogPath);
+
+    // 5.1, 5.2, 5.3 should be picked up. 5.7 is CLOSED — must be skipped.
+    // Sub-items 5.2(a) and 5.2(b) must NOT count as top-level items.
+    const ids = parsed.openItems.map(i => i.id);
+    expect(ids).toEqual(['5.1', '5.2', '5.3']);
+    expect(parsed.highestIterationNumber).toBe(32);
+    expect(parsed.recentIterationNumbers).toEqual(['1.32', '1.31']);
+    expect(parsed.mission).toContain('Drain the migration backlog.');
+  });
+
   it('returns 0 highestIterationNumber when no iterations have been recorded', async () => {
     const backlogPath = path.join(tmpDir, 'backlog.md');
     await writeFile(
