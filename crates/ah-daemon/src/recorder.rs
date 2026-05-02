@@ -25,12 +25,16 @@ use ah_core::EventStoragePolicy;
 use ah_core::task_manager_wire::{
     RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage,
 };
+use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
+use ah_recorder::writer::now_ns;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
 use ah_rest_server::ahr_events::{
     AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
 };
 use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
+
+use crate::uploader::{AhrUploader, EncodedFrame};
 use std::sync::Mutex;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -55,6 +59,9 @@ struct RecordingAggregatorInner {
     /// `SessionEventSeq` frames on reconnect. `0` means "no events yet";
     /// the first valid seq is `1`.
     last_seen_seq: Mutex<HashMap<String, u64>>,
+    /// M10 — when set, every accepted SessionEventSeq is also enqueued on
+    /// the upstream AHR uploader.
+    uploader: Option<AhrUploader>,
 }
 
 impl RecordingAggregator {
@@ -70,6 +77,17 @@ impl RecordingAggregator {
         recordings_dir: PathBuf,
         tray_metrics: Option<Arc<TokenRateAggregator>>,
     ) -> Self {
+        Self::with_uploader(recordings_dir, tray_metrics, None)
+    }
+
+    /// M10: build an aggregator that, in addition to local persistence
+    /// and tray metrics, enqueues every accepted `SessionEventSeq` to
+    /// the given [`AhrUploader`] for upstream streaming.
+    pub fn with_uploader(
+        recordings_dir: PathBuf,
+        tray_metrics: Option<Arc<TokenRateAggregator>>,
+        uploader: Option<AhrUploader>,
+    ) -> Self {
         let registry =
             AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
         Self {
@@ -79,6 +97,7 @@ impl RecordingAggregator {
                 next_event_idx: AtomicU32::new(0),
                 tray_metrics,
                 last_seen_seq: Mutex::new(HashMap::new()),
+                uploader,
             }),
         }
     }
@@ -242,8 +261,12 @@ impl RecordingAggregator {
                     );
                     return;
                 }
+                let seq = payload.seq;
                 match payload.decode_event() {
-                    Ok(event) => self.write_event(session_id, &event),
+                    Ok(event) => {
+                        self.write_event(session_id, &event);
+                        self.enqueue_upstream(session_id, seq, &event);
+                    }
                     Err(err) => {
                         warn!(
                             session_id = %session_id,
@@ -332,6 +355,41 @@ impl RecordingAggregator {
                 "RecordingAggregator: AHR write failed"
             );
         }
+    }
+
+    /// M10 — encode and enqueue a producer-acknowledged seq + event for
+    /// upstream upload. No-op when no uploader is configured. The seq is
+    /// the producer-assigned monotonic value carried by `SessionEventSeq`.
+    ///
+    /// FIFO invariant: this is called synchronously from the per-connection
+    /// dispatch task, and `uploader.enqueue` is itself synchronous and
+    /// non-blocking. The producer-call order is therefore the order
+    /// frames sit in the per-session pending queue when the next batch
+    /// flush runs — even on a multi-threaded runtime.
+    fn enqueue_upstream(&self, session_id: &str, seq: u64, event: &SessionEvent) {
+        let Some(uploader) = self.inner.uploader.as_ref() else {
+            return;
+        };
+        let payload = serde_json::to_vec(event).unwrap_or_else(|_| b"{}".to_vec());
+        let record = Record::AgentEvent(RecAgentEvent::new(
+            now_ns(),
+            seq as u32,
+            EVENT_TAG_AGENT_MESSAGE,
+            payload,
+        ));
+        let frame = match EncodedFrame::from_record(seq, &record) {
+            Ok(f) => f,
+            Err(err) => {
+                warn!(session_id, ?err, "uploader: failed to encode AHR record");
+                return;
+            }
+        };
+        uploader.enqueue(session_id, frame);
+    }
+
+    /// Borrow the uploader if one is configured.
+    pub fn uploader(&self) -> Option<AhrUploader> {
+        self.inner.uploader.clone()
     }
 }
 

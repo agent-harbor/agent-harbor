@@ -144,6 +144,25 @@ impl AhrEventWriterRegistry {
         Ok(())
     }
 
+    /// Append an already-decoded AHR `Record` to the session's events file.
+    ///
+    /// Used by the M10 upstream-append REST endpoint, which receives raw
+    /// AHR record frames produced by a remote daemon and persists them
+    /// verbatim to the same per-session `events.ahr` the local writer
+    /// uses. Bypasses `policy.writes_to_ahr()` because upstream callers
+    /// already filtered.
+    pub fn write_raw_record(&self, session_id: &str, record: Record) -> Result<()> {
+        let writer = self.get_or_create_writer(session_id)?;
+        let mut writer_guard = writer.lock().map_err(|e| {
+            anyhow::anyhow!("AHR writer lock poisoned for session {}: {}", session_id, e)
+        })?;
+        writer_guard
+            .append_record(record)
+            .with_context(|| format!("appending raw record for session {}", session_id))?;
+        writer_guard.flush_current_block().ok();
+        Ok(())
+    }
+
     /// Flush the writer's buffer for a session without removing it.
     /// This ensures all buffered events are written to disk while allowing
     /// further events to be written (e.g., post-completion status transitions).

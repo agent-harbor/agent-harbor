@@ -141,6 +141,7 @@ ah-credentials-tests = { path = "../ah-credentials-tests" }
 ah-scenario-format = { workspace = true }
 assert_cmd = "2.0"
 async-trait = "0.1"
+axum = { version = "0.7", features = ["tokio", "macros"] }
 bytes = "1"
 ci-skip-tracker = { workspace = true }
 # T15.3 Schema validation tests - agentfs-proto already in main dependencies

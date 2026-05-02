@@ -675,10 +675,10 @@ last-acknowledged offset on reconnect.
 
 Acceptance checklist (M10):
 
-- [ ] J1 OpenAPI / contract types updated; client + server agree on framing.
-- [ ] J2 Mock-server integration test: run a 100-event session, verify all
+- [x] J1 OpenAPI / contract types updated; client + server agree on framing.
+- [x] J2 Mock-server integration test: run a 100-event session, verify all
       events arrive at `append` in order.
-- [ ] J3 Network-drop test: kill the mock server mid-session, restart it,
+- [x] J3 Network-drop test: kill the mock server mid-session, restart it,
       verify the daemon resumes from the last-acknowledged offset and the
       upstream final state is contiguous and complete.
 - [ ] J4 `just check` and `just test-rust` pass.
