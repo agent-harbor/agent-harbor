@@ -59,6 +59,9 @@ impl TestEnv {
             rest_port: None,
             no_rest: true,
             webui_pid_file: None,
+            acp_sock: None,
+            no_acp: true,
+            remote_server: None,
         }
     }
 }
@@ -269,6 +272,7 @@ async fn live_pid_file_is_rejected() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        acp_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -305,6 +309,7 @@ async fn stale_pid_file_is_replaced() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        acp_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 

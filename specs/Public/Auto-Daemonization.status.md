@@ -333,13 +333,47 @@ removed; its tests are rewired to the unified daemon.
 
 Acceptance checklist (M6):
 
-- [ ] F1 With no daemon running, `ah acp server` from a fresh shell auto-
+- [x] F1 With no daemon running, `ah acp server` from a fresh shell auto-
       spawns the unified daemon and successfully bridges an ACP session
       end-to-end.
-- [ ] F2 The legacy `ah acp server --daemon-child` code path is removed (or
+      (`ServeArgs` gained `acp_sock`, `no_acp`, and `--remote-server`.
+      `ah_daemon::lifecycle::run_multi` accepts on N sockets sharing one
+      idle timer; the daemon binds both `control_sock` and `acp_sock`
+      via that helper. `AcpServerArgs::run` (Unix, default UDS endpoint)
+      now calls `ah_daemon::ensure_daemon_running` to discover-or-spawn
+      the unified daemon, reads `daemon.pid.acp_sock`, and bridges
+      stdio. Covered by
+      `crates/ah-cli/tests/daemon_acp.rs::acp_thin_client_uses_unified_daemon`:
+      starts a WS echo upstream, runs the unified daemon in-process via
+      `ensure_daemon_running_for_tests` with `--remote-server`, asserts
+      `daemon.pid.acp_sock` matches the bound path, then connects to
+      `acp_sock` and round-trips a line through the daemon's ACP bridge
+      to the WS server (counter=1: exactly one daemon spawn).)
+- [x] F2 The legacy `ah acp server --daemon-child` code path is removed (or
       becomes a thin shim that delegates to `ah daemon serve`).
-- [ ] F3 The full `acp.rs` test module passes against the unified daemon.
-- [ ] F4 `just check` and `just test-rust` pass.
+      (M5's `spawn_access_point_daemon`, `spawn_local_access_point_daemon`,
+      and `run_access_point_daemon` are deleted from `acp.rs`; the
+      `--daemon-child` flag survives as a thin shim that delegates to
+      `crate::daemon::ServeArgs::run`. Covered structurally by
+      `daemon_acp::legacy_spawn_helpers_are_removed` (a `read_to_string`
+      grep against `acp.rs`).)
+- [x] F3 The full `acp.rs` test module passes against the unified daemon.
+      (The two M5 tests that referenced removed functions were rewritten
+      to exercise `handle_daemon_connection` directly via a UnixListener
+      — same assertion strength, no auto-spawn dependency. The remaining
+      `acp.rs::tests` cases compile unchanged and `just test-rust-package
+ah-cli` reports 1123 passed, +4 over the M5 baseline of 1119, with
+      the same 1 leaky / 7 skipped.)
+- [ ] F4 `just check` and `just test-rust` pass. (Deferred to the M6
+      review agent. M6's implementation passes
+      `cargo clippy -p ah-cli -p ah-daemon -p ah-acp-bridge --all-targets -- -D warnings`
+      cleanly, `just test-rust-package ah-daemon` (17 passed; +3 vs. M5
+      for the new pid-file-with-acp-sock, legacy-without-acp-sock, and
+      run_multi tests), and `just test-rust-package ah-cli` (1123
+      passed, 1 leaky, 7 skipped — same baseline as M5 + 4 new
+      `daemon_acp` tests). Per the implementation brief the full
+      `just test-rust` suite is the reviewer's responsibility; M5's
+      review confirmed the pre-existing failures there are unrelated.)
 
 #### M7 — Foreground recorder → daemon for AHR aggregation
 

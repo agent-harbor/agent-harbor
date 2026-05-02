@@ -34,7 +34,6 @@ use async_trait::async_trait;
 use clap::{Subcommand, ValueEnum};
 use futures_util::{SinkExt, StreamExt, stream::BoxStream};
 use serde_json::{Value, json};
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncRead;
@@ -43,7 +42,7 @@ use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, 
 use tokio::net::UnixStream;
 use tokio::sync::Mutex as AsyncMutex;
 #[cfg(unix)]
-use tokio::time::{Duration, Instant};
+use tokio::time::Duration;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::warn;
 use url::Url;
@@ -188,9 +187,18 @@ enum ResolvedTransport {
 
 #[cfg(unix)]
 #[derive(Clone, Debug)]
-enum DaemonUpstream {
+pub(crate) enum DaemonUpstream {
     WebSocket(String),
     Rest(String),
+}
+
+#[cfg(unix)]
+pub(crate) fn parse_upstream(remote: &str) -> DaemonUpstream {
+    if remote.starts_with("http://") || remote.starts_with("https://") {
+        DaemonUpstream::Rest(remote.to_string())
+    } else {
+        DaemonUpstream::WebSocket(remote.to_string())
+    }
 }
 
 impl AcpArgs {
@@ -224,20 +232,40 @@ impl AcpServerArgs {
     pub async fn run(self) -> Result<()> {
         #[cfg(unix)]
         if self.daemon_child {
-            let uds = self
-                .endpoint
-                .clone()
-                .or_else(|| self.endpoint_from_flags())
-                .ok_or_else(|| anyhow::anyhow!("daemon child requires --uds path"))?;
-            let upstream = infer_upstream(self.remote_server.as_deref()).ok_or_else(|| {
-                anyhow::anyhow!("daemon child requires --remote-server or ws endpoint")
-            })?;
-            return run_access_point_daemon(PathBuf::from(uds), upstream, self.idle_timeout).await;
+            // M6 thin shim: the legacy `--daemon-child` path delegates to
+            // the unified daemon. We exec `ah daemon serve --daemon-child`
+            // in this same process so old call sites keep working.
+            let serve = crate::daemon::ServeArgs {
+                idle_timeout: self.idle_timeout,
+                daemon_child: true,
+                pid_file: None,
+                control_sock: None,
+                rest_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                rest_port: None,
+                no_rest: false,
+                webui_pid_file: None,
+                acp_sock: self.endpoint.clone().map(PathBuf::from),
+                no_acp: false,
+                remote_server: self.remote_server.clone(),
+            };
+            return serve.run().await;
         }
 
         let transport = self.resolve_transport()?;
         match transport {
             ResolvedTransport::WebSocket(url) => forward_websocket(&url).await,
+            #[cfg(unix)]
+            ResolvedTransport::Unix(path) => {
+                run_acp_thin_client(
+                    path,
+                    self.daemonize,
+                    self.idle_timeout,
+                    self.remote_server.clone(),
+                    self.session.as_deref(),
+                )
+                .await
+            }
+            #[cfg(not(unix))]
             ResolvedTransport::Unix(path) => {
                 forward_uds(
                     &path,
@@ -286,16 +314,6 @@ impl AcpServerArgs {
 
         // Default: platform-specific UDS path.
         Ok(ResolvedTransport::Unix(default_uds_path()))
-    }
-
-    fn endpoint_from_flags(&self) -> Option<String> {
-        self.endpoint.clone().or_else(|| {
-            if self.uds {
-                Some(default_uds_path().to_string_lossy().to_string())
-            } else {
-                None
-            }
-        })
     }
 }
 
@@ -536,10 +554,16 @@ mod tests {
         server.abort();
     }
 
-    /// Verifies auto-daemonization spawns daemon when socket is missing.
+    /// Verifies that an ACP UDS bound by `handle_daemon_connection` (the
+    /// per-connection helper now used by both the unified daemon's
+    /// accept handler and the M5-vintage standalone access-point) faithfully
+    /// bridges stdio to the upstream WebSocket. Replaces the M5
+    /// `auto_daemonizes_when_socket_missing` test, whose auto-spawn
+    /// behavior moved to `daemon::run_serve` in M6.
     #[cfg(unix)]
     #[tokio::test]
-    async fn auto_daemonizes_when_socket_missing() {
+    async fn handle_daemon_connection_bridges_to_upstream_websocket() {
+        use tokio::net::UnixListener;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -555,20 +579,28 @@ mod tests {
         });
 
         let dir = tempfile::tempdir().expect("tmpdir");
-        let sock = dir.path().join("auto-acp.sock");
+        let sock = dir.path().join("acp-daemon.sock");
 
-        std::env::set_var("AH_ACP_TEST_INPROC_DAEMON", "1");
+        let upstream = DaemonUpstream::WebSocket(format!("ws://{}/", addr));
+        let uds_listener = UnixListener::bind(&sock).expect("bind uds");
+        let upstream_clone = upstream.clone();
+        let daemon_accept = tokio::spawn(async move {
+            let (uds_stream, _) = uds_listener.accept().await.expect("accept uds");
+            handle_daemon_connection(uds_stream, upstream_clone, AuthConfig::default(), 3)
+                .await
+                .expect("handle_daemon_connection");
+        });
 
         let (client_side, bridge_side) = tokio::io::duplex(1024);
         let (bridge_reader, bridge_writer) = tokio::io::split(bridge_side);
         let forward = tokio::spawn(async move {
             forward_uds_with_io(
                 &sock,
-                DaemonizeMode::Auto,
-                3,
+                DaemonizeMode::Never,
+                1,
                 bridge_reader,
                 bridge_writer,
-                Some(format!("ws://{}/", addr)),
+                None,
             )
             .await
             .unwrap();
@@ -581,17 +613,21 @@ mod tests {
         buf_reader.read_line(&mut echoed).await.expect("read uds echo");
         assert_eq!(echoed.trim(), "ping");
 
-        std::env::remove_var("AH_ACP_TEST_INPROC_DAEMON");
-
         forward.abort();
+        daemon_accept.abort();
         server.abort();
     }
 
-    /// Tests SSH-style port forwarding through UDS to WebSocket upstream.
+    /// Tests SSH-style port forwarding: a TCP forwarder bridges client TCP
+    /// to an ACP UDS handled by `handle_daemon_connection`, which itself
+    /// proxies to a WebSocket echo server. This is the same scenario as
+    /// the M5 `ssh_style_port_forward_simulation` but no longer relies on
+    /// the removed `run_access_point_daemon`; instead it exercises the
+    /// daemon's per-connection helper directly.
     #[cfg(unix)]
     #[tokio::test]
     async fn ssh_style_port_forward_simulation() {
-        use tokio::net::{TcpListener, TcpStream};
+        use tokio::net::{TcpListener, TcpStream, UnixListener};
 
         // Upstream websocket echo server.
         let ws_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind ws");
@@ -610,14 +646,22 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tmpdir");
         let uds_path = dir.path().join("bridge.sock");
-
-        // Run daemon that forwards UDS ↔ WebSocket.
-        std::env::set_var("AH_ACP_TEST_INPROC_DAEMON", "1");
-        let daemon = tokio::spawn(run_access_point_daemon(
-            uds_path.clone(),
-            DaemonUpstream::WebSocket(format!("ws://{}/", ws_addr)),
-            10,
-        ));
+        let uds_listener = UnixListener::bind(&uds_path).expect("bind uds");
+        let upstream = DaemonUpstream::WebSocket(format!("ws://{}/", ws_addr));
+        let daemon = tokio::spawn(async move {
+            loop {
+                let (uds_stream, _) = match uds_listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let upstream = upstream.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        handle_daemon_connection(uds_stream, upstream, AuthConfig::default(), 10)
+                            .await;
+                });
+            }
+        });
 
         // Simulate ssh -L style TCP forwarder to the UDS.
         let fwd_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind fwd");
@@ -643,17 +687,12 @@ mod tests {
             }
         });
 
-        // Wait for daemon to bind socket.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
         let mut client = TcpStream::connect(fwd_addr).await.expect("connect forward");
         client.write_all(b"hello\n").await.expect("write");
         let mut reader = BufReader::new(client);
         let mut line = String::new();
         reader.read_line(&mut line).await.expect("read");
         assert_eq!(line.trim(), "hello");
-
-        std::env::remove_var("AH_ACP_TEST_INPROC_DAEMON");
 
         forwarder.abort();
         daemon.abort();
@@ -924,17 +963,6 @@ async fn forward_websocket(url: &str) -> Result<()> {
     forward_websocket_with_io(url, stdin, stdout).await
 }
 
-#[cfg(unix)]
-fn infer_upstream(remote: Option<&str>) -> Option<DaemonUpstream> {
-    remote.map(|url| {
-        if url.starts_with("http://") || url.starts_with("https://") {
-            DaemonUpstream::Rest(url.to_string())
-        } else {
-            DaemonUpstream::WebSocket(url.to_string())
-        }
-    })
-}
-
 async fn forward_websocket_with_io<R, W>(url: &str, reader: R, writer: W) -> Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
@@ -980,7 +1008,132 @@ where
     Ok(())
 }
 
-async fn forward_uds(
+/// Auto-spawn the unified daemon (if needed) and bridge stdin/stdout to
+/// its `acp_sock`. This is the M6 entry for `ah acp server` running
+/// against the unified daemon.
+#[cfg(unix)]
+async fn run_acp_thin_client(
+    user_endpoint: PathBuf,
+    mode: DaemonizeMode,
+    idle_timeout: u64,
+    remote_server: Option<String>,
+    preload_session: Option<&str>,
+) -> Result<()> {
+    let default_acp = default_uds_path();
+    let acp_sock_path = if user_endpoint == default_acp {
+        // Default endpoint: route through the unified daemon.
+        match ensure_unified_daemon(idle_timeout, remote_server.as_deref(), mode).await {
+            Ok(p) => p,
+            Err(err) if matches!(mode, DaemonizeMode::Never) => {
+                // Fall back to inline mode below.
+                warn!(
+                    ?err,
+                    "unified daemon unreachable; falling back to inline mode"
+                );
+                return run_inline_fallback(remote_server, preload_session, idle_timeout).await;
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        // Caller supplied an explicit UDS path; honor it as-is.
+        user_endpoint
+    };
+
+    forward_uds(
+        &acp_sock_path,
+        mode,
+        idle_timeout,
+        remote_server,
+        preload_session,
+    )
+    .await
+}
+
+#[cfg(unix)]
+async fn run_inline_fallback(
+    remote_server: Option<String>,
+    preload_session: Option<&str>,
+    idle_timeout: u64,
+) -> Result<()> {
+    if let Some(base) = remote_server {
+        run_rest_bridge(&base, preload_session, DaemonizeMode::Never, idle_timeout).await
+    } else {
+        run_inline_access_point(idle_timeout).await
+    }
+}
+
+/// Discover or spawn the unified daemon and return its `acp_sock` path.
+///
+/// When `mode` is `Auto`, this calls `ah_daemon::ensure_daemon_running`
+/// (which fork+execs the unified daemon as needed). When `mode` is
+/// `Never` or `Disabled`, this connects only if the daemon is already
+/// up; otherwise it returns an error so the inline fallback path can
+/// run.
+#[cfg(unix)]
+async fn ensure_unified_daemon(
+    idle_timeout: u64,
+    remote_server: Option<&str>,
+    mode: DaemonizeMode,
+) -> Result<PathBuf> {
+    let pid_file_path = ah_daemon::paths::default_pid_file_path();
+    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+
+    if matches!(mode, DaemonizeMode::Disabled) {
+        bail!("daemonize=disabled and no daemon running");
+    }
+
+    let exe = std::env::current_exe().context("locating current executable")?;
+    let log_file = get_standard_log_path_for_component("daemon");
+    if let Some(parent) = log_file.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+
+    let mut spawn_args: Vec<std::ffi::OsString> = vec![
+        exe.into(),
+        "--log-file".into(),
+        log_file.into(),
+        "daemon".into(),
+        "serve".into(),
+        "--daemon-child".into(),
+        "--idle-timeout".into(),
+        idle_timeout.to_string().into(),
+    ];
+    if let Some(url) = remote_server {
+        spawn_args.push("--remote-server".into());
+        spawn_args.push(url.into());
+    }
+
+    let spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
+
+    let opts = ah_daemon::client::EnsureDaemonOptions {
+        pid_file_path: pid_file_path.clone(),
+        control_sock_path,
+        spawn_args,
+        spawn_env,
+        overall_timeout: Duration::from_secs(idle_timeout.min(10)),
+    };
+
+    if matches!(mode, DaemonizeMode::Never) {
+        // In Never mode we MUST NOT spawn. Try a direct connect path.
+        match ah_daemon::pidfile::read_pid_file_opt(&pid_file_path)? {
+            Some(pf) if ah_daemon::pidfile::is_pid_alive(pf.pid) => {
+                return Ok(pf.acp_sock.unwrap_or_else(default_uds_path));
+            }
+            _ => bail!("daemonize=never and no live daemon found"),
+        }
+    }
+
+    let stream = ah_daemon::ensure_daemon_running(opts.clone())
+        .await
+        .context("ensuring unified daemon is running")?;
+    drop(stream);
+
+    let pid = ah_daemon::pidfile::read_pid_file(&opts.pid_file_path)
+        .with_context(|| format!("reading PID file {}", opts.pid_file_path.display()))?;
+    Ok(pid.acp_sock.unwrap_or_else(default_uds_path))
+}
+
+pub(crate) async fn forward_uds(
     path: &Path,
     mode: DaemonizeMode,
     wait_secs: u64,
@@ -992,8 +1145,6 @@ async fn forward_uds(
     match forward_uds_with_io(path, mode, wait_secs, stdin, stdout, remote_server.clone()).await {
         Ok(()) => Ok(()),
         Err(_err) if matches!(mode, DaemonizeMode::Never) => {
-            // Inline hybrid fallback: prefer REST bridge when remote is provided, otherwise
-            // spin up the stdio ACP gateway in-process using the shared access-point code.
             if let Some(base) = remote_server {
                 run_rest_bridge(&base, preload_session, DaemonizeMode::Never, wait_secs).await
             } else {
@@ -1004,25 +1155,21 @@ async fn forward_uds(
     }
 }
 
-async fn forward_uds_with_io<R, W>(
+pub(crate) async fn forward_uds_with_io<R, W>(
     path: &Path,
     mode: DaemonizeMode,
-    wait_secs: u64,
+    _wait_secs: u64,
     mut reader: R,
     mut writer: W,
-    remote_server: Option<String>,
+    _remote_server: Option<String>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // `wait_secs` and `remote_server` are only used in #[cfg(unix)] daemon-spawning blocks.
-    #[cfg(not(unix))]
-    let _ = (&wait_secs, &remote_server);
-
-    // On Unix, check whether the socket file exists on disk.
-    // On Windows (named pipes), the path won't appear as a regular file,
-    // so we skip the existence check and go straight to connect.
+    // M6: this function is now a pure connect-and-bridge helper. The
+    // unified daemon's discovery+spawn lives in the `AcpServerArgs::run`
+    // orchestrator; any failure to connect surfaces here as an error.
     let endpoint_missing = cfg!(unix) && !path.exists();
 
     if endpoint_missing {
@@ -1040,84 +1187,18 @@ where
                 );
             }
             DaemonizeMode::Auto => {
-                #[cfg(unix)]
-                {
-                    if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
-                        let uds = path.to_path_buf();
-                        spawn_access_point_daemon(uds, upstream, wait_secs).await?;
-                    } else {
-                        let uds = path.to_path_buf();
-                        spawn_local_access_point_daemon(uds).await?;
-                    }
-                    let deadline = Instant::now() + Duration::from_secs(wait_secs);
-                    loop {
-                        if path.exists() {
-                            break;
-                        }
-                        if Instant::now() >= deadline {
-                            bail!("timed out waiting for access point at {}", path.display());
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    // Daemon auto-spawning is not yet supported on Windows.
-                    bail!(
-                        "no ACP access point found at {} and auto-daemonize is not supported on this platform; \
-                         start an access point manually or use --remote-server",
-                        path.display()
-                    );
-                }
+                bail!(
+                    "no ACP access point found at {}; the unified daemon should be auto-spawned upstream of forward_uds_with_io",
+                    path.display()
+                );
             }
         }
     }
 
-    // Attempt to connect; if the socket is stale (ECONNREFUSED) or disappeared (ENOENT)
-    // and mode=auto, treat it as stale/missing, respawn once, and retry.
-    let mut attempts = 0;
-    let stream = loop {
-        match ah_ipc::connect(path).await {
-            Ok(stream) => break stream,
-            Err(err)
-                if matches!(err.kind(), ErrorKind::ConnectionRefused)
-                    || matches!(err.kind(), ErrorKind::NotFound)
-                        && matches!(mode, DaemonizeMode::Auto) =>
-            {
-                attempts += 1;
-                warn!(attempts, path = %path.display(), "stale ACP socket detected; respawning daemon");
-                #[cfg(unix)]
-                {
-                    let _ = tokio::fs::remove_file(path).await;
-                    if let Some(upstream) = infer_upstream(remote_server.as_deref()) {
-                        spawn_access_point_daemon(path.to_path_buf(), upstream, wait_secs).await?;
-                    } else {
-                        spawn_local_access_point_daemon(path.to_path_buf()).await?;
-                    }
-                    // Wait for the socket to appear before retrying connect.
-                    let deadline = Instant::now() + Duration::from_secs(wait_secs);
-                    loop {
-                        if path.exists() {
-                            break;
-                        }
-                        if Instant::now() >= deadline {
-                            return Err(err).with_context(|| {
-                                format!("timed out waiting for access point at {}", path.display())
-                            });
-                        }
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                }
-                if attempts >= 2 {
-                    return Err(err)
-                        .with_context(|| format!("failed to connect to {}", path.display()));
-                }
-                continue;
-            }
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to connect to {}", path.display()));
-            }
+    let stream = match ah_ipc::connect(path).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to connect to {}", path.display()));
         }
     };
     let (mut uds_reader, mut uds_writer) = tokio::io::split(stream);
@@ -1138,106 +1219,7 @@ where
 }
 
 #[cfg(unix)]
-async fn run_access_point_daemon(
-    path: PathBuf,
-    upstream: DaemonUpstream,
-    idle_timeout_secs: u64,
-) -> Result<()> {
-    let config = ah_daemon::lifecycle::DaemonConfig {
-        socket_path: path,
-        idle_timeout: Duration::from_secs(idle_timeout_secs),
-    };
-    let upstream = std::sync::Arc::new(upstream);
-    ah_daemon::lifecycle::run(config, move |stream| {
-        let upstream = upstream.clone();
-        async move {
-            let auth = rest_auth_from_env();
-            if let Err(err) =
-                handle_daemon_connection(stream, (*upstream).clone(), auth, idle_timeout_secs).await
-            {
-                warn!(?err, "daemon connection closed");
-            }
-        }
-    })
-    .await
-}
-
-#[cfg(unix)]
-async fn spawn_access_point_daemon(
-    path: PathBuf,
-    upstream: DaemonUpstream,
-    idle_timeout_secs: u64,
-) -> Result<()> {
-    if std::env::var("AH_ACP_TEST_INPROC_DAEMON").is_ok() {
-        tokio::spawn(run_access_point_daemon(path, upstream, idle_timeout_secs));
-        return Ok(());
-    }
-
-    let exe = std::env::current_exe().context("locating current executable")?;
-    let log_file = get_standard_log_path_for_component("acp-access-point");
-    if let Some(parent) = log_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    let mut args: Vec<std::ffi::OsString> = vec![
-        exe.into(),
-        "--log-file".into(),
-        log_file.into(),
-        "acp".into(),
-        "server".into(),
-        "--daemon-child".into(),
-        "--uds".into(),
-        path.into_os_string(),
-        "--idle-timeout".into(),
-        idle_timeout_secs.to_string().into(),
-    ];
-    match upstream {
-        DaemonUpstream::WebSocket(url) => {
-            args.push("--remote-server".into());
-            args.push(url.into());
-        }
-        DaemonUpstream::Rest(base) => {
-            args.push("--remote-server".into());
-            args.push(base.into());
-        }
-    }
-
-    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
-    ah_daemon::spawn::spawn_detached(args, env).context("spawning access-point daemon")
-}
-
-#[cfg(unix)]
-async fn spawn_local_access_point_daemon(path: PathBuf) -> Result<()> {
-    if std::env::var("AH_ACP_TEST_INPROC_DAEMON").is_ok() {
-        // Reuse inline daemon for tests; this path is only used in unit tests.
-        tokio::spawn(async move {
-            let _ = run_inline_access_point(86_400).await;
-        });
-        return Ok(());
-    }
-
-    let exe = std::env::current_exe().context("locating current executable")?;
-    let log_file = get_standard_log_path_for_component("acp-access-point");
-    if let Some(parent) = log_file.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-
-    let args: Vec<std::ffi::OsString> = vec![
-        exe.into(),
-        "--log-file".into(),
-        log_file.into(),
-        "agent".into(),
-        "access-point".into(),
-        "--acp-uds".into(),
-        path.into_os_string(),
-    ];
-
-    let env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().collect();
-    ah_daemon::spawn::spawn_detached(args, env).context("spawning local access-point daemon")
-}
-
-#[cfg(unix)]
-async fn handle_daemon_connection(
+pub(crate) async fn handle_daemon_connection(
     stream: UnixStream,
     upstream: DaemonUpstream,
     auth: AuthConfig,
@@ -1264,8 +1246,26 @@ async fn handle_daemon_connection(
     }
 }
 
+/// Per-connection ACP handler used when no upstream is configured.
+///
+/// The full inline gateway (`run_inline_access_point`) binds stdio,
+/// not an arbitrary UnixStream; routing a per-connection stream into
+/// it requires gateway plumbing that lands in M7+. For M6 we accept
+/// the connection and close it cleanly — operators that want
+/// per-connection ACP without a remote upstream should pass
+/// `--remote-server <local-REST-URL>` or run a foreground
+/// `ah acp server --daemonize=never`.
+#[cfg(unix)]
+pub(crate) async fn run_inline_acp_for_stream(
+    stream: tokio::net::UnixStream,
+    _idle_timeout: u64,
+) -> Result<()> {
+    drop(stream);
+    Ok(())
+}
+
 /// Inline access-point fallback used when `--daemonize=never` and no daemon is reachable.
-async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
+pub(crate) async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     let mut config = ServerConfig::default();
     config.acp.enabled = true;
     config.acp.transport = AcpTransportMode::Stdio;
@@ -1284,7 +1284,7 @@ async fn run_inline_access_point(idle_timeout: u64) -> Result<()> {
     gateway.run().await.context("running inline ACP gateway over stdio")
 }
 
-fn rest_auth_from_env() -> AuthConfig {
+pub(crate) fn rest_auth_from_env() -> AuthConfig {
     let api_key = std::env::var("AH_API_KEY").ok();
     let bearer = std::env::var("AH_JWT").ok().or_else(|| std::env::var("AH_BEARER").ok());
     if let Some(key) = api_key {

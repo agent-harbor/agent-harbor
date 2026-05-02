@@ -77,6 +77,9 @@ fn serve_args_for(opts: &EnsureDaemonOptions) -> ServeArgs {
         rest_port: None,
         no_rest: true,
         webui_pid_file: None,
+        acp_sock: None,
+        no_acp: true,
+        remote_server: None,
     }
 }
 
@@ -229,6 +232,7 @@ async fn stale_pid_replaces_file_and_spawns() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        acp_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 
@@ -284,6 +288,7 @@ async fn stale_socket_respawns_with_fresh_state() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        acp_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
     std::fs::write(&env.control_sock, b"leftover-socket-stub").expect("seed leftover socket file");
@@ -338,6 +343,7 @@ async fn live_pid_missing_socket_triggers_respawn() {
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
         rest: None,
+        acp_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &live_but_orphan).expect("seed live-but-orphan PID");
 

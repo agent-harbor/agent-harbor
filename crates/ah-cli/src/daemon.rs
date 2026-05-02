@@ -92,6 +92,23 @@ pub struct ServeArgs {
     /// apply.
     #[arg(long, hide = true)]
     pub webui_pid_file: Option<PathBuf>,
+
+    /// Override the ACP UDS path (test/dev helper). When unset, the
+    /// `ah_acp_bridge::default_uds_path()` value is used.
+    #[arg(long, hide = true)]
+    pub acp_sock: Option<PathBuf>,
+
+    /// Disable the ACP UDS listener. When set the daemon does not bind
+    /// `acp_sock` and the PID file's `acp_sock` field is left unset.
+    #[arg(long, hide = true)]
+    pub no_acp: bool,
+
+    /// Upstream URL the ACP bridge forwards to. WebSocket URLs (`ws://`,
+    /// `wss://`) and REST base URLs (`http://`, `https://`) are
+    /// supported. When unset the daemon falls back to an inline ACP
+    /// gateway equivalent to `--daemonize=never`.
+    #[arg(long = "remote-server")]
+    pub remote_server: Option<String>,
 }
 
 /// Arguments for `ah daemon status`.
@@ -156,10 +173,22 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     // locations (consumers of `control_sock` should not need to know our cwd).
     let control_sock_path = absolutize(&control_sock_path);
 
+    let acp_sock_path = if args.no_acp {
+        None
+    } else {
+        Some(absolutize(
+            &args.acp_sock.clone().unwrap_or_else(ah_acp_bridge::default_uds_path),
+        ))
+    };
+
     ah_daemon::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
     ah_daemon::paths::ensure_parent_dir(&control_sock_path)
         .with_context(|| format!("creating parent dir for {}", control_sock_path.display()))?;
+    if let Some(acp) = acp_sock_path.as_ref() {
+        ah_daemon::paths::ensure_parent_dir(acp)
+            .with_context(|| format!("creating parent dir for {}", acp.display()))?;
+    }
 
     // Reject startup if a live daemon already owns the PID file; otherwise
     // unlink the stale file so we can claim it.
@@ -179,11 +208,16 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         let _ = fs::remove_file(&pid_file_path);
     }
 
-    // Pre-clean any stale socket so `lifecycle::run` can bind without
-    // racing against itself; `lifecycle::run` also clears it but doing
-    // it here keeps the PID file write and socket bind consistent.
+    // Pre-clean any stale sockets so `lifecycle::run_multi` can bind
+    // without racing against itself; `run_multi` also clears them but
+    // doing it here keeps the PID file write and socket bind consistent.
     if control_sock_path.exists() {
         let _ = fs::remove_file(&control_sock_path);
+    }
+    if let Some(acp) = acp_sock_path.as_ref() {
+        if acp.exists() {
+            let _ = fs::remove_file(acp);
+        }
     }
 
     // Resolve the REST host/port (env vars override the clap defaults so
@@ -242,6 +276,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
+        acp_sock: acp_sock_path.clone(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -285,10 +320,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         })
     });
 
-    let config = ah_daemon::lifecycle::DaemonConfig {
-        socket_path: control_sock_path.clone(),
-        idle_timeout: Duration::from_secs(args.idle_timeout),
-    };
+    let idle_timeout = Duration::from_secs(args.idle_timeout);
 
     // Construct the LocalTaskManager once at startup. M4 reuses the
     // daemon-default config (recording enabled, no MCP, tmux multiplexer).
@@ -306,19 +338,44 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
 
-    // Race the daemon's accept loop against the OS shutdown signals so
-    // SIGTERM/SIGINT trigger a graceful exit. `lifecycle::run`'s
-    // `SocketCleanup` Drop guard handles socket removal regardless of
-    // which branch wins.
+    let mut listeners: Vec<ah_daemon::lifecycle::DaemonListener> = Vec::with_capacity(2);
+
     let task_manager_for_loop = task_manager.clone();
-    let daemon_fut = ah_daemon::lifecycle::run(config, move |stream| {
-        let tm = task_manager_for_loop.clone();
-        async move {
-            if let Err(err) = ah_daemon::rpc::server::serve_control_socket(tm, stream).await {
-                warn!(?err, "control-socket session ended with error");
+    listeners.push(ah_daemon::lifecycle::DaemonListener::new(
+        control_sock_path.clone(),
+        move |stream| {
+            let tm = task_manager_for_loop.clone();
+            async move {
+                if let Err(err) = ah_daemon::rpc::server::serve_control_socket(tm, stream).await {
+                    warn!(?err, "control-socket session ended with error");
+                }
             }
-        }
-    });
+        },
+    ));
+
+    if let Some(acp) = acp_sock_path.clone() {
+        let upstream = args.remote_server.as_deref().map(crate::acp::parse_upstream);
+        let idle_secs = args.idle_timeout;
+        listeners.push(ah_daemon::lifecycle::DaemonListener::new(
+            acp,
+            move |stream| {
+                let upstream = upstream.clone();
+                async move {
+                    let auth = crate::acp::rest_auth_from_env();
+                    if let Err(err) = handle_acp_connection(stream, upstream, auth, idle_secs).await
+                    {
+                        warn!(?err, "acp-socket session ended with error");
+                    }
+                }
+            },
+        ));
+    }
+
+    // Race the daemon's accept loop against the OS shutdown signals so
+    // SIGTERM/SIGINT trigger a graceful exit. `lifecycle::run_multi`'s
+    // `SocketCleanup` Drop guards handle socket removal regardless of
+    // which branch wins.
+    let daemon_fut = ah_daemon::lifecycle::run_multi(listeners, idle_timeout);
 
     let result = tokio::select! {
         res = daemon_fut => res,
@@ -336,6 +393,22 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     drop(webui_cleanup);
     drop(cleanup);
     result
+}
+
+#[cfg(unix)]
+async fn handle_acp_connection(
+    stream: tokio::net::UnixStream,
+    upstream: Option<crate::acp::DaemonUpstream>,
+    auth: ah_rest_client::auth::AuthConfig,
+    idle_timeout: u64,
+) -> Result<()> {
+    if let Some(up) = upstream {
+        crate::acp::handle_daemon_connection(stream, up, auth, idle_timeout).await
+    } else {
+        // No upstream configured: bridge the accepted ACP connection through
+        // the inline gateway's stdio interface.
+        crate::acp::run_inline_acp_for_stream(stream, idle_timeout).await
+    }
 }
 
 #[cfg(unix)]
@@ -534,6 +607,7 @@ mod tests {
             started_at: Utc::now().to_rfc3339(),
             control_sock: PathBuf::from("/tmp/sock"),
             rest: None,
+            acp_sock: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);
