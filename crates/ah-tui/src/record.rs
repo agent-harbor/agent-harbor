@@ -1992,7 +1992,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession
+    // TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
     let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
         args.task_manager_socket.as_ref()
     {
@@ -2036,6 +2036,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     let _ = signal_tx.send(sig);
                                 }
                                 Ok(TaskManagerMessage::SessionEvent(_))
+                                | Ok(TaskManagerMessage::SessionEventSeq(_))
                                 | Ok(TaskManagerMessage::PtyData(_))
                                 | Ok(TaskManagerMessage::PtyResize(_))
                                 | Ok(TaskManagerMessage::CommandChunk(_))

@@ -176,10 +176,13 @@ where
 
 async fn open_recorder(socket: &PathBuf, session_id: &str) -> tokio::net::UnixStream {
     let mut stream = tokio::net::UnixStream::connect(socket).await.expect("connect tm sock");
-    TaskManagerMessage::RegisterSession(session_id.as_bytes().to_vec())
-        .write_to(&mut stream)
-        .await
-        .expect("register");
+    TaskManagerMessage::RegisterSession(ah_core::task_manager_wire::RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    })
+    .write_to(&mut stream)
+    .await
+    .expect("register");
     stream
 }
 

@@ -2340,6 +2340,15 @@ where
                         "Ignoring RegisterSession frame on local task manager socket"
                     );
                 }
+                Ok(TaskManagerMessage::SessionEventSeq(_)) => {
+                    // M9 sequence-numbered session events are only consumed
+                    // by the daemon-mediated aggregator. The local task
+                    // manager's socket does not de-dup, so drop them.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring SessionEventSeq frame on local task manager socket"
+                    );
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,

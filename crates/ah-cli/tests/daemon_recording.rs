@@ -140,7 +140,11 @@ async fn daemon_writes_events_ahr_matching_session_event_count() {
     let mut stream = tokio::net::UnixStream::connect(&env.task_manager_sock)
         .await
         .expect("connect tm sock");
-    let register = TaskManagerMessage::RegisterSession(session_id.as_bytes().to_vec());
+    let register =
+        TaskManagerMessage::RegisterSession(ah_core::task_manager_wire::RegisterSessionPayload {
+            session_id: session_id.as_bytes().to_vec(),
+            last_event_seq: 0,
+        });
     register.write_to(&mut stream).await.expect("write register");
 
     let events_in: Vec<SessionEvent> = (0..7u64)
@@ -207,10 +211,13 @@ async fn per_event_count_matches_scenario() {
     let session_id = "g3-session";
     let mut stream =
         tokio::net::UnixStream::connect(&env.task_manager_sock).await.expect("connect");
-    TaskManagerMessage::RegisterSession(session_id.as_bytes().to_vec())
-        .write_to(&mut stream)
-        .await
-        .expect("register");
+    TaskManagerMessage::RegisterSession(ah_core::task_manager_wire::RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    })
+    .write_to(&mut stream)
+    .await
+    .expect("register");
 
     // Deterministic 5-event scenario with a mix of variants.
     let events = vec![

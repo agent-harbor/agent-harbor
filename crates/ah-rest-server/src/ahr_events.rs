@@ -70,13 +70,17 @@ impl AhrEventWriterRegistry {
         debug!(
             session_id = %session_id,
             path = %events_path.display(),
-            "Creating AHR events writer"
+            "Opening AHR events writer (append mode)"
         );
 
+        // Open in append mode so the M9 daemon-side aggregator can adopt
+        // an existing `events.ahr` (left behind by a prior daemon
+        // process) without truncating the partial recording. Blocks are
+        // independent in the AHR format, so appending is safe.
         let config = WriterConfig::default();
-        let writer = AhrWriter::create(&events_path, config).with_context(|| {
+        let writer = AhrWriter::open_append(&events_path, config).with_context(|| {
             format!(
-                "Failed to create events AHR writer at {}",
+                "Failed to open events AHR writer at {}",
                 events_path.display()
             )
         })?;

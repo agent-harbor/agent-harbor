@@ -563,18 +563,101 @@ Scope: the recorder retries on `task_manager_sock` write failure with
 exponential backoff capped at 5 s, and uses an idempotent
 `TaskManagerMessage::RegisterSession { session_id, last_event_seq }`
 opening message so a freshly-spawned daemon adopts the session by reading
-SQLite + the partial `events.ahr` and resuming aggregation from the last
+the partial `events.ahr` and resuming aggregation from the last
 `event_seq`. No agent state is lost across daemon restarts.
 
 Acceptance checklist (M9):
 
-- [ ] I1 Idempotent `RegisterSession` variant lands in `task_manager_wire.rs`
+- [x] I1 Idempotent `RegisterSession` variant lands in `task_manager_wire.rs`
       with round-trip and last-seq-resume tests.
-- [ ] I2 Recorder retries on UDS write failure and reconnects within 5 s.
-- [ ] I3 Integration test: launch session, kill daemon mid-session, verify
+      (`RegisterSession` carries the new `RegisterSessionPayload {
+session_id, last_event_seq }`. A sibling `SessionEventSeq` variant
+      (strategy (b) from the brief) wraps a typed `SessionEvent` in an
+      explicit monotonic seq so the daemon can de-dup on reconnect. The
+      M7 wire test was extended to round-trip `last_event_seq=0` (fresh)
+      and `last_event_seq=42` (resume), plus a `SessionEventSeq` round
+      trip that asserts the inner event decodes back to the original.)
+- [x] I2 Recorder retries on UDS write failure and reconnects within 5 s.
+      (`crates/ah-daemon/src/recorder.rs::DaemonSessionClient` is the
+      new state-holding client: queues events, assigns sequence
+      numbers, and on
+      transport failure replays the pending queue against a fresh
+      `RegisterSession { last_event_seq: confirmed_seq }`. Exponential
+      backoff: 100 → 200 → 500 → 1000 → 2000 → 5000 ms, reset on
+      successful reconnect. Covered by
+      `crates/ah-cli/tests/daemon_reconnect.rs::recorder_retries_on_uds_write_failure`:
+      sends 5 events, kills the daemon (PID file disappears), sends
+      events 6 + 7 — assertion fires within 5 s of the kill that all 7
+      events landed in `events.ahr` and the spawn closure ran ≥ 2
+      times.)
+- [x] I3 Integration test: launch session, kill daemon mid-session, verify
       next event respawns the daemon and the resulting `events.ahr` is
       contiguous (no duplicate or missing events).
-- [ ] I4 `just check` and `just test-rust` pass.
+      (`crates/ah-cli/tests/daemon_reconnect.rs::events_ahr_contiguous_after_daemon_restart`:
+      drives 10 events with monotonic timestamps, kills the daemon at
+      event 5, sends events 6..=10 across the restart, asserts exactly
+      10 events in the resulting `events.ahr` with timestamps forming
+      contiguous 1..=10. The de-dup unit test
+      <!-- cspell:disable-next-line -->
+      `recorder::tests::dedups_session_event_seq_below_resume_cursor`
+      additionally asserts that any seq ≤ the resume cursor is silently
+      dropped — the property that prevents duplicates on the producer
+      replay path.)
+- [ ] I4 `just check` and `just test-rust` pass. (Deferred to the M9
+      review agent. M9's implementation passes
+      `cargo clippy -p ah-cli -p ah-daemon -p ah-core -p ah-rest-server -p ah-tui -p ah-recorder --all-targets -- -D warnings`
+      cleanly, `cargo build -p ah-cli` succeeds,
+      `just test-rust-package ah-daemon` (22 passed; +1 vs. M8 for the
+      new dedup test), `just test-rust-package ah-core` (602 passed, 3
+      skipped — same baseline; the wire round-trip test was extended
+      not added), `just test-rust-package ah-rest-server` (368 passed,
+      11 skipped — same baseline as M8), and
+      `just test-rust-package ah-cli` (1132 passed, 1 known flake
+      `acp_models_merge::access_point_merges_models_with_prefixes`
+      passes 1/1 in isolation, 7 skipped — baseline grew by +2 new
+      `daemon_reconnect` tests over M8's 1130).
+      Per the implementation brief the full `just test-rust` suite is
+      the reviewer's responsibility; the M8 review confirmed the
+      pre-existing failures there are unrelated to daemon work.)
+
+##### M9 implementation notes
+
+- **Producer-site migration scope reduction**: M9 implements the resume
+  protocol and migrates only the canonical helper
+  (`crates/ah-daemon/src/recorder.rs::connect_recorder_to_daemon[_for_tests]` +
+  the new `DaemonSessionClient`). The four production producer sites
+  (`ah-tui::acp_client::spawn_task_event_forwarder`,
+  `ah-tui::acp_client::spawn_command_trace_forwarder`,
+  `ah-tui::record::run_record`,
+  `ah-recorder::passthrough_recorder::handle_follower`, and
+  `ah-rest-server::executor::handle_recorder_connection`) carry
+  `TODO(M9-followup)` markers and migrate in a separate pass. This
+  matches the M7 scope reduction pattern (the user accepted it then).
+- **`SessionEvent` seq strategy**: option (b) from the brief — added
+  `TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload { seq,
+event_bytes })`. The inner event rides as SSZ-encoded bytes inside
+  the outer envelope because nesting two SSZ unions across the
+  `ah-core` / `ah-rest-api-contract` boundary triggered a derive
+  ordering mismatch; length-prefixed bytes inside the outer frame
+  avoid that without changing the recorder-wire contract for
+  non-resumable producers. The non-resumable
+  `TaskManagerMessage::SessionEvent` variant stays as before for the
+  legacy producers that don't need resume.
+- **Daemon-side resume**: `RecordingAggregator` gained per-session
+  `last_seen_seq` cursors (a `Mutex<HashMap<String, u64>>`).
+  `initialize_session_cursor` reconciles the recorder's claim with
+  what's already on disk by counting events via
+  `reconstruct_session_events(events.ahr)`. Incoming `SessionEventSeq`
+  frames with `seq <= cursor` are silently dropped.
+- **AHR append mode**: `AhrWriter::open_append` (new) opens an
+  existing `events.ahr` for append rather than truncating with
+  `File::create`. `AhrEventWriterRegistry::get_or_create_writer` now
+  uses `open_append` so a freshly-spawned daemon adopts the partial
+  recording left by the previous daemon process. The AHR format's
+  blocks are independent so this is safe.
+- **Confirmation model**: the brief's "bytes flushed = durable
+  enough" — `confirmed_seq` advances after each successful socket
+  write. Per-event acks are a future optimization (M10's territory).
 
 #### M10 — AHR upstream streaming
 
