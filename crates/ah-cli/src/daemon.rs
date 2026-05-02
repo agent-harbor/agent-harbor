@@ -14,6 +14,7 @@
 
 use std::fs;
 use std::io::ErrorKind;
+use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,8 +24,14 @@ use clap::{Args, Subcommand};
 use tracing::{info, warn};
 
 pub use ah_daemon::pidfile::{
-    DaemonPidFile, is_pid_alive, read_pid_file, read_pid_file_opt, write_pid_file_atomic,
+    DaemonPidFile, RestEndpoint, default_webui_pid_shim_path, is_pid_alive, read_pid_file,
+    read_pid_file_opt, write_pid_file_atomic, write_webui_pid_shim,
 };
+
+/// Default REST port. Mirrors the convention webui used historically.
+const DEFAULT_REST_PORT: u16 = 3001;
+/// Maximum number of sequential ports to try before giving up.
+const MAX_REST_PORT_ATTEMPTS: u16 = 100;
 
 /// Top-level `ah daemon` arguments.
 #[derive(Args, Debug, Clone)]
@@ -64,6 +71,27 @@ pub struct ServeArgs {
     /// the platform-specific default is used.
     #[arg(long, hide = true)]
     pub control_sock: Option<PathBuf>,
+
+    /// REST host. Honors `AH_REST_HOST` env var; defaults to `127.0.0.1`.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub rest_host: IpAddr,
+
+    /// REST port. Honors `AH_REST_PORT` env var; when unset and not
+    /// overridden, allocates the first free port starting at 3001.
+    #[arg(long)]
+    pub rest_port: Option<u16>,
+
+    /// Disable the REST server. The daemon still binds the control
+    /// socket; the legacy `webui.pid` shim is NOT written when this is
+    /// set. Useful for daemon-only test configurations.
+    #[arg(long, hide = true)]
+    pub no_rest: bool,
+
+    /// Override the legacy `webui.pid` shim path (test/dev helper).
+    /// When unset, `AH_WEBUI_PID_FILE`/`AH_HOME`/platform defaults
+    /// apply.
+    #[arg(long, hide = true)]
+    pub webui_pid_file: Option<PathBuf>,
 }
 
 /// Arguments for `ah daemon status`.
@@ -158,15 +186,86 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         let _ = fs::remove_file(&control_sock_path);
     }
 
+    // Resolve the REST host/port (env vars override the clap defaults so
+    // `ah webui` can pass overrides via env without needing custom argv).
+    let rest_host = resolve_rest_host(args.rest_host)?;
+    let rest_port_pref = resolve_rest_port_pref(args.rest_port);
+
+    // Probe a free REST port (drop the probe listener, then let the REST
+    // server re-bind it). The brief window between probe-drop and rebind
+    // is the same race the legacy `ah webui` had; not worse.
+    let (rest_endpoint, rest_join, rest_started_at) = if args.no_rest {
+        (None, None, None)
+    } else {
+        let probe = bind_rest_listener(rest_host, rest_port_pref)
+            .context("binding REST listener for daemon-hosted server")?;
+        let bound: SocketAddr = probe.local_addr().context("reading REST local_addr")?;
+        drop(probe);
+        let started_at = Utc::now().to_rfc3339();
+
+        let server_config = ah_rest_server::ServerConfig {
+            bind_addr: bound,
+            enable_cors: true,
+            enable_webui: true,
+            ..ah_rest_server::ServerConfig::default()
+        };
+
+        let server = ah_rest_server::Server::new(server_config)
+            .await
+            .context("constructing ah_rest_server::Server")?;
+
+        let join = tokio::spawn(async move {
+            if let Err(err) = server.run().await {
+                warn!(?err, "REST server exited with error");
+            }
+        });
+
+        info!(
+            host = %rest_host,
+            port = bound.port(),
+            "daemon REST server listening"
+        );
+        (
+            Some(RestEndpoint {
+                host: rest_host.to_string(),
+                port: bound.port(),
+            }),
+            Some(join),
+            Some(started_at),
+        )
+    };
+
+    let pid_started_at = rest_started_at.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
     let contents = DaemonPidFile {
         pid: std::process::id(),
         version: env!("CARGO_PKG_VERSION").to_string(),
-        started_at: Utc::now().to_rfc3339(),
+        started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
+        rest: rest_endpoint.clone(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
     info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
+
+    // Legacy `webui.pid` shim — only when REST is enabled, per the spec
+    // (no shim should exist if no REST endpoint is being advertised).
+    let webui_shim_path = if let Some(rest) = rest_endpoint.as_ref() {
+        let path = resolve_webui_shim_path(args.webui_pid_file.as_deref());
+        ah_daemon::paths::ensure_parent_dir(&path)
+            .with_context(|| format!("creating parent dir for webui shim {}", path.display()))?;
+        write_webui_pid_shim(
+            &path,
+            std::process::id(),
+            &rest.host,
+            rest.port,
+            &pid_started_at,
+        )
+        .with_context(|| format!("writing legacy webui.pid shim at {}", path.display()))?;
+        info!(path = %path.display(), "daemon legacy webui.pid shim written");
+        Some(path)
+    } else {
+        None
+    };
 
     let pid_for_cleanup = pid_file_path.clone();
     let cleanup = scopeguard::guard(pid_for_cleanup, |p| {
@@ -175,6 +274,15 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 warn!(path = %p.display(), error = %err, "failed to remove PID file");
             }
         }
+    });
+    let webui_cleanup = webui_shim_path.clone().map(|p| {
+        scopeguard::guard(p, |p| {
+            if let Err(err) = fs::remove_file(&p) {
+                if err.kind() != ErrorKind::NotFound {
+                    warn!(path = %p.display(), error = %err, "failed to remove webui.pid shim");
+                }
+            }
+        })
     });
 
     let config = ah_daemon::lifecycle::DaemonConfig {
@@ -220,8 +328,60 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         }
     };
 
+    if let Some(handle) = rest_join {
+        handle.abort();
+        let _ = handle.await;
+    }
+
+    drop(webui_cleanup);
     drop(cleanup);
     result
+}
+
+#[cfg(unix)]
+fn resolve_rest_host(default_from_clap: IpAddr) -> Result<IpAddr> {
+    if let Ok(s) = std::env::var("AH_REST_HOST") {
+        let parsed: IpAddr =
+            s.parse().with_context(|| format!("invalid AH_REST_HOST value: {s}"))?;
+        return Ok(parsed);
+    }
+    Ok(default_from_clap)
+}
+
+#[cfg(unix)]
+fn resolve_rest_port_pref(default_from_clap: Option<u16>) -> Option<u16> {
+    if let Ok(s) = std::env::var("AH_REST_PORT") {
+        if let Ok(p) = s.parse::<u16>() {
+            return Some(p);
+        }
+    }
+    default_from_clap
+}
+
+#[cfg(unix)]
+fn bind_rest_listener(host: IpAddr, port_pref: Option<u16>) -> std::io::Result<TcpListener> {
+    if let Some(port) = port_pref {
+        return TcpListener::bind((host, port));
+    }
+    let mut last_err: Option<std::io::Error> = None;
+    for offset in 0..MAX_REST_PORT_ATTEMPTS {
+        let port = DEFAULT_REST_PORT.saturating_add(offset);
+        match TcpListener::bind((host, port)) {
+            Ok(l) => return Ok(l),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "no REST port available")
+    }))
+}
+
+#[cfg(unix)]
+fn resolve_webui_shim_path(override_path: Option<&Path>) -> PathBuf {
+    if let Some(p) = override_path {
+        return p.to_path_buf();
+    }
+    default_webui_pid_shim_path()
 }
 
 #[cfg(unix)]
@@ -373,6 +533,7 @@ mod tests {
             version: env!("CARGO_PKG_VERSION").to_string(),
             started_at: Utc::now().to_rfc3339(),
             control_sock: PathBuf::from("/tmp/sock"),
+            rest: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);
