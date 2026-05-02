@@ -14,6 +14,7 @@
 
 import type { Milestone, StatusFile } from '../types.js';
 import type { FeedbackRecord } from '../feedback/types.js';
+import { renderLearnedContextSection } from '../learned-context.js';
 
 // =============================================================================
 // Types
@@ -39,6 +40,12 @@ export interface ImplementationPromptOptions {
   feedbackResponses?: FeedbackRecord[];
   /** Previous iteration notes (from supervisor) */
   supervisorNotes?: string;
+  /**
+   * Carry-forward from prior milestones — content of `.ah/learned-context.md`
+   * if it exists. Treated as STATIC for cache purposes within a milestone:
+   * the file is rewritten only by the Synthesizer at milestone boundaries.
+   */
+  learnedContext?: string;
 }
 
 // =============================================================================
@@ -260,13 +267,25 @@ Begin implementing the milestone deliverables now.
 /**
  * Builds the complete implementation agent prompt.
  *
+ * Cache layout:
+ *   [STATIC base]              — identical across all sessions, fully cached
+ *   [STATIC learned-context]   — identical for all sessions in one milestone,
+ *                                rewritten only by the Synthesizer at the
+ *                                milestone boundary, cache-invalidated then
+ *   [DYNAMIC milestone+task]   — varies per milestone/iteration, charged
+ *
  * @param options - Prompt options
  * @returns Complete prompt string
  */
 export function buildImplementationPrompt(options: ImplementationPromptOptions): string {
-  return [buildStaticSection(), buildMilestoneSection(options), buildTaskSection(options)].join(
-    '\n',
-  );
+  const sections: string[] = [buildStaticSection()];
+  const learnedContextSection = renderLearnedContextSection(options.learnedContext ?? '');
+  if (learnedContextSection.length > 0) {
+    sections.push(learnedContextSection);
+  }
+  sections.push(buildMilestoneSection(options));
+  sections.push(buildTaskSection(options));
+  return sections.join('\n');
 }
 
 /**

@@ -123,6 +123,12 @@ export const SessionRole = z.enum([
   'reviewer',
   /** Supervisor Agent: merges fixes and decides next action */
   'supervisor',
+  /**
+   * Synthesizer Agent: between milestones, updates `.ah/learned-context.md`
+   * so subsequent milestones inherit conventions, worked-example commit SHAs,
+   * and pitfalls from earlier ones.
+   */
+  'synthesizer',
 ]);
 export type SessionRole = z.infer<typeof SessionRole>;
 
