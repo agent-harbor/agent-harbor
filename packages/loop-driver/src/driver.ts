@@ -566,6 +566,20 @@ export class LoopDriver {
     const startupDecision: StartupDecision = {
       strategy,
       reasoning: `Strategy selected by manager agent: ${strategy}`,
+      // When forcing CUSTOM, synthesize a curated_backlog customLoopConfig so
+      // the outer-restart loop in executeStrategy() recognises this as a
+      // curated-backlog run. Real Start-Up agent runs would populate this
+      // from its strategy-selection output.
+      ...(strategy === 'CUSTOM'
+        ? {
+            customLoopConfig: {
+              loopType: 'curated_backlog' as const,
+              maxIterations: this.config.maxIterations,
+              description:
+                'Curated-backlog loop forced via --strategy CUSTOM (loop driver test harness)',
+            },
+          }
+        : {}),
     };
 
     this.state.strategy = strategy;
@@ -624,7 +638,7 @@ export class LoopDriver {
       // For other strategies, execute() runs once and we exit.
       const isCuratedBacklog =
         strategy === 'CUSTOM' && decision.customLoopConfig?.loopType !== undefined;
-      const outerMaxRestarts = isCuratedBacklog ? 8 : 1;
+      const outerMaxRestarts = isCuratedBacklog ? (this.config.outerMaxRestarts ?? 8) : 1;
       let restarts = 0;
       let lastResult: Awaited<ReturnType<typeof strategyImpl.execute>> | null = null;
 

@@ -493,10 +493,22 @@ export class LoopStateMachine {
     const dir = path.dirname(this.config.stateFilePath);
     await fs.mkdir(dir, { recursive: true });
 
-    // Write atomically by writing to temp file first
-    const tempPath = `${this.config.stateFilePath}.tmp`;
+    // Write atomically by writing to a UNIQUE temp file first, then rename.
+    // The unique suffix avoids ENOENT races when persistState() is called
+    // concurrently — without it, two writers race to write the same .tmp
+    // and the second one's rename can hit "no such file" after the first
+    // already consumed it.
+    const unique = `${process.pid}.${Date.now()}.${Math.floor(Math.random() * 1e9)}`;
+    const tempPath = `${this.config.stateFilePath}.${unique}.tmp`;
     await fs.writeFile(tempPath, content, 'utf-8');
-    await fs.rename(tempPath, this.config.stateFilePath);
+    try {
+      await fs.rename(tempPath, this.config.stateFilePath);
+    } catch (err) {
+      // Best-effort cleanup if the rename failed for any reason — leaves
+      // no orphaned .tmp files even when the destination is contended.
+      await fs.rm(tempPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
   }
 
   /**

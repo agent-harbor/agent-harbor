@@ -43,6 +43,7 @@ import {
   LEARNED_CONTEXT_RELATIVE_PATH,
   LEARNED_CONTEXT_DEFAULT_MAX_TOKENS,
 } from '../learned-context.js';
+import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
@@ -70,6 +71,9 @@ interface PhaseResult {
   status: string;
   output?: string | undefined;
   error?: string | undefined;
+  /** Captured SSE events from the session — populated for the implementation phase
+   *  so the meta-review metrics extractor can analyse the transcript. */
+  events?: unknown[] | undefined;
 }
 
 /**
@@ -406,6 +410,26 @@ export class PlanningStrategy implements ExecutionStrategy {
       if (!implResult.success) {
         log(`Implementation phase failed: ${implResult.error}`);
         // Continue to coordinator to assess the situation
+      }
+
+      // Process meta-review (Enhancement 3) — best-effort, non-fatal.
+      // Computes objective metrics from this iteration's transcript and
+      // appends them to .ah/process-observations.md.
+      if (implResult.sessionId && implResult.events) {
+        try {
+          const metrics = computeMetrics({
+            iterationId: `${currentMilestone.id}-iter-${context.state.iteration + 1}`,
+            sessionId: implResult.sessionId,
+            finalStatus: implResult.status,
+            events: implResult.events as TranscriptEvent[],
+          });
+          await appendProcessObservation(config.workspace, metrics);
+        } catch (err) {
+          log(
+            `Meta-review metrics step failed (non-fatal): ` +
+              `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
       }
 
       // Record status file snapshot after implementation
@@ -760,6 +784,7 @@ export class PlanningStrategy implements ExecutionStrategy {
       sessionId,
       status: finalStatus,
       error: finalStatus !== 'completed' ? `Session ended with status: ${finalStatus}` : undefined,
+      events,
     };
   }
 

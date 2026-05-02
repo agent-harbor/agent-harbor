@@ -41,6 +41,7 @@ import type {
 } from '../types.js';
 import { parseAcpCmd } from './utils.js';
 import { renderCuratedBacklogPrompt } from '../prompts/curated-backlog-prompt.js';
+import { appendProcessObservation, computeMetrics, type TranscriptEvent } from '../meta-review.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -86,13 +87,50 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
 
     log('Executing CUSTOM strategy (curated-backlog loop)');
 
+    // The state machine forbids `startup -> paused` directly; once we
+    // start the per-iteration loop we are conceptually in 'implementation'.
+    // Skip the transition on outer-restart re-entries: the driver's
+    // outer-restart wrapper has already transitioned 'paused -> implementation',
+    // and the state machine rejects 'implementation -> implementation'.
+    if (context.state.phase !== 'implementation') {
+      await transitionTo('implementation', 'Curated-backlog dispatcher entering iteration loop');
+    }
+
     const customConfig = decision.customLoopConfig;
-    const backlogRelPath = '.ah/backlog.md';
-    const backlogPath = path.join(config.workspace, backlogRelPath);
+    // Override hooks (used by the test harness): an absolute backlog path
+    // points at a pre-existing handoff document (e.g. an external migration
+    // file) instead of `<workspace>/.ah/backlog.md`. When set, the relative
+    // path embedded in dispatch prompts is the absolute path itself, so the
+    // dispatched agent reads the same file.
+    const overridePath = config.curatedBacklogPath;
+    const backlogPath = overridePath
+      ? path.isAbsolute(overridePath)
+        ? overridePath
+        : path.join(config.workspace, overridePath)
+      : path.join(config.workspace, '.ah/backlog.md');
+    const backlogRelPath = overridePath ?? '.ah/backlog.md';
     const maxIterations = customConfig?.maxIterations ?? config.maxIterations;
 
-    // Make sure the backlog file exists; seed it from the user's prompt if not.
-    await this.ensureBacklogFile(backlogPath, config.prompt, customConfig);
+    // Make sure the backlog file exists; seed it from the user's prompt if
+    // not. Skipped when an override path was supplied — the override is
+    // expected to already exist on disk.
+    if (!overridePath) {
+      await this.ensureBacklogFile(backlogPath, config.prompt, customConfig);
+    } else {
+      try {
+        await fs.access(backlogPath);
+      } catch {
+        const msg = `Curated-backlog override path does not exist: ${backlogPath}`;
+        log(msg);
+        await transitionTo('failed', msg);
+        return {
+          success: false,
+          decision: null,
+          summary: msg,
+          completedMilestones: [],
+        };
+      }
+    }
 
     let completedIterations = 0;
     let lastDecision: StrategyResult['decision'] = null;
@@ -134,15 +172,67 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       // Snapshot HEAD so we can verify a commit landed.
       const headBefore = await this.gitHead(config.workspace).catch(() => null);
 
-      const dispatchPrompt = renderCuratedBacklogPrompt({
-        userPrompt: config.prompt,
-        backlogRelPath,
-        nextIterationId,
-        pickedItem: picked,
-        recentIterationNumbers: backlog.recentIterationNumbers,
-      });
+      // Optional override: load the dispatch prompt verbatim from a file.
+      // Template substitutions are applied so the same file can serve all
+      // iterations. Variables: ${pickedItemId}, ${pickedItemTitle},
+      // ${nextIterationId}, ${backlogRelPath}, ${recentIterationNumbers}.
+      let dispatchPrompt: string;
+      if (config.curatedBacklogPromptOverridePath) {
+        try {
+          const template = await fs.readFile(config.curatedBacklogPromptOverridePath, 'utf8');
+          dispatchPrompt = template
+            .replace(/\$\{pickedItemId\}/g, picked.id)
+            .replace(/\$\{pickedItemTitle\}/g, picked.title)
+            .replace(/\$\{nextIterationId\}/g, nextIterationId)
+            .replace(/\$\{backlogRelPath\}/g, backlogRelPath)
+            .replace(
+              /\$\{recentIterationNumbers\}/g,
+              backlog.recentIterationNumbers.join(', ') || '(none yet)',
+            );
+        } catch (err) {
+          log(
+            `Failed to read dispatch-prompt override at ` +
+              `${config.curatedBacklogPromptOverridePath}: ` +
+              `${err instanceof Error ? err.message : String(err)}; falling back to default template`,
+          );
+          dispatchPrompt = renderCuratedBacklogPrompt({
+            userPrompt: config.prompt,
+            backlogRelPath,
+            nextIterationId,
+            pickedItem: picked,
+            recentIterationNumbers: backlog.recentIterationNumbers,
+          });
+        }
+      } else {
+        dispatchPrompt = renderCuratedBacklogPrompt({
+          userPrompt: config.prompt,
+          backlogRelPath,
+          nextIterationId,
+          pickedItem: picked,
+          recentIterationNumbers: backlog.recentIterationNumbers,
+        });
+      }
 
       const sessionResult = await this.runDispatchedSession(context, dispatchPrompt);
+
+      // Compute and persist meta-review metrics for this iteration.
+      // Best-effort — failures here do not block iteration progress.
+      if (sessionResult.sessionId && sessionResult.events) {
+        try {
+          const metrics = computeMetrics({
+            iterationId: nextIterationId,
+            sessionId: sessionResult.sessionId,
+            finalStatus: sessionResult.finalStatus ?? 'unknown',
+            events: sessionResult.events as TranscriptEvent[],
+          });
+          await appendProcessObservation(config.workspace, metrics);
+        } catch (err) {
+          log(
+            `[curated-backlog] meta-review metrics step failed (non-fatal): ` +
+              `${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
 
       if (!sessionResult.success) {
         await transitionTo('failed', sessionResult.error ?? 'Dispatched session failed');
@@ -319,33 +409,46 @@ Leverage: high (unblocks the rest of the campaign).
   async parseBacklog(backlogPath: string): Promise<ParsedBacklog> {
     const text = await fs.readFile(backlogPath, 'utf8');
 
-    // A "section break" is a heading line whose text starts with one of the
-    // canonical top-level section keywords. Item headings (`## 5.1 ...`) and
-    // iteration headings (`## 1.4 ...`) must NOT count as section breaks.
-    const sectionBreakLookahead = String.raw`(?=^#+\s+(?:Section|Iterations|Mission|Status|Picker|Notes)|$(?![\s\S]))`;
+    // Two heading conventions are supported:
+    //   Markdown: `# Section 0 — Mission`, `## 5.1 Item title`
+    //   Plain  : `===rule\n<N>. UPPERCASE\n===rule` for top-level sections;
+    //            `5.1 Item title` (bare, no `##`) for items.
+    // A "section break" is a heading line that starts a NEW top-level
+    // section. Sub-item lines like `## 5.1 ...` or `5.1 ...` must NOT
+    // count as section breaks, only top-level numbered/named sections.
+    // For the plain-text style, the boundary is the COMBINED pattern of
+    // a `===` rule line followed by a numbered uppercase heading — a bare
+    // `===` rule on its own (e.g. immediately under a heading we just
+    // matched) is body content, not a section break.
+    const sectionBreakLookahead = String.raw`(?=^(?:#+\s+(?:Section|Iterations|Mission|Status|Picker|Notes)\b|=={3,}\n\s*\d+\.\s+[A-Z]|\d+\.\s+[A-Z][A-Z /]*$)|$(?![\s\S]))`;
 
-    // Section 0 — match a heading that contains either "Section 0" or "Mission"
-    // and capture everything until the next top-level section or end of input.
+    // Section 0 / Mission — heading with "Section 0", "Mission",
+    // or a plain "0. MISSION" line. Accepts an optional `===` rule line
+    // directly under the plain-text heading.
     const missionMatch = text.match(
       new RegExp(
-        String.raw`^#+\s+[^\n]*?(?:Section\s*0|Mission)[^\n]*\n([\s\S]*?)${sectionBreakLookahead}`,
+        String.raw`^(?:#+\s+[^\n]*?(?:Section\s*0|Mission)[^\n]*|0\.\s+MISSION[^\n]*)\n(?:=={3,}\n)?([\s\S]*?)${sectionBreakLookahead}`,
         'im',
       ),
     );
     const mission = (missionMatch?.[1] ?? '').trim();
 
-    // Section 5 — open items. Each item starts with `## 5.<id>` or `## <id>`.
+    // Section 5 / Open Items — heading with "Section 5", "5. NEXT STEPS",
+    // "Open Items", etc. The capture stops at the next top-level section.
+    // Permits an optional `===` rule line directly under the plain-text
+    // heading (consumed as part of the heading match, not body).
     const section5Match = text.match(
       new RegExp(
-        String.raw`^#+\s+[^\n]*?Section\s*5[^\n]*\n([\s\S]*?)${sectionBreakLookahead}`,
+        String.raw`^(?:#+\s+[^\n]*?Section\s*5[^\n]*|5\.\s+NEXT\s+STEPS[^\n]*|5\.\s+OPEN[^\n]*)\n(?:=={3,}\n)?([\s\S]*?)${sectionBreakLookahead}`,
         'im',
       ),
     );
     const section5Body = section5Match?.[1] ?? '';
     const openItems = this.parseSection5Items(section5Body);
 
-    // Iteration numbers — match `^## 1\.<n>` or `^# 1\.<n>` at any depth.
-    const iterationRegex = /^#+\s*1\.(\d+)\b/gm;
+    // Iteration numbers: `## 1.<n>`, `# 1.<n>`, or bare `1.<n> <title>`
+    // (line-anchored, optionally followed by punctuation/space).
+    const iterationRegex = /^(?:#+\s*)?1\.(\d+)\b/gm;
     const iterationNumbers: number[] = [];
     let m: RegExpExecArray | null;
     while ((m = iterationRegex.exec(text)) !== null) {
@@ -365,13 +468,18 @@ Leverage: high (unblocks the rest of the campaign).
 
   private parseSection5Items(body: string): BacklogItem[] {
     const items: BacklogItem[] = [];
-    // Match `## <id> <title>` or `## 5.<n> <title>`.
-    const itemRegex = /^##\s+(\S+)\s+(.+?)\n([\s\S]*?)(?=^##\s+\S|$(?![\s\S]))/gm;
+    // Match top-level items: `## 5.<n> <title>` (Markdown) or `5.<n> <title>` (plain).
+    // The negative lookahead `(?![A-Za-z(])` excludes sub-items like
+    // `5.2(a) ...` and false positives like `5.1(a) tests` inside body text.
+    const itemRegex =
+      /^(?:##\s+)?(\d+\.\d+)(?![\d(])\s+(.+?)$([\s\S]*?)(?=^(?:##\s+)?\d+\.\d+(?![\d(])\s|$(?![\s\S]))/gm;
     let m: RegExpExecArray | null;
     while ((m = itemRegex.exec(body)) !== null) {
       const id = m[1]!;
       const title = m[2]!.trim();
       const itemBody = m[3]!.trim();
+      // Skip items whose title contains an obvious closed marker.
+      if (/\b(CLOSED|DONE|RESOLVED)\b/.test(title)) continue;
       // Look for a worked-example SHA hint anywhere in the body.
       const shaMatch = itemBody.match(/worked[- ]example[\s\S]*?\b([0-9a-f]{7,40})\b/i);
       items.push({
@@ -391,7 +499,14 @@ Leverage: high (unblocks the rest of the campaign).
   private async runDispatchedSession(
     context: StrategyExecutionContext,
     dispatchPrompt: string,
-  ): Promise<{ success: boolean; sessionId?: string; error?: string }> {
+  ): Promise<{
+    success: boolean;
+    sessionId?: string;
+    error?: string;
+    /** Captured SSE transcript — fed to the meta-review metrics extractor. */
+    events?: unknown[];
+    finalStatus?: string;
+  }> {
     const { config, apiClient, recorder, emit } = context;
 
     const taskRequest = {
@@ -504,8 +619,14 @@ Leverage: high (unblocks the rest of the campaign).
     }
 
     return finalStatus === 'completed'
-      ? { success: true, sessionId }
-      : { success: false, sessionId, error: `Session ended with status: ${finalStatus}` };
+      ? { success: true, sessionId, events, finalStatus }
+      : {
+          success: false,
+          sessionId,
+          error: `Session ended with status: ${finalStatus}`,
+          events,
+          finalStatus,
+        };
   }
 
   private async gitHead(workspace: string): Promise<string> {

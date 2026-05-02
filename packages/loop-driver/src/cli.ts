@@ -69,6 +69,22 @@ program
   .option('--llm-api-key <key>', 'LLM provider API key')
   .option('--llm-model <model>', 'LLM provider model override')
   .option('--parent-session-id <id>', 'Parent session ID for event fan-out')
+  // Curated-backlog overrides (test harnesses + advanced users)
+  .option(
+    '--curated-backlog-path <path>',
+    'Absolute path to a pre-existing curated-backlog file (overrides .ah/backlog.md)',
+  )
+  .option(
+    '--curated-backlog-prompt <path>',
+    'Path to a dispatch-prompt template that replaces the default per-iteration prompt',
+  )
+  .option(
+    '--outer-max-restarts <n>',
+    'Cap on outer-restart loop iterations (curated-backlog only). Defaults to 8.',
+  )
+  // Disable on/off knobs
+  .option('--no-learned-context', 'Disable the learned-context supplement (Synthesizer phase)')
+  .option('--no-process-meta-review', 'Disable per-iteration meta-review metrics')
   .option('-v, --verbose', 'Enable verbose output')
   .action(async options => {
     try {
@@ -178,6 +194,13 @@ interface RunOptions {
   llmApiKey?: string;
   llmModel?: string;
   parentSessionId?: string;
+  curatedBacklogPath?: string;
+  curatedBacklogPrompt?: string;
+  outerMaxRestarts?: string;
+  /** Set false by `--no-learned-context`. */
+  learnedContext?: boolean;
+  /** Set false by `--no-process-meta-review`. */
+  processMetaReview?: boolean;
   verbose?: boolean;
 }
 
@@ -237,6 +260,15 @@ async function runCommand(options: RunOptions): Promise<void> {
     acpAgentCmd: options.acpAgentCmd ?? defaultAcpAgentCmd(),
     llmProvider,
     parentSessionId: options.parentSessionId,
+    // Enhancement-2/3/4 — `--no-*` flags below let the caller disable.
+    learnedContext: options.learnedContext !== false,
+    learnedContextMaxTokens: 10_000,
+    processMetaReview: options.processMetaReview !== false,
+    promptDistiller: false,
+    frameworkRepoPath: '',
+    curatedBacklogPath: options.curatedBacklogPath,
+    curatedBacklogPromptOverridePath: options.curatedBacklogPrompt,
+    outerMaxRestarts: options.outerMaxRestarts ? parseInt(options.outerMaxRestarts, 10) : undefined,
   };
 
   console.log('Loop Driver Configuration:');
