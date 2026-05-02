@@ -1203,9 +1203,18 @@ impl ToolProfiles {
     }
 
     /// Initialize OpenCode tool mappings.
+    ///
+    /// OpenCode v1.x uses short tool names (`bash`, `read`, `write`, `edit`,
+    /// `glob`, `grep`) with **camelCase** parameter names derived from the
+    /// TypeScript zod schemas in `vendor/opencode/packages/opencode/src/tool/`:
+    ///
+    /// - `read`:  `filePath`, `offset?`, `limit?`
+    /// - `write`: `filePath`, `content`
+    /// - `edit`:  `filePath`, `oldString`, `newString`, `replaceAll?`
+    /// - `bash`:  `command`, `timeout?`, `workdir?`, `description`
+    /// - `grep`:  `pattern`, `path?`, `include?`
+    /// - `glob`:  `pattern`, `path?`
     fn initialize_opencode_tools(&mut self) {
-        // OpenCode tools — OpenCode v1.x uses short tool names:
-        // bash, read, write, edit, glob, grep, task, webfetch, todowrite, skill, question
         let mut opencode_tools = std::collections::HashSet::new();
         opencode_tools.insert("bash".to_string());
         opencode_tools.insert("read".to_string());
@@ -1238,8 +1247,10 @@ impl ToolProfiles {
                 name: "read".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "filePath".to_string()),
+                    ("file_path".to_string(), "filePath".to_string()),
+                    ("offset".to_string(), "offset".to_string()),
+                    ("limit".to_string(), "limit".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1253,8 +1264,8 @@ impl ToolProfiles {
                 name: "write".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "filePath".to_string()),
+                    ("file_path".to_string(), "filePath".to_string()),
                     ("text".to_string(), "content".to_string()),
                     ("content".to_string(), "content".to_string()),
                 ]
@@ -1270,10 +1281,11 @@ impl ToolProfiles {
                 name: "edit".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
-                    ("old_string".to_string(), "old_string".to_string()),
-                    ("new_string".to_string(), "new_string".to_string()),
+                    ("path".to_string(), "filePath".to_string()),
+                    ("file_path".to_string(), "filePath".to_string()),
+                    ("old_string".to_string(), "oldString".to_string()),
+                    ("new_string".to_string(), "newString".to_string()),
+                    ("replace_all".to_string(), "replaceAll".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1304,6 +1316,7 @@ impl ToolProfiles {
                 args_map: [
                     ("pattern".to_string(), "pattern".to_string()),
                     ("path".to_string(), "path".to_string()),
+                    ("include".to_string(), "include".to_string()),
                 ]
                 .into_iter()
                 .collect(),

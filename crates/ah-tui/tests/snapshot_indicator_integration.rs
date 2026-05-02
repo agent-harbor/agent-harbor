@@ -849,13 +849,19 @@ fn copilot_config() -> AgentTestConfig {
             ("COPILOT_MODEL", "gpt-4"),
         ],
         model: None,
-        // BYOK mode connects to mock server successfully, but Copilot's
-        // OpenAI streaming parser rejects the mock server's response format.
-        // Need to fix the mock server's Chat Completions SSE streaming to
-        // match exactly what the Copilot Node.js client expects.
+        // BYOK mode connects and the mock server streams valid OpenAI Chat
+        // Completions SSE (verified via curl). However, Copilot's Node.js
+        // client reports "Response was interrupted due to a server error"
+        // and retries 5 times before giving up. This suggests a subtle
+        // incompatibility in the streaming format that the SDK rejects but
+        // curl accepts (possibly: missing system_fingerprint field, chunk
+        // ordering, or undici/fetch SSE parser requirements).
         skip_reason: Some(
-            "BYOK mode connects to mock server but response parsing fails; \
-             mock server Chat Completions streaming format needs refinement",
+            "BYOK mode connects but Copilot's Node.js OpenAI SDK rejects the \
+             SSE stream with 'Response was interrupted due to a server error'. \
+             The stream is valid per curl; likely a subtle SDK-specific format \
+             requirement (system_fingerprint, chunk ordering, or Node.js \
+             undici/fetch SSE parser)",
         ),
     }
 }
@@ -941,6 +947,12 @@ fn goose_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        // Goose supports OpenAI-compatible providers (OPENAI_BASE_URL),
+        // but `ah goose` bails with "not yet implemented" because the
+        // Goose agent is not yet integrated into the ah-agents framework.
+        // The test detects this at runtime and skips gracefully.
+        // To enable: implement GooseAgent in ah-agents and wire it up
+        // in ah-cli/src/agent/start.rs (currently uses run_legacy_agent).
         skip_reason: None,
     }
 }
@@ -958,7 +970,17 @@ fn amp_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
-        skip_reason: None,
+        // Amp uses AMP_URL to connect to the Amp *service* (not the LLM).
+        // The Amp service proxies LLM traffic internally; there is no way
+        // to redirect the LLM endpoint to our mock server via env vars.
+        // Amp does not support OPENAI_BASE_URL or similar overrides for
+        // the underlying LLM provider. AMP_API_KEY authenticates against
+        // the Amp service, not an LLM provider.
+        skip_reason: Some(
+            "Amp uses AMP_URL for the Amp service, not the LLM endpoint. \
+             There is no env var to redirect LLM traffic to the mock server. \
+             Amp authenticates against its own service which proxies LLM calls.",
+        ),
     }
 }
 
@@ -996,13 +1018,23 @@ fn qwen_config() -> AgentTestConfig {
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/qwen_all_events.yaml",
         mock_agent_type: "qwen",
-        // Qwen likely uses OpenAI-compatible env vars
+        // Qwen supports --openai-base-url and --openai-api-key flags for
+        // OpenAI-compatible mode, which should work with our mock server.
         api_base_env: "OPENAI_BASE_URL",
         api_base_path_suffix: "",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        // `ah qwen` bails with "not yet implemented" because the Qwen agent
+        // is not yet integrated into the ah-agents framework. The test
+        // detects this at runtime and skips gracefully.
+        // NOTE: The Qwen binary itself supports --openai-base-url and
+        // --openai-api-key for OpenAI-compatible mode. Once a QwenAgent is
+        // implemented in ah-agents (similar to OpenCode), these flags can
+        // redirect LLM traffic to the mock server and the test should work.
+        // To enable: implement QwenAgent in ah-agents and wire it up in
+        // ah-cli/src/agent/start.rs (currently uses run_legacy_agent).
         skip_reason: None,
     }
 }

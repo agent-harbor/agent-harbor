@@ -97,7 +97,7 @@ timeline:
       toolCallId: opencode-read-config
       args:
         path: 'Cargo.toml'
-        offset: 0
+        offset: 1
         limit: 30
       result: |
         [package]
