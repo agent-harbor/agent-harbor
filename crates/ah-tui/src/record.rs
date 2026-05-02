@@ -1319,9 +1319,24 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Forward CommandEnd events from the bridge to the main event loop via
     // an mpsc channel so we can trigger snapshots without holding a borrow
     // on the broadcast receiver inside tokio::select!.
-    let (cmdtrace_snapshot_tx, mut cmdtrace_snapshot_rx) =
+    let (_cmdtrace_snapshot_tx, mut cmdtrace_snapshot_rx) =
         mpsc::unbounded_channel::<CmdTraceSnapshotRequest>();
     tokio::spawn(async move {
+        // TODO: Shim-triggered snapshots are wired but currently disabled.
+        //
+        // The shim captures EVERY process exit in the tree (shells, interpreters,
+        // git internals, etc.), producing hundreds of spurious snapshots. The
+        // AHR-Event-Fusion spec defines a hooks_available policy:
+        //   - When hooks available (Claude, OpenCode): suppress shim snapshots
+        //   - When hooks unavailable: shim snapshots are the only trigger
+        //
+        // To properly enable shim snapshots we need:
+        //   1. Correlation with LLM API expected events (tool_use_id matching)
+        //   2. Depth tracking (only snapshot direct children of the agent process)
+        //   3. The hooks_available flag from the agent configuration
+        //
+        // For now, the bridge runs and logs events for debugging, but does NOT
+        // trigger snapshots. Agents use their native hook mechanisms instead.
         loop {
             match cmdtrace_event_rx.recv().await {
                 Ok(CoreSessionEvent::CommandEnd {
@@ -1332,13 +1347,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     debug!(
                         execution_id = %execution_id,
                         exit_code = ?exit_code,
-                        "CommandEnd received from shim — requesting snapshot"
+                        "CommandEnd received from shim (snapshot triggering disabled, \
+                         see AHR-Event-Fusion.md for correlation requirements)"
                     );
-                    let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
+                    // Snapshot triggering intentionally disabled — see TODO above.
+                    // When enabled, this would send:
+                    // let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
                 }
                 Ok(_) => {
-                    // Other event types (CommandStart, CommandChunk, FileWrite) —
-                    // not used for snapshot triggering.
+                    // Other event types (CommandStart, CommandChunk) — logged for debugging.
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     warn!(skipped = n, "Command trace event receiver lagged");

@@ -2,6 +2,12 @@
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
 expression: normalized
 ---
+  e                                                                                                                     
+  [TIMESTAMP]  INFO ah_command_trace_shim::core: Shim Ready state established                           
+  [TIMESTAMP]  INFO ah_command_trace_shim::core: shim log message Command trace client initialized (    
+  self-reported)                                                                                                        
+  [TIMESTAMP]  INFO ah_command_trace_shim::platform::macos: [ah-command-trace-shim] Shim initialized    
+   with hooks (self-reported)                                                                                           
   Performing one time database migration, may take a few minutes...                                                     
   Database migration complete.                                                                                          
                                                                                                                         
@@ -33,12 +39,6 @@ expression: normalized
                                                                                                                         
 ▶ ← Write src/strings.rs                                                                                                
   Wrote file successfully.                                                                                              
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
                                                                                                                         
                                                                                                                         
   Scroll: [N]/[N] • Snapshots: 2 • Last snapshot at line [N] • NORMAL

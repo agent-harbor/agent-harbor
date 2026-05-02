@@ -133,10 +133,20 @@ fn normalize_screen(content: &str) -> String {
         .to_string();
     // Wrapped temp path fragments: when a long temp path wraps to the next
     // line, only the tail (e.g., "rZ/workspace") appears. Normalize any
-    // short alphanum fragment followed by /workspace.
+    // short alphanum fragment followed by /workspace or /cmdtrace.sock.
     s = regex::Regex::new(r"\b[a-zA-Z0-9]{2}/workspace\b")
         .unwrap()
         .replace_all(&s, "[TMP]/workspace")
+        .to_string();
+    // Command trace socket paths (contain temp dir + cmdtrace.sock)
+    s = regex::Regex::new(r"[^\s]*cmdtrace\.sock")
+        .unwrap()
+        .replace_all(&s, "[CMDTRACE_SOCKET]")
+        .to_string();
+    // Wrapped /var/folders fragments (line break inside the path)
+    s = regex::Regex::new(r"\b[a-zA-Z0-9]{10,}/T/[^\s]+")
+        .unwrap()
+        .replace_all(&s, "[TMPPATH_CONT]")
         .to_string();
     // Scroll position varies with terminal content
     s = regex::Regex::new(r"Scroll: \d+/\d+")
