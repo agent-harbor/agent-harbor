@@ -869,6 +869,28 @@ pattern for the other four sites.
 - [x] N1d No regressions in the existing ACP test surface
       (`just test-rust-package ah-cli` baseline preserved).
 
+> **Independent review note (post-commit verification of `6cf77b5fd`):**
+> Verified the implementation routes events through the M9
+> `DaemonSessionClient` on the wire (`RegisterSession { session_id,
+last_event_seq: 0 }` followed by `SessionEventSeq` frames into the
+> daemon's `task_manager_sock`); the legacy `socket_path` parameter is
+> retained for call-site compatibility but unused. Exactly one
+> `TODO(M9-followup)` marker remains in `acp_client.rs` (line 1850, for
+> `spawn_command_trace_forwarder`, deferred to M13b). The two new tests
+> `forwarder_routes_thought_events_into_daemon_events_ahr` and
+> `forwarder_routes_terminal_raw_acp_status_into_daemon_events_ahr`
+> spin up an in-process daemon with a real `RecordingAggregator`, drive
+> the forwarder through synthetic events, read `events.ahr` via
+> `reconstruct_session_events`, and assert variant + content with
+> bounded 10s timeouts. Gates: clippy clean for `ah-cli`/`ah-daemon`/
+> `ah-tui`; `ah-cli` builds; `just test-rust-package ah-daemon` 25/25
+> (M11 baseline preserved); `cargo nextest run -p ah-tui --lib
+acp_client` 21/21 (including the two new tests); `just
+test-rust-package ah-tui` 1670 passed / 13 failed / 10 skipped, with
+> all 13 failures confirmed pre-existing environmental issues
+> (`mock-tui-dashboard` binary not pre-built; `manual-test-remote.py`
+> harness required) — none touched by M13a.
+
 ##### M13b — Migrate the remaining four producer sites
 
 Apply the M13a pattern to:
