@@ -21,6 +21,8 @@ use crate::viewer::{
     ViewerConfig, build_session_viewer_view_model, handle_mouse_click_for_view,
     launch_task_from_instruction, render_view_frame, update_row_metadata_with_autofollow,
 };
+use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
+use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::{
@@ -34,12 +36,14 @@ use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
 use std::collections::VecDeque;
 use std::env;
+use std::ffi::OsStr;
+use std::fs;
 use std::future;
 use std::io::{IsTerminal, Write};
 use std::mem::ManuallyDrop;
 use std::sync::Mutex;
 // no std::os::fd items needed currently
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -380,6 +384,89 @@ async fn setup_recorder_ipc_socket(
         .context("Failed to start IPC server")?;
 
     Ok((ipc_temp_dir, socket_path, ipc_server, ipc_rx))
+}
+
+/// Request from the command trace bridge forwarding task to trigger a snapshot
+/// in the main event loop when a traced command completes.
+struct CmdTraceSnapshotRequest {
+    /// The shim's execution_id (command_id as string) for logging/correlation.
+    execution_id: String,
+}
+
+/// Locate the `libah_command_trace_shim` shared library for LD_PRELOAD injection.
+///
+/// Search order:
+/// 1. `AH_CMDTRACE_SHIM_PATH` env var (explicit override)
+/// 2. Next to the current executable
+/// 3. Parent directory, parent/lib, parent/deps
+/// 4. Cargo target directory (dev builds)
+fn find_command_trace_shim_lib() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    let mut search_dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            search_dirs.push(dir.to_path_buf());
+            if let Some(parent) = dir.parent() {
+                search_dirs.push(parent.to_path_buf());
+                search_dirs.push(parent.join("lib"));
+                search_dirs.push(parent.join("deps"));
+            }
+        }
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
+        search_dirs
+            .push(Path::new(manifest_dir).join("..").join("target").join(profile).join("deps"));
+    }
+
+    for dir in &search_dirs {
+        if let Some(found) = scan_dir_for_shim_lib(dir) {
+            return Some(found);
+        }
+    }
+
+    None
+}
+
+/// Scan a single directory for a shim `.so` / `.dylib` artifact.
+fn scan_dir_for_shim_lib(dir: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if name.starts_with("libah_command_trace_shim")
+            && (name.ends_with(".so") || name.ends_with(".dylib"))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Merge a shim path into an existing preload env variable, avoiding duplicates.
+fn prepend_preload_path(var: &str, shim_path: &Path) -> String {
+    let shim = shim_path.to_string_lossy();
+    let existing = std::env::var(var).unwrap_or_default();
+    if existing.split(':').any(|entry| entry == shim.as_ref()) {
+        return existing;
+    }
+    if existing.is_empty() {
+        shim.into_owned()
+    } else {
+        format!("{shim}:{existing}")
+    }
 }
 
 /// Session socket for follower terminals (passthrough mode).
@@ -1164,6 +1251,108 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         "AH_RECORDER_IPC_SOCKET set to: {:?}",
         env::var("AH_RECORDER_IPC_SOCKET")
     );
+
+    // ── Command Trace Bridge for shim-triggered snapshots ──────────────
+    //
+    // Start a CommandTraceServer so the interpose shim (LD_PRELOAD /
+    // DYLD_INSERT_LIBRARIES) can report CommandStart / CommandEnd events.
+    // On CommandEnd we trigger a filesystem snapshot — this makes snapshots
+    // work for ALL agents without per-agent hook/plugin code.
+    let cmdtrace_temp_dir =
+        tempfile::tempdir().context("Failed to create temp directory for command trace socket")?;
+    let cmdtrace_socket_path = cmdtrace_temp_dir.path().join("cmdtrace.sock");
+
+    // Create a broadcast channel for the bridge and subscribe before starting
+    // so we don't miss any events.
+    let (cmdtrace_event_tx, _) = broadcast::channel::<CoreSessionEvent>(256);
+    let mut cmdtrace_event_rx = cmdtrace_event_tx.subscribe();
+
+    let cmdtrace_bridge_config = CommandTraceBridgeConfig {
+        socket_path: cmdtrace_socket_path.clone(),
+    };
+    let _cmdtrace_bridge =
+        match CommandTraceBridge::start(cmdtrace_bridge_config, cmdtrace_event_tx).await {
+            Ok(bridge) => {
+                info!(
+                    socket_path = %cmdtrace_socket_path.display(),
+                    "Command trace bridge started for shim-triggered snapshots"
+                );
+                Some(bridge)
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "Failed to start command trace bridge; shim snapshots will be unavailable"
+                );
+                None
+            }
+        };
+
+    // Propagate AH_CMDTRACE_SOCKET and AH_CMDTRACE_ENABLED to child
+    // processes so the shim knows where to send events.
+    pty_config.env_vars.push((
+        "AH_CMDTRACE_SOCKET".into(),
+        cmdtrace_socket_path.to_string_lossy().into_owned(),
+    ));
+    pty_config.env_vars.push(("AH_CMDTRACE_ENABLED".into(), "1".into()));
+
+    // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
+    // shim is loaded into agent child processes. This is a no-op if the
+    // shim binary is not found (e.g. not built).
+    if let Some(shim_lib) = find_command_trace_shim_lib() {
+        let preload_var = if cfg!(target_os = "macos") {
+            "DYLD_INSERT_LIBRARIES"
+        } else {
+            "LD_PRELOAD"
+        };
+        let merged = prepend_preload_path(preload_var, &shim_lib);
+        pty_config.env_vars.push((preload_var.into(), merged));
+        debug!(
+            shim = %shim_lib.display(),
+            preload_var,
+            "Injecting command trace shim for child processes"
+        );
+    } else {
+        debug!("Command trace shim library not found; shim injection skipped");
+    }
+
+    // Forward CommandEnd events from the bridge to the main event loop via
+    // an mpsc channel so we can trigger snapshots without holding a borrow
+    // on the broadcast receiver inside tokio::select!.
+    let (cmdtrace_snapshot_tx, mut cmdtrace_snapshot_rx) =
+        mpsc::unbounded_channel::<CmdTraceSnapshotRequest>();
+    tokio::spawn(async move {
+        loop {
+            match cmdtrace_event_rx.recv().await {
+                Ok(CoreSessionEvent::CommandEnd {
+                    execution_id,
+                    exit_code,
+                    ..
+                }) => {
+                    debug!(
+                        execution_id = %execution_id,
+                        exit_code = ?exit_code,
+                        "CommandEnd received from shim — requesting snapshot"
+                    );
+                    let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
+                }
+                Ok(_) => {
+                    // Other event types (CommandStart, CommandChunk, FileWrite) —
+                    // not used for snapshot triggering.
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(skipped = n, "Command trace event receiver lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    debug!("Command trace event channel closed");
+                    break;
+                }
+            }
+        }
+    });
+    // Counter for shim-triggered snapshot IDs (start high to avoid collision
+    // with hook-triggered IDs which start from 0).
+    let mut shim_snapshot_id_counter: u64 = 1_000_000;
 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -2304,6 +2493,34 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         debug!("IPC command channel closed");
                         break;
                     }
+                }
+            }
+            // Process shim-triggered snapshots (CommandEnd from command trace bridge).
+            // Every top-level tool process exit detected by the interpose shim
+            // triggers a filesystem snapshot here, making snapshots agent-agnostic.
+            cmdtrace_req = cmdtrace_snapshot_rx.recv() => {
+                if let Some(req) = cmdtrace_req {
+                    let snapshot_id = shim_snapshot_id_counter;
+                    shim_snapshot_id_counter += 1;
+                    let ts_ns = ah_recorder::now_ns();
+                    let label = format!("shim-{}", req.execution_id);
+
+                    info!(
+                        snapshot_id,
+                        execution_id = %req.execution_id,
+                        "Shim-triggered snapshot on CommandEnd"
+                    );
+
+                    if let Err(e) = session.process_snapshot_event_with_correlation(
+                        snapshot_id,
+                        Some(&label),
+                        ts_ns,
+                        None, // tool_use_id: shim doesn't know the LLM tool_use_id
+                        0,    // observed_event_idx: not resolved by fusion buffer
+                    ) {
+                        error!(error = %e, "Failed to process shim-triggered snapshot");
+                    }
+                    needs_redraw = true;
                 }
             }
             // SIGHUP — sent by the kernel when the controlling terminal (tmux pane)
