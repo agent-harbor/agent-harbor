@@ -705,13 +705,50 @@ Acceptance checklist (M11):
 
 #### M12 — Tauri Tier-1 prototype (gated on M11 outcome)
 
-Conditional. Only proceeds if M11 measurements push the design toward
-Regime B (full daemon idle RSS materially above the Regime A threshold).
-Until then this milestone is parked.
+**Status (2026-05-02): Activated by M11 measurements; not yet
+implemented.** M11's `ah daemon footprint` returned cold ≈ 89 MiB,
+warm ≈ 94 MiB, post-load ≈ 94 MiB on a Linux debug build. Even with
+the customary 20–30 % release-build reduction this lands at roughly
+60–75 MiB — well above the "tens of MiB" threshold the spec
+([Auto-Daemonization.md](Auto-Daemonization.md) §_Memory footprint
+and idle strategy_) calls out as the Regime A boundary. The
+architecture therefore commits to **Regime B**: a small always-alive
+Tier-1 daemon hosting the global keyboard shortcut and the fast
+task-entry UI, plus the M1–M11 unified daemon as Tier-2 (spawned on
+demand, idles out aggressively).
 
-Scope, when activated: a small Tauri 2 binary (`crates/ah-tier1`) that
-pre-creates a hidden InstructionsCard window and shows it on a global
-shortcut. Includes a TTFP measurement harness. Reuses Solid components
-from `webui/app/`.
+Scope, when implemented: a small Tauri 2 binary (`crates/ah-tier1`)
+that pre-creates a hidden InstructionsCard window and shows it on a
+global shortcut, with a TTFP measurement harness across macOS, Linux
+(KDE/Hyprland/GNOME), and Windows. Reuses Solid components from
+`webui/app/`. The framework rationale is captured in
+[Auto-Daemonization.md](Auto-Daemonization.md) §_Framework selection
+for the fast task-entry UI_.
 
-Acceptance checklist (M12) — to be detailed if/when activated.
+This milestone is intentionally **left for a separate
+implementation pass** because (a) it is a multi-week, multi-OS GUI
+prototype with hardware-instrumented latency measurement that does
+not fit the single-pass milestone model used for M1–M11, and (b) its
+acceptance criteria need to be discussed and locked in with explicit
+team input before any implementation agent picks it up. Suggested
+follow-up acceptance breakdown for that future planning pass:
+
+- L1 New crate `crates/ah-tier1` with a Tauri 2 binary, system-tray
+  presence, and `tauri-plugin-global-shortcut`.
+- L2 Hidden window pre-created at `(-10000, -10000)`; shortcut
+  triggers `set_position` + `show` + `set_focus`.
+- L3 Frontend reuses the Solid InstructionsCard component from
+  `webui/app/` (multi-line textarea + autocomplete + agent selector +
+  repo/branch/options; per WebUI-PRD.md and TUI-PRD.md).
+- L4 macOS NSPanel via `tauri-nspanel` so the overlay floats over
+  fullscreen and does not steal menu-bar focus.
+- L5 Wayland portal-aware `global-hotkey` integration; documented
+  GNOME `gsettings` fallback.
+- L6 Tier-1 ↔ Tier-2 handoff: submitting the form calls
+  `ensure_daemon_running` (M3 helper) and forwards the task to the
+  daemon over the M4 RPC, then closes the window.
+- L7 TTFP measurement harness: a programmatic timer logs
+  hotkey-fired-to-first-paint per OS; results recorded for the
+  Regime B sign-off in Auto-Daemonization.md.
+- L8 Sub-50 MiB idle RSS target on macOS/Linux; sub-120 MiB on
+  Windows (the WebView2 floor).
