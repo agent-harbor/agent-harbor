@@ -610,16 +610,62 @@ export class LoopDriver {
     const context = this.createStrategyContext(decision);
 
     try {
-      // Execute the strategy
-      const result = await strategyImpl.execute(context);
+      // Outer restart loop — for the Curated Backlog Loop (CUSTOM strategy),
+      // a single strategy.execute() call drains up to `maxIterations` items
+      // from the backlog before returning. If the backlog still has open
+      // items at that point, the strategy returns success=true with
+      // decision=CONTINUE_DEVELOPMENT to signal it wants to be re-invoked
+      // against the same backlog file. This outer wrapper honors that signal
+      // up to a configurable cap, providing the anti-halting guarantee that
+      // is the whole point of Agent Harbor: the user starts the task once
+      // and the system keeps it running across as many fresh strategy
+      // invocations as needed.
+      //
+      // For other strategies, execute() runs once and we exit.
+      const isCuratedBacklog =
+        strategy === 'CUSTOM' && decision.customLoopConfig?.loopType !== undefined;
+      const outerMaxRestarts = isCuratedBacklog ? 8 : 1;
+      let restarts = 0;
+      let lastResult: Awaited<ReturnType<typeof strategyImpl.execute>> | null = null;
 
-      // Update state based on result
-      if (result.decision) {
-        // Supervisor decision is captured in result
+      while (restarts < outerMaxRestarts) {
+        lastResult = await strategyImpl.execute(context);
+
+        // Exit conditions:
+        // - Strategy says we're done (success or terminal failure)
+        // - Strategy was cancelled
+        // - Restart cap will be hit on next iteration
+        const wantsRestart =
+          isCuratedBacklog && lastResult.success && lastResult.decision === 'CONTINUE_DEVELOPMENT';
+        if (!wantsRestart) break;
+
+        restarts++;
+        if (this.isCancelled) break;
+        this.log(
+          `Curated-backlog outer restart ${restarts}/${outerMaxRestarts - 1}: ` +
+            `${lastResult.summary}`,
+        );
+
+        // Reset to running phase before re-entering the strategy. The strategy
+        // itself transitioned to 'paused' on its way out — we transition back
+        // here to make the restart visible in the phase history.
+        await this.transitionTo(
+          'implementation',
+          `Curated-backlog outer restart ${restarts}/${outerMaxRestarts - 1}`,
+        );
       }
 
-      // Note: Strategy handles its own transitions, so we don't need to
-      // transition here. The strategy will transition to 'completed' or 'failed'.
+      if (lastResult && lastResult.success && lastResult.decision === 'CONTINUE_DEVELOPMENT') {
+        // We hit the outer-restart cap with work still on the backlog.
+        // Surface as BLOCKED so the user knows manual attention is needed.
+        this.log(
+          `Curated-backlog reached outer-restart cap (${outerMaxRestarts}) ` +
+            `without draining backlog; surfacing as BLOCKED.`,
+        );
+        this.state.error =
+          'Curated-backlog: reached outer-restart cap without draining all open items';
+        await this.transitionTo('paused', 'Outer-restart cap reached; backlog still has items');
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.state.error = message;

@@ -66,3 +66,7 @@ export {
   getDecisionDescription,
   getNextPhaseForDecision,
 } from './supervisor-prompt.js';
+
+// Curated-backlog dispatch prompt (CUSTOM strategy)
+export type { CuratedBacklogPromptArgs } from './curated-backlog-prompt.js';
+export { renderCuratedBacklogPrompt } from './curated-backlog-prompt.js';

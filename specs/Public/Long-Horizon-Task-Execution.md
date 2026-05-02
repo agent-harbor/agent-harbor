@@ -726,54 +726,71 @@ For novel tasks requiring domain research before planning.
 
 ### CUSTOM LOOP Strategy
 
-For tasks that benefit from specialized iteration patterns. The Start-Up Agent can modify the loop driver implementation.
+For tasks that benefit from specialized iteration patterns: bug hunts, security audits, lint cleanups, migrations, spec validations, performance tuning, test-coverage drives — anything where the work decomposes into many small, mostly-independent units against a shared codebase.
 
-**Characteristics:**
+The default implementation is the **Curated Backlog Loop**, which supersedes the naive Ralph-Loop "repeat the same prompt" pattern with one that learns from prior iterations. Ralph Loop remains available as a degenerate sub-mode (no backlog file, fixed prompt every iteration) for the simplest cases, but Curated Backlog is recommended.
 
-- Start-Up Agent reviews example loop driver code
-- Can define custom `shouldContinue` and `onIterationEnd` logic
-- Supports bounded (max iterations) or unbounded loops
-- Useful for exploratory or repetitive tasks
+**Why a richer pattern than Ralph Loop:** Ralph Loop's strengths are real — fresh context per iteration, filesystem-as-state, objective verification — but it has no mechanism to accumulate insight across iterations. Each iteration re-discovers the codebase from zero. The Curated Backlog Loop preserves Ralph's strengths while adding a structured persistent file that:
 
-**The Ralph Loop Pattern:**
+- Lists open items the next iteration should pick from
+- Records completed iterations as numbered, append-only entries with commit SHAs and key decisions
+- Captures conventions discovered during the campaign (e.g. "pattern X works for panel migrations; see commit ABC")
+- Tracks per-mission-goal status so the picker can balance leverage
 
-A particularly effective custom loop is the "Ralph Loop" (also known as the iterative completion loop): repeat the same prompt until an objective verification condition passes. Each iteration starts with a fresh context — the agent reads the current project state from disk (lint output, test results, file listings), does one unit of work, and exits. The loop controller checks objective criteria (exit code, file count, test pass rate) to decide whether to continue, rather than trusting the agent's self-assessment of completion.
+This turns the loop from "repeat prompt N times" into "execute a curated, ratcheting plan whose state lives entirely in one file."
 
-This pattern is effective because:
+**Token-economics rationale:** the loop driver's per-iteration prompt is _output tokens_ (charged at full rate). The persistent file the agent reads is _input tokens_ (cheap, often cache-hit). Therefore the dispatcher prompt should be short and point at the file; the file accumulates context. Over a long campaign this is the difference between a small constant per-iteration cost and a linearly-growing prompt cost.
 
-- It sidesteps context window limits — each iteration is a fresh session
-- State management shifts from the LLM's memory to the filesystem
-- Verification is objective (did the tests pass?) not subjective (does the agent think it's done?)
-- It naturally handles large-scope tasks by breaking them into identical small units
+**The Curated Backlog file (`<workspace>/.ah/backlog.md`):**
 
-**Example custom loops:**
+A plain Markdown file with a few canonical sections that all curated-backlog loops share:
 
-- **Bug Hunt**: Iterate searching for bugs until none found
-- **Lint Cleanup**: Repeat "fix the next warning" until `lint` exits clean
-- **Migration**: Repeat "migrate the next file" until all files are converted
-- **Spec Validation**: Iterate checking spec compliance until all pass
-- **Performance Tuning**: Iterate optimizing until benchmark targets met
-- **Test Coverage**: Repeat "add tests for uncovered code" until coverage target reached
+- `# Mission` (section 0): per-goal objectives with one-line `STATUS:` lines. Picker uses this to balance work across goals.
+- `# Iterations` (numbered append-only entries `1.X`): each completed iteration appends a short entry citing the commit SHA(s), what was closed, what was discovered. This is the institutional memory.
+- `# Test status` (section 2): aggregate counts that change across iterations (passing / failing / skipped, by group).
+- `# Open items` (section 5): the picker's input. Each item has a leverage hint (e.g. "high — closes 3 tests", "medium — single panel migration"), and may have a closed-item reference for a worked-example commit.
+
+The schema is enforced by convention, not by code parsing — the loop reads sections 0/5 + recent iteration entries via `Read` with offset/limit (the file may grow to tens of thousands of tokens; section markers are grep-able).
+
+**Per-iteration loop:**
+
+1. **Pick** one item from section 5. Picker heuristics live in section 5's preamble (alternate work types, prefer high-leverage, cluster low-friction items).
+2. **Spawn** a fresh sub-session with a _short_ dispatcher prompt that tells it which item to work on and points at the relevant sections plus a worked-example commit SHA. The sub-session reads the file itself (input tokens, often cached).
+3. **Verify** cheaply: `git log --oneline @{u}..HEAD` confirms commits landed; `grep '^1\.X' .ah/backlog.md` confirms the iteration entry was appended.
+4. **Append** the new `1.X` entry to the backlog file (the sub-session does this; the loop driver verifies it happened).
+5. **Decide** continue/stop based on section 5 status, iteration count, and context budget.
+
+**Outer restart loop (anti-halting at the dispatcher level):**
+
+Even with the dispatcher reading the file each iteration, the _dispatcher session itself_ eventually fills its context window. The Curated Backlog Loop's distinguishing feature versus Ralph Loop is its **outer restart loop**: when the dispatcher session signals exhaustion (context budget exceeded, max-iteration cap reached, or graceful stop requested), the loop driver automatically spawns a fresh dispatcher session pointing at the same backlog file. The new dispatcher reads sections 0, 2, 5, and the most recent iteration entries — that is its handoff. Outer-loop termination is one of:
+
+- Section 5 empty (mission complete) → success
+- Outer-iteration cap reached (configurable) → blocked, surfaces to human
+- Explicit stop signal in the backlog file (`# Stop` directive) → controlled halt
+
+This restart pattern is what Agent Harbor exists to provide: the user starts the task once and the system keeps it running across as many fresh dispatcher sessions as needed, with no human-in-the-loop required to "kick it off again" between sessions. See [Agent Anti-Halting](Agent-Anti-Halting.md) for related anti-halting measures applied to individual agent sessions.
+
+**Strategy interface:**
 
 ```typescript
-// Example: Bug Hunt Custom Loop
-interface CustomLoop {
-  maxIterations?: number;
-  shouldContinue(iteration: number, result: IterationResult): Promise<boolean>;
-  getPrompt?(iteration: number, context: LoopContext): Promise<string>;
-}
+// CustomLoopConfig (existing) is extended with a "curated_backlog" loopType
+// that the Start-Up Agent can select. The strategy reads its working state
+// from the backlog file rather than from in-memory loop state.
 
-const bugHuntLoop: CustomLoop = {
-  maxIterations: 10,
-  async shouldContinue(iteration, result) {
-    return result.bugsFound > 0 && result.bugsFixed > 0;
-  },
-  async getPrompt(iteration, context) {
-    return `Iteration ${iteration}: Search for bugs in ${context.targetPath}.
-            Previous iteration found ${context.previousBugs} bugs.`;
-  },
-};
+interface CuratedBacklogConfig extends CustomLoopConfig {
+  loopType: 'curated_backlog';
+  backlogPath: string; // default: '.ah/backlog.md'
+  innerMaxIterations: number; // dispatcher iterations per session
+  outerMaxRestarts: number; // fresh dispatcher sessions per task
+  contextBudgetTokens?: number; // soft cap; restarts when exceeded
+}
 ```
+
+**Example campaign mappings:**
+
+- **Bug Hunt**: section 0 mission "find and fix bugs in <area>", section 5 seeded with "audit module X", "audit module Y". Each iteration picks one module, audits, files findings as new section-5 items.
+- **Lint Cleanup**: section 0 "drive lint to clean", section 5 enumerates lint groups. Iterations close groups; new findings (e.g. "ESLint rule Z has a class of false positives") become new entries.
+- **Migration Campaign**: section 0 enumerates target panels/files; section 5 lists each individually with leverage hints. Worked-example commits accumulate as the migration proceeds and accelerate later iterations dramatically.
 
 ### SPEC_WRITING Strategy
 
@@ -1050,6 +1067,29 @@ The long-horizon execution loop is driven by a simple state machine that launche
 │       - STOP_DEVELOPMENT → exit loop with failure                       │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
+
+### Learned-Context Supplement (Cross-Milestone Memory)
+
+The PLANNING strategy's milestone loop runs sequential milestones M1 → M2 → M3 → ... Each milestone's implementation agent receives the same template-based prompt with its specific milestone details substituted in. By default, nothing carries forward from one milestone to the next except commits in the workspace and the milestone file's checkbox state.
+
+Most non-trivial campaigns benefit from richer carry-forward: conventions established in M1 (file layout, commit message style, test patterns), worked-example commit SHAs, pitfalls encountered, and tactical guidance discovered during reviews. Re-deriving these from scratch in M2 wastes both tokens and elapsed time.
+
+**The Synthesizer phase:** after the supervisor marks a milestone `MILESTONE_COMPLETE` and before the next milestone's implementation phase begins, a short Synthesizer agent runs. Its inputs:
+
+- Git commits in the just-completed milestone's range (via `git log <prev>..<head>`)
+- The milestone's evidence directory (prompts, transcripts, review verdicts)
+- The milestone-file diff for the milestone's section
+- The current `.ah/learned-context.md` file (if it exists)
+
+Its output is a small Markdown file at `<workspace>/.ah/learned-context.md` with two sections: **`# Recent`** (the current and last 1–2 milestones, full detail) and **`# Archive`** (older milestones compressed to one line each: `M1: <one-line summary> — see commit <sha>`). The Synthesizer rolls entries from Recent to Archive on each pass.
+
+**Token-economics constraint:** the Synthesizer's prompt explicitly demands citations over paraphrase. Each Recent entry must reference commit SHAs and file paths; future implementation agents `git show` those SHAs as input tokens (often cached) rather than reading paraphrased prose embedded in the prompt as output tokens.
+
+**Injection point:** the implementation, coordinator, supervisor, and review prompts each render a `[STATIC base] [STATIC learned-context-as-of-last-milestone] [DYNAMIC current task]` cache layout. The learned-context block sits between the framework's static base (cached across all sessions) and the dynamic per-milestone content (charged at full rate). It is therefore static for the duration of one milestone — the cache is invalidated only at the milestone boundary when the Synthesizer rewrites the file.
+
+**Pruning policy:** the Synthesizer is responsible for keeping `.ah/learned-context.md` under a configurable size cap (default 10k tokens). When the cap is approached, the Synthesizer compresses older Recent entries to Archive form and drops Archive entries that no longer cite live commits. Because the Synthesizer is itself an LLM session, it can apply judgment about which entries are still load-bearing for the campaign — not just oldest-first eviction.
+
+**Configuration:** the learned-context phase is on by default for the PLANNING strategy. It can be disabled via `[loop_driver] learned_context = false` for tasks where carry-forward is not useful (e.g. very short milestone runs).
 
 ### Why ACP Instead of Simple Subprocess Execution?
 
@@ -1606,15 +1646,17 @@ Example tasks:
 - "Add support for WebAuthn passwordless authentication"
 
 ### 4. CUSTOM LOOP
-Tasks that benefit from specialized iteration patterns.
-- You may review and modify the loop driver implementation below
-- Define custom `shouldContinue` and `onIterationEnd` logic
-- Supports bounded (max iterations) or unbounded loops
+Tasks that decompose into many small, mostly-independent units against a shared codebase.
+- Default execution pattern is the Curated Backlog Loop: a persistent `.ah/backlog.md` file accumulates open items, completed iterations, and conventions discovered along the way
+- The dispatcher session reads sections 0/5 of the file and picks the next item; sub-sessions execute one item each
+- An outer restart loop spawns fresh dispatcher sessions when the current one fills its context window, until section 5 (open items) is empty
+- Pick this strategy when the task is a campaign of similar work units (audits, migrations, cleanups, drives) rather than a single feature implementation
 
 Example custom loops:
-- Bug Hunt: Iterate searching for bugs until none found
-- Spec Validation: Iterate checking spec compliance until all pass
-- Performance Tuning: Iterate optimizing until benchmark targets met
+- Bug Hunt: section 5 enumerates modules to audit; iterations close one each
+- Migration Campaign: section 5 lists files/panels; worked-example commits from early iterations accelerate later ones
+- Spec Validation: section 5 lists specs to verify; failures spawn new section-5 entries
+- Performance Tuning: section 5 lists hotspots; commits track before/after benchmarks
 
 ### 5. SPEC_WRITING
 New products or complex features requiring comprehensive specification before implementation.
@@ -2051,6 +2093,60 @@ While the Team Lead orchestrates the process, the system enforces a final integr
 | [Corner Cases](Code-Review-Agents/Corner-Cases-Reviewer.md)                     | Real-world assumptions       | Warn        | Time, filesystem, network, encoding assumptions                        |
 | [Accessibility](Code-Review-Agents/Accessibility-Reviewer.md)                   | UI/TUI a11y                  | Warn        | Keyboard nav, screen reader, visual accessibility                      |
 
+### Process Meta-Reviewer (Per-Milestone Self-Critique)
+
+In addition to the code-focused reviewers above, the Coordinator may invoke a **Process Meta-Reviewer** that critiques _how the milestone was executed_, not the code itself. The meta-reviewer's outputs feed `.ah/process-observations.md`, which the Synthesizer (Learned-Context Supplement above) consumes when building cross-milestone memory.
+
+**Cache-friendly invocation pattern:** instead of spawning a fresh agent that has to re-read the milestone's transcripts and prompts, the meta-reviewer is invoked as a **follow-up message appended to the existing implementation session**. From ACP's perspective the implementation session has already exited; the meta-review reuses the session's transcript via cached prompt prefix and asks the agent to critique its own work. This saves the cost of re-uploading the transcript to a fresh agent and is the dominant cost-saving for this reviewer type — full-transcript re-reads would otherwise dwarf the value the meta-reviewer adds.
+
+**Automated metrics input:** alongside the appended-message critique, the loop driver computes objective metrics from the implementation session's transcript and includes them as structured input to the meta-reviewer:
+
+| Metric                                         | Signal                                                                          |
+| ---------------------------------------------- | ------------------------------------------------------------------------------- |
+| Time to first edit                             | Long → likely too much exploration before action; prompt may lack file pointers |
+| Failed tool invocations (count + dedup'd list) | High → tool documentation gaps or wrong-tool habits                             |
+| Repeated identical/near-identical tool calls   | High → agent is confused or backtracking                                        |
+| Time to first build / test run                 | Long → verification not prioritized; consider stronger build-first instruction  |
+| Total elapsed wall-clock                       | Cross-milestone trend; rising → growing complexity or prompt drift              |
+| Context-token utilization                      | High → prompt is bloated or session is too long                                 |
+
+The metrics layer is implemented in the loop driver itself (no LLM cost) and is delivered to the meta-reviewer as a short structured block. The meta-reviewer can then weigh objective signal against its qualitative assessment of the transcript.
+
+**Output schema:** the meta-reviewer emits the same JSON envelope as other reviewers (per the [Shared Review Harness](Code-Review-Agents/Shared-Review-Harness.md)) but with a `process_observations` payload:
+
+```json
+{
+  "verdict": "advisory",
+  "process_observations": {
+    "what_worked": [
+      "The worked-example commit pointer in the prompt let me skip codebase exploration."
+    ],
+    "what_did_not": [
+      "I spent 4 minutes searching for X — the prompt should have named src/path/to/X."
+    ],
+    "metrics_summary": "Time-to-first-edit 3:21 (high). 7 failed reads, 4 unique paths. 0 build runs.",
+    "suggested_prompt_edits": [
+      "Add a 'File map' section to the implementation prompt naming X, Y, Z.",
+      "Promote the Test-Co-Location-Convention pointer above the worked-example commit."
+    ]
+  }
+}
+```
+
+**Verdict:** the meta-reviewer is **advisory only** — its `verdict` is always `advisory` and never blocks milestone advancement. Its observations accumulate in `.ah/process-observations.md` for the Synthesizer (and optionally the end-of-task Prompt Distiller) to consume.
+
+**Configuration:** the process meta-reviewer is on by default for the PLANNING strategy. It can be disabled via `[loop_driver] process_meta_review = false`.
+
+### Prompt Distiller (Opt-in, End-of-Task)
+
+For Agent Harbor framework developers refining the loop driver's prompt templates: at end-of-task, an optional **Prompt Distiller** agent reads `.ah/process-observations.md` (accumulated across all milestones), the milestone-file diff, and the implementation prompt templates themselves. It produces a draft pull request against the prompt template files (`packages/loop-driver/src/prompts/*.ts` and the equivalent Rust fallback in `crates/loop-driver-poc/src/prompt.rs`) with suggested edits.
+
+**Output:** a branch in the agent-harbor repo plus a Markdown rationale document. Never auto-merged. Intended for the maintainers of the framework, not for end-user task runs.
+
+**Configuration:** opt-in via `[loop_driver] prompt_distiller = true` in `ah.toml`. Default off. When enabled, also requires a writable agent-harbor checkout path in `[loop_driver] framework_repo_path`.
+
+**Why opt-in:** the distiller's edits are general-purpose framework changes whose value depends entirely on having an actual agent-harbor working tree to PR against. Most end users have neither — turning this on by default would add noise to every task run for negligible benefit to anyone but framework maintainers.
+
 ### Spec Review Agents (SPEC_WRITING Strategy)
 
 During the SPEC_WRITING strategy, a different set of review agents critically assess the generated specifications. These agents focus on specification quality rather than code quality.
@@ -2341,6 +2437,34 @@ security_review = "sonnet"
 code_quality = "haiku"
 performance_review = "haiku"
 idiom_review = "haiku"
+
+[loop_driver]
+# Carry conventions, worked-example commits, and pitfalls forward across milestones via .ah/learned-context.md
+learned_context = true
+
+# Maximum size of the learned-context file before the Synthesizer compresses older entries
+learned_context_max_tokens = 10000
+
+# Run a process meta-reviewer (appended-message + automated metrics) per milestone
+process_meta_review = true
+
+# Off by default. When true, an end-of-task agent suggests edits to the framework's prompt templates.
+# Requires a writable agent-harbor checkout; intended for framework maintainers only.
+prompt_distiller = false
+framework_repo_path = ""
+
+[loop_driver.curated_backlog]
+# Path to the persistent backlog file (relative to workspace root)
+backlog_path = ".ah/backlog.md"
+
+# Maximum dispatcher iterations within a single dispatcher session before requesting an outer restart
+inner_max_iterations = 15
+
+# Maximum fresh dispatcher sessions per task before surfacing as blocked
+outer_max_restarts = 8
+
+# Soft cap on context-token utilization; dispatcher requests an outer restart when exceeded
+context_budget_tokens = 600000
 
 [research]
 # Enable research integration

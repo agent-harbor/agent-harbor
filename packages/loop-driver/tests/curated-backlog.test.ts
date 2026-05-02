@@ -1,0 +1,250 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * Tests for the Curated Backlog Loop strategy. The hot spot is the backlog
+ * parser — section detection, open-item extraction, and iteration-number
+ * tracking — since the rest of the strategy is plumbing around it.
+ */
+
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { mkdtemp, writeFile, rm, readFile, access } from 'node:fs/promises';
+import * as path from 'node:path';
+import * as os from 'node:os';
+
+import { CuratedBacklogStrategy } from '../src/strategies/curated-backlog.js';
+import { renderCuratedBacklogPrompt } from '../src/prompts/curated-backlog-prompt.js';
+import { getStrategy, isStrategyImplemented } from '../src/strategies/index.js';
+
+describe('CuratedBacklogStrategy.parseBacklog', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'curated-backlog-test-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('parses mission, open items, and iteration numbers from a fresh backlog', async () => {
+    const backlogPath = path.join(tmpDir, 'backlog.md');
+    await writeFile(
+      backlogPath,
+      `# Curated Backlog: bug_hunt
+
+# Section 0 — Mission
+
+Sweep the auth module for vulnerabilities.
+
+STATUS: in_progress.
+
+# Section 5 — Open Items
+
+## 5.1 Audit token validation
+
+Look for missing nonce checks. Worked example: commit \`abc1234\` shows the
+right pattern.
+Leverage: high.
+
+## 5.2 Audit session expiry
+
+Enumerate all session-creation sites.
+Leverage: medium.
+
+# Iterations
+
+## 1.1 First sweep — entry-point coverage
+
+Closed by commits \`def5678\`, \`ghi9012\`. 3/3 entry points covered.
+
+## 1.2 Token expiry follow-up
+
+Closed by commit \`jkl3456\`.
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const parsed = await strategy.parseBacklog(backlogPath);
+
+    expect(parsed.mission).toContain('Sweep the auth module');
+    expect(parsed.mission).toContain('STATUS: in_progress.');
+    expect(parsed.openItems).toHaveLength(2);
+    expect(parsed.openItems[0]?.id).toBe('5.1');
+    expect(parsed.openItems[0]?.title).toBe('Audit token validation');
+    expect(parsed.openItems[0]?.workedExampleSha).toBe('abc1234');
+    expect(parsed.openItems[1]?.id).toBe('5.2');
+    expect(parsed.openItems[1]?.workedExampleSha).toBeUndefined();
+
+    expect(parsed.highestIterationNumber).toBe(2);
+    expect(parsed.recentIterationNumbers).toEqual(['1.2', '1.1']);
+  });
+
+  it('treats an empty section 5 as mission complete (no open items)', async () => {
+    const backlogPath = path.join(tmpDir, 'backlog.md');
+    await writeFile(
+      backlogPath,
+      `# Curated Backlog: lint_cleanup
+
+# Section 0 — Mission
+
+Drive lint to clean.
+
+# Section 5 — Open Items
+
+# Iterations
+
+## 1.1 All warnings closed
+
+Closed by commit \`zzz9999\`. lint exits 0.
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const parsed = await strategy.parseBacklog(backlogPath);
+
+    expect(parsed.openItems).toHaveLength(0);
+    expect(parsed.highestIterationNumber).toBe(1);
+  });
+
+  it('returns 0 highestIterationNumber when no iterations have been recorded', async () => {
+    const backlogPath = path.join(tmpDir, 'backlog.md');
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Fresh campaign.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const parsed = await strategy.parseBacklog(backlogPath);
+
+    expect(parsed.openItems).toHaveLength(1);
+    expect(parsed.highestIterationNumber).toBe(0);
+    expect(parsed.recentIterationNumbers).toEqual([]);
+  });
+});
+
+describe('renderCuratedBacklogPrompt', () => {
+  it('points the agent at the backlog file with the picked item id', () => {
+    const prompt = renderCuratedBacklogPrompt({
+      userPrompt: 'Find SQL injection bugs',
+      backlogRelPath: '.ah/backlog.md',
+      nextIterationId: '1.5',
+      pickedItem: {
+        id: '5.3',
+        title: 'Audit query builders',
+        body: 'Check for unparameterized SQL.',
+      },
+      recentIterationNumbers: ['1.4', '1.3'],
+    });
+
+    expect(prompt).toContain('5.3');
+    expect(prompt).toContain('1.5');
+    expect(prompt).toContain('.ah/backlog.md');
+    expect(prompt).toContain('Audit query builders');
+    expect(prompt).toContain('1.4, 1.3');
+    expect(prompt).toContain('Find SQL injection bugs');
+  });
+
+  it('includes the worked-example git show hint when a SHA is present', () => {
+    const prompt = renderCuratedBacklogPrompt({
+      userPrompt: 'Migrate panels',
+      backlogRelPath: '.ah/backlog.md',
+      nextIterationId: '1.2',
+      pickedItem: {
+        id: '5.1',
+        title: 'Migrate Foo panel',
+        body: 'See the build panel migration.',
+        workedExampleSha: 'cafebabe',
+      },
+      recentIterationNumbers: ['1.1'],
+    });
+
+    expect(prompt).toContain('git show cafebabe');
+    expect(prompt).toContain('BEFORE writing any code');
+  });
+
+  it('omits the worked-example block heading when no SHA is set', () => {
+    const prompt = renderCuratedBacklogPrompt({
+      userPrompt: 'Audit',
+      backlogRelPath: '.ah/backlog.md',
+      nextIterationId: '1.1',
+      pickedItem: { id: '5.1', title: 'First item', body: 'Body.' },
+      recentIterationNumbers: [],
+    });
+
+    expect(prompt).not.toContain('## Worked example');
+    expect(prompt).not.toContain('BEFORE writing any code');
+  });
+});
+
+describe('strategy registry', () => {
+  it('reports CUSTOM as implemented now that the curated-backlog strategy is wired', () => {
+    expect(isStrategyImplemented('CUSTOM')).toBe(true);
+  });
+
+  it('returns a CuratedBacklogStrategy instance for CUSTOM', () => {
+    const strategy = getStrategy('CUSTOM');
+    expect(strategy).toBeInstanceOf(CuratedBacklogStrategy);
+    expect(strategy.name).toBe('CUSTOM');
+  });
+});
+
+describe('CuratedBacklogStrategy.ensureBacklogFile', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'curated-backlog-init-test-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('seeds a backlog file from the user prompt when none exists', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    const strategy = new CuratedBacklogStrategy();
+    // ensureBacklogFile is private; exercise via parseBacklog after a manual init call
+    // through the public surface — we call the private method directly via bracket access
+    // for test purposes only.
+
+    await (strategy as any).ensureBacklogFile(
+      backlogPath,
+      'Audit the codebase for memory leaks across all modules',
+      undefined,
+    );
+
+    await access(backlogPath); // throws if missing
+    const text = await readFile(backlogPath, 'utf8');
+    expect(text).toContain('# Section 0 — Mission');
+    expect(text).toContain('# Section 5 — Open Items');
+    expect(text).toContain('# Section 6 — Picker Heuristics');
+    expect(text).toContain('# Iterations');
+    expect(text).toContain('memory leaks');
+  });
+
+  it('does not overwrite an existing backlog file', async () => {
+    const backlogPath = path.join(tmpDir, 'existing.md');
+    const original = '# Section 0 — Mission\n\nKeep this content.\n';
+    await writeFile(backlogPath, original, 'utf8');
+    const strategy = new CuratedBacklogStrategy();
+
+    await (strategy as any).ensureBacklogFile(backlogPath, 'something else', undefined);
+
+    const text = await readFile(backlogPath, 'utf8');
+    expect(text).toBe(original);
+  });
+});
