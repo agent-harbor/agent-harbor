@@ -855,21 +855,24 @@ fn gemini_config() -> AgentTestConfig {
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/gemini_all_events.yaml",
         mock_agent_type: "gemini",
-        // Gemini doesn't support custom API base URL via env var yet,
-        // but we set GEMINI_API_KEY for authentication
-        api_base_env: "GEMINI_API_BASE",
+        // Gemini CLI reads GOOGLE_GEMINI_BASE_URL to redirect API traffic
+        api_base_env: "GOOGLE_GEMINI_BASE_URL",
         api_base_path_suffix: "",
         api_key_env: "GEMINI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
-        // Gemini CLI does not support custom API base URL. The agent's
-        // prepare_launch() explicitly skips api_server with a warning:
-        // "Custom API server is not supported yet". All LLM requests go
-        // directly to Google's APIs, so we cannot intercept them with a
-        // mock server.
+        // Gemini CLI can redirect API traffic via GOOGLE_GEMINI_BASE_URL,
+        // but uses the native Gemini API format (v1beta/models/{model}:
+        // streamGenerateContent?alt=sse), not OpenAI/Anthropic format.
+        // The mock server only handles OpenAI (/v1/chat/completions,
+        // /v1/responses) and Anthropic (/v1/messages) routes. Adding
+        // Gemini API format support to the mock server is required before
+        // this test can work end-to-end.
         skip_reason: Some(
-            "Gemini CLI does not support custom API base URL; all requests \
-             go to Google's APIs and cannot be redirected to a mock server",
+            "Gemini CLI uses native Google GenAI API format (v1beta/models/ \
+             {model}:streamGenerateContent), but the mock server only handles \
+             OpenAI and Anthropic API formats. GOOGLE_GEMINI_BASE_URL can \
+             redirect traffic, but the mock server needs Gemini API routes.",
         ),
     }
 }

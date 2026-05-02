@@ -545,13 +545,18 @@ impl AgentExecutor for GeminiAgent {
 
         cmd.current_dir(&config.working_dir);
 
-        // Add custom API server if specified
-        // Note: Gemini CLI might use different environment variables than OpenAI
-        // Research needed: GEMINI_API_BASE or similar
-        if let Some(_api_server) = &config.api_server {
-            // Skipping for now, as my research on Gemini's `--proxy` flag concluded
-            // with bad behavior of gemini when using custom API servers
-            warn!("Custom API server is not supported yet");
+        // Set custom API server via GOOGLE_GEMINI_BASE_URL env var.
+        // The Gemini CLI's Google GenAI SDK reads this env var to override
+        // the default base URL (https://generativelanguage.googleapis.com/).
+        // Note: The Gemini API format (v1beta/models/{model}:streamGenerateContent)
+        // differs from OpenAI/Anthropic formats, so the target server must
+        // speak the native Gemini API protocol.
+        if let Some(api_server) = &config.api_server {
+            info!(
+                "Setting GOOGLE_GEMINI_BASE_URL to custom API server: {}",
+                api_server
+            );
+            cmd.env("GOOGLE_GEMINI_BASE_URL", api_server);
         }
 
         // Add API key based on authentication type from settings.json
