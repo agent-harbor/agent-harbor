@@ -693,10 +693,13 @@ Auto-Daemonization.md §_Memory footprint and idle strategy_.
 
 Acceptance checklist (M11):
 
-- [ ] K1 `ah daemon footprint --json` produces a JSON object with
+- [x] K1 `ah daemon footprint --json` produces a JSON object with
       `rss_bytes`, `fds`, `threads`, `idle_cpu_pct` keys at each of
-      `cold`, `warm`, `post_load`.
-- [ ] K2 Smoke test verifies the command runs, exits 0, and produces JSON
+      `cold`, `warm`, `post_load`. The daemon under measurement spawns
+      with the full surface (REST + ACP + task-manager + tray feed +
+      `webui.pid` shim) so the numbers are representative of a real
+      Regime B daemon and can drive the Regime A vs B decision.
+- [x] K2 Smoke test verifies the command runs, exits 0, and produces JSON
       that round-trips through serde.
 - [ ] K3 `just check` and `just test-rust` pass.
 
