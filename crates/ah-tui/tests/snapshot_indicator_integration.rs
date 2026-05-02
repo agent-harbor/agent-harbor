@@ -175,6 +175,8 @@ struct AgentTestConfig {
     api_key: &'static str,
     /// Additional env vars for the agent
     extra_env: Vec<(&'static str, &'static str)>,
+    /// Model to pass via --model flag (if the agent requires explicit model selection)
+    model: Option<&'static str>,
     /// If set, the test is skipped with this message before starting any
     /// infrastructure. Used for agents that fundamentally cannot work with
     /// mock LLM servers (e.g. require real authentication, don't support
@@ -332,6 +334,10 @@ impl TestHarness {
         ];
         if needs_non_interactive {
             args_vec.push("--non-interactive".to_string());
+        }
+        if let Some(model) = config.model {
+            args_vec.push("--model".to_string());
+            args_vec.push(model.to_string());
         }
         args_vec.push("Create a file named test.txt with content hello".to_string());
         let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
@@ -768,6 +774,7 @@ fn claude_config() -> AgentTestConfig {
         api_key_env: "ANTHROPIC_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
+        model: None,
         skip_reason: None,
     }
 }
@@ -791,6 +798,7 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_API_KEY", "test-key-main_agent"),
             ("CODEX_QUIET_MODE", "1"),
         ],
+        model: None,
         // Codex connects to the mock server and executes tools successfully
         // (verified: apply_patch creates files, exec_command runs shell
         // commands). However, snapshots cannot be triggered because:
@@ -840,6 +848,7 @@ fn copilot_config() -> AgentTestConfig {
             // A model name is required for BYOK mode
             ("COPILOT_MODEL", "gpt-4"),
         ],
+        model: None,
         // BYOK mode connects to mock server successfully, but Copilot's
         // OpenAI streaming parser rejects the mock server's response format.
         // Need to fix the mock server's Chat Completions SSE streaming to
@@ -864,6 +873,7 @@ fn gemini_config() -> AgentTestConfig {
         api_key_env: "GEMINI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
+        model: None,
         // Gemini CLI can redirect API traffic via GOOGLE_GEMINI_BASE_URL,
         // but uses the native Gemini API format (v1beta/models/{model}:
         // streamGenerateContent?alt=sse), not OpenAI/Anthropic format.
@@ -895,6 +905,7 @@ fn cursor_config() -> AgentTestConfig {
         api_key_env: "CURSOR_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
+        model: None,
         // Cursor CLI uses a protobuf/ConnectRPC protocol (aiserver.v1.
         // AiService with methods like StreamChat, StreamGenerate) over
         // HTTP/2, not standard OpenAI/Anthropic REST API. The mock server
@@ -929,6 +940,7 @@ fn goose_config() -> AgentTestConfig {
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
+        model: None,
         skip_reason: None,
     }
 }
@@ -945,6 +957,7 @@ fn amp_config() -> AgentTestConfig {
         api_key_env: "AMP_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
+        model: None,
         skip_reason: None,
     }
 }
@@ -958,7 +971,9 @@ fn opencode_config() -> AgentTestConfig {
         mock_agent_type: "opencode",
         // OpenCode sets both OPENAI_BASE_URL and ANTHROPIC_BASE_URL
         api_base_env: "OPENAI_BASE_URL",
-        api_base_path_suffix: "",
+        // OpenCode's OpenAI SDK appends "/responses" directly to the base URL,
+        // so we need to include "/v1" in the suffix (same as Codex).
+        api_base_path_suffix: "/v1",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![
@@ -967,15 +982,10 @@ fn opencode_config() -> AgentTestConfig {
             ("OPENCODE_API_KEY", "test-key-main_agent"),
             ("ANTHROPIC_API_KEY", "test-key-main_agent"),
         ],
-        // OpenCode uses ACP mode (JSON-RPC 2.0 over stdin/stdout) which
-        // produces structured protocol messages, not standard TUI output.
-        // The `ah opencode` wrapper runs `opencode acp` with piped I/O,
-        // so the session viewer never receives renderable TUI content.
-        // The mock server would need to speak JSON-RPC to interact with it.
-        skip_reason: Some(
-            "OpenCode uses ACP mode (JSON-RPC over stdio) which does not \
-             produce TUI output compatible with the snapshot indicator test",
-        ),
+        // OpenCode needs explicit model selection to use the OpenAI provider
+        // with the mock server. The format is "provider/model".
+        model: Some("openai/gpt-4o"),
+        skip_reason: None,
     }
 }
 
@@ -992,6 +1002,7 @@ fn qwen_config() -> AgentTestConfig {
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
+        model: None,
         skip_reason: None,
     }
 }

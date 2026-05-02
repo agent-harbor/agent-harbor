@@ -139,18 +139,22 @@ pub async fn prepare_session_opencode_home(
 
 /// OpenCode agent executor.
 ///
-/// This executor manages the lifecycle of the OpenCode CLI, supporting both native TUI mode
-/// and ACP (Agent Client Protocol) mode for programmatic interaction.
+/// This executor manages the lifecycle of the OpenCode CLI using the `opencode run`
+/// subcommand, which produces terminal output suitable for PTY recording and the
+/// session viewer overlay.
 ///
-/// ## ACP Mode
+/// ## Modes
 ///
-/// OpenCode's ACP mode (`opencode acp`) provides structured protocol messages via JSON-RPC 2.0
-/// over stdin/stdout, which is the recommended mode for automated testing and integration.
+/// - **`opencode run`** (default, used by this executor): Non-interactive CLI mode
+///   with formatted terminal output. Compatible with the AHR recorder.
+/// - **`opencode acp`** (used via `ah opencode --acp`): ACP mode with JSON-RPC 2.0
+///   over stdin/stdout. Routes through the ACP agent code path, not this executor.
 ///
 /// ## Environment Variables
 ///
 /// - `OPENCODE_API_KEY` - API key for authentication
-/// - `OPENCODE_MODEL` - Model to use (e.g., "anthropic/claude-3-5-sonnet")
+/// - `OPENAI_API_KEY` / `ANTHROPIC_API_KEY` - Provider-specific API keys
+/// - `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` - Custom API base URLs
 /// - `OPENCODE_CONFIG_CONTENT` - Inline JSON config (highest priority)
 pub struct OpenCode {
     binary_path: String,
@@ -197,6 +201,58 @@ impl OpenCode {
                 output
             )))
         }
+    }
+
+    /// Install a snapshot plugin into the workspace's `.opencode/plugin/` directory.
+    ///
+    /// This creates a TypeScript plugin that hooks into `tool.execute.after` events
+    /// to trigger filesystem snapshots after each tool execution, matching the
+    /// PostToolUse mechanism used by Claude Code and Codex.
+    async fn install_snapshot_plugin(
+        &self,
+        working_dir: &Path,
+        snapshot_cmd: &str,
+    ) -> AgentResult<()> {
+        let plugin_dir = working_dir.join(".opencode/plugin");
+        fs::create_dir_all(&plugin_dir).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create OpenCode plugin directory {:?}: {}",
+                plugin_dir, e
+            ))
+        })?;
+
+        // The plugin runs the snapshot command asynchronously after each tool
+        // execution. Errors are suppressed to avoid breaking the agent flow.
+        let plugin_content = format!(
+            r#"import type {{ Plugin }} from "@opencode-ai/plugin"
+
+const plugin: Plugin = async (input) => {{
+  return {{
+    "tool.execute.after": async (_input, _output) => {{
+      try {{
+        await Bun.$`{} 2>/dev/null || true`.quiet()
+      }} catch {{
+        // Suppress errors — snapshot is best-effort
+      }}
+    }},
+  }}
+}}
+
+export default plugin
+"#,
+            snapshot_cmd
+        );
+
+        let plugin_path = plugin_dir.join("ah-snapshot.ts");
+        fs::write(&plugin_path, plugin_content).await.map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write OpenCode snapshot plugin {:?}: {}",
+                plugin_path, e
+            ))
+        })?;
+
+        debug!("Installed OpenCode snapshot plugin at {:?}", plugin_path);
+        Ok(())
     }
 
     /// Read auth.json from the specified home directory.
@@ -297,11 +353,22 @@ impl AgentExecutor for OpenCode {
         // Prepare session directory and copy credentials
         prepare_session_opencode_home(&config.home_dir, config.copy_credentials).await?;
 
+        // Install PostToolUse snapshot hook as an OpenCode plugin if requested.
+        // OpenCode supports plugins in `.opencode/plugin/` that can hook into
+        // `tool.execute.after` events (equivalent to PostToolUse).
+        if let Some(snapshot_cmd) = &config.snapshot_cmd {
+            let full_snapshot_cmd = crate::snapshot::build_snapshot_command(snapshot_cmd);
+            self.install_snapshot_plugin(&config.working_dir, &full_snapshot_cmd).await?;
+        }
+
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        // OpenCode ACP mode uses "acp" subcommand for programmatic interaction
-        // This provides JSON-RPC 2.0 over stdin/stdout
-        cmd.arg("acp");
+        // Use `opencode run` subcommand for CLI execution with terminal output.
+        // This produces human-readable output compatible with PTY recording and
+        // the session viewer overlay. ACP mode (JSON-RPC over stdio) is only used
+        // when explicitly requested via `ah opencode --acp`, which routes through
+        // the ACP agent code path rather than this executor.
+        cmd.arg("run");
 
         // Set custom HOME directory
         cmd.env("HOME", &config.home_dir);
@@ -309,8 +376,8 @@ impl AgentExecutor for OpenCode {
         // Set current directory
         cmd.current_dir(&config.working_dir);
 
-        // Pass working directory explicitly to acp command
-        cmd.arg("--cwd");
+        // Pass working directory explicitly
+        cmd.arg("--dir");
         cmd.arg(&config.working_dir);
 
         // Add custom API server if specified
@@ -333,7 +400,8 @@ impl AgentExecutor for OpenCode {
 
         // Add model specification if provided
         if let Some(model) = &config.model {
-            cmd.env("OPENCODE_MODEL", model);
+            cmd.arg("--model");
+            cmd.arg(model);
         }
 
         // Add additional environment variables
@@ -341,11 +409,26 @@ impl AgentExecutor for OpenCode {
             cmd.env(key, value);
         }
 
-        // Configure stdio for piped I/O (ACP mode requires this)
+        // Configure stdio - inherit from parent for interactive mode (PTY),
+        // pipe for non-interactive scripting
         use std::process::Stdio;
-        cmd.stdin(Stdio::piped());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
+        if config.interactive {
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        } else {
+            cmd.stdin(Stdio::piped());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+        }
+
+        // Add the prompt as argument if provided
+        if let Some(prompt) = &config.prompt {
+            if !prompt.is_empty() {
+                cmd.arg("--");
+                cmd.arg(prompt);
+            }
+        }
 
         debug!("OpenCode command prepared successfully");
         Ok(cmd)

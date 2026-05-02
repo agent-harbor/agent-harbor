@@ -1204,12 +1204,13 @@ impl ToolProfiles {
 
     /// Initialize OpenCode tool mappings.
     fn initialize_opencode_tools(&mut self) {
-        // OpenCode tools
+        // OpenCode tools — OpenCode v1.x uses short tool names:
+        // bash, read, write, edit, glob, grep, task, webfetch, todowrite, skill, question
         let mut opencode_tools = std::collections::HashSet::new();
-        opencode_tools.insert("shell".to_string());
-        opencode_tools.insert("read_file".to_string());
-        opencode_tools.insert("write_file".to_string());
-        opencode_tools.insert("edit_file".to_string());
+        opencode_tools.insert("bash".to_string());
+        opencode_tools.insert("read".to_string());
+        opencode_tools.insert("write".to_string());
+        opencode_tools.insert("edit".to_string());
         opencode_tools.insert("glob".to_string());
         opencode_tools.insert("grep".to_string());
         self.valid_tools.insert(AgentSoftware::Opencode, opencode_tools);
@@ -1219,7 +1220,7 @@ impl ToolProfiles {
         opencode_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "shell".to_string(),
+                name: "bash".to_string(),
                 direct: true,
                 args_map: [
                     ("cmd".to_string(), "command".to_string()),
@@ -1234,7 +1235,7 @@ impl ToolProfiles {
         opencode_mappings.insert(
             "readFile".to_string(),
             ToolMapping {
-                name: "read_file".to_string(),
+                name: "read".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
@@ -1249,7 +1250,7 @@ impl ToolProfiles {
         opencode_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "write_file".to_string(),
+                name: "write".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
@@ -1266,7 +1267,7 @@ impl ToolProfiles {
         opencode_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "edit_file".to_string(),
+                name: "edit".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),

@@ -1,0 +1,44 @@
+---
+source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+expression: normalized
+---
+  Performing one time database migration, may take a few minutes...                                                     
+  Database migration complete.                                                                                          
+                                                                                                                        
+  > build · gpt-4o                                                                                                      
+                                                                                                                        
+  The project has four source files. Let me read the project                                                            
+  config to understand the dependencies.                                                                                
+                                                                                                                        
+  ✗ read failed                                                                                                         
+  Error: The read tool was called with invalid arguments: [                                                             
+    {                                                                                                                   
+      "expected": "string",                                                                                             
+      "code": "invalid_type",                                                                                           
+      "path": [                                                                                                         
+        "filePath"                                                                                                      
+      ],                                                                                                                
+      "message": "Invalid input: expected string, received undefined"                                                   
+    }                                                                                                                   
+  ].                                                                                                                    
+  Please rewrite the input so it satisfies the expected schema.                                                         
+                                                                                                                        
+  Good, the project uses regex and unicode-segmentation — I can                                                         
+  leverage those in the string helpers module. Let me search for                                                        
+  any existing string utility patterns in the codebase.                                                                 
+                                                                                                                        
+▶ ✱ Grep "fn.*str.*->.*String" in src/ · 0 matches                                                                      
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+  Scroll: [N]/[N] • Snapshots: 1 • Last snapshot at line [N] • NORMAL

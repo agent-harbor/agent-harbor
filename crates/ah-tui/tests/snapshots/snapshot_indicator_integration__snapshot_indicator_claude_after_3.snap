@@ -2,10 +2,10 @@
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
 expression: normalized
 ---
-▶                                                                                                                       
+                                                                                                                        
   ⏺ Created src/utils.rs. I notice I forgot to add a module-level                                                       
     example. Let me edit the file to add one.                                                                           
-                                                                                                                        
+▶                                                                                                                       
   ⏺ Update(src/utils.rs)                                                                                                
     ⎿  Added 7 lines                                                                                                    
          1  //! Utility functions for the example project.                                                              

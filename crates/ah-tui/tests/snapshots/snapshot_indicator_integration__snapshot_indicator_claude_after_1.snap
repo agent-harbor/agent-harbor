@@ -2,10 +2,10 @@
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
 expression: normalized
 ---
-▶                                                                                                                       
+                                                                                                                        
   ⏺ Created src/utils.rs. I notice I forgot to add a module-level                                                       
     example. Let me edit the file to add one.                                                                           
-                                                                                                                        
+▶                                                                                                                       
   ⏺ Update(src/utils.rs)                                                                                                
     ⎿  Added 7 lines                                                                                                    
          1  //! Utility functions for the example project.                                                              
@@ -19,10 +19,10 @@ expression: normalized
          9                                                                                                              
         10  use std::fmt;                                                                                               
         11                                                                                                              
-▶                                                                                                                       
+                                                                                                                        
   ⏺ Added module documentation with an example. Let me run                                                              
     clippy to make sure everything compiles cleanly.                                                                    
-                                                                                                                        
+▶                                                                                                                       
   ⏺ Bash(cargo clippy -- -D warnings 2>&1 | head -20)                                                                   
     ⎿  error: could not find `Cargo.toml` in `[TMPPATH]         
        [TMP]/workspace` or any parent directory                                                                            
