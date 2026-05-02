@@ -564,6 +564,7 @@ Leverage: high (unblocks the rest of the campaign).
 
     const args = [
       '--print',
+      '--verbose', // required when combining --print + --output-format=stream-json
       '--permission-mode',
       'bypassPermissions',
       '--output-format',
@@ -623,14 +624,30 @@ Leverage: high (unblocks the rest of the campaign).
         stderrBuf += chunk.toString('utf8');
       });
 
+      // Track whether WE killed the child (timeout) vs. it crashed on its
+      // own. If our timer fired, treat the session as cap-reached: the
+      // agent did real work up to that point and the iteration loop
+      // should chain into the next outer-restart so iteration 2 picks up
+      // from the modified backlog. Treating SIGTERM as failure was the
+      // single biggest reason a long unattended run never produced a
+      // second iteration.
+      let timedOutByUs = false;
       const timer = setTimeout(() => {
+        timedOutByUs = true;
         log(`[direct] timeout — killing claude after ${config.sessionTimeoutMs}ms`);
         child.kill('SIGTERM');
       }, config.sessionTimeoutMs);
 
       child.on('close', async (code: number | null) => {
         clearTimeout(timer);
-        finalStatus = code === 0 ? 'completed' : `failed (exit ${code})`;
+        // exit 143 = 128 + SIGTERM, which is also what we send.
+        const wasOurTimeout = timedOutByUs && (code === 143 || code === null);
+        finalStatus =
+          code === 0
+            ? 'completed'
+            : wasOurTimeout
+              ? 'timeout (cap reached, work-in-progress preserved)'
+              : `failed (exit ${code})`;
         if (stderrBuf) {
           log(`[direct] stderr: ${stderrBuf.slice(0, 500)}`);
         }
@@ -657,11 +674,21 @@ Leverage: high (unblocks the rest of the campaign).
           });
         }
 
-        resolve(
-          code === 0
-            ? { success: true, sessionId, events, finalStatus }
-            : { success: false, sessionId, error: stderrBuf || finalStatus, events, finalStatus },
-        );
+        // Treat OUR timeout as a soft cap-reached: any commits / backlog
+        // edits the agent landed before SIGTERM are durable, and the
+        // iteration loop chains into the outer-restart against the
+        // post-iteration state of the backlog.
+        if (code === 0 || wasOurTimeout) {
+          resolve({ success: true, sessionId, events, finalStatus });
+        } else {
+          resolve({
+            success: false,
+            sessionId,
+            error: stderrBuf || finalStatus,
+            events,
+            finalStatus,
+          });
+        }
       });
 
       child.on('error', (err: Error) => {
