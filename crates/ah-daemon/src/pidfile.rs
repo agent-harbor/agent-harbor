@@ -23,6 +23,8 @@ pub struct DaemonPidFile {
     pub control_sock: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rest: Option<RestEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_sock: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -162,6 +164,7 @@ mod tests {
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
             rest: None,
+            acp_sock: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         assert!(path.exists());
@@ -182,6 +185,24 @@ mod tests {
                 host: "127.0.0.1".into(),
                 port: 3001,
             }),
+            acp_sock: None,
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let parsed = read_pid_file(&path).unwrap();
+        assert_eq!(parsed, contents);
+    }
+
+    #[test]
+    fn pid_file_with_acp_sock_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let contents = DaemonPidFile {
+            pid: 4242,
+            version: "0.0.0-test".into(),
+            started_at: "2026-05-01T00:00:00Z".into(),
+            control_sock: PathBuf::from("/tmp/test.sock"),
+            rest: None,
+            acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -203,7 +224,27 @@ mod tests {
         std::fs::write(&path, raw).unwrap();
         let parsed = read_pid_file(&path).unwrap();
         assert!(parsed.rest.is_none());
+        assert!(parsed.acp_sock.is_none());
         assert_eq!(parsed.pid, 1);
+    }
+
+    /// A PID file with `rest` but no `acp_sock` (i.e. an M5-vintage file)
+    /// must still parse so older daemons remain discoverable.
+    #[test]
+    fn legacy_pid_file_without_acp_sock_still_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let raw = r#"{
+            "pid": 1,
+            "version": "0.0.0-test",
+            "started_at": "2026-05-01T00:00:00Z",
+            "control_sock": "/tmp/test.sock",
+            "rest": { "host": "127.0.0.1", "port": 3001 }
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+        let parsed = read_pid_file(&path).unwrap();
+        assert!(parsed.acp_sock.is_none());
+        assert!(parsed.rest.is_some());
     }
 
     #[test]
