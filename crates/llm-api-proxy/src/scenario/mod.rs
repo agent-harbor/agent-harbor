@@ -2557,11 +2557,77 @@ impl ScenarioSession {
                     sse_events.push(format!("data: {}\n\n", chunk));
                 }
 
+                // Stream tool calls if present (OpenAI streaming format)
+                // Each tool call is sent as delta chunks with tool_calls array.
+                // First chunk introduces the tool with name, subsequent chunks
+                // stream the arguments.
+                for (tc_idx, tool_call) in tool_calls.iter().enumerate() {
+                    let args_json = serde_json::to_string(
+                        &serde_json::to_value(&tool_call.args).unwrap_or(serde_json::json!({})),
+                    )
+                    .unwrap_or_else(|_| "{}".to_string());
+
+                    // First chunk: introduce tool call with function name
+                    let choice = serde_json::json!({
+                        "index": 0,
+                        "delta": {
+                            "tool_calls": [{
+                                "index": tc_idx,
+                                "id": &tool_call.id,
+                                "type": "function",
+                                "function": {
+                                    "name": &tool_call.name,
+                                    "arguments": ""
+                                }
+                            }]
+                        },
+                        "finish_reason": null
+                    });
+                    let chunk = serde_json::json!({
+                        "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                        "object": "chat.completion.chunk",
+                        "created": chrono::Utc::now().timestamp(),
+                        "model": "gpt-4o",
+                        "choices": [choice]
+                    });
+                    sse_events.push(format!("data: {}\n\n", chunk));
+
+                    // Stream arguments in chunks
+                    let arg_chunks = self.chunk_text(&args_json, client_format);
+                    for arg_chunk in arg_chunks {
+                        let choice = serde_json::json!({
+                            "index": 0,
+                            "delta": {
+                                "tool_calls": [{
+                                    "index": tc_idx,
+                                    "function": {
+                                        "arguments": arg_chunk
+                                    }
+                                }]
+                            },
+                            "finish_reason": null
+                        });
+                        let chunk = serde_json::json!({
+                            "id": format!("chatcmpl-{}", uuid::Uuid::new_v4()),
+                            "object": "chat.completion.chunk",
+                            "created": chrono::Utc::now().timestamp(),
+                            "model": "gpt-4o",
+                            "choices": [choice]
+                        });
+                        sse_events.push(format!("data: {}\n\n", chunk));
+                    }
+                }
+
                 // Final chunk with finish_reason
+                let finish_reason = if tool_calls.is_empty() {
+                    "stop"
+                } else {
+                    "tool_calls"
+                };
                 let choice = serde_json::json!({
                     "index": 0,
                     "delta": {},
-                    "finish_reason": "stop"
+                    "finish_reason": finish_reason
                 });
 
                 let chunk = serde_json::json!({

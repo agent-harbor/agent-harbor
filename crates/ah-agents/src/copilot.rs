@@ -420,12 +420,18 @@ impl AgentExecutor for CopilotAgent {
         }
 
         if let Some(api_server) = &config.api_server {
-            cmd.env("COPILOT_API_BASE", api_server);
+            // BYOK mode: COPILOT_PROVIDER_BASE_URL redirects all LLM traffic
+            // to a custom endpoint and disables GitHub authentication.
+            // The URL should include /v1 (Copilot appends /chat/completions).
+            cmd.env("COPILOT_PROVIDER_BASE_URL", api_server);
+            cmd.env("COPILOT_PROVIDER_TYPE", "openai");
         }
 
         if let Some(api_key) = &config.api_key {
             cmd.env("GH_TOKEN", api_key);
             cmd.env("GITHUB_TOKEN", api_key);
+            // BYOK mode uses COPILOT_PROVIDER_API_KEY for authentication
+            cmd.env("COPILOT_PROVIDER_API_KEY", api_key);
         }
 
         // Additional environment variables from config

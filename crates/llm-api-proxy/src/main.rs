@@ -826,11 +826,32 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
             }
         }
 
+        // Use an async streaming body with small delays between chunks.
+        // This produces chunked transfer-encoding and ensures SSE events
+        // are delivered incrementally rather than in a single TCP packet.
+        // Some OpenAI SDK clients (e.g., Node.js undici/fetch used by
+        // Copilot CLI) fail to parse SSE when the entire body arrives at
+        // once, even with chunked encoding.
+        let chunks: Vec<String> =
+            sse_data.split_inclusive("\n\n").map(|chunk| chunk.to_owned()).collect();
+        let (mut tx, rx) = futures::channel::mpsc::channel::<Result<String, std::io::Error>>(32);
+        tokio::spawn(async move {
+            use futures::SinkExt;
+            for chunk in chunks {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        });
+        let body = Body::from_stream(rx);
+
         return Response::builder()
             .status(StatusCode::from_u16(response.status).unwrap_or(StatusCode::OK))
             .header(header::CONTENT_TYPE, "text/event-stream")
             .header(header::CACHE_CONTROL, "no-cache")
-            .body(Body::from(sse_data))
+            .header(header::CONNECTION, "keep-alive")
+            .body(body)
             .unwrap();
     }
 

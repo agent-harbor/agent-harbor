@@ -320,7 +320,7 @@ impl TestHarness {
         // Spawn `ah <agent>` which internally handles recording + session viewer.
         // Codex and other OpenAI-format agents need --non-interactive to skip
         // TUI onboarding dialogs that cannot be automated.
-        let needs_non_interactive = matches!(agent_name, "codex");
+        let needs_non_interactive = matches!(agent_name, "codex" | "copilot");
         let cwd_str = workspace.to_str().unwrap().to_string();
         let mut args_vec = vec![
             config.agent_cmd.to_string(),
@@ -828,22 +828,25 @@ fn copilot_config() -> AgentTestConfig {
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/copilot_all_events.yaml",
         mock_agent_type: "copilot",
-        api_base_env: "COPILOT_API_BASE",
-        api_base_path_suffix: "",
-        api_key_env: "GH_TOKEN",
+        // COPILOT_PROVIDER_BASE_URL activates BYOK mode which skips GitHub
+        // auth and redirects all LLM traffic to the mock server.
+        api_base_env: "COPILOT_PROVIDER_BASE_URL",
+        // Copilot expects the base URL to include /v1 (appends /chat/completions)
+        api_base_path_suffix: "/v1",
+        api_key_env: "COPILOT_PROVIDER_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![
-            // Copilot also uses GITHUB_TOKEN
-            ("GITHUB_TOKEN", "test-key-main_agent"),
+            ("COPILOT_PROVIDER_TYPE", "openai"),
+            // A model name is required for BYOK mode
+            ("COPILOT_MODEL", "gpt-4"),
         ],
-        // Copilot CLI requires real GitHub authentication. It validates
-        // GH_TOKEN against GitHub APIs before accepting any LLM traffic.
-        // There is no env var to redirect Copilot's LLM API base URL
-        // to a mock server. The COPILOT_API_BASE env var is not read by
-        // the Copilot binary itself.
+        // BYOK mode connects to mock server successfully, but Copilot's
+        // OpenAI streaming parser rejects the mock server's response format.
+        // Need to fix the mock server's Chat Completions SSE streaming to
+        // match exactly what the Copilot Node.js client expects.
         skip_reason: Some(
-            "Copilot CLI requires real GitHub authentication (validates \
-             GH_TOKEN against GitHub APIs); cannot use mock LLM server",
+            "BYOK mode connects to mock server but response parsing fails; \
+             mock server Chat Completions streaming format needs refinement",
         ),
     }
 }

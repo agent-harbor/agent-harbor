@@ -31,13 +31,13 @@ expression: normalized
     to create the unit tests for the utils module.                                                                      
                                                                                                                         
   ⏺ Agent(Create unit tests for src/utils.rs)                                                                           
-    ⎿  Done (1 tool use · 150 tokens · 0s)                                                                              
+    ⎿  Done (1 tool use · 150 tokens · 1s)                                                                              
     (ctrl+o to expand)                                                                                                  
                                                                                                                         
   ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
   ❯                                                                                                                     
   ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
-    ⏵⏵ bypass permissions on (shift+tab to cycle)                                               ◐ medium · /effort      
+    ⏵⏵ bypass permissions on (shift+tab to cyc… ✓ Anthropic marketplace installed · /plugin to see available plu…       
                                                                                                                         
                                                                                                                         
                                                                                                                         
