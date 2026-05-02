@@ -1,0 +1,516 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! M10 — daemon-side AHR upstream uploader.
+//!
+//! When the daemon is configured with `--remote-server <url>`, every
+//! frame written to a per-session local `events.ahr` is also enqueued
+//! here for upload to the remote `ah serve`. A dedicated background task
+//! per session batches frames and POSTs them to
+//! `/api/v1/sessions/{id}/recording/append`. Successful acks are
+//! persisted to a sidecar `<events.ahr>.uploaded` JSON marker so the
+//! daemon can resume from the last acknowledged offset on restart.
+//!
+//! Backoff: network/5xx errors retry with `1s, 2s, 5s, 10s, 30s, 60s`
+//! (capped). 4xx responses are treated as terminal — log and stop
+//! upstreaming for that session.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_recorder::format::Record;
+use ah_rest_api_contract::{
+    RecordingAppendRequest, RecordingAppendResponse, RecordingFinalizeRequest,
+};
+use ah_rest_client::{RestClient, RestClientError, auth::AuthConfig};
+
+fn auth_from_env() -> AuthConfig {
+    if let Ok(token) = std::env::var("AH_REST_TOKEN") {
+        if !token.is_empty() {
+            return AuthConfig::with_api_key(token);
+        }
+    }
+    if let Ok(token) = std::env::var("AH_REST_BEARER") {
+        if !token.is_empty() {
+            return AuthConfig::with_bearer(token);
+        }
+    }
+    AuthConfig::default()
+}
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+
+const DEFAULT_BATCH_SIZE: usize = 32;
+const DEFAULT_BATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Persisted sidecar marker recording the highest sequence number that
+/// the upstream server has acknowledged for the session.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct UploadedMarker {
+    acknowledged_seq: u64,
+}
+
+/// A single frame to upload: the raw record bytes (without the
+/// length-prefix), and the producer-assigned monotonic seq. The uploader
+/// concatenates these into the wire format on flush.
+#[derive(Clone)]
+pub struct EncodedFrame {
+    pub seq: u64,
+    pub record_bytes: Vec<u8>,
+}
+
+impl EncodedFrame {
+    pub fn from_record(seq: u64, record: &Record) -> std::io::Result<Self> {
+        let mut buf = Vec::new();
+        record.write_to(&mut buf)?;
+        Ok(Self {
+            seq,
+            record_bytes: buf,
+        })
+    }
+}
+
+struct SessionUploadState {
+    pending: VecDeque<EncodedFrame>,
+    acknowledged_seq: u64,
+    backoff_step: usize,
+    aborted: bool,
+    upload_task: Option<JoinHandle<()>>,
+    /// Path to the sidecar `<events.ahr>.uploaded` file for this session.
+    marker_path: PathBuf,
+}
+
+/// AHR upstream uploader.
+///
+/// Cheap to clone: state is held inside `Arc<AsyncMutex<...>>`.
+#[derive(Clone)]
+pub struct AhrUploader {
+    inner: Arc<UploaderInner>,
+}
+
+struct UploaderInner {
+    client: RestClient,
+    recordings_dir: PathBuf,
+    state: AsyncMutex<HashMap<String, SessionUploadState>>,
+    /// Per-session producer channels. The producer side
+    /// (`enqueue`) does a synchronous `send` here; a dedicated ingest
+    /// task drains in FIFO order into `state[session].pending`. This is
+    /// what guarantees frames sit in `pending` in producer-call order
+    /// even when many tokio worker threads dispatch concurrently.
+    senders: std::sync::Mutex<HashMap<String, mpsc::UnboundedSender<EncodedFrame>>>,
+    batch_size: usize,
+    batch_interval: Duration,
+}
+
+impl AhrUploader {
+    /// Build an uploader pointed at the given remote `ah serve`. Auth is
+    /// taken from `AH_REST_TOKEN`/etc env vars via `AuthConfig::from_env`,
+    /// or an unauthenticated config when nothing is set.
+    pub fn new(remote_url: &str, recordings_dir: PathBuf) -> Result<Self> {
+        let auth = auth_from_env();
+        let client = RestClient::from_url(remote_url, auth)?;
+        Ok(Self::with_client(client, recordings_dir))
+    }
+
+    pub fn with_client(client: RestClient, recordings_dir: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(UploaderInner {
+                client,
+                recordings_dir,
+                state: AsyncMutex::new(HashMap::new()),
+                senders: std::sync::Mutex::new(HashMap::new()),
+                batch_size: DEFAULT_BATCH_SIZE,
+                batch_interval: DEFAULT_BATCH_INTERVAL,
+            }),
+        }
+    }
+
+    /// Test/dev helper: override the batch knobs.
+    pub fn with_batch_params(mut self, size: usize, interval: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.batch_size = size;
+            inner.batch_interval = interval;
+        }
+        self
+    }
+
+    /// Enqueue an encoded frame for the given session.
+    ///
+    /// FIFO invariant: this is a synchronous, non-blocking send into a
+    /// per-session unbounded channel. A dedicated ingest task drains the
+    /// channel and pushes into `state[session].pending` in receive
+    /// order. Because `mpsc::UnboundedSender::send` preserves the order
+    /// in which the producer thread calls it, frames land in `pending`
+    /// in the same order producers called `enqueue` — even under a
+    /// multi-threaded tokio runtime.
+    pub fn enqueue(&self, session_id: &str, frame: EncodedFrame) {
+        let mut senders = match self.inner.senders.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let tx = senders.entry(session_id.to_string()).or_insert_with(|| {
+            let (tx, rx) = mpsc::unbounded_channel::<EncodedFrame>();
+            self.spawn_ingest(session_id.to_string(), rx);
+            tx
+        });
+        // Unbounded channel: send is non-blocking; only fails if the
+        // ingest task has dropped its receiver, which we treat as
+        // "session aborted" — silently drop.
+        let _ = tx.send(frame);
+    }
+
+    /// Spawn the per-session driver task. Each iteration: sleep up to
+    /// `batch_interval` (or until pending hits `batch_size`), then flush.
+    fn spawn_driver(&self, session_id: String) -> JoinHandle<()> {
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(this.inner.batch_interval).await;
+                let cont = this.flush_session_once(&session_id).await;
+                if !cont {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Spawn the per-session ingest task that drains the producer
+    /// channel into `state[session].pending`. Lazily initializes the
+    /// state row on the first received frame and spawns the upload
+    /// driver. Exits when the channel closes.
+    fn spawn_ingest(&self, session_id: String, mut rx: mpsc::UnboundedReceiver<EncodedFrame>) {
+        let this = self.clone();
+        tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut batch = Vec::with_capacity(8);
+                batch.push(first);
+                while let Ok(more) = rx.try_recv() {
+                    batch.push(more);
+                }
+                let mut guard = this.inner.state.lock().await;
+                let entry = guard.entry(session_id.clone()).or_insert_with(|| {
+                    let marker_path = marker_path_for(&this.inner.recordings_dir, &session_id);
+                    let acked = read_marker(&marker_path).unwrap_or(0);
+                    SessionUploadState {
+                        pending: VecDeque::new(),
+                        acknowledged_seq: acked,
+                        backoff_step: 0,
+                        aborted: false,
+                        upload_task: None,
+                        marker_path,
+                    }
+                });
+                if entry.aborted {
+                    continue;
+                }
+                for frame in batch {
+                    if frame.seq <= entry.acknowledged_seq {
+                        continue;
+                    }
+                    entry.pending.push_back(frame);
+                }
+                if entry.upload_task.is_none() {
+                    let driver = this.spawn_driver(session_id.clone());
+                    entry.upload_task = Some(driver);
+                }
+            }
+        });
+    }
+
+    /// One flush iteration. Returns false if the driver should exit
+    /// (session aborted or no work to do for many ticks). The current
+    /// implementation always returns true for simplicity — the daemon's
+    /// shutdown path aborts the JoinHandle.
+    async fn flush_session_once(&self, session_id: &str) -> bool {
+        let (drain, sleep_ms): (Option<Vec<EncodedFrame>>, Option<u64>) = {
+            let mut guard = self.inner.state.lock().await;
+            let Some(entry) = guard.get_mut(session_id) else {
+                return false;
+            };
+            if entry.aborted {
+                return false;
+            }
+            if entry.pending.is_empty() {
+                return true;
+            }
+            // Apply backoff if previous attempt failed.
+            let sleep_ms = backoff_ms(entry.backoff_step);
+            let mut take_n = self.inner.batch_size.min(entry.pending.len());
+            // Always honor configured batch_size as upper bound.
+            if take_n == 0 {
+                take_n = entry.pending.len();
+            }
+            let mut batch = Vec::with_capacity(take_n);
+            for _ in 0..take_n {
+                if let Some(f) = entry.pending.pop_front() {
+                    batch.push(f);
+                }
+            }
+            (Some(batch), Some(sleep_ms))
+        };
+
+        if let Some(ms) = sleep_ms {
+            if ms > 0 {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+        }
+
+        let Some(batch) = drain else {
+            return true;
+        };
+        if batch.is_empty() {
+            return true;
+        }
+
+        let last_seq = batch.last().map(|f| f.seq).unwrap_or(0);
+        let body = encode_append_body(&batch, last_seq);
+        let result = self.inner.client.recording_append(session_id, &body).await;
+
+        match result {
+            Ok(RecordingAppendResponse { acknowledged_seq }) => {
+                let mut guard = self.inner.state.lock().await;
+                if let Some(entry) = guard.get_mut(session_id) {
+                    entry.acknowledged_seq = entry.acknowledged_seq.max(acknowledged_seq);
+                    entry.backoff_step = 0;
+                    let marker = entry.marker_path.clone();
+                    let acked = entry.acknowledged_seq;
+                    drop(guard);
+                    if let Err(e) = write_marker_atomic(&marker, acked) {
+                        warn!(session_id, error = %e, "uploader: failed to write .uploaded marker");
+                    }
+                }
+                true
+            }
+            Err(err) => {
+                let terminal = is_terminal_error(&err);
+                let mut guard = self.inner.state.lock().await;
+                if let Some(entry) = guard.get_mut(session_id) {
+                    // Push the batch back to the front in original order.
+                    for frame in batch.into_iter().rev() {
+                        entry.pending.push_front(frame);
+                    }
+                    if terminal {
+                        warn!(session_id, error = %err, "uploader: terminal error, aborting session upstream");
+                        entry.aborted = true;
+                        entry.pending.clear();
+                        return false;
+                    }
+                    entry.backoff_step = (entry.backoff_step + 1).min(BACKOFF_LADDER.len() - 1);
+                    debug!(
+                        session_id,
+                        next_backoff_ms = backoff_ms(entry.backoff_step),
+                        error = %err,
+                        "uploader: transient failure, will retry"
+                    );
+                }
+                true
+            }
+        }
+    }
+
+    /// Best-effort flush all pending frames within `deadline`. Used on
+    /// graceful shutdown.
+    pub async fn flush_all_for_shutdown(&self, deadline: Duration) {
+        let start = std::time::Instant::now();
+        loop {
+            let session_ids: Vec<String> = {
+                let guard = self.inner.state.lock().await;
+                guard
+                    .iter()
+                    .filter(|(_, s)| !s.aborted && !s.pending.is_empty())
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            };
+            if session_ids.is_empty() {
+                return;
+            }
+            for sid in session_ids {
+                let _ = self.flush_session_once(&sid).await;
+            }
+            if start.elapsed() >= deadline {
+                return;
+            }
+        }
+    }
+
+    /// Issue a `finalize` POST upstream for the given session.
+    pub async fn finalize(&self, session_id: &str, final_event_seq: u64) -> Result<()> {
+        let body = RecordingFinalizeRequest { final_event_seq };
+        self.inner
+            .client
+            .recording_finalize(session_id, &body)
+            .await
+            .map_err(|e| anyhow::anyhow!("recording_finalize failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Test helper: number of pending frames for a session.
+    #[doc(hidden)]
+    pub async fn pending_len_for_tests(&self, session_id: &str) -> usize {
+        let guard = self.inner.state.lock().await;
+        guard.get(session_id).map(|s| s.pending.len()).unwrap_or(0)
+    }
+
+    /// Test helper: acknowledged_seq for a session (in-memory).
+    #[doc(hidden)]
+    pub async fn acknowledged_seq_for_tests(&self, session_id: &str) -> u64 {
+        let guard = self.inner.state.lock().await;
+        guard.get(session_id).map(|s| s.acknowledged_seq).unwrap_or(0)
+    }
+}
+
+fn encode_append_body(batch: &[EncodedFrame], last_event_seq: u64) -> RecordingAppendRequest {
+    let mut frames = Vec::with_capacity(batch.iter().map(|f| 4 + f.record_bytes.len()).sum());
+    for f in batch {
+        let len = f.record_bytes.len() as u32;
+        frames.extend_from_slice(&len.to_le_bytes());
+        frames.extend_from_slice(&f.record_bytes);
+    }
+    RecordingAppendRequest {
+        frames,
+        last_event_seq,
+    }
+}
+
+const BACKOFF_LADDER: [u64; 6] = [1_000, 2_000, 5_000, 10_000, 30_000, 60_000];
+
+fn backoff_ms(step: usize) -> u64 {
+    if step == 0 {
+        0
+    } else {
+        BACKOFF_LADDER[(step - 1).min(BACKOFF_LADDER.len() - 1)]
+    }
+}
+
+fn is_terminal_error(err: &RestClientError) -> bool {
+    if let RestClientError::ServerError { status, .. } = err {
+        // 4xx is terminal (auth, not-found, etc). 5xx and network are
+        // retryable.
+        return status.is_client_error();
+    }
+    false
+}
+
+fn marker_path_for(recordings_dir: &std::path::Path, session_id: &str) -> PathBuf {
+    let events = recordings_dir.join(session_id).join("events.ahr");
+    let mut s = events.into_os_string();
+    s.push(".uploaded");
+    PathBuf::from(s)
+}
+
+fn read_marker(path: &std::path::Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let parsed: UploadedMarker = serde_json::from_str(&raw).ok()?;
+    Some(parsed.acknowledged_seq)
+}
+
+fn write_marker_atomic(path: &std::path::Path, acknowledged_seq: u64) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let body = serde_json::to_string(&UploadedMarker { acknowledged_seq })
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Resume helper: read the marker file for the given session if it
+/// exists. Public so the daemon's startup wiring can pre-load
+/// acknowledged offsets if needed.
+pub fn read_acknowledged_offset(recordings_dir: &std::path::Path, session_id: &str) -> u64 {
+    let path = marker_path_for(recordings_dir, session_id);
+    read_marker(&path).unwrap_or(0)
+}
+
+/// Initialize the uploader's per-session in-memory state from the
+/// on-disk `.uploaded` marker. The producer side calls this when
+/// adopting a partially-uploaded session after daemon restart.
+pub async fn ensure_session_loaded(uploader: &AhrUploader, session_id: &str) {
+    let mut guard = uploader.inner.state.lock().await;
+    if guard.contains_key(session_id) {
+        return;
+    }
+    let marker_path = marker_path_for(&uploader.inner.recordings_dir, session_id);
+    let acked = read_marker(&marker_path).unwrap_or(0);
+    guard.insert(
+        session_id.to_string(),
+        SessionUploadState {
+            pending: VecDeque::new(),
+            acknowledged_seq: acked,
+            backoff_step: 0,
+            aborted: false,
+            upload_task: None,
+            marker_path,
+        },
+    );
+    if acked > 0 {
+        info!(
+            session_id,
+            acknowledged_seq = acked,
+            "uploader: resumed from marker"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_recorder::format::{EVENT_TAG_AGENT_MESSAGE, RecAgentEvent, Record};
+
+    #[test]
+    fn marker_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let session_id = "sess-x";
+        std::fs::create_dir_all(tmp.path().join(session_id)).unwrap();
+        let path = marker_path_for(tmp.path(), session_id);
+        write_marker_atomic(&path, 42).unwrap();
+        assert_eq!(read_marker(&path), Some(42));
+        assert_eq!(read_acknowledged_offset(tmp.path(), session_id), 42);
+    }
+
+    #[test]
+    fn encode_append_body_format() {
+        let r1 = Record::AgentEvent(RecAgentEvent::new(
+            1,
+            0,
+            EVENT_TAG_AGENT_MESSAGE,
+            b"a".to_vec(),
+        ));
+        let r2 = Record::AgentEvent(RecAgentEvent::new(
+            2,
+            1,
+            EVENT_TAG_AGENT_MESSAGE,
+            b"bb".to_vec(),
+        ));
+        let f1 = EncodedFrame::from_record(1, &r1).unwrap();
+        let f2 = EncodedFrame::from_record(2, &r2).unwrap();
+        let body = encode_append_body(&[f1.clone(), f2.clone()], 2);
+        assert_eq!(body.last_event_seq, 2);
+        // Verify there are two length-prefixed records back-to-back.
+        let len1 = u32::from_le_bytes(body.frames[..4].try_into().unwrap()) as usize;
+        assert_eq!(len1, f1.record_bytes.len());
+        let after_first = 4 + len1;
+        let len2 = u32::from_le_bytes(body.frames[after_first..after_first + 4].try_into().unwrap())
+            as usize;
+        assert_eq!(len2, f2.record_bytes.len());
+    }
+
+    #[test]
+    fn backoff_ladder_progression() {
+        assert_eq!(backoff_ms(0), 0);
+        assert_eq!(backoff_ms(1), 1000);
+        assert_eq!(backoff_ms(2), 2000);
+        assert_eq!(backoff_ms(6), 60_000);
+        assert_eq!(backoff_ms(99), 60_000);
+    }
+}

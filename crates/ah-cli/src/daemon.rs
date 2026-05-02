@@ -434,6 +434,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         ));
     }
 
+    let mut shutdown_uploader: Option<ah_daemon::uploader::AhrUploader> = None;
     if let Some(tm_sock) = task_manager_sock_path.clone() {
         let recordings_dir = args
             .recordings_dir
@@ -446,9 +447,30 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 "failed to create recordings directory; aggregator may fail to write"
             );
         }
-        let aggregator = ah_daemon::recorder::RecordingAggregator::with_tray_metrics(
+        // M10: construct the upstream uploader iff `--remote-server` was
+        // given AND it points at an HTTP(S) endpoint. WebSocket upstreams
+        // are still consumed by the ACP gateway path; the M10 uploader is
+        // strictly REST-based.
+        let uploader = match args.remote_server.as_deref() {
+            Some(url) if url.starts_with("http://") || url.starts_with("https://") => {
+                match ah_daemon::uploader::AhrUploader::new(url, recordings_dir.clone()) {
+                    Ok(u) => {
+                        info!(remote = %url, "daemon AHR upstream uploader configured");
+                        Some(u)
+                    }
+                    Err(err) => {
+                        warn!(remote = %url, error = %err, "failed to construct AHR uploader; running without upstream");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        shutdown_uploader = uploader.clone();
+        let aggregator = ah_daemon::recorder::RecordingAggregator::with_uploader(
             recordings_dir,
             Some(tray_metrics.clone()),
+            uploader,
         );
         info!(
             path = %tm_sock.display(),
@@ -480,6 +502,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             Ok(())
         }
     };
+
+    if let Some(uploader) = shutdown_uploader.take() {
+        uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;
+    }
 
     if let Some(handle) = rest_join {
         handle.abort();

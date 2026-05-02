@@ -9,12 +9,14 @@
 
 pub mod error;
 pub mod fleet;
+pub mod recording;
 pub mod types;
 pub mod validation;
 
 pub use ah_domain_types::{AcpLaunchCommand, AgentCatalog, AgentChoice, AgentMetadata, LogLevel};
 pub use error::*;
 pub use fleet::*;
+pub use recording::*;
 pub use types::*;
 
 /// Generate OpenAPI schema for the API contract types
@@ -114,7 +116,12 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DeliverableCounts,
             VerificationCounts,
             MilestoneProgressSummary,
-            PendingFeedbackSummary
+            PendingFeedbackSummary,
+            // M10 — AHR upstream streaming
+            RecordingAppendRequest,
+            RecordingAppendResponse,
+            RecordingFinalizeRequest,
+            RecordingFinalizeResponse
         ))
     )]
     struct ApiDoc;

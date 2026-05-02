@@ -269,6 +269,15 @@ impl Server {
                 "/sessions/:id/conversation",
                 get(handlers::sessions::export_conversation),
             )
+            // M10 — AHR upstream streaming
+            .route(
+                "/sessions/:id/recording/append",
+                post(handlers::recording::append_recording),
+            )
+            .route(
+                "/sessions/:id/recording/finalize",
+                post(handlers::recording::finalize_recording),
+            )
             // Capability discovery
             .route("/agents", get(handlers::capabilities::list_agents))
             .route("/runtimes", get(handlers::capabilities::list_runtimes))

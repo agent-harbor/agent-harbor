@@ -14,5 +14,6 @@ pub mod pidfile;
 pub mod recorder;
 pub mod rpc;
 pub mod spawn;
+pub mod uploader;
 
 pub use client::{EnsureDaemonOptions, ensure_daemon_running};

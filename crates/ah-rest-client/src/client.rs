@@ -152,6 +152,27 @@ impl RestClient {
         SessionEventStream::connect(&self.base_url, session_id, &self.auth).await
     }
 
+    /// Append a batch of length-prefixed AHR record frames to the
+    /// upstream session recording (M10).
+    pub async fn recording_append(
+        &self,
+        session_id: &str,
+        body: &RecordingAppendRequest,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/append", session_id);
+        self.post(&url, body).await
+    }
+
+    /// Finalize the upstream session recording (M10).
+    pub async fn recording_finalize(
+        &self,
+        session_id: &str,
+        body: &RecordingFinalizeRequest,
+    ) -> RestClientResult<RecordingFinalizeResponse> {
+        let url = format!("/api/v1/sessions/{}/recording/finalize", session_id);
+        self.post(&url, body).await
+    }
+
     /// Get session info (fleet and endpoints)
     pub async fn get_session_info(
         &self,
