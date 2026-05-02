@@ -887,20 +887,31 @@ fn cursor_config() -> AgentTestConfig {
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
         mock_agent_type: "cursor",
-        // Cursor doesn't have a standard base URL env var; API key is
-        // passed via --api-key flag or CURSOR_API_KEY env var
-        api_base_env: "CURSOR_API_BASE",
+        // Cursor supports CURSOR_API_ENDPOINT and --endpoint to redirect
+        // its API base URL to a custom server. With --auth-token it skips
+        // API key validation and connects directly to the endpoint.
+        api_base_env: "CURSOR_API_ENDPOINT",
         api_base_path_suffix: "",
         api_key_env: "CURSOR_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
-        // Cursor CLI validates the API key against its own servers before
-        // processing any prompts. There is no env var to redirect the
-        // API base URL to a mock server. With a fake key, cursor-agent
-        // immediately shows "API key is invalid" and refuses to proceed.
+        // Cursor CLI uses a protobuf/ConnectRPC protocol (aiserver.v1.
+        // AiService with methods like StreamChat, StreamGenerate) over
+        // HTTP/2, not standard OpenAI/Anthropic REST API. The mock server
+        // only handles REST endpoints (/v1/messages, /v1/chat/completions,
+        // /v1/responses).
+        //
+        // With --auth-token + --endpoint, Cursor does skip API key
+        // validation and connects to the custom endpoint, but the mock
+        // server cannot speak the ConnectRPC protobuf protocol that
+        // Cursor expects. Adding Cursor protocol support to the mock
+        // server would require implementing the aiserver.v1.AiService
+        // protobuf service definition.
         skip_reason: Some(
-            "Cursor CLI validates API keys against its own servers; \
-             cannot use mock API key or redirect to mock server",
+            "Cursor CLI uses ConnectRPC/protobuf protocol (aiserver.v1.AiService), \
+             not REST API. The mock server only handles OpenAI/Anthropic REST \
+             endpoints. --auth-token + --endpoint can redirect traffic, but the \
+             mock server cannot speak Cursor's protobuf wire format",
         ),
     }
 }

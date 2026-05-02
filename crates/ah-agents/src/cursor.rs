@@ -379,6 +379,15 @@ impl AgentExecutor for CursorAgent {
             cmd.env("CURSOR_API_KEY", env_key);
         }
 
+        // Forward custom API endpoint if set. Cursor CLI supports --endpoint
+        // and CURSOR_API_ENDPOINT to redirect all API traffic (ConnectRPC/
+        // protobuf) to a custom server. When using --auth-token alongside
+        // --endpoint, API key validation is skipped entirely.
+        if let Ok(endpoint) = std::env::var("CURSOR_API_ENDPOINT") {
+            cmd.arg("--endpoint").arg(&endpoint);
+            cmd.env("CURSOR_API_ENDPOINT", endpoint);
+        }
+
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
