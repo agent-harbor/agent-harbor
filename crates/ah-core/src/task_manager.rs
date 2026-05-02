@@ -70,7 +70,9 @@ use std::path::PathBuf;
 use tracing::debug;
 
 /// Result of a draft task save operation
-#[derive(Debug, Clone, PartialEq)]
+// WHY: Serialize/Deserialize required so the daemon control-plane RPC
+// (M4) can ferry this over a JSON-in-SSZ wire envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SaveDraftResult {
     /// The draft was successfully saved
     Success,
@@ -79,7 +81,7 @@ pub enum SaveDraftResult {
 }
 
 /// Starting point for task execution - defines where to start the task from
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StartingPoint {
     /// Start from a repository branch (traditional approach)
     RepositoryBranch { repository: String, branch: String },
@@ -90,7 +92,9 @@ pub enum StartingPoint {
 }
 
 /// Parameters for launching a task
-#[derive(Debug, Clone, PartialEq)]
+// WHY: Serialize/Deserialize required so the daemon control-plane RPC
+// (M4) can ferry this over a JSON-in-SSZ wire envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TaskLaunchParams {
     starting_point: StartingPoint,
     working_copy_mode: crate::WorkingCopyMode,
@@ -822,7 +826,9 @@ impl Default for TaskLaunchParamsBuilder {
 }
 
 /// Result of a task launch operation
-#[derive(Debug, Clone, PartialEq)]
+// WHY: Serialize/Deserialize required so the daemon control-plane RPC
+// (M4) can ferry this over a JSON-in-SSZ wire envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TaskLaunchResult {
     /// Task launched successfully with the assigned session ID(s) and their working directories
     Success {
@@ -843,7 +849,9 @@ pub struct TaskLaunchCommand {
 }
 
 /// Result of a task stop operation
-#[derive(Debug, Clone, PartialEq)]
+// WHY: Serialize/Deserialize required so the daemon control-plane RPC
+// (M4) can ferry this over a JSON-in-SSZ wire envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TaskStopResult {
     /// Task stop request was accepted
     Success,
