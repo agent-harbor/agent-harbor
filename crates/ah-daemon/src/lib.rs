@@ -11,6 +11,7 @@ pub mod client;
 pub mod lifecycle;
 pub mod paths;
 pub mod pidfile;
+pub mod recorder;
 pub mod rpc;
 pub mod spawn;
 

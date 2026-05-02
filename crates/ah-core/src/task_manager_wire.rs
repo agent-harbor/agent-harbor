@@ -44,6 +44,12 @@ pub enum TaskManagerMessage {
     /// for correlation with filesystem snapshots.
     /// Fields: (tool_use_id, event_kind_tag, payload_json, expects_snapshot)
     SessionFileEvent(SessionFileEventPayload),
+    /// Recorder → task manager: opening handshake announcing the session id
+    /// to which subsequent frames belong. Required by M7's daemon-mediated
+    /// AHR aggregator so a single shared `task_manager_sock` can multiplex
+    /// frames from many sessions; the daemon's accept handler uses it to
+    /// route writes to the right `events.ahr` file.
+    RegisterSession(Vec<u8>),
 }
 
 /// Payload for session file events forwarded to the recorder's fusion buffer.
@@ -230,6 +236,12 @@ mod tests {
         status.write_to(&mut a).await.expect("write status");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read status");
         assert_eq!(decoded, status);
+
+        let register = TaskManagerMessage::RegisterSession(b"sess-7".to_vec());
+        let (mut a, mut b) = duplex(1024);
+        register.write_to(&mut a).await.expect("write register");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read register");
+        assert_eq!(decoded, register);
     }
 
     #[cfg(windows)]

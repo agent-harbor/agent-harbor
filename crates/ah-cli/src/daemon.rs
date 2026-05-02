@@ -103,6 +103,25 @@ pub struct ServeArgs {
     #[arg(long, hide = true)]
     pub no_acp: bool,
 
+    /// Override the recording aggregator's task-manager UDS path
+    /// (test/dev helper). When unset, `task_manager_socket_path()` from
+    /// `ah_core::task_manager_wire` is used.
+    #[arg(long, hide = true)]
+    pub task_manager_sock: Option<PathBuf>,
+
+    /// Disable the recording aggregator's task-manager UDS listener.
+    /// When set the daemon does not bind `task_manager_sock` and the PID
+    /// file's `task_manager_sock` field is left unset. The shared
+    /// `RecordingAggregator` is not constructed.
+    #[arg(long, hide = true)]
+    pub no_recording: bool,
+
+    /// Override the recordings root directory (test/dev helper).
+    /// Each session gets a `{recordings_dir}/{session_id}/events.ahr`
+    /// file. When unset, `${data_dir}/agent-harbor/recordings/` is used.
+    #[arg(long, hide = true)]
+    pub recordings_dir: Option<PathBuf>,
+
     /// Upstream URL the ACP bridge forwards to. WebSocket URLs (`ws://`,
     /// `wss://`) and REST base URLs (`http://`, `https://`) are
     /// supported. When unset the daemon falls back to an inline ACP
@@ -181,6 +200,14 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         ))
     };
 
+    let task_manager_sock_path = if args.no_recording {
+        None
+    } else {
+        Some(absolutize(&args.task_manager_sock.clone().unwrap_or_else(
+            ah_core::task_manager_wire::task_manager_socket_path,
+        )))
+    };
+
     ah_daemon::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
     ah_daemon::paths::ensure_parent_dir(&control_sock_path)
@@ -188,6 +215,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(acp) = acp_sock_path.as_ref() {
         ah_daemon::paths::ensure_parent_dir(acp)
             .with_context(|| format!("creating parent dir for {}", acp.display()))?;
+    }
+    if let Some(tm) = task_manager_sock_path.as_ref() {
+        ah_daemon::paths::ensure_parent_dir(tm)
+            .with_context(|| format!("creating parent dir for {}", tm.display()))?;
     }
 
     // Reject startup if a live daemon already owns the PID file; otherwise
@@ -217,6 +248,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     if let Some(acp) = acp_sock_path.as_ref() {
         if acp.exists() {
             let _ = fs::remove_file(acp);
+        }
+    }
+    if let Some(tm) = task_manager_sock_path.as_ref() {
+        if tm.exists() {
+            let _ = fs::remove_file(tm);
         }
     }
 
@@ -277,6 +313,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
         acp_sock: acp_sock_path.clone(),
+        task_manager_sock: task_manager_sock_path.clone(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -338,7 +375,7 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
 
-    let mut listeners: Vec<ah_daemon::lifecycle::DaemonListener> = Vec::with_capacity(2);
+    let mut listeners: Vec<ah_daemon::lifecycle::DaemonListener> = Vec::with_capacity(3);
 
     let task_manager_for_loop = task_manager.clone();
     listeners.push(ah_daemon::lifecycle::DaemonListener::new(
@@ -365,6 +402,36 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                     if let Err(err) = handle_acp_connection(stream, upstream, auth, idle_secs).await
                     {
                         warn!(?err, "acp-socket session ended with error");
+                    }
+                }
+            },
+        ));
+    }
+
+    if let Some(tm_sock) = task_manager_sock_path.clone() {
+        let recordings_dir = args
+            .recordings_dir
+            .clone()
+            .unwrap_or_else(ah_daemon::recorder::default_recordings_dir);
+        if let Err(err) = std::fs::create_dir_all(&recordings_dir) {
+            warn!(
+                path = %recordings_dir.display(),
+                error = %err,
+                "failed to create recordings directory; aggregator may fail to write"
+            );
+        }
+        let aggregator = ah_daemon::recorder::RecordingAggregator::new(recordings_dir);
+        info!(
+            path = %tm_sock.display(),
+            "daemon recording aggregator listening"
+        );
+        listeners.push(ah_daemon::lifecycle::DaemonListener::new(
+            tm_sock,
+            move |stream| {
+                let agg = aggregator.clone();
+                async move {
+                    if let Err(err) = agg.handle_connection(stream).await {
+                        warn!(?err, "task_manager_sock session ended with error");
                     }
                 }
             },
@@ -608,6 +675,7 @@ mod tests {
             control_sock: PathBuf::from("/tmp/sock"),
             rest: None,
             acp_sock: None,
+            task_manager_sock: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let outcome = compute_status(&path);

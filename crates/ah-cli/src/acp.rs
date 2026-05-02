@@ -246,6 +246,9 @@ impl AcpServerArgs {
                 webui_pid_file: None,
                 acp_sock: self.endpoint.clone().map(PathBuf::from),
                 no_acp: false,
+                task_manager_sock: None,
+                no_recording: false,
+                recordings_dir: None,
                 remote_server: self.remote_server.clone(),
             };
             return serve.run().await;

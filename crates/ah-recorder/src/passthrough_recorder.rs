@@ -285,6 +285,7 @@ impl SessionSocket {
     }
 
     /// Handle a single follower connection
+    // TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession
     async fn handle_follower(
         stream: BoxedIpcStream,
         tx: broadcast::Sender<Vec<u8>>,

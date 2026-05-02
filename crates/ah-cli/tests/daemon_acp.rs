@@ -65,6 +65,9 @@ impl TestEnv {
             webui_pid_file: None,
             acp_sock: Some(self.acp_sock.clone()),
             no_acp: false,
+            task_manager_sock: None,
+            no_recording: true,
+            recordings_dir: None,
             remote_server,
         }
     }
@@ -177,6 +180,9 @@ async fn acp_thin_client_uses_unified_daemon() {
                 webui_pid_file: None,
                 acp_sock: Some(acp_sock),
                 no_acp: false,
+                task_manager_sock: None,
+                no_recording: true,
+                recordings_dir: None,
                 remote_server: Some(remote),
             }
             .run()
