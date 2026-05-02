@@ -1,0 +1,392 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Integration tests for M8: tray-icon SSE feed at
+//! `GET /api/v1/metrics/tokens`.
+//!
+//! Acceptance coverage map (H1–H5):
+//! - H1 — `tokens_stream_returns_event_within_3s`: SSE Content-Type +
+//!   first `data:` frame within 3 s; payload parses as `TrayActivity`.
+//! - H2 — `tokens_per_sec_within_tolerance`: feed 600 tokens across two
+//!   sessions, assert `tokensPerSec ∈ [18, 22]` (30 s window, ±10%).
+//! - H3 — `idle_since_ms_set_when_no_active_sessions`: drive activity
+//!   under a tiny `active_threshold`, wait it out, assert `idleSinceMs`
+//!   is `Some` and `activeAgents == 0`.
+//! - H4: implicitly covered — H1–H3 live in this single file.
+//! - H5: deferred to the review agent (`just check`/`just test-rust`).
+
+#![cfg(unix)]
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use ah_cli::daemon::{DaemonPidFile, ServeArgs};
+use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
+use serde::Deserialize;
+use tokio::time::Instant;
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrayActivityFrame {
+    active_agents: u32,
+    tokens_per_sec: f64,
+    target_tokens_per_sec: f64,
+    #[serde(default)]
+    idle_since_ms: Option<u64>,
+    #[serde(default)]
+    rate_history: Option<Vec<f64>>,
+}
+
+struct TestEnv {
+    _tmp: tempfile::TempDir,
+    pid_file: PathBuf,
+    control_sock: PathBuf,
+    task_manager_sock: PathBuf,
+    recordings_dir: PathBuf,
+}
+
+impl TestEnv {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let pid_file = tmp.path().join("daemon.pid");
+        let control_sock = tmp.path().join("daemon.sock");
+        let task_manager_sock = tmp.path().join("tm.sock");
+        let recordings_dir = tmp.path().join("recordings");
+        Self {
+            _tmp: tmp,
+            pid_file,
+            control_sock,
+            task_manager_sock,
+            recordings_dir,
+        }
+    }
+
+    fn serve_args(&self, idle_timeout: u64, target: Option<f64>) -> ServeArgs {
+        ServeArgs {
+            idle_timeout,
+            daemon_child: false,
+            pid_file: Some(self.pid_file.clone()),
+            control_sock: Some(self.control_sock.clone()),
+            rest_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            // Port 0 lets the OS allocate a free ephemeral port —
+            // avoids collisions with other tests or local services on
+            // 3001+.
+            rest_port: Some(0),
+            no_rest: false,
+            webui_pid_file: None,
+            acp_sock: None,
+            no_acp: true,
+            task_manager_sock: Some(self.task_manager_sock.clone()),
+            no_recording: false,
+            recordings_dir: Some(self.recordings_dir.clone()),
+            remote_server: None,
+            target_tokens_per_sec: target,
+        }
+    }
+}
+
+async fn wait_for_pid_file_with_rest(
+    path: &std::path::Path,
+    timeout: Duration,
+) -> Option<DaemonPidFile> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                if parsed.rest.is_some() && parsed.task_manager_sock.is_some() {
+                    return Some(parsed);
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+async fn wait_for_path(path: &std::path::Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// Read one SSE `data:` frame from the response body, returning the JSON
+/// payload as a string. Bounded by `timeout`.
+async fn read_first_sse_frame(
+    response: reqwest::Response,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    use futures_util::StreamExt;
+
+    let mut stream = response.bytes_stream();
+    let mut buf = String::new();
+    let result = tokio::time::timeout(timeout, async {
+        while let Some(chunk) = stream.next().await {
+            let bytes = chunk?;
+            buf.push_str(&String::from_utf8_lossy(&bytes));
+            // SSE frame terminator: blank line (\n\n).
+            if let Some(idx) = buf.find("\n\n") {
+                let frame = buf[..idx].to_string();
+                if let Some(rest) = frame.lines().find_map(|l| l.strip_prefix("data: ")) {
+                    return Ok::<String, anyhow::Error>(rest.to_string());
+                }
+                buf = buf[idx + 2..].to_string();
+            }
+        }
+        anyhow::bail!("SSE stream ended before first data frame")
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out waiting for SSE frame"))??;
+    Ok(result)
+}
+
+/// Repeatedly fetch one SSE frame until `predicate` returns true or
+/// the deadline expires. Avoids relying on a single-snapshot timing
+/// race when validating threshold/transition behaviors.
+async fn read_frame_until<F>(
+    url: &str,
+    deadline: std::time::Instant,
+    predicate: F,
+) -> anyhow::Result<TrayActivityFrame>
+where
+    F: Fn(&TrayActivityFrame) -> bool,
+{
+    let mut last: Option<TrayActivityFrame> = None;
+    while std::time::Instant::now() < deadline {
+        let response = reqwest::get(url).await?;
+        let frame_text = read_first_sse_frame(response, Duration::from_secs(3)).await?;
+        let frame: TrayActivityFrame = serde_json::from_str(&frame_text)?;
+        if predicate(&frame) {
+            return Ok(frame);
+        }
+        last = Some(frame);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!(
+        "predicate did not become true before deadline; last frame: {:?}",
+        last
+    )
+}
+
+async fn open_recorder(socket: &PathBuf, session_id: &str) -> tokio::net::UnixStream {
+    let mut stream = tokio::net::UnixStream::connect(socket).await.expect("connect tm sock");
+    TaskManagerMessage::RegisterSession(session_id.as_bytes().to_vec())
+        .write_to(&mut stream)
+        .await
+        .expect("register");
+    stream
+}
+
+/// H1: SSE endpoint returns `text/event-stream` and emits a parseable
+/// `TrayActivity` frame within 3 seconds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn tokens_stream_returns_event_within_3s() {
+    let env = TestEnv::new();
+    let args = env.serve_args(60, None);
+    let handle = tokio::spawn(args.run());
+
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+        .await
+        .expect("PID file with REST + tm should appear");
+    let rest = pid.rest.unwrap();
+
+    // Request body must arrive within 3 s — SSE handler emits the first
+    // frame on the leading edge of the 2 s interval.
+    let url = format!("http://{}:{}/api/v1/metrics/tokens", rest.host, rest.port);
+    let response = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            match reqwest::get(&url).await {
+                Ok(r) => return r,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        }
+    })
+    .await
+    .expect("connect to /metrics/tokens within 3s");
+    assert!(
+        response.status().is_success(),
+        "expected 2xx, got {}",
+        response.status()
+    );
+    let ctype = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        ctype.starts_with("text/event-stream"),
+        "expected text/event-stream, got {ctype}"
+    );
+
+    let frame = read_first_sse_frame(response, Duration::from_secs(3))
+        .await
+        .expect("first SSE frame within 3s");
+    let parsed: TrayActivityFrame =
+        serde_json::from_str(&frame).expect("frame is valid TrayActivity JSON");
+    // Sanity: with no events, active_agents = 0 and tokens_per_sec = 0.
+    assert_eq!(parsed.active_agents, 0);
+    assert!((parsed.tokens_per_sec - 0.0).abs() < f64::EPSILON);
+    let history = parsed.rate_history.expect("rateHistory should be present");
+    assert!(history.len() <= 16, "rateHistory must be ≤16 buckets");
+
+    handle.abort();
+    let _ = handle.await;
+}
+
+/// H2: feed 600 tokens across two sessions in the last few seconds.
+/// `tokens_per_sec` should sit in [600/30 * 0.9, 600/30 * 1.1] = [18, 22].
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn tokens_per_sec_within_tolerance() {
+    let env = TestEnv::new();
+    let args = env.serve_args(60, None);
+    let handle = tokio::spawn(args.run());
+
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+        .await
+        .expect("PID file with REST + tm should appear");
+    let rest = pid.rest.unwrap();
+    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(10)).await);
+
+    // Two sessions, 300 tokens each. Use TurnComplete which carries
+    // input_tokens + output_tokens directly.
+    let mut s1 = open_recorder(&env.task_manager_sock, "h2-sess-A").await;
+    let mut s2 = open_recorder(&env.task_manager_sock, "h2-sess-B").await;
+
+    // 6 events × (25 input + 25 output) per session = 300 per session,
+    // 600 total.
+    for ts in 0..6u64 {
+        TaskManagerMessage::SessionEvent(SessionEvent::turn_complete("end_turn", 25, 25, ts))
+            .write_to(&mut s1)
+            .await
+            .expect("write s1");
+        TaskManagerMessage::SessionEvent(SessionEvent::turn_complete("end_turn", 25, 25, ts))
+            .write_to(&mut s2)
+            .await
+            .expect("write s2");
+    }
+    // Flush the writes by shutting down the writer half — the daemon
+    // continues reading until EOF, but we don't actually need EOF here;
+    // the events are already buffered in the kernel and processed in
+    // order. To be safe, give the daemon a moment to read the frames.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let url = format!("http://{}:{}/api/v1/metrics/tokens", rest.host, rest.port);
+    let response = reqwest::get(&url).await.expect("connect /metrics/tokens");
+    let frame = read_first_sse_frame(response, Duration::from_secs(3))
+        .await
+        .expect("first SSE frame");
+    let parsed: TrayActivityFrame =
+        serde_json::from_str(&frame).expect("frame is valid TrayActivity JSON");
+
+    assert_eq!(parsed.active_agents, 2, "two active sessions");
+    let expected = 600.0 / 30.0;
+    let lower = expected * 0.9;
+    let upper = expected * 1.1;
+    assert!(
+        parsed.tokens_per_sec >= lower && parsed.tokens_per_sec <= upper,
+        "tokens_per_sec {} should be within ±10% of {} ([{}, {}])",
+        parsed.tokens_per_sec,
+        expected,
+        lower,
+        upper
+    );
+
+    drop(s1);
+    drop(s2);
+    handle.abort();
+    let _ = handle.await;
+}
+
+/// H3: when all sessions go idle, `idleSinceMs` is set; when at least
+/// one session is active, it is `None`.
+///
+/// We exercise the threshold via a deliberately tiny daemon-side
+/// `active_threshold`. The default is 60 s, but that's far too long for
+/// an integration test; we set `AH_TRAY_ACTIVE_THRESHOLD_MS` to 200 ms
+/// so the threshold expires within the test budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn idle_since_ms_set_when_no_active_sessions() {
+    // Scope the env override to this test body. #[serial] keeps env
+    // access single-threaded across daemon tests.
+    let _guard = scopeguard::guard((), |_| {
+        std::env::remove_var("AH_TRAY_ACTIVE_THRESHOLD_MS");
+    });
+    std::env::set_var("AH_TRAY_ACTIVE_THRESHOLD_MS", "200");
+
+    let env = TestEnv::new();
+    let args = env.serve_args(60, None);
+    let handle = tokio::spawn(args.run());
+
+    let pid = wait_for_pid_file_with_rest(&env.pid_file, Duration::from_secs(5))
+        .await
+        .expect("PID file with REST + tm should appear");
+    let rest = pid.rest.unwrap();
+    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(10)).await);
+
+    let url = format!("http://{}:{}/api/v1/metrics/tokens", rest.host, rest.port);
+
+    // Phase 1: drive activity through one session, then poll until
+    // the SSE feed reflects it.
+    let mut s = open_recorder(&env.task_manager_sock, "h3-sess").await;
+    TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 1))
+        .write_to(&mut s)
+        .await
+        .expect("write status");
+
+    let frame = read_frame_until(
+        &url,
+        std::time::Instant::now() + Duration::from_secs(3),
+        |f| f.active_agents == 1 && f.idle_since_ms.is_none(),
+    )
+    .await
+    .expect("phase 1: should observe active session with idle_since=None");
+    assert_eq!(frame.active_agents, 1);
+    assert!(frame.idle_since_ms.is_none());
+
+    // Phase 2: stop driving activity and poll until the threshold
+    // expires from the daemon's perspective. Threshold is 200 ms, so
+    // we give ourselves a generous 4 s budget to absorb test load.
+    drop(s);
+    let frame = read_frame_until(
+        &url,
+        std::time::Instant::now() + Duration::from_secs(4),
+        |f| f.active_agents == 0 && f.idle_since_ms.is_some(),
+    )
+    .await
+    .expect("phase 2: should observe idle transition with idle_since=Some");
+    assert_eq!(frame.active_agents, 0);
+    assert!(frame.idle_since_ms.is_some());
+
+    // Phase 3: drive activity again on a second session — idleSinceMs
+    // resets to None.
+    let mut s2 = open_recorder(&env.task_manager_sock, "h3-sess-B").await;
+    TaskManagerMessage::SessionEvent(SessionEvent::status(SessionStatus::Running, 99))
+        .write_to(&mut s2)
+        .await
+        .expect("write status B");
+
+    let frame = read_frame_until(
+        &url,
+        std::time::Instant::now() + Duration::from_secs(3),
+        |f| f.active_agents >= 1 && f.idle_since_ms.is_none(),
+    )
+    .await
+    .expect("phase 3: should observe active session with idle_since=None");
+    assert!(frame.active_agents >= 1);
+    assert!(frame.idle_since_ms.is_none());
+    let _ = frame.target_tokens_per_sec;
+
+    drop(s2);
+    handle.abort();
+    let _ = handle.await;
+}

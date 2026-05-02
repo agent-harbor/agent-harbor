@@ -16,6 +16,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -128,6 +129,11 @@ pub struct ServeArgs {
     /// gateway equivalent to `--daemonize=never`.
     #[arg(long = "remote-server")]
     pub remote_server: Option<String>,
+
+    /// Target tokens-per-second value reported in the M8 tray feed.
+    /// Honors `AH_TARGET_TOKENS_PER_SEC` env var; defaults to 0.
+    #[arg(long = "target-tokens-per-sec")]
+    pub target_tokens_per_sec: Option<f64>,
 }
 
 /// Arguments for `ah daemon status`.
@@ -261,6 +267,19 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     let rest_host = resolve_rest_host(args.rest_host)?;
     let rest_port_pref = resolve_rest_port_pref(args.rest_port);
 
+    // M8: shared tray-metrics aggregator. Constructed once and shared
+    // between the recording aggregator (producer) and the REST server's
+    // AppState (consumer). When the daemon runs without recording, we
+    // still construct the aggregator so the SSE endpoint serves an
+    // empty snapshot rather than a 503.
+    let target_tokens_per_sec = resolve_target_tokens_per_sec(args.target_tokens_per_sec);
+    let tray_metrics = Arc::new(
+        ah_rest_server::tray_metrics::TokenRateAggregator::with_threshold(
+            target_tokens_per_sec,
+            resolve_active_threshold(),
+        ),
+    );
+
     // Probe a free REST port (drop the probe listener, then let the REST
     // server re-bind it). The brief window between probe-drop and rebind
     // is the same race the legacy `ah webui` had; not worse.
@@ -280,7 +299,14 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             ..ah_rest_server::ServerConfig::default()
         };
 
-        let server = ah_rest_server::Server::new(server_config)
+        let deps =
+            ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
+                .await
+                .context("constructing REST server dependencies")?;
+        let mut state = deps.into_state();
+        state.tray_metrics = Some(tray_metrics.clone());
+
+        let server = ah_rest_server::Server::with_state(server_config, state)
             .await
             .context("constructing ah_rest_server::Server")?;
 
@@ -420,7 +446,10 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
                 "failed to create recordings directory; aggregator may fail to write"
             );
         }
-        let aggregator = ah_daemon::recorder::RecordingAggregator::new(recordings_dir);
+        let aggregator = ah_daemon::recorder::RecordingAggregator::with_tray_metrics(
+            recordings_dir,
+            Some(tray_metrics.clone()),
+        );
         info!(
             path = %tm_sock.display(),
             "daemon recording aggregator listening"
@@ -486,6 +515,29 @@ fn resolve_rest_host(default_from_clap: IpAddr) -> Result<IpAddr> {
         return Ok(parsed);
     }
     Ok(default_from_clap)
+}
+
+#[cfg(unix)]
+fn resolve_active_threshold() -> Duration {
+    if let Ok(s) = std::env::var("AH_TRAY_ACTIVE_THRESHOLD_MS") {
+        if let Ok(ms) = s.parse::<u64>() {
+            return Duration::from_millis(ms);
+        }
+    }
+    ah_rest_server::tray_metrics::DEFAULT_ACTIVE_THRESHOLD
+}
+
+#[cfg(unix)]
+fn resolve_target_tokens_per_sec(cli: Option<f64>) -> f64 {
+    if let Some(v) = cli {
+        return v;
+    }
+    if let Ok(s) = std::env::var("AH_TARGET_TOKENS_PER_SEC") {
+        if let Ok(v) = s.parse::<f64>() {
+            return v;
+        }
+    }
+    0.0
 }
 
 #[cfg(unix)]

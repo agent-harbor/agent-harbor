@@ -64,6 +64,7 @@ impl TestEnv {
             no_recording: true,
             recordings_dir: None,
             remote_server: None,
+            target_tokens_per_sec: None,
         }
     }
 }
@@ -318,6 +319,7 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
                 no_recording: true,
                 recordings_dir: None,
                 remote_server: None,
+                target_tokens_per_sec: None,
             }
             .run()
             .await

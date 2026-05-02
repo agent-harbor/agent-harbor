@@ -266,6 +266,7 @@ impl MockServerDependencies {
             ),
             server_port: None,
             ahr_event_writers: None,
+            tray_metrics: None,
         };
 
         Ok(Self {
@@ -1451,6 +1452,7 @@ impl RealAgentDependencies {
             ),
             server_port: None,
             ahr_event_writers: None,
+            tray_metrics: None,
         };
 
         Ok(Self {

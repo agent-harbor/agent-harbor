@@ -65,6 +65,7 @@ impl TestEnv {
             no_recording: true,
             recordings_dir: None,
             remote_server: None,
+            target_tokens_per_sec: None,
         }
     }
 }

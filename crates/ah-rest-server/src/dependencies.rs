@@ -193,6 +193,7 @@ impl DefaultServerDependencies {
             ),
             server_port: None,
             ahr_event_writers,
+            tray_metrics: None,
         };
 
         Ok(Self {
