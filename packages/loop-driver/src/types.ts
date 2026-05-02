@@ -287,6 +287,21 @@ export const LoopConfigSchema = z.object({
    * strategy. Defaults to 8 (production); set to 1 or 2 for testing.
    */
   outerMaxRestarts: z.number().int().nonnegative().optional(),
+
+  /**
+   * When true, the loop driver bypasses the agent-harbor daemon entirely
+   * and spawns the agent CLI directly as a subprocess. Useful for
+   * lightweight end-to-end validation of prompts and the loop algorithm
+   * without the daemon's REST/SSE plumbing. The daemon-backed path
+   * (default) remains the production mode.
+   */
+  directSpawn: z.boolean().default(false),
+
+  /**
+   * Path or PATH-resolvable name of the agent CLI binary used by
+   * `directSpawn`. Defaults to `claude`. Ignored when directSpawn=false.
+   */
+  claudeBinary: z.string().default('claude'),
 });
 export type LoopConfig = z.infer<typeof LoopConfigSchema>;
 

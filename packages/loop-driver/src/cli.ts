@@ -85,6 +85,15 @@ program
     '--outer-max-restarts <n>',
     'Cap on outer-restart loop iterations (curated-backlog only). Defaults to 8.',
   )
+  // Direct-spawn mode (bypass agent-harbor daemon)
+  .option(
+    '--direct-spawn',
+    'Bypass the agent-harbor daemon and spawn the agent CLI as a subprocess (curated-backlog only).',
+  )
+  .option(
+    '--claude-binary <path>',
+    'Path or PATH-resolvable name of the agent CLI (used by --direct-spawn). Defaults to claude.',
+  )
   // Disable on/off knobs
   .option('--no-learned-context', 'Disable the learned-context supplement (Synthesizer phase)')
   .option('--no-process-meta-review', 'Disable per-iteration meta-review metrics')
@@ -200,6 +209,8 @@ interface RunOptions {
   curatedBacklogPath?: string;
   curatedBacklogPrompt?: string;
   outerMaxRestarts?: string;
+  directSpawn?: boolean;
+  claudeBinary?: string;
   /** Set false by `--no-learned-context`. */
   learnedContext?: boolean;
   /** Set false by `--no-process-meta-review`. */
@@ -272,6 +283,8 @@ async function runCommand(options: RunOptions): Promise<void> {
     curatedBacklogPath: options.curatedBacklogPath,
     curatedBacklogPromptOverridePath: options.curatedBacklogPrompt,
     outerMaxRestarts: options.outerMaxRestarts ? parseInt(options.outerMaxRestarts, 10) : undefined,
+    directSpawn: options.directSpawn ?? false,
+    claudeBinary: options.claudeBinary ?? 'claude',
   };
 
   console.log('Loop Driver Configuration:');
