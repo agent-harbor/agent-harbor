@@ -1603,16 +1603,14 @@ fn map_tool_status(status: &ToolStatus) -> SessionToolStatus {
     }
 }
 
-// TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession.
-// M7 added the daemon's `task_manager_sock` listener and the
-// `RegisterSession` opening frame; the producer-side migration helper
-// lives in `ah_daemon::recorder::connect_recorder_to_daemon`. This
-// existing call site is wired against the REST executor's per-process
-// `tm-{pid}-{uuid}.sock` and the legacy length-prefixed session-ID
-// handshake. Switching it now would require carrying an explicit
-// "daemon-or-executor" toggle through the AcpClientConfig and adding
-// `ah-daemon` as a TUI dependency — both are M9 work (it also needs
-// idempotent reconnect, which M9 specs explicitly).
+// TODO(M9-followup): migrate to DaemonSessionClient for restart resilience.
+// M9 landed the resume protocol (idempotent RegisterSession +
+// SessionEventSeq) and rewired the canonical
+// `ah_daemon::recorder::connect_recorder_to_daemon` helper. This call
+// site, the command-trace forwarder below, `run_record`,
+// `passthrough_recorder::handle_follower`, and the REST executor's
+// `handle_recorder_connection` all stay on the legacy session-ID
+// handshake until the follow-up pass.
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
@@ -1865,7 +1863,7 @@ async fn setup_command_tracing() -> anyhow::Result<(
 ///
 /// This function follows the same pattern as spawn_task_event_forwarder but for
 /// command trace events from the shim.
-// TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession
+// TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
 fn spawn_command_trace_forwarder(
     mut event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
     socket_path: String,

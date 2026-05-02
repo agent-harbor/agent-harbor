@@ -49,7 +49,55 @@ pub enum TaskManagerMessage {
     /// AHR aggregator so a single shared `task_manager_sock` can multiplex
     /// frames from many sessions; the daemon's accept handler uses it to
     /// route writes to the right `events.ahr` file.
-    RegisterSession(Vec<u8>),
+    ///
+    /// M9 extended this to carry a `last_event_seq` so a freshly-spawned
+    /// daemon can resume aggregation from the recorder's last confirmed
+    /// sequence number (idempotent registration on reconnect).
+    RegisterSession(RegisterSessionPayload),
+    /// Recorder → task manager: a `SessionEvent` carrying an explicit
+    /// monotonic sequence number assigned by the recorder. The daemon
+    /// uses this for de-duplication on reconnect: events with `seq` ≤ the
+    /// last seen seq for the session are silently dropped.
+    SessionEventSeq(SessionEventSeqPayload),
+}
+
+/// Payload for the M9 idempotent RegisterSession handshake.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RegisterSessionPayload {
+    /// UTF-8 session id bytes.
+    pub session_id: Vec<u8>,
+    /// 0 on first registration; on reconnect, the highest event_seq the
+    /// recorder has confirmed durable. Daemon resumes after this seq.
+    pub last_event_seq: u64,
+}
+
+/// Payload for the M9 sequence-numbered SessionEvent. `seq` is the
+/// recorder-assigned monotonic counter; `event_bytes` is the SSZ-encoded
+/// `SessionEvent`. We carry the event as bytes (not the typed
+/// `SessionEvent`) because nesting two SSZ unions across crates triggered
+/// a derive ordering mismatch between `ah-core` and `ah-rest-api-contract`;
+/// length-prefixed bytes inside the outer envelope avoid that without
+/// changing the recorder-wire contract for non-resumable producers.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SessionEventSeqPayload {
+    pub seq: u64,
+    pub event_bytes: Vec<u8>,
+}
+
+impl SessionEventSeqPayload {
+    /// Wrap a typed `SessionEvent` with a sequence number.
+    pub fn new(seq: u64, event: &SessionEvent) -> Self {
+        Self {
+            seq,
+            event_bytes: event.as_ssz_bytes(),
+        }
+    }
+
+    /// Decode the inner `SessionEvent`. Returns an SSZ decode error on
+    /// failure.
+    pub fn decode_event(&self) -> Result<SessionEvent, ssz::DecodeError> {
+        <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes)
+    }
 }
 
 /// Payload for session file events forwarded to the recorder's fusion buffer.
@@ -237,11 +285,45 @@ mod tests {
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read status");
         assert_eq!(decoded, status);
 
-        let register = TaskManagerMessage::RegisterSession(b"sess-7".to_vec());
+        // I1 — fresh registration: session id only, last_event_seq = 0.
+        let register_fresh = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-7".to_vec(),
+            last_event_seq: 0,
+        });
         let (mut a, mut b) = duplex(1024);
-        register.write_to(&mut a).await.expect("write register");
+        register_fresh.write_to(&mut a).await.expect("write register");
         let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read register");
-        assert_eq!(decoded, register);
+        assert_eq!(decoded, register_fresh);
+
+        // I1 — resume registration: last_event_seq carries the recorder's
+        // last confirmed sequence number.
+        let register_resume = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-7".to_vec(),
+            last_event_seq: 42,
+        });
+        let (mut a, mut b) = duplex(1024);
+        register_resume.write_to(&mut a).await.expect("write register resume");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read register resume");
+        assert_eq!(decoded, register_resume);
+
+        // SessionEventSeq round trip — wraps a typed SessionEvent in an
+        // explicit sequence number.
+        let inner_event = SessionEvent::status(
+            ah_rest_api_contract::SessionStatus::Running,
+            chrono::Utc::now().timestamp_millis() as u64,
+        );
+        let seq_event =
+            TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(7, &inner_event));
+        let (mut a, mut b) = duplex(1024);
+        seq_event.write_to(&mut a).await.expect("write seq event");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read seq event");
+        assert_eq!(decoded, seq_event);
+        if let TaskManagerMessage::SessionEventSeq(payload) = decoded {
+            assert_eq!(payload.seq, 7);
+            assert_eq!(payload.decode_event().unwrap(), inner_event);
+        } else {
+            panic!("expected SessionEventSeq");
+        }
     }
 
     #[cfg(windows)]

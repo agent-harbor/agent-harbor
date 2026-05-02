@@ -2241,7 +2241,7 @@ impl TaskExecutor {
 }
 
 /// Handle a single recorder connection for the task manager socket.
-// TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession
+// TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
 async fn handle_recorder_connection(
     stream: BoxedIpcStream,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
@@ -2346,6 +2346,17 @@ async fn handle_recorder_connection(
                 // M7 daemon-mediated aggregator dialed into this socket by
                 // mistake; ignore it rather than corrupting the stream.
                 debug!(session = %session_id, "Received unexpected RegisterSession on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::SessionEventSeq(payload)) => {
+                // M9 sequence-numbered events arrive on the daemon's
+                // task_manager_sock, not this REST executor socket. If one
+                // shows up here, fall back to persisting the inner event
+                // without de-dup so we don't drop data.
+                if let Ok(event) = payload.decode_event() {
+                    let _ = session_store.add_session_event(&session_id, event).await;
+                } else {
+                    debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
+                }
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {

@@ -1,33 +1,38 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! M7 daemon-mediated AHR aggregator.
+//! M7 daemon-mediated AHR aggregator + M9 reconnect-with-resume.
 //!
 //! Foreground recorders (`ah agent record`, the TUI passthrough recorder,
 //! and friends) connect to the daemon's `task_manager_sock`. The first
-//! frame they send is `TaskManagerMessage::RegisterSession { session_id }`;
-//! every subsequent frame is dispatched against that session id and
-//! written to a per-session `events.ahr` file via the existing
-//! [`AhrEventWriterRegistry`] from `ah-rest-server`.
+//! frame they send is `TaskManagerMessage::RegisterSession { session_id,
+//! last_event_seq }`; every subsequent frame is dispatched against that
+//! session id and written to a per-session `events.ahr` file via the
+//! existing [`AhrEventWriterRegistry`] from `ah-rest-server`.
 //!
-//! Why reuse `AhrEventWriterRegistry` rather than re-implementing it: the
-//! REST server's session store has been writing AHR events through this
-//! exact API for months and has Cross-process semantics (no shared lock
-//! with the recorder), per-event flush, and the same on-disk layout the
-//! REST `/sessions/{id}/events` endpoint reads back. The daemon now
-//! becomes the canonical writer; M9 will migrate the rest of the
-//! producer sites.
+//! On reconnect (M9), the recorder re-registers with the highest sequence
+//! number it has confirmed durable. The daemon recovers the session's
+//! current cursor by counting events already in `events.ahr` and silently
+//! drops incoming `SessionEventSeq` frames whose `seq` ≤ the cursor.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use ah_core::EventStoragePolicy;
-use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_core::task_manager_wire::{
+    RegisterSessionPayload, SessionEventSeqPayload, TaskManagerMessage,
+};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
-use ah_rest_server::ahr_events::AhrEventWriterRegistry;
+use ah_rest_server::ahr_events::{
+    AhrEventWriterRegistry, events_ahr_path, reconstruct_session_events,
+};
 use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
+use std::sync::Mutex;
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
 
@@ -43,17 +48,17 @@ pub struct RecordingAggregator {
 
 struct RecordingAggregatorInner {
     registry: AhrEventWriterRegistry,
+    recordings_dir: PathBuf,
     next_event_idx: AtomicU32,
     tray_metrics: Option<Arc<TokenRateAggregator>>,
+    /// Per-session highest `seq` already persisted. Used to de-dup
+    /// `SessionEventSeq` frames on reconnect. `0` means "no events yet";
+    /// the first valid seq is `1`.
+    last_seen_seq: Mutex<HashMap<String, u64>>,
 }
 
 impl RecordingAggregator {
     /// Create a new aggregator writing to `recordings_dir`.
-    ///
-    /// The policy is fixed at `EventStoragePolicy::AhrOnly` here; the
-    /// daemon-hosted REST server uses its own (configurable) writer
-    /// against the same recordings dir, but the aggregator is only
-    /// responsible for AHR writes — it does not own any SQLite handle.
     pub fn new(recordings_dir: PathBuf) -> Self {
         Self::with_tray_metrics(recordings_dir, None)
     }
@@ -65,12 +70,15 @@ impl RecordingAggregator {
         recordings_dir: PathBuf,
         tray_metrics: Option<Arc<TokenRateAggregator>>,
     ) -> Self {
-        let registry = AhrEventWriterRegistry::new(recordings_dir, EventStoragePolicy::AhrOnly);
+        let registry =
+            AhrEventWriterRegistry::new(recordings_dir.clone(), EventStoragePolicy::AhrOnly);
         Self {
             inner: Arc::new(RecordingAggregatorInner {
                 registry,
+                recordings_dir,
                 next_event_idx: AtomicU32::new(0),
                 tray_metrics,
+                last_seen_seq: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -83,17 +91,18 @@ impl RecordingAggregator {
 
     /// Read frames from `stream` until EOF, writing each one to the
     /// session's `events.ahr` file. The first frame MUST be
-    /// `TaskManagerMessage::RegisterSession { session_id }`; otherwise
-    /// the function returns an error and the caller is expected to drop
-    /// the stream.
+    /// `TaskManagerMessage::RegisterSession`; otherwise the function
+    /// returns an error and the caller is expected to drop the stream.
     pub async fn handle_connection(&self, mut stream: UnixStream) -> Result<()> {
         let first = TaskManagerMessage::read_from(&mut stream)
             .await
             .context("reading RegisterSession handshake from recorder")?;
 
-        let session_id = match first {
-            TaskManagerMessage::RegisterSession(bytes) => {
-                String::from_utf8(bytes).context("session id is not valid UTF-8")?
+        let (session_id, claimed_last_seq) = match first {
+            TaskManagerMessage::RegisterSession(payload) => {
+                let session_id = String::from_utf8(payload.session_id)
+                    .context("session id is not valid UTF-8")?;
+                (session_id, payload.last_event_seq)
             }
             other => {
                 bail!(
@@ -103,7 +112,18 @@ impl RecordingAggregator {
             }
         };
 
-        debug!(session_id = %session_id, "RecordingAggregator: session registered");
+        // Initialize / update the per-session de-dup cursor based on the
+        // claim from the recorder and what's already on disk. We prefer
+        // an existing in-memory cursor (set by an earlier connection
+        // within this daemon's lifetime) since it's strictly more
+        // up-to-date than disk.
+        self.initialize_session_cursor(&session_id, claimed_last_seq);
+
+        debug!(
+            session_id = %session_id,
+            claimed_last_seq,
+            "RecordingAggregator: session registered (M9 resume)"
+        );
 
         loop {
             match TaskManagerMessage::read_from(&mut stream).await {
@@ -123,11 +143,89 @@ impl RecordingAggregator {
             }
         }
 
-        // Flush any buffered events without finalizing — M9 will handle
-        // session adoption across daemon restarts and requires the
-        // writer to remain available for a follow-up reconnect.
+        // Flush any buffered events without finalizing — the recorder may
+        // reconnect (M9) and continue streaming for the same session.
         self.inner.registry.flush_session(&session_id);
         Ok(())
+    }
+
+    /// On `RegisterSession`, reconcile the recorder's claimed `last_event_seq`
+    /// with what the daemon has already persisted on disk for this session.
+    ///
+    /// Behavior:
+    /// - If we already have an in-memory cursor (this daemon has seen this
+    ///   session before during its current lifetime), keep it. It is
+    ///   monotonic and authoritative.
+    /// - Otherwise: open `events.ahr` (if any), count records, set the
+    ///   cursor to the max seq present.
+    /// - If the recorder claims it has confirmed more than what's on
+    ///   disk, log a warning and trust the file's max — the recorder
+    ///   will replay the missing events and dedup will keep them.
+    fn initialize_session_cursor(&self, session_id: &str, claimed_last_seq: u64) {
+        let mut guard = match self.inner.last_seen_seq.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.contains_key(session_id) {
+            return;
+        }
+        let path = events_ahr_path(&self.inner.recordings_dir, session_id);
+        let on_disk_max = if path.exists() {
+            // We persist `event_idx` in the AHR record. For sessions that
+            // wrote via the legacy globally-incrementing index (M7 pre-M9
+            // events), `reconstruct_session_events` returns an event list
+            // whose count is the number of events; the highest seq we
+            // expose to the producer is the count itself, since M9
+            // recorders assign seq starting from 1. This conflates seq
+            // with arrival order, which is fine — the producer's
+            // sequencing is private.
+            match reconstruct_session_events(&path) {
+                Ok(events) => events.len() as u64,
+                Err(err) => {
+                    warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "failed to read events.ahr for resume; assuming empty"
+                    );
+                    0
+                }
+            }
+        } else {
+            0
+        };
+
+        let cursor = if claimed_last_seq <= on_disk_max {
+            on_disk_max
+        } else {
+            // Producer claims more durable than the daemon actually has.
+            // Trust the producer's view and let it re-send: setting the
+            // cursor to claimed_last_seq prevents older events from
+            // sneaking in but accepts everything > claimed.
+            warn!(
+                session_id = %session_id,
+                claimed_last_seq,
+                on_disk_max,
+                "recorder claims more durable than daemon has; trusting producer view"
+            );
+            claimed_last_seq
+        };
+
+        guard.insert(session_id.to_string(), cursor);
+    }
+
+    /// Returns true if the event was newly accepted (and the cursor was
+    /// advanced); false if it's a duplicate that should be dropped.
+    fn try_accept_seq(&self, session_id: &str, seq: u64) -> bool {
+        let mut guard = match self.inner.last_seen_seq.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let entry = guard.entry(session_id.to_string()).or_insert(0);
+        if seq <= *entry {
+            return false;
+        }
+        *entry = seq;
+        true
     }
 
     fn dispatch(&self, session_id: &str, msg: TaskManagerMessage) {
@@ -135,13 +233,30 @@ impl RecordingAggregator {
             TaskManagerMessage::SessionEvent(event) => {
                 self.write_event(session_id, &event);
             }
+            TaskManagerMessage::SessionEventSeq(payload) => {
+                if !self.try_accept_seq(session_id, payload.seq) {
+                    debug!(
+                        session_id = %session_id,
+                        seq = payload.seq,
+                        "Dropping duplicate SessionEventSeq frame"
+                    );
+                    return;
+                }
+                match payload.decode_event() {
+                    Ok(event) => self.write_event(session_id, &event),
+                    Err(err) => {
+                        warn!(
+                            session_id = %session_id,
+                            ?err,
+                            "Failed to decode inner SessionEvent from SessionEventSeq"
+                        );
+                    }
+                }
+            }
             // PtyData / PtyResize / PtyExit / CommandChunk / ExitStatus /
             // SessionFileEvent are recorder→aggregator informational
             // frames. AhrEventWriterRegistry only persists SessionEvent
-            // payloads today; M8 (tray feed) and M10 (upstream streaming)
-            // will broaden the AHR coverage. For now we surface the more
-            // interesting variants as Log events so they show up in the
-            // aggregated `events.ahr`.
+            // payloads today.
             TaskManagerMessage::CommandChunk(chunk) => {
                 let level = if chunk.stream == 1 {
                     SessionLogLevel::Error
@@ -223,6 +338,7 @@ impl RecordingAggregator {
 fn variant_name(msg: &TaskManagerMessage) -> &'static str {
     match msg {
         TaskManagerMessage::SessionEvent(_) => "SessionEvent",
+        TaskManagerMessage::SessionEventSeq(_) => "SessionEventSeq",
         TaskManagerMessage::InjectInput(_) => "InjectInput",
         TaskManagerMessage::PtyData(_) => "PtyData",
         TaskManagerMessage::PtyResize(_) => "PtyResize",
@@ -260,21 +376,343 @@ pub fn default_recordings_dir() -> PathBuf {
     base.join("agent-harbor").join("recordings")
 }
 
+// ---------------------------------------------------------------------------
+// M9 producer-side: DaemonSessionClient
+// ---------------------------------------------------------------------------
+
+/// Strategy for spawning the daemon when a connection attempt fails.
+///
+/// Production code uses [`SpawnPolicy::Production`] which fork+execs via
+/// the M3 helper; tests pass an in-process closure through
+/// [`DaemonSessionClient::open_for_tests`].
+#[cfg(unix)]
+enum SpawnPolicy {
+    Production {
+        spawn_args: Vec<std::ffi::OsString>,
+        spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    },
+    InProc(Arc<dyn InProcSpawner + Send + Sync>),
+}
+
+#[cfg(unix)]
+trait InProcSpawner {
+    fn spawn(&self, opts: crate::client::EnsureDaemonOptions) -> Result<()>;
+}
+
+#[cfg(unix)]
+struct InProcClosure<F>(pub F);
+
+#[cfg(unix)]
+impl<F> InProcSpawner for InProcClosure<F>
+where
+    F: Fn(
+            crate::client::EnsureDaemonOptions,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+{
+    fn spawn(&self, opts: crate::client::EnsureDaemonOptions) -> Result<()> {
+        let fut = (self.0)(opts);
+        tokio::spawn(async move {
+            if let Err(err) = fut.await {
+                warn!(?err, "in-process daemon (DaemonSessionClient) exited");
+            }
+        });
+        Ok(())
+    }
+}
+
+/// Producer-side helper for streaming `SessionEvent`s to the daemon's
+/// `task_manager_sock` with M9 reconnect-with-resume semantics.
+///
+/// On `send`, assigns a fresh sequence number, queues the event, and
+/// attempts to flush the queue over the current connection. On write
+/// failure (broken pipe, connection refused, daemon gone), the event
+/// stays queued and the next `send` triggers a reconnect — calling
+/// `ensure_daemon_running` again, sending a fresh `RegisterSession {
+/// last_event_seq: confirmed_seq }`, and replaying the queue.
+///
+/// Confirmation model: "bytes flushed = durable enough". We bump
+/// `confirmed_seq` after each successful `flush()`. Per-event acks are
+/// a future optimization.
+#[cfg(unix)]
+pub struct DaemonSessionClient {
+    session_id: String,
+    pid_file_path: PathBuf,
+    control_sock_path: PathBuf,
+    spawn_policy: SpawnPolicy,
+    next_seq: u64,
+    confirmed_seq: u64,
+    pending: std::collections::VecDeque<(u64, SessionEvent)>,
+    stream: Option<UnixStream>,
+    backoff_ms: u64,
+    overall_timeout: Duration,
+}
+
+#[cfg(unix)]
+impl DaemonSessionClient {
+    /// Open a new client. Does NOT eagerly connect — the first `send`
+    /// triggers daemon discovery + the opening `RegisterSession`.
+    pub fn open(
+        session_id: String,
+        pid_file_path: PathBuf,
+        control_sock_path: PathBuf,
+        spawn_args: Vec<std::ffi::OsString>,
+        spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Self {
+        Self {
+            session_id,
+            pid_file_path,
+            control_sock_path,
+            spawn_policy: SpawnPolicy::Production {
+                spawn_args,
+                spawn_env,
+            },
+            next_seq: 0,
+            confirmed_seq: 0,
+            pending: std::collections::VecDeque::new(),
+            stream: None,
+            backoff_ms: 0,
+            overall_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Test-only constructor that uses an in-process daemon entry instead
+    /// of fork+exec. The closure mirrors the one accepted by
+    /// [`crate::client::ensure_daemon_running_for_tests`].
+    #[doc(hidden)]
+    pub fn open_for_tests<F>(
+        session_id: String,
+        pid_file_path: PathBuf,
+        control_sock_path: PathBuf,
+        inproc_daemon: F,
+    ) -> Self
+    where
+        F: Fn(
+                crate::client::EnsureDaemonOptions,
+            )
+                -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let spawner: Arc<dyn InProcSpawner + Send + Sync> = Arc::new(InProcClosure(inproc_daemon));
+        Self {
+            session_id,
+            pid_file_path,
+            control_sock_path,
+            spawn_policy: SpawnPolicy::InProc(spawner),
+            next_seq: 0,
+            confirmed_seq: 0,
+            pending: std::collections::VecDeque::new(),
+            stream: None,
+            backoff_ms: 0,
+            overall_timeout: Duration::from_secs(5),
+        }
+    }
+
+    /// Highest seq we believe is durable on the daemon side. Survives
+    /// reconnects.
+    pub fn confirmed_seq(&self) -> u64 {
+        self.confirmed_seq
+    }
+
+    /// Append an event. Assigns the next monotonic seq, queues it, and
+    /// attempts to flush. Reconnects on transport failure.
+    pub async fn send(&mut self, event: SessionEvent) -> Result<()> {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        self.pending.push_back((seq, event));
+        let _ = self.flush_pending().await;
+        Ok(())
+    }
+
+    /// Drain `pending` over the current connection. Reconnects on
+    /// transport failure. Bounded by `overall_timeout` per reconnect
+    /// attempt, with exponential backoff between retries.
+    async fn flush_pending(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        if self.stream.is_none() {
+            self.reconnect().await?;
+        }
+        // Best-effort drain: any write failure aborts the loop and the
+        // remaining items stay in `pending`.
+        while let Some((seq, event)) = self.pending.front().cloned() {
+            let stream = match self.stream.as_mut() {
+                Some(s) => s,
+                None => return Ok(()),
+            };
+            let frame =
+                TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(seq, &event));
+            let bytes = frame.to_length_prefixed_bytes();
+            if let Err(err) = stream.write_all(&bytes).await {
+                warn!(
+                    session_id = %self.session_id,
+                    seq,
+                    ?err,
+                    "DaemonSessionClient: write failed; will reconnect on next send"
+                );
+                self.stream = None;
+                return Ok(());
+            }
+            // Treat a successful write as durable enough — see module
+            // docs. Per-event ack is a future optimization.
+            self.confirmed_seq = seq;
+            self.pending.pop_front();
+        }
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = stream.flush().await;
+        }
+        Ok(())
+    }
+
+    /// Discover or spawn the daemon, connect to its `task_manager_sock`,
+    /// and send the opening `RegisterSession { last_event_seq:
+    /// confirmed_seq }`. Returns Ok(()) when the stream is ready.
+    async fn reconnect(&mut self) -> Result<()> {
+        // Apply current backoff before the next attempt.
+        if self.backoff_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.backoff_ms)).await;
+        }
+
+        let opts = crate::client::EnsureDaemonOptions {
+            pid_file_path: self.pid_file_path.clone(),
+            control_sock_path: self.control_sock_path.clone(),
+            spawn_args: match &self.spawn_policy {
+                SpawnPolicy::Production { spawn_args, .. } => spawn_args.clone(),
+                SpawnPolicy::InProc(_) => vec!["unused-by-tests".into()],
+            },
+            spawn_env: match &self.spawn_policy {
+                SpawnPolicy::Production { spawn_env, .. } => spawn_env.clone(),
+                SpawnPolicy::InProc(_) => Vec::new(),
+            },
+            overall_timeout: self.overall_timeout,
+        };
+
+        let result: Result<()> = match &self.spawn_policy {
+            SpawnPolicy::Production { .. } => {
+                let control = crate::client::ensure_daemon_running(opts.clone()).await?;
+                drop(control);
+                Ok(())
+            }
+            SpawnPolicy::InProc(spawner) => {
+                let spawner = Arc::clone(spawner);
+                let opts_for_inproc = opts.clone();
+                let control =
+                    crate::client::ensure_daemon_running_for_tests(opts.clone(), move |o| {
+                        let s = Arc::clone(&spawner);
+                        Box::pin(async move {
+                            // The InProc spawner returns immediately; the
+                            // daemon runs as a tokio task.
+                            s.spawn(o)
+                        })
+                    })
+                    .await?;
+                drop(control);
+                let _ = opts_for_inproc;
+                Ok(())
+            }
+        };
+        if let Err(err) = result {
+            self.bump_backoff();
+            return Err(err);
+        }
+
+        // Read PID file to learn task_manager_sock, with a bounded poll
+        // for the in-process daemon to publish it.
+        let deadline = std::time::Instant::now() + self.overall_timeout;
+        let tm_sock = loop {
+            if let Ok(pid) = crate::pidfile::read_pid_file(&self.pid_file_path) {
+                if let Some(p) = pid.task_manager_sock.clone() {
+                    if p.exists() {
+                        break p;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                self.bump_backoff();
+                bail!(
+                    "daemon did not publish task_manager_sock within {:?}",
+                    self.overall_timeout
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+
+        let mut stream = match UnixStream::connect(&tm_sock).await {
+            Ok(s) => s,
+            Err(err) => {
+                self.bump_backoff();
+                return Err(err).with_context(|| {
+                    format!(
+                        "connecting to daemon task_manager_sock at {}",
+                        tm_sock.display()
+                    )
+                });
+            }
+        };
+        let frame = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: self.session_id.as_bytes().to_vec(),
+            last_event_seq: self.confirmed_seq,
+        });
+        let bytes = frame.to_length_prefixed_bytes();
+        if let Err(err) = stream.write_all(&bytes).await {
+            self.bump_backoff();
+            return Err(err).context("sending RegisterSession handshake");
+        }
+        self.stream = Some(stream);
+        self.reset_backoff();
+        Ok(())
+    }
+
+    fn bump_backoff(&mut self) {
+        self.backoff_ms = match self.backoff_ms {
+            0 => 100,
+            100 => 200,
+            200 => 500,
+            500 => 1000,
+            1000 => 2000,
+            _ => 5000,
+        };
+    }
+
+    fn reset_backoff(&mut self) {
+        self.backoff_ms = 0;
+    }
+
+    /// Try to flush any queued events one final time. Drops the
+    /// connection regardless of outcome.
+    pub async fn close(mut self) -> Result<()> {
+        let _ = self.flush_pending().await;
+        if let Some(mut s) = self.stream.take() {
+            let _ = s.shutdown().await;
+        }
+        Ok(())
+    }
+
+    /// Test helper: the number of events still queued (pending flush).
+    #[doc(hidden)]
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Test helper: drop the underlying stream so the next send forces a
+    /// reconnect. Mirrors the effect of the daemon dying.
+    #[doc(hidden)]
+    pub fn force_disconnect_for_tests(&mut self) {
+        self.stream = None;
+    }
+}
+
 /// Producer-side helper: ensure the unified daemon is running, then open a
 /// fresh `UnixStream` connected to its `task_manager_sock` and send the
 /// initial `RegisterSession` handshake.
 ///
-/// The discovery contract is identical to the M3 control-socket helper:
-/// 1. Call [`crate::client::ensure_daemon_running`] for liveness +
-///    auto-spawn on the control socket.
-/// 2. Read `daemon.pid` to learn the daemon-bound `task_manager_sock`
-///    path. Errors out if the daemon was started without recording.
-/// 3. Connect to that path and write the [`TaskManagerMessage::RegisterSession`]
-///    frame announcing `session_id`.
-///
-/// Returns the connected stream, ready for the caller to write further
-/// `TaskManagerMessage` frames. M9 will add idempotent reconnect support
-/// using the same opening message.
+/// Retained for compatibility with the M7 callers that don't yet need
+/// reconnect-with-resume. New code should use [`DaemonSessionClient`].
 #[cfg(unix)]
 pub async fn connect_recorder_to_daemon(
     pid_file_path: PathBuf,
@@ -288,7 +726,7 @@ pub async fn connect_recorder_to_daemon(
         control_sock_path,
         spawn_args,
         spawn_env,
-        overall_timeout: std::time::Duration::from_secs(5),
+        overall_timeout: Duration::from_secs(5),
     };
     let control = crate::client::ensure_daemon_running(opts).await?;
     drop(control);
@@ -308,18 +746,16 @@ pub async fn connect_recorder_to_daemon(
             tm_sock.display()
         )
     })?;
-    let frame = TaskManagerMessage::RegisterSession(session_id.as_bytes().to_vec());
-    use tokio::io::AsyncWriteExt;
+    let frame = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    });
     let bytes = frame.to_length_prefixed_bytes();
     stream.write_all(&bytes).await.context("sending RegisterSession handshake")?;
     Ok(stream)
 }
 
-/// Test variant of [`connect_recorder_to_daemon`] that uses
-/// [`crate::client::ensure_daemon_running_for_tests`] under the hood, so
-/// the spawn step runs in-process. Mirrors the production helper's
-/// post-discovery behavior (read PID file, connect to `task_manager_sock`,
-/// send `RegisterSession`).
+/// Test variant of [`connect_recorder_to_daemon`].
 #[cfg(unix)]
 #[doc(hidden)]
 pub async fn connect_recorder_to_daemon_for_tests<F, Fut>(
@@ -337,14 +773,12 @@ where
         control_sock_path,
         spawn_args: vec!["unused-by-tests".into()],
         spawn_env: Vec::new(),
-        overall_timeout: std::time::Duration::from_secs(5),
+        overall_timeout: Duration::from_secs(5),
     };
     let control = crate::client::ensure_daemon_running_for_tests(opts, inproc_daemon).await?;
     drop(control);
 
-    // Wait briefly for the daemon to publish task_manager_sock in the
-    // PID file (it's written after the control sock binds).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
     let tm_sock = loop {
         if let Ok(pid) = crate::pidfile::read_pid_file(&pid_file_path) {
             if let Some(p) = pid.task_manager_sock.clone() {
@@ -359,7 +793,7 @@ where
                 pid_file_path.display()
             );
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     };
 
     let mut stream = UnixStream::connect(&tm_sock).await.with_context(|| {
@@ -368,8 +802,10 @@ where
             tm_sock.display()
         )
     })?;
-    let frame = TaskManagerMessage::RegisterSession(session_id.as_bytes().to_vec());
-    use tokio::io::AsyncWriteExt;
+    let frame = TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+        session_id: session_id.as_bytes().to_vec(),
+        last_event_seq: 0,
+    });
     let bytes = frame.to_length_prefixed_bytes();
     stream.write_all(&bytes).await.context("sending RegisterSession handshake")?;
     Ok(stream)
@@ -425,10 +861,13 @@ mod tests {
         });
 
         let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
-        TaskManagerMessage::RegisterSession(b"sess-A".to_vec())
-            .write_to(&mut client)
-            .await
-            .unwrap();
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-A".to_vec(),
+            last_event_seq: 0,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
         for ts in 1..=3u64 {
             let ev = SessionEvent::status(SessionStatus::Running, ts);
             TaskManagerMessage::SessionEvent(ev).write_to(&mut client).await.unwrap();
@@ -444,5 +883,55 @@ mod tests {
         let path = events_ahr_path(tmp.path(), "sess-A");
         let events = reconstruct_session_events(&path).unwrap();
         assert_eq!(events.len(), 3, "expected 3 events, got {}", events.len());
+    }
+
+    /// On `RegisterSession { last_event_seq: N }`, subsequent
+    /// `SessionEventSeq` frames with `seq <= N` are dropped, while
+    /// `seq > N` are accepted.
+    #[tokio::test]
+    async fn dedups_session_event_seq_below_resume_cursor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let agg = RecordingAggregator::new(tmp.path().to_path_buf());
+
+        let sock_path = tmp.path().join("agg.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let agg_clone = agg.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            agg_clone.handle_connection(stream).await
+        });
+
+        let mut client = tokio::net::UnixStream::connect(&sock_path).await.unwrap();
+        // Resume at seq=3 — the aggregator believes 1..=3 are already
+        // durable (even though events.ahr is empty for this session in
+        // this test; we're exercising the "trust the producer" branch).
+        TaskManagerMessage::RegisterSession(RegisterSessionPayload {
+            session_id: b"sess-dedup".to_vec(),
+            last_event_seq: 3,
+        })
+        .write_to(&mut client)
+        .await
+        .unwrap();
+        // Re-send 2..=5; only 4 and 5 should land in events.ahr.
+        for seq in 2u64..=5 {
+            let event = SessionEvent::status(SessionStatus::Running, seq);
+            let frame =
+                TaskManagerMessage::SessionEventSeq(SessionEventSeqPayload::new(seq, &event));
+            frame.write_to(&mut client).await.unwrap();
+        }
+        client.shutdown().await.ok();
+        drop(client);
+        server.await.unwrap().unwrap();
+        drop(agg);
+
+        let path = events_ahr_path(tmp.path(), "sess-dedup");
+        let events = reconstruct_session_events(&path).unwrap();
+        assert_eq!(
+            events.len(),
+            2,
+            "only seq=4,5 should pass de-dup; got {}",
+            events.len()
+        );
     }
 }

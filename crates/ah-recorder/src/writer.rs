@@ -88,6 +88,46 @@ pub struct AhrWriter {
 }
 
 impl AhrWriter {
+    /// Open an existing AHR file in append mode, or create a new one if
+    /// it doesn't exist. New blocks are written after the existing
+    /// content; the AHR format treats each block as independent so this
+    /// preserves all prior records.
+    ///
+    /// Used by the M9 daemon-side aggregator to resume aggregation
+    /// across daemon restarts without truncating the partial
+    /// `events.ahr` left by the previous daemon process.
+    pub fn open_append<P: AsRef<Path>>(path: P, config: WriterConfig) -> Result<Self> {
+        if let Some(parent) = path.as_ref().parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("Failed to create parent directory: {}", parent.display())
+                })?;
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path.as_ref())
+            .context("Failed to open .ahr file for append")?;
+        debug!(
+            path = ?path.as_ref(),
+            brotli_quality = config.brotli_quality,
+            max_block_size = config.max_block_size,
+            "Opened AHR writer in append mode"
+        );
+        Ok(Self {
+            file,
+            config,
+            current_records: Vec::new(),
+            current_size: 0,
+            current_start_ts: None,
+            current_start_byte_off: 0,
+            block_start_time: Instant::now(),
+            global_byte_off: 0,
+            finalized: false,
+        })
+    }
+
     /// Create a new writer with the given file path and config.
     ///
     /// Creates parent directories if they don't exist.
