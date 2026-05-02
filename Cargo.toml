@@ -395,6 +395,7 @@ serde_json = "1.0"
 serde_yaml = "0.9"
 serial_test = "3.2"
 sha2 = "0.10"
+sysinfo = { version = "0.32", default-features = false, features = ["system"] }
 tar = "0.4"
 tempfile = "3.0"
 thiserror = "1.0"

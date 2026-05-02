@@ -47,6 +47,10 @@ pub enum DaemonSubcommands {
     Serve(ServeArgs),
     /// Print whether the daemon is running based on the PID file.
     Status(StatusArgs),
+    /// Measure the daemon's RSS, FD, thread, and idle CPU footprint at
+    /// three load points (cold, warm, post_load) and emit JSON. Feeds the
+    /// Regime A vs Regime B decision in `Auto-Daemonization.md`.
+    Footprint(crate::daemon_footprint::FootprintArgs),
 }
 
 /// Arguments for `ah daemon serve`.
@@ -149,6 +153,7 @@ impl DaemonArgs {
         match self.command {
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run().await,
+            DaemonSubcommands::Footprint(args) => args.run().await,
         }
     }
 }
