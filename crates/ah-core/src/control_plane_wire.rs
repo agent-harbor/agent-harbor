@@ -1,0 +1,439 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Wire protocol for the unified daemon's control socket.
+//!
+//! Sibling of `task_manager_wire.rs`. The control socket carries
+//! CLI ↔ daemon RPC traffic (TaskManager calls, event subscriptions),
+//! while `task_manager_wire.rs` continues to carry recorder ↔ task-manager
+//! traffic. Keeping the two enums separate avoids muddying the contract:
+//! the recorder's vocabulary is unchanged by M4.
+//!
+//! Each `ControlRequest` carries a monotonic `request_id`; each
+//! `ControlResponse` echoes it. Server-pushed events use the
+//! `subscription_id` returned by the matching `SubscribeTaskEventsAck`.
+//!
+//! Rich payloads (`TaskLaunchParams`, `TaskLaunchResult`, `TaskInfo`,
+//! `TaskExecution`, `SaveDraftResult`, `TaskStopResult`, `SessionEvent`,
+//! …) are JSON-encoded into `Vec<u8>` payload fields rather than re-derived
+//! as SSZ — avoiding a sweep of `Encode`/`Decode` derives across dozens of
+//! pre-existing types while keeping the outer envelope SSZ-framed and
+//! length-prefixed identically to `TaskManagerMessage`.
+
+use ssz::{Decode, Encode};
+use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchTaskRequest {
+    pub request_id: u64,
+    pub params_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchTaskResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetInitialTasksRequest {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetInitialTasksResponse {
+    pub request_id: u64,
+    pub drafts_json: Vec<u8>,
+    pub executions_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SaveDraftRequest {
+    pub request_id: u64,
+    pub draft_id: Vec<u8>,
+    pub description: Vec<u8>,
+    pub repository: Vec<u8>,
+    pub branch: Vec<u8>,
+    pub models_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SaveDraftResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct StopTaskRequest {
+    pub request_id: u64,
+    pub task_id: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct StopTaskResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ClearTaskRequest {
+    pub request_id: u64,
+    pub task_id: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ClearTaskResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SetMcpConfigPathRequest {
+    pub request_id: u64,
+    /// Empty bytes mean `None`; any other value is a UTF-8 path.
+    pub mcp_config_path: Vec<u8>,
+    pub is_some: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SetMcpConfigPathResponse {
+    pub request_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeTaskEventsRequest {
+    pub request_id: u64,
+    pub task_id: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubscribeAckResponse {
+    pub request_id: u64,
+    pub subscription_id: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct TaskEventPush {
+    pub subscription_id: u64,
+    pub event_json: Vec<u8>,
+}
+
+/// Numeric tag identifying the kind of `ErrorResponse`.
+pub const ERROR_KIND_UNIMPLEMENTED: u8 = 1;
+pub const ERROR_KIND_INTERNAL: u8 = 2;
+pub const ERROR_KIND_LAGGED: u8 = 3;
+pub const ERROR_KIND_DECODE: u8 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct ErrorResponse {
+    pub request_id: u64,
+    pub kind: u8,
+    pub message: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+#[ssz(enum_behaviour = "union")]
+pub enum ControlRequest {
+    LaunchTask(LaunchTaskRequest),
+    GetInitialTasks(GetInitialTasksRequest),
+    SaveDraftTask(SaveDraftRequest),
+    StopTask(StopTaskRequest),
+    ClearTask(ClearTaskRequest),
+    SetMcpConfigPath(SetMcpConfigPathRequest),
+    SubscribeTaskEvents(SubscribeTaskEventsRequest),
+    Ping(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+#[ssz(enum_behaviour = "union")]
+pub enum ControlResponse {
+    LaunchTask(LaunchTaskResponse),
+    GetInitialTasks(GetInitialTasksResponse),
+    SaveDraftTask(SaveDraftResponse),
+    StopTask(StopTaskResponse),
+    ClearTask(ClearTaskResponse),
+    SetMcpConfigPath(SetMcpConfigPathResponse),
+    SubscribeTaskEventsAck(SubscribeAckResponse),
+    Pong(u64),
+    Error(ErrorResponse),
+    /// Server-pushed: a SessionEvent for a subscribed task_id.
+    /// Not a reply to a specific request; the request_id field on the
+    /// nested struct is the subscription id returned by
+    /// `SubscribeTaskEventsAck`.
+    TaskEvent(TaskEventPush),
+}
+
+impl ControlRequest {
+    pub fn request_id(&self) -> u64 {
+        match self {
+            ControlRequest::LaunchTask(r) => r.request_id,
+            ControlRequest::GetInitialTasks(r) => r.request_id,
+            ControlRequest::SaveDraftTask(r) => r.request_id,
+            ControlRequest::StopTask(r) => r.request_id,
+            ControlRequest::ClearTask(r) => r.request_id,
+            ControlRequest::SetMcpConfigPath(r) => r.request_id,
+            ControlRequest::SubscribeTaskEvents(r) => r.request_id,
+            ControlRequest::Ping(id) => *id,
+        }
+    }
+
+    pub fn to_length_prefixed_bytes(&self) -> Vec<u8> {
+        let payload = self.as_ssz_bytes();
+        let mut framed = (payload.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&payload);
+        framed
+    }
+
+    pub async fn read_from<R>(reader: &mut R) -> std::io::Result<Self>
+    where
+        R: AsyncReadExt + Unpin,
+    {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).await?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+
+        <ControlRequest as Decode>::from_ssz_bytes(&buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{:?}", e)))
+    }
+
+    pub async fn write_to<W>(&self, writer: &mut W) -> std::io::Result<()>
+    where
+        W: AsyncWriteExt + Unpin,
+    {
+        let framed = self.to_length_prefixed_bytes();
+        writer.write_all(&framed).await
+    }
+}
+
+impl ControlResponse {
+    pub fn to_length_prefixed_bytes(&self) -> Vec<u8> {
+        let payload = self.as_ssz_bytes();
+        let mut framed = (payload.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(&payload);
+        framed
+    }
+
+    pub async fn read_from<R>(reader: &mut R) -> std::io::Result<Self>
+    where
+        R: AsyncReadExt + Unpin,
+    {
+        let mut len_buf = [0u8; 4];
+        reader.read_exact(&mut len_buf).await?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).await?;
+
+        <ControlResponse as Decode>::from_ssz_bytes(&buf)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{:?}", e)))
+    }
+
+    pub async fn write_to<W>(&self, writer: &mut W) -> std::io::Result<()>
+    where
+        W: AsyncWriteExt + Unpin,
+    {
+        let framed = self.to_length_prefixed_bytes();
+        writer.write_all(&framed).await
+    }
+
+    pub fn unimplemented(request_id: u64, what: &str) -> Self {
+        ControlResponse::Error(ErrorResponse {
+            request_id,
+            kind: ERROR_KIND_UNIMPLEMENTED,
+            message: what.as_bytes().to_vec(),
+        })
+    }
+
+    pub fn internal(request_id: u64, msg: &str) -> Self {
+        ControlResponse::Error(ErrorResponse {
+            request_id,
+            kind: ERROR_KIND_INTERNAL,
+            message: msg.as_bytes().to_vec(),
+        })
+    }
+
+    pub fn lagged(subscription_id: u64) -> Self {
+        ControlResponse::Error(ErrorResponse {
+            request_id: subscription_id,
+            kind: ERROR_KIND_LAGGED,
+            message: Vec::new(),
+        })
+    }
+
+    pub fn decode_error(request_id: u64, what: &str) -> Self {
+        ControlResponse::Error(ErrorResponse {
+            request_id,
+            kind: ERROR_KIND_DECODE,
+            message: what.as_bytes().to_vec(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    async fn round_trip_request(req: ControlRequest) {
+        let (mut a, mut b) = duplex(4096);
+        req.write_to(&mut a).await.expect("write");
+        let decoded = ControlRequest::read_from(&mut b).await.expect("read");
+        assert_eq!(decoded, req);
+    }
+
+    async fn round_trip_response(resp: ControlResponse) {
+        let (mut a, mut b) = duplex(4096);
+        resp.write_to(&mut a).await.expect("write");
+        let decoded = ControlResponse::read_from(&mut b).await.expect("read");
+        assert_eq!(decoded, resp);
+    }
+
+    #[tokio::test]
+    async fn launch_task_request_round_trip() {
+        round_trip_request(ControlRequest::LaunchTask(LaunchTaskRequest {
+            request_id: 42,
+            params_json: b"{\"hello\":\"world\"}".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn launch_task_response_round_trip() {
+        round_trip_response(ControlResponse::LaunchTask(LaunchTaskResponse {
+            request_id: 42,
+            result_json: b"{\"session_ids\":[\"s1\"]}".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn get_initial_tasks_round_trip() {
+        round_trip_request(ControlRequest::GetInitialTasks(GetInitialTasksRequest {
+            request_id: 1,
+        }))
+        .await;
+        round_trip_response(ControlResponse::GetInitialTasks(GetInitialTasksResponse {
+            request_id: 1,
+            drafts_json: b"[]".to_vec(),
+            executions_json: b"[]".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn save_draft_round_trip() {
+        round_trip_request(ControlRequest::SaveDraftTask(SaveDraftRequest {
+            request_id: 7,
+            draft_id: b"draft-1".to_vec(),
+            description: b"do the thing".to_vec(),
+            repository: b"repo".to_vec(),
+            branch: b"main".to_vec(),
+            models_json: b"[]".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::SaveDraftTask(SaveDraftResponse {
+            request_id: 7,
+            result_json: b"\"Success\"".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stop_clear_round_trip() {
+        round_trip_request(ControlRequest::StopTask(StopTaskRequest {
+            request_id: 11,
+            task_id: b"t-1".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::StopTask(StopTaskResponse {
+            request_id: 11,
+            result_json: b"\"Success\"".to_vec(),
+        }))
+        .await;
+        round_trip_request(ControlRequest::ClearTask(ClearTaskRequest {
+            request_id: 12,
+            task_id: b"t-1".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::ClearTask(ClearTaskResponse {
+            request_id: 12,
+            result_json: b"\"Success\"".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn set_mcp_config_path_round_trip() {
+        round_trip_request(ControlRequest::SetMcpConfigPath(SetMcpConfigPathRequest {
+            request_id: 3,
+            mcp_config_path: b"/tmp/mcp.json".to_vec(),
+            is_some: true,
+        }))
+        .await;
+        round_trip_request(ControlRequest::SetMcpConfigPath(SetMcpConfigPathRequest {
+            request_id: 4,
+            mcp_config_path: Vec::new(),
+            is_some: false,
+        }))
+        .await;
+        round_trip_response(ControlResponse::SetMcpConfigPath(
+            SetMcpConfigPathResponse { request_id: 3 },
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn subscribe_and_event_round_trip() {
+        round_trip_request(ControlRequest::SubscribeTaskEvents(
+            SubscribeTaskEventsRequest {
+                request_id: 99,
+                task_id: b"task-x".to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::SubscribeTaskEventsAck(
+            SubscribeAckResponse {
+                request_id: 99,
+                subscription_id: 1,
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::TaskEvent(TaskEventPush {
+            subscription_id: 1,
+            event_json: b"{\"type\":\"status\"}".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ping_pong_round_trip() {
+        round_trip_request(ControlRequest::Ping(123)).await;
+        round_trip_response(ControlResponse::Pong(123)).await;
+    }
+
+    #[tokio::test]
+    async fn error_round_trip() {
+        round_trip_response(ControlResponse::Error(ErrorResponse {
+            request_id: 5,
+            kind: ERROR_KIND_UNIMPLEMENTED,
+            message: b"task_status_watcher not supported over RPC".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::Error(ErrorResponse {
+            request_id: 6,
+            kind: ERROR_KIND_INTERNAL,
+            message: b"boom".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::Error(ErrorResponse {
+            request_id: 7,
+            kind: ERROR_KIND_LAGGED,
+            message: Vec::new(),
+        }))
+        .await;
+    }
+}

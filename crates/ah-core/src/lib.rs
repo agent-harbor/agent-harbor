@@ -16,6 +16,7 @@ pub mod audit_manager;
 pub mod branches_enumerator;
 pub mod channel_registry;
 pub mod communication;
+pub mod control_plane_wire;
 pub mod db;
 pub mod devshell;
 pub mod editor;

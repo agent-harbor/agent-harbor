@@ -182,15 +182,34 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         idle_timeout: Duration::from_secs(args.idle_timeout),
     };
 
+    // Construct the LocalTaskManager once at startup. M4 reuses the
+    // daemon-default config (recording enabled, no MCP, tmux multiplexer).
+    // If construction fails we cannot serve, so propagate the error.
+    let task_manager = ah_core::create_local_task_manager_with_multiplexer(
+        ah_core::TaskManagerConfig {
+            recording_disabled: false,
+            config_file: None,
+            mcp_config_path: None,
+            tui_user_shell: None,
+            snapshot_provider: None,
+        },
+        ah_domain_types::MultiplexerType::Tmux,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
+
     // Race the daemon's accept loop against the OS shutdown signals so
     // SIGTERM/SIGINT trigger a graceful exit. `lifecycle::run`'s
     // `SocketCleanup` Drop guard handles socket removal regardless of
     // which branch wins.
-    let daemon_fut = ah_daemon::lifecycle::run(config, |stream| async move {
-        // M2: control socket has no business logic yet. Connections are
-        // accepted (which resets the idle timer in the lifecycle helper)
-        // and immediately closed.
-        drop(stream);
+    let task_manager_for_loop = task_manager.clone();
+    let daemon_fut = ah_daemon::lifecycle::run(config, move |stream| {
+        let tm = task_manager_for_loop.clone();
+        async move {
+            if let Err(err) = ah_daemon::rpc::server::serve_control_socket(tm, stream).await {
+                warn!(?err, "control-socket session ended with error");
+            }
+        }
     });
 
     let result = tokio::select! {
