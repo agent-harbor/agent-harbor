@@ -703,52 +703,248 @@ Acceptance checklist (M11):
       that round-trips through serde.
 - [ ] K3 `just check` and `just test-rust` pass.
 
-#### M12 — Tauri Tier-1 prototype (gated on M11 outcome)
+#### M12 — Tier-1 daemon with native Slint UI (Regime B)
 
-**Status (2026-05-02): Activated by M11 measurements; not yet
-implemented.** M11's `ah daemon footprint` returned cold ≈ 89 MiB,
-warm ≈ 94 MiB, post-load ≈ 94 MiB on a Linux debug build. Even with
-the customary 20–30 % release-build reduction this lands at roughly
-60–75 MiB — well above the "tens of MiB" threshold the spec
-([Auto-Daemonization.md](Auto-Daemonization.md) §_Memory footprint
-and idle strategy_) calls out as the Regime A boundary. The
-architecture therefore commits to **Regime B**: a small always-alive
-Tier-1 daemon hosting the global keyboard shortcut and the fast
-task-entry UI, plus the M1–M11 unified daemon as Tier-2 (spawned on
-demand, idles out aggressively).
+**Status (2026-05-02): Activated by M11 measurements.** Regime B is
+locked in. Framework choice is **Slint** (Skia backend) rather than
+Tauri, in order to hit the team's sub-10 ms hotkey-to-visible target.
+Tauri's 10–40 ms warm-show on macOS and 50–150 ms on Windows/GNOME
+falls outside that target. Slint is event-driven (zero idle CPU when
+hidden), Skia hits one-frame paint on Apple Silicon and Hyprland, and
+its declarative `TextEdit` / `Popup` / `ComboBox` primitives map
+better than egui's immediate-mode model to the rich-textarea +
+autocomplete + multi-select form. **egui is the explicit fallback**
+if we hit a Slint wall on macOS NSPanel-equivalent integration or
+Wayland accessibility.
 
-Scope, when implemented: a small Tauri 2 binary (`crates/ah-tier1`)
-that pre-creates a hidden InstructionsCard window and shows it on a
-global shortcut, with a TTFP measurement harness across macOS, Linux
-(KDE/Hyprland/GNOME), and Windows. Reuses Solid components from
-`webui/app/`. The framework rationale is captured in
-[Auto-Daemonization.md](Auto-Daemonization.md) §_Framework selection
-for the fast task-entry UI_.
+Scope: a new `crates/ah-tier1` binary that registers a global
+keyboard shortcut, shows a sub-10 ms-paint InstructionsCard window
+on activation, and forwards submitted tasks to the M1–M11 unified
+daemon (Tier-2) over the M4 control socket.
 
-This milestone is intentionally **left for a separate
-implementation pass** because (a) it is a multi-week, multi-OS GUI
-prototype with hardware-instrumented latency measurement that does
-not fit the single-pass milestone model used for M1–M11, and (b) its
-acceptance criteria need to be discussed and locked in with explicit
-team input before any implementation agent picks it up. Suggested
-follow-up acceptance breakdown for that future planning pass:
+##### M12a — Tier-1 crate scaffold + global hotkey + minimal show-on-hotkey window
 
-- L1 New crate `crates/ah-tier1` with a Tauri 2 binary, system-tray
-  presence, and `tauri-plugin-global-shortcut`.
-- L2 Hidden window pre-created at `(-10000, -10000)`; shortcut
-  triggers `set_position` + `show` + `set_focus`.
-- L3 Frontend reuses the Solid InstructionsCard component from
-  `webui/app/` (multi-line textarea + autocomplete + agent selector +
-  repo/branch/options; per WebUI-PRD.md and TUI-PRD.md).
-- L4 macOS NSPanel via `tauri-nspanel` so the overlay floats over
-  fullscreen and does not steal menu-bar focus.
-- L5 Wayland portal-aware `global-hotkey` integration; documented
-  GNOME `gsettings` fallback.
-- L6 Tier-1 ↔ Tier-2 handoff: submitting the form calls
-  `ensure_daemon_running` (M3 helper) and forwards the task to the
-  daemon over the M4 RPC, then closes the window.
-- L7 TTFP measurement harness: a programmatic timer logs
-  hotkey-fired-to-first-paint per OS; results recorded for the
-  Regime B sign-off in Auto-Daemonization.md.
-- L8 Sub-50 MiB idle RSS target on macOS/Linux; sub-120 MiB on
-  Windows (the WebView2 floor).
+Scope: empty Slint window that opens on a global hotkey. No form
+yet, no Tier-2 wiring. The point is to land the binary, the
+build, the workspace integration, and the hotkey plumbing — once.
+
+- [ ] L1a New crate `crates/ah-tier1` builds in the workspace with
+      SPDX headers; depends on `slint`, `global-hotkey`, `tray-icon`
+      (or platform-native equivalent for the system tray; the system
+      tray itself is M12h, but the dep can be reserved).
+- [ ] L1b `cargo run -p ah-tier1` opens a hidden 800×600 Slint
+      window, registers Cmd+Shift+Space (configurable) as the global
+      hotkey via `global-hotkey`, and shows the window on hotkey
+      press.
+- [ ] L1c Window dismisses on Esc; on focus loss; or on a second
+      hotkey press.
+- [ ] L1d Idle CPU < 0.1 % when window is hidden (event-driven).
+      Verified with `top` / `pidstat` for 60 s.
+- [ ] L1e Smoke test (`crates/ah-tier1/tests/hotkey_smoke.rs`) using
+      Slint's `i-slint-backend-testing` to drive a synthetic show
+      event and assert the window becomes visible.
+
+##### M12b — TTFP measurement harness + Linux X11/Wayland validation
+
+- [ ] L2a `ah-tier1 --measure-ttfp` mode that logs
+      hotkey-fired → first-frame-painted to stderr in microseconds.
+      Uses `slint::Window::on_render_request` (or the new render
+      callback API) for the paint timestamp.
+- [ ] L2b On Linux X11, run 100 hotkey cycles and report
+      median / p95 / p99. Median must be ≤ 10 ms on a 60 Hz display.
+- [ ] L2c On Linux Wayland (KWin), same harness, same target. (KWin
+      is the most reliable Wayland compositor for layer-shell;
+      Hyprland is bonus, GNOME is best-effort.)
+- [ ] L2d Document any over-target measurements with the failing
+      OS / compositor and a single short paragraph describing what
+      we'd try next (different backend, layer-shell, etc.).
+
+##### M12c — macOS NSPanel-equivalent + Carbon RegisterEventHotKey
+
+- [ ] L3a macOS-only code path uses
+      `NSWindow setStyleMask: NSWindowStyleMaskNonactivatingPanel`
+      so the window floats over fullscreen apps and does not steal
+      focus from the menu bar. Slint exposes the underlying
+      `NSWindow` via `i-slint-backend-winit` raw-window-handle.
+- [ ] L3b Global hotkey on macOS uses `RegisterEventHotKey`
+      (Carbon) — the same API Spotlight, Alfred, and Raycast use
+      and the one `global-hotkey` already calls internally. Confirm
+      no Accessibility-permission prompt on first run.
+- [ ] L3c TTFP measurement on macOS Apple Silicon: median ≤ 10 ms.
+
+##### M12d — Rich textarea + agent selector skeleton
+
+- [ ] L4a Slint `.slint` component for the multi-line `TextEdit`
+      with placeholder, growing height, and Shift+Enter inserts a
+      newline (Enter submits, per WebUI-PRD.md §_Task Entry Card_
+      keyboard contract).
+- [ ] L4b Agent multi-selector component: dropdown with fuzzy filter,
+      arrow navigation, Enter to add, Left/Right to adjust instance
+      count, badge rendering for selected agents.
+- [ ] L4c Repo selector and branch selector dropdowns. No live
+      validation states yet — those come in M12e.
+
+##### M12e — Autocomplete (`@` files, `/` workflows) + validation states
+
+- [ ] L5a `@` in the textarea opens a fuzzy-search popup over the
+      repo's files (using the existing `RepositoriesEnumerator`
+      surface from `ah-core`). Inserts `@<path>` on Enter.
+- [ ] L5b `/` opens a workflow picker (using `WorkflowProcessor`
+      from `ah-core`).
+- [ ] L5c Repo/branch selectors show validation spinner → green
+      check / red X (per WebUI-PRD.md §_Repository Selector Details_
+      / §_Branch Selector Details_).
+- [ ] L5d Ghost-text inline suggestion ahead of the cursor when the
+      autocomplete popup has a match.
+
+##### M12f — Advanced options modal + submission flow (Tier-2 RPC)
+
+- [ ] L6a Advanced Options modal popup (execution strategy, max
+      iterations, review mode, timeout, delivery, attachments) per
+      WebUI-PRD.md §_Advanced Options Modal_.
+- [ ] L6b Submission: Tier-1 calls `ensure_daemon_running` (M3),
+      gets a control-socket stream, sends `LaunchTask` over the M4
+      RPC with the captured `TaskLaunchParams`, awaits success,
+      closes the window.
+- [ ] L6c Failure path: if Tier-2 launch_task fails, show an error
+      banner inside the InstructionsCard rather than dismissing.
+- [ ] L6d Integration test (using in-process Tier-2 daemon via
+      `AH_DAEMON_INPROC=1`) that drives a synthetic submit and
+      asserts the daemon received the corresponding RPC.
+
+##### M12g — System tray presence + Tier-1 daemonization
+
+- [ ] L7a System tray icon (constellation per
+      Agent-Harbor-GUI.md §_Animated Tray Icon_) registered via
+      `tray-icon` crate (or platform-native).
+- [ ] L7b Tray menu: Show Window / Quit. Clicking the icon toggles
+      window visibility.
+- [ ] L7c On Linux, tray follows StatusNotifierItem (sni-qt /
+      AppIndicator) per the platform conventions.
+- [ ] L7d Tier-1 binary auto-starts at user login on each platform
+      (launchd plist on macOS, systemd user unit on Linux,
+      Run-key entry on Windows). Toggle: `ah-tier1 install` /
+      `uninstall`.
+
+##### M12h — Idle hide/show animation + visual polish
+
+- [ ] L8a Show animation: instant for first paint (no fade-in
+      that delays interactivity); subtle scale/opacity for visual
+      polish ≤ 80 ms total. Animation NEVER blocks input.
+- [ ] L8b Hide animation: 80–120 ms fade-out; can be skipped by
+      pressing the hotkey again or Esc-while-hiding.
+- [ ] L8c High-DPI rendering on each platform; native-feeling
+      typography (system font fallback).
+- [ ] L8d Final TTFP regression check at the end of M12: the
+      animation work in M12h must not have regressed L2b/L2c/L3c.
+
+#### M13 — Migrate consumers to the daemon-mediated flow
+
+The M1–M11 daemon is an architectural backbone with no production
+consumers yet: TUI-launched tasks still use the in-TUI
+`LocalTaskManager` (`crates/ah-cli/src/tui.rs:2589`); five recorder
+producer sites still use legacy session-specific sockets
+(M9-followup TODOs); branch preparation runs locally rather than
+via daemon RPC; and remote-mode follower processes for watching
+remote agent execution were never wired through the daemon. This
+milestone group migrates the existing consumers so the daemon's
+tray feed (M8), recording aggregator (M7), and AHR upstream
+streaming (M10) actually receive real production traffic.
+
+##### M13a — Migrate `acp_client::spawn_task_event_forwarder` to `DaemonSessionClient`
+
+Smallest tractable producer-site migration; validates the M9
+reconnect-with-resume machinery in production and establishes the
+pattern for the other four sites.
+
+- [ ] N1a `crates/ah-tui/src/acp_client.rs::spawn_task_event_forwarder`
+      replaces its current legacy `task_manager_socket` open-and-
+      write with a `DaemonSessionClient` from `ah_daemon::recorder`.
+      The function's existing signature and call sites are unchanged.
+- [ ] N1b The TODO(M9-followup) marker at `acp_client.rs:1606` is
+      removed.
+- [ ] N1c Integration test exercising an ACP session through the
+      TUI ACP client surfaces events at the daemon's
+      `task_manager_sock` and they appear in `events.ahr`.
+- [ ] N1d No regressions in the existing ACP test surface
+      (`just test-rust-package ah-cli` baseline preserved).
+
+##### M13b — Migrate the remaining four producer sites
+
+Apply the M13a pattern to:
+
+- [ ] N2a `acp_client::spawn_command_trace_forwarder`
+- [ ] N2b `record::run_record` (the events_sender path)
+- [ ] N2c `passthrough_recorder::handle_follower`
+- [ ] N2d `executor::handle_recorder_connection`
+
+Each site removes its `TODO(M9-followup)` marker. Per-site
+integration test confirms events flow into the daemon's
+`events.ahr`. Existing tests remain green.
+
+##### M13c — TUI local-mode → `RpcTaskManager`
+
+Replace `crates/ah-cli/src/tui.rs:2589`'s direct
+`create_local_task_manager_with_multiplexer` construction with a
+`RpcTaskManager` connected to the daemon. Requires resolving the
+**multiplexer-ownership split**: the TUI continues to own
+multiplexer pane creation (so panes attach to the user's terminal
+and inherit env), while the daemon owns session bookkeeping,
+recording aggregation, and tray feed.
+
+- [ ] N3a Daemon-side: extend `RpcTaskManager` (the M4 client) to
+      cover any `TaskManager` methods the TUI actually calls that
+      were stubbed in M4 (likely `task_status_watcher` and the
+      arena-mode helpers). Wire format additions live in
+      `control_plane_wire.rs`.
+- [ ] N3b TUI `tui.rs:2589` constructs `RpcTaskManager` instead of
+      `LocalTaskManager`. The `Arc<dyn TaskManager>` plumbing is
+      transparent.
+- [ ] N3c New "register existing pane" RPC: when the TUI creates a
+      multiplexer pane locally and spawns the agent, it tells the
+      daemon "session X started in pane Y, agent PID Z, expect
+      events at the standard `task_manager_sock`". The daemon's
+      hosted `LocalTaskManager` records this as an externally-owned
+      session rather than spawning panes itself.
+- [ ] N3d `LocalTaskManager` gains an "externally-owned-pane" mode
+      that book-keeps the session without owning the pane lifecycle.
+- [ ] N3e TUI integration tests pass; new test asserts a
+      TUI-launched task appears in the daemon's `GET /api/v1/sessions`
+      response and contributes to the M8 tray feed.
+
+##### M13d — Branch preparation via daemon RPC
+
+`crates/ah-cli/src/sandbox.rs::prepare_workspace_with_fallback` runs
+locally in every CLI process today. Move it behind a daemon RPC so
+multiple consumers see consistent branch/snapshot state.
+
+- [ ] N4a New control-plane RPC `PrepareWorkspace { repo_path,
+starting_point, working_copy_mode } -> WorkspacePrepared {
+path, snapshot_ref, cleanup_token }`.
+- [ ] N4b Daemon-side dispatcher reuses `prepare_workspace_with_fallback`.
+- [ ] N4c TUI's task-launch path calls this RPC before pane
+      creation.
+- [ ] N4d Cleanup tokens flow back to the daemon on session
+      teardown so leaked workspaces are GC-able.
+- [ ] N4e Integration test: TUI launches two parallel tasks against
+      the same repo, daemon prepares two distinct CoW snapshots,
+      they don't conflict.
+
+##### M13e — Remote-mode follower process
+
+When `remote-server` is configured, the agent runs on a remote
+executor, not locally. The user's terminal still wants a follower
+view (live output, exit code, events). Wire `ah show-sandbox-execution`
+(or a daemon-mediated equivalent) so the daemon subscribes to the
+remote session's SSE/event stream and fans out to local follower
+processes attached via UDS.
+
+- [ ] N5a Daemon's `RpcTaskManager` (when configured for remote
+      mode, i.e. wraps a `GenericRestTaskManager`) subscribes to the
+      remote session's `GET /api/v1/sessions/{id}/events` SSE.
+- [ ] N5b New control-plane RPC `AttachFollower { session_id } ->
+stream<SessionEvent>` that local processes use to follow.
+- [ ] N5c `ah show-sandbox-execution <session-id>` calls
+      `AttachFollower` and renders events to the user's terminal.
+- [ ] N5d Integration test against a mock remote server confirms
+      the chain works end-to-end.

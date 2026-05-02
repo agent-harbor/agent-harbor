@@ -1302,6 +1302,7 @@
     "PIDLISTTHREADS",
     "pidpath",
     "pids",
+    "pidstat",
     "pidstats",
     "PIDTASKINFO",
     "piggymetrics",
