@@ -61,6 +61,9 @@ impl TestEnv {
             webui_pid_file: None,
             acp_sock: None,
             no_acp: true,
+            task_manager_sock: None,
+            no_recording: true,
+            recordings_dir: None,
             remote_server: None,
         }
     }
@@ -273,6 +276,7 @@ async fn live_pid_file_is_rejected() {
         control_sock: env.control_sock.clone(),
         rest: None,
         acp_sock: None,
+        task_manager_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -310,6 +314,7 @@ async fn stale_pid_file_is_replaced() {
         control_sock: env.control_sock.clone(),
         rest: None,
         acp_sock: None,
+        task_manager_sock: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 

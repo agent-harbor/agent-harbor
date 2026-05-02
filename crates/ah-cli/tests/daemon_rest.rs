@@ -60,6 +60,9 @@ impl TestEnv {
             webui_pid_file: Some(self.webui_pid_file.clone()),
             acp_sock: None,
             no_acp: true,
+            task_manager_sock: None,
+            no_recording: true,
+            recordings_dir: None,
             remote_server: None,
         }
     }
@@ -311,6 +314,9 @@ async fn discovery_returns_rest_endpoint_after_cold_spawn() {
                 webui_pid_file: Some(webui_pid_file),
                 acp_sock: None,
                 no_acp: true,
+                task_manager_sock: None,
+                no_recording: true,
+                recordings_dir: None,
                 remote_server: None,
             }
             .run()

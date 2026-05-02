@@ -14,8 +14,10 @@ repository.workspace = true
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-rest-api-contract = { workspace = true }
+ah-rest-server = { workspace = true }
 anyhow = { workspace = true }
 async-trait = { workspace = true }
+chrono = { workspace = true }
 dirs = { workspace = true }
 futures-util = "0.3"
 serde = { workspace = true, features = ["derive"] }

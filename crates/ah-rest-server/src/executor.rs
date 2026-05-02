@@ -2241,6 +2241,7 @@ impl TaskExecutor {
 }
 
 /// Handle a single recorder connection for the task manager socket.
+// TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession
 async fn handle_recorder_connection(
     stream: BoxedIpcStream,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
@@ -2337,6 +2338,14 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::SessionFileEvent(event)) => {
                 debug!(session = %session_id, "Received session file event (forwarded by watcher): {:?}", event);
+            }
+            Ok(TaskManagerMessage::RegisterSession(_)) => {
+                // The REST server's recorder hub uses a leading length-prefixed
+                // session ID handshake, not the M7 RegisterSession variant. A
+                // RegisterSession frame here means a producer migrated for the
+                // M7 daemon-mediated aggregator dialed into this socket by
+                // mistake; ignore it rather than corrupting the stream.
+                debug!(session = %session_id, "Received unexpected RegisterSession on REST executor socket; ignoring");
             }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {

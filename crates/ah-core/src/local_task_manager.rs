@@ -2332,6 +2332,14 @@ where
                         "Received SessionFileEvent (fusion buffer target)"
                     );
                 }
+                Ok(TaskManagerMessage::RegisterSession(_)) => {
+                    // RegisterSession is the M7 daemon-mediated aggregator handshake;
+                    // local task manager sockets should not receive it.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring RegisterSession frame on local task manager socket"
+                    );
+                }
                 Err(_) => {
                     match <ah_rest_api_contract::types::SessionEvent as ssz::Decode>::from_ssz_bytes(
                         &buf,

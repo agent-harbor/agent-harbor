@@ -1202,6 +1202,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
+    // TODO(M9): migrate to daemon-hosted task_manager_sock with RegisterSession
     let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
         args.task_manager_socket.as_ref()
     {
@@ -1250,7 +1251,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::CommandChunk(_))
                                 | Ok(TaskManagerMessage::PtyExit(_))
                                 | Ok(TaskManagerMessage::ExitStatus(_))
-                                | Ok(TaskManagerMessage::SessionFileEvent(_)) => {
+                                | Ok(TaskManagerMessage::SessionFileEvent(_))
+                                | Ok(TaskManagerMessage::RegisterSession(_)) => {
                                     // Recorder should not receive these; ignore
                                 }
                                 Err(e) => {
