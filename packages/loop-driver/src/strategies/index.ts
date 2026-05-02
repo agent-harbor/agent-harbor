@@ -12,13 +12,16 @@
 
 export { OneOffStrategy, createOneOffStrategy } from './one-off.js';
 export { PlanningStrategy, createPlanningStrategy } from './planning.js';
+export { CuratedBacklogStrategy, createCuratedBacklogStrategy } from './curated-backlog.js';
 
 // Re-export types
 export type { ExecutionStrategy, StrategyExecutionContext, StrategyResult } from '../types.js';
+export type { BacklogItem, ParsedBacklog } from './curated-backlog.js';
 
 import type { Strategy, ExecutionStrategy } from '../types.js';
 import { OneOffStrategy } from './one-off.js';
 import { PlanningStrategy } from './planning.js';
+import { CuratedBacklogStrategy } from './curated-backlog.js';
 
 /**
  * Gets the appropriate strategy class for a given strategy type.
@@ -41,8 +44,11 @@ export function getStrategy(strategy: Strategy): ExecutionStrategy {
       throw new Error('RESEARCH strategy not yet implemented - use PLANNING with research hints');
 
     case 'CUSTOM':
-      // CUSTOM will be implemented in a future milestone
-      throw new Error('CUSTOM strategy not yet implemented');
+      // The default implementation of CUSTOM is the Curated Backlog Loop —
+      // a persistent backlog file accumulates open items, completed iterations,
+      // and worked-example commit SHAs. See specs/Public/Long-Horizon-Task-Execution.md
+      // (CUSTOM LOOP Strategy) for design rationale.
+      return new CuratedBacklogStrategy();
 
     case 'SPEC_WRITING':
       // SPEC_WRITING will be implemented in a future milestone
@@ -66,10 +72,10 @@ export function isStrategyImplemented(strategy: Strategy): boolean {
   switch (strategy) {
     case 'ONE_OFF':
     case 'PLANNING':
+    case 'CUSTOM':
       return true;
 
     case 'RESEARCH':
-    case 'CUSTOM':
     case 'SPEC_WRITING':
       return false;
 
