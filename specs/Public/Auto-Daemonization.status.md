@@ -262,16 +262,66 @@ Electron GUI's existing process discovery keeps working.
 
 Acceptance checklist (M5):
 
-- [ ] E1 `GET /api/health` answers against the daemon-hosted REST server.
-- [ ] E2 PID file contains `rest.host` and `rest.port`; daemon also writes
+- [x] E1 `GET /api/health` answers against the daemon-hosted REST server.
+      (Hosted endpoint is `/api/v1/healthz` per the existing
+      `ah_rest_server` routes — same shape, namespaced under
+      `/api/v1`. Covered by `daemon_serves_health_endpoint` in
+      `crates/ah-cli/tests/daemon_rest.rs`: spins up the in-process
+      daemon with REST enabled, polls `daemon.pid` until `rest`
+      appears, then HTTP-GETs `http://{rest.host}:{rest.port}/api/v1/healthz`
+      and asserts a 200 with non-empty body.)
+- [x] E2 PID file contains `rest.host` and `rest.port`; daemon also writes
       a compatible `webui.pid` shim.
-- [ ] E3 `ah webui` (without `--daemon-child`) discovers the daemon, prints
+      (`DaemonPidFile` gained `rest: Option<RestEndpoint>` with
+      `#[serde(default, skip_serializing_if = "Option::is_none")]` so
+      legacy readers keep parsing. The daemon writes the legacy
+      `{ pid, port, host, started_at }` shim atomically via
+      `ah_daemon::pidfile::write_webui_pid_shim` whenever REST is
+      enabled. Path resolution: `--webui-pid-file` flag override →
+      `AH_WEBUI_PID_FILE` env → `AH_HOME/webui.pid` → platform
+      `dirs::data_dir()/agent-harbor/webui.pid`. Covered by
+      `pid_file_carries_rest_endpoint_and_webui_shim`: asserts the
+      shim's `pid`/`host`/`port`/`started_at` match `daemon.pid` and
+      that both files are removed on graceful shutdown.)
+- [x] E3 `ah webui` (without `--daemon-child`) discovers the daemon, prints
       the URL, and exits without spawning a separate webui server when one
       is already up.
-- [ ] E4 Existing `crates/ah-cli/src/webui.rs` integration tests pass after
+      (`crates/ah-cli/src/webui.rs::run_thin` calls
+      `ah_daemon::ensure_daemon_running` with default pid/sock paths
+      (env-overridable for tests), drops the returned control
+      stream, reads the PID file's `rest` field, and prints
+      `http://host:port/`. `--port`/`--host` flow to the daemon via
+      `AH_REST_PORT`/`AH_REST_HOST` env. If a daemon is already
+      running on a different port, the command exits non-zero with a
+      diagnostic. Covered by
+      `webui_thin_client_prints_url_without_respawning`: pre-spawns
+      one in-process daemon (counter=1), runs `run_thin`, asserts the
+      URL matches the actual `rest.host:rest.port`, and asserts the
+      counter stayed at 1.)
+- [x] E4 Existing `crates/ah-cli/src/webui.rs` integration tests pass after
       being rewired to the daemon path (or are migrated to
       `crates/ah-daemon/tests/`).
-- [ ] E5 `just check` and `just test-rust` pass.
+      (No external integration tests exercised the legacy `ah webui`
+      server path; `webui.rs`'s in-file unit tests covered the now-
+      retired port allocation, PID-file write, and pid-file path
+      resolution helpers. Those internals moved to `ah-daemon`'s
+      `pidfile` module with refreshed tests
+      (`pid_file_with_rest_round_trip`, `legacy_pid_file_without_rest_still_parses`,
+      `webui_shim_round_trip`, `webui_shim_path_honors_env_override`).
+      The behavioral coverage continues in
+      `crates/ah-cli/tests/daemon_rest.rs`. The single VM bootstrap
+      test that emitted `ah webui` in a script
+      (`agent_start_vm.rs:646`) is unchanged — it was a string
+      literal, not an exercise of the server path.)
+- [ ] E5 `just check` and `just test-rust` pass. (Deferred to the M5
+      review agent. M5's implementation passes
+      `cargo clippy -p ah-cli -p ah-daemon --all-targets -- -D warnings`
+      cleanly, `just test-rust-package ah-daemon` (14 passed; +4
+      vs. M4 for the new pidfile/shim coverage), and
+      `just test-rust-package ah-cli` (1119 passed, 1 leaky, 7
+      skipped — same baseline as M4 + 4 new `daemon_rest` tests, with
+      the previous webui unit tests retired since the command no
+      longer hosts the server itself).)
 
 #### M6 — Daemon hosts the ACP UDS
 

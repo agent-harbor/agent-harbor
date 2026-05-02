@@ -21,6 +21,27 @@ pub struct DaemonPidFile {
     pub version: String,
     pub started_at: String,
     pub control_sock: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest: Option<RestEndpoint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RestEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+/// Legacy `webui.pid` shim shape — matches what the Electron GUI expects per
+/// `specs/Public/Agent-Harbor-GUI.md` §_PID File and Port Discovery_. Written
+/// by the daemon while the unified daemon is the canonical REST host so that
+/// existing GUI process discovery keeps working during the deprecation
+/// window.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WebuiPidShim {
+    pub pid: u32,
+    pub port: u16,
+    pub host: String,
+    pub started_at: String,
 }
 
 /// Atomically write the PID file via `write <path>.tmp` + `rename`.
@@ -55,6 +76,51 @@ pub fn read_pid_file_opt(path: &Path) -> Result<Option<DaemonPidFile>> {
 /// Strict variant: errors when the file is missing.
 pub fn read_pid_file(path: &Path) -> Result<DaemonPidFile> {
     read_pid_file_opt(path)?.ok_or_else(|| anyhow!("PID file does not exist: {}", path.display()))
+}
+
+/// Atomically write the legacy `webui.pid` shim file in the GUI-expected JSON
+/// shape (`{ pid, port, host, started_at }`).
+pub fn write_webui_pid_shim(
+    path: &Path,
+    pid: u32,
+    host: &str,
+    port: u16,
+    started_at: &str,
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let shim = WebuiPidShim {
+        pid,
+        port,
+        host: host.to_string(),
+        started_at: started_at.to_string(),
+    };
+    let json = serde_json::to_string_pretty(&shim).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("pid.tmp");
+    fs::write(&tmp, json.as_bytes())?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Resolve the legacy `webui.pid` shim path. Honors `AH_HOME` (placing the
+/// file at `$AH_HOME/webui.pid`); otherwise mirrors the algorithm webui used
+/// historically: `dirs::data_dir()/agent-harbor/webui.pid`. A separate
+/// `AH_WEBUI_PID_FILE` override is supported for tests.
+pub fn default_webui_pid_shim_path() -> PathBuf {
+    if let Ok(p) = std::env::var("AH_WEBUI_PID_FILE") {
+        return PathBuf::from(p);
+    }
+    if let Ok(ah_home) = std::env::var("AH_HOME") {
+        return PathBuf::from(ah_home).join("webui.pid");
+    }
+    let base_dir = dirs::data_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".local")
+            .join("share")
+    });
+    base_dir.join("agent-harbor").join("webui.pid")
 }
 
 /// Liveness check via `kill(pid, 0)` on Unix. Treats `EPERM` as alive
@@ -95,11 +161,79 @@ mod tests {
             version: "0.0.0-test".into(),
             started_at: "2026-05-01T00:00:00Z".into(),
             control_sock: PathBuf::from("/tmp/test.sock"),
+            rest: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         assert!(path.exists());
         let parsed = read_pid_file(&path).unwrap();
         assert_eq!(parsed, contents);
+    }
+
+    #[test]
+    fn pid_file_with_rest_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let contents = DaemonPidFile {
+            pid: 4242,
+            version: "0.0.0-test".into(),
+            started_at: "2026-05-01T00:00:00Z".into(),
+            control_sock: PathBuf::from("/tmp/test.sock"),
+            rest: Some(RestEndpoint {
+                host: "127.0.0.1".into(),
+                port: 3001,
+            }),
+        };
+        write_pid_file_atomic(&path, &contents).unwrap();
+        let parsed = read_pid_file(&path).unwrap();
+        assert_eq!(parsed, contents);
+    }
+
+    /// An older PID file written without a `rest` field must still parse,
+    /// preserving the `Option::is_none()` skip-serializing contract.
+    #[test]
+    fn legacy_pid_file_without_rest_still_parses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.pid");
+        let raw = r#"{
+            "pid": 1,
+            "version": "0.0.0-test",
+            "started_at": "2026-05-01T00:00:00Z",
+            "control_sock": "/tmp/test.sock"
+        }"#;
+        std::fs::write(&path, raw).unwrap();
+        let parsed = read_pid_file(&path).unwrap();
+        assert!(parsed.rest.is_none());
+        assert_eq!(parsed.pid, 1);
+    }
+
+    #[test]
+    fn webui_shim_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("webui.pid");
+        write_webui_pid_shim(&path, 12345, "127.0.0.1", 3001, "2026-05-01T00:00:00Z").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let parsed: WebuiPidShim = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.pid, 12345);
+        assert_eq!(parsed.port, 3001);
+        assert_eq!(parsed.host, "127.0.0.1");
+        assert_eq!(parsed.started_at, "2026-05-01T00:00:00Z");
+    }
+
+    /// `default_webui_pid_shim_path` honors the `AH_WEBUI_PID_FILE` override
+    /// before consulting `AH_HOME` or platform defaults.
+    #[test]
+    #[serial_test::serial]
+    fn webui_shim_path_honors_env_override() {
+        let prev = std::env::var("AH_WEBUI_PID_FILE").ok();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("custom.pid");
+        std::env::set_var("AH_WEBUI_PID_FILE", &target);
+        let resolved = default_webui_pid_shim_path();
+        match prev {
+            Some(v) => std::env::set_var("AH_WEBUI_PID_FILE", v),
+            None => std::env::remove_var("AH_WEBUI_PID_FILE"),
+        }
+        assert_eq!(resolved, target);
     }
 
     #[test]

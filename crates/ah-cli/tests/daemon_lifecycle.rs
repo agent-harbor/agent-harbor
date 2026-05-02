@@ -55,6 +55,10 @@ impl TestEnv {
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
+            rest_host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            rest_port: None,
+            no_rest: true,
+            webui_pid_file: None,
         }
     }
 }
@@ -264,6 +268,7 @@ async fn live_pid_file_is_rejected() {
         version: "0.0.0-test".into(),
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
+        rest: None,
     };
     write_pid_file_atomic(&env.pid_file, &bogus).expect("seed PID file");
 
@@ -299,6 +304,7 @@ async fn stale_pid_file_is_replaced() {
         version: "0.0.0-test".into(),
         started_at: chrono::Utc::now().to_rfc3339(),
         control_sock: env.control_sock.clone(),
+        rest: None,
     };
     write_pid_file_atomic(&env.pid_file, &stale).expect("seed stale PID file");
 
