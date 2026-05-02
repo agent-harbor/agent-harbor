@@ -1603,78 +1603,62 @@ fn map_tool_status(status: &ToolStatus) -> SessionToolStatus {
     }
 }
 
-// TODO(M9-followup): migrate to DaemonSessionClient for restart resilience.
-// M9 landed the resume protocol (idempotent RegisterSession +
-// SessionEventSeq) and rewired the canonical
-// `ah_daemon::recorder::connect_recorder_to_daemon` helper. This call
-// site, the command-trace forwarder below, `run_record`,
-// `passthrough_recorder::handle_follower`, and the REST executor's
-// `handle_recorder_connection` all stay on the legacy session-ID
-// handshake until the follow-up pass.
 async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
+    // The legacy `socket_path` argument is retained for call-site
+    // compatibility but is no longer used as a direct connection target —
+    // M13a routes events through the unified daemon's reconnect-with-resume
+    // client instead. Discovery happens via the standard PID file +
+    // control_sock pair documented in `Auto-Daemonization.md` §_Daemon
+    // identity, sockets, and discovery_.
+    let _ = socket_path;
+    let pid_file_path = ah_daemon::paths::default_pid_file_path();
+    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let spawn_args: Vec<std::ffi::OsString> =
+        vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
+    let client = ah_daemon::recorder::DaemonSessionClient::open(
+        session_id.clone(),
+        pid_file_path,
+        control_sock_path,
+        spawn_args,
+        Vec::new(),
+    );
+    Some(spawn_task_event_forwarder_with_client(client, session_id))
+}
+
+/// Drive `DaemonSessionClient` from an unbounded channel of
+/// `CoreSessionEvent`s. The caller owns construction of the client (which
+/// in tests lets us inject an in-process daemon).
+fn spawn_task_event_forwarder_with_client(
+    mut client: ah_daemon::recorder::DaemonSessionClient,
+    session_id: String,
+) -> tokio::sync::mpsc::UnboundedSender<CoreSessionEvent> {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
 
     tracing::debug!(
-        path = %socket_path,
         session_id = %session_id,
-        "task-event forwarder: attempting connection"
+        "task-event forwarder: routing through DaemonSessionClient"
     );
 
     tokio::spawn(async move {
-        match ipc_connect(std::path::Path::new(&socket_path)).await {
-            Ok(stream) => {
-                tracing::debug!(
-                    path = %socket_path,
-                    "task-event forwarder: connected to task manager socket"
-                );
-                let (mut reader, mut writer) = tokio::io::split(stream);
-                let len = session_id.len() as u32;
-                if writer.write_all(&len.to_le_bytes()).await.is_err()
-                    || writer.write_all(session_id.as_bytes()).await.is_err()
-                {
-                    tracing::warn!("task-event forwarder failed to send session id handshake");
-                    return;
-                }
-
-                tokio::spawn(async move {
-                    loop {
-                        match TaskManagerMessage::read_from(&mut reader).await {
-                            Ok(_) => continue,
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "task-event forwarder reader ended"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                while let Some(event) = rx.recv().await {
-                    if let Some(session_event) = task_event_to_session_event(&session_id, &event) {
-                        let msg = TaskManagerMessage::SessionEvent(session_event);
-                        if let Err(err) = msg.write_to(&mut writer).await {
-                            tracing::warn!(error = %err, "failed to forward task event");
-                            break;
-                        }
-                    }
+        while let Some(event) = rx.recv().await {
+            if let Some(session_event) = task_event_to_session_event(&session_id, &event) {
+                if let Err(err) = client.send(session_event).await {
+                    // M9 client owns reconnect-with-resume internally;
+                    // a hard error here is rare and we keep draining the
+                    // channel so the producer side doesn't stall.
+                    tracing::warn!(error = %err, "DaemonSessionClient::send failed");
                 }
             }
-            Err(err) => {
-                tracing::warn!(
-                    path = %socket_path,
-                    error = %err,
-                    "task-event forwarder could not connect to task manager socket"
-                );
-            }
+        }
+        if let Err(err) = client.close().await {
+            tracing::debug!(error = %err, "DaemonSessionClient::close errored");
         }
     });
 
-    Some(tx)
+    tx
 }
 
 /// Find the command trace shim for development builds AND production installations.
@@ -2279,29 +2263,158 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ah_core::task_manager_ipc::IpcListener;
+    use ah_daemon::client::EnsureDaemonOptions;
+    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use ah_daemon::recorder::{DaemonSessionClient, RecordingAggregator};
+    use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
     use chrono::Utc;
-    use tokio::io::AsyncReadExt;
+    use std::time::Duration;
 
-    /// Verifies task events are serialized and forwarded to a Unix socket.
-    #[tokio::test(flavor = "current_thread")]
-    async fn forwards_task_events_over_socket() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let sock_path = dir.path().join("tm.sock");
-        let mut listener = IpcListener::bind(&sock_path).expect("bind");
+    struct InProcDaemon {
+        _tmp: tempfile::TempDir,
+        pid_file: PathBuf,
+        control_sock: PathBuf,
+        task_manager_sock: PathBuf,
+        recordings_dir: PathBuf,
+    }
 
-        let sender =
-            spawn_task_event_forwarder(sock_path.to_string_lossy().to_string(), "sess-42".into())
-                .await
-                .expect("sender");
+    impl InProcDaemon {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().expect("tmpdir");
+            let pid_file = tmp.path().join("daemon.pid");
+            let control_sock = tmp.path().join("daemon.sock");
+            let task_manager_sock = tmp.path().join("tm.sock");
+            let recordings_dir = tmp.path().join("recordings");
+            std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+            Self {
+                _tmp: tmp,
+                pid_file,
+                control_sock,
+                task_manager_sock,
+                recordings_dir,
+            }
+        }
+    }
 
-        let mut stream = listener.accept().await.expect("accept");
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await.expect("len");
-        let len = u32::from_le_bytes(len_buf) as usize;
-        let mut id_buf = vec![0u8; len];
-        stream.read_exact(&mut id_buf).await.expect("id");
-        assert_eq!(String::from_utf8(id_buf).unwrap(), "sess-42");
+    /// Spawn a minimal in-proc daemon: binds the control + tm sockets,
+    /// writes a PID file pointing at them, and dispatches incoming
+    /// `task_manager_sock` connections through `RecordingAggregator`.
+    async fn run_inproc_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
+        let InProcDaemonHandles {
+            pid_file,
+            control_sock,
+            task_manager_sock,
+            recordings_dir,
+        } = env;
+        let aggregator = RecordingAggregator::new(recordings_dir);
+        let control_listener = tokio::net::UnixListener::bind(&control_sock)?;
+        let tm_listener = tokio::net::UnixListener::bind(&task_manager_sock)?;
+        let pid_contents = DaemonPidFile {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            control_sock: control_sock.clone(),
+            rest: None,
+            acp_sock: None,
+            task_manager_sock: Some(task_manager_sock.clone()),
+        };
+        write_pid_file_atomic(&pid_file, &pid_contents)?;
+
+        // Drain control connections so `ensure_daemon_running` can hand
+        // back a stream — we don't need to speak the control protocol for
+        // this test, only accept.
+        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
+
+        // Dispatch tm connections through the aggregator.
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tm_listener.accept().await {
+                let agg = aggregator.clone();
+                tokio::spawn(async move {
+                    let _ = agg.handle_connection(stream).await;
+                });
+            }
+        });
+
+        // Keep the spawner alive long enough for the test to run.
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(())
+    }
+
+    #[derive(Clone)]
+    struct InProcDaemonHandles {
+        pid_file: PathBuf,
+        control_sock: PathBuf,
+        task_manager_sock: PathBuf,
+        recordings_dir: PathBuf,
+    }
+
+    impl From<&InProcDaemon> for InProcDaemonHandles {
+        fn from(d: &InProcDaemon) -> Self {
+            Self {
+                pid_file: d.pid_file.clone(),
+                control_sock: d.control_sock.clone(),
+                task_manager_sock: d.task_manager_sock.clone(),
+                recordings_dir: d.recordings_dir.clone(),
+            }
+        }
+    }
+
+    fn make_inproc_client(env: &InProcDaemon, session_id: &str) -> DaemonSessionClient {
+        let handles = InProcDaemonHandles::from(env);
+        DaemonSessionClient::open_for_tests(
+            session_id.to_string(),
+            env.pid_file.clone(),
+            env.control_sock.clone(),
+            move |_opts: EnsureDaemonOptions| {
+                let handles = handles.clone();
+                Box::pin(async move {
+                    let _ = run_inproc_daemon(handles).await;
+                    Ok(())
+                })
+            },
+        )
+    }
+
+    async fn wait_for_event_count(
+        events_path: &std::path::Path,
+        expected: usize,
+        timeout: Duration,
+    ) -> Vec<SessionEvent> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if events_path.exists() {
+                if let Ok(events) = reconstruct_session_events(events_path) {
+                    if events.len() >= expected {
+                        return events;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let got = if events_path.exists() {
+                    reconstruct_session_events(events_path).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                panic!(
+                    "timed out waiting for {expected} events at {}; got {} so far",
+                    events_path.display(),
+                    got.len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// N1c: a `Thought` event sent through `spawn_task_event_forwarder`
+    /// flows through the M9 `DaemonSessionClient` and lands in the
+    /// daemon-hosted `events.ahr`. Reverting the migration breaks this
+    /// test because the legacy code path bypasses the daemon entirely.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forwarder_routes_thought_events_into_daemon_events_ahr() {
+        let env = InProcDaemon::new();
+        let session_id = "sess-42";
+        let client = make_inproc_client(&env, session_id);
+        let sender = super::spawn_task_event_forwarder_with_client(client, session_id.to_string());
 
         sender
             .send(CoreSessionEvent::Thought {
@@ -2311,34 +2424,29 @@ mod tests {
             })
             .expect("send");
 
-        let msg = TaskManagerMessage::read_from(&mut stream).await.expect("message");
-        match msg {
-            TaskManagerMessage::SessionEvent(SessionEvent::Thought(ev)) => {
-                assert_eq!(String::from_utf8(ev.thought).unwrap(), "hello");
+        // Drop the sender so the forwarder task drains the channel,
+        // closes the client, and flushes events to disk.
+        drop(sender);
+
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = wait_for_event_count(&events_path, 1, Duration::from_secs(10)).await;
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        match &events[0] {
+            SessionEvent::Thought(ev) => {
+                assert_eq!(String::from_utf8(ev.thought.clone()).unwrap(), "hello");
             }
-            other => panic!("unexpected message {other:?}"),
+            other => panic!("unexpected event variant: {other:?}"),
         }
     }
 
-    /// Verifies RawAcpMessage terminal stop reasons are forwarded as Status events.
-    #[tokio::test(flavor = "current_thread")]
-    async fn forwards_terminal_raw_acp_as_completed_status_over_socket() {
-        let dir = tempfile::tempdir().expect("tmpdir");
-        let sock_path = dir.path().join("tm.sock");
-        let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
-
-        let sender =
-            spawn_task_event_forwarder(sock_path.to_string_lossy().to_string(), "sess-99".into())
-                .await
-                .expect("sender");
-
-        let (mut stream, _) = listener.accept().await.expect("accept");
-        let mut len_buf = [0u8; 4];
-        stream.read_exact(&mut len_buf).await.expect("len");
-        let len = u32::from_le_bytes(len_buf) as usize;
-        let mut id_buf = vec![0u8; len];
-        stream.read_exact(&mut id_buf).await.expect("id");
-        assert_eq!(String::from_utf8(id_buf).unwrap(), "sess-99");
+    /// N1c continued: a terminal `RawAcpMessage` translates to a Status
+    /// event (Paused) and reaches `events.ahr` through the daemon path.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn forwarder_routes_terminal_raw_acp_status_into_daemon_events_ahr() {
+        let env = InProcDaemon::new();
+        let session_id = "sess-99";
+        let client = make_inproc_client(&env, session_id);
+        let sender = super::spawn_task_event_forwarder_with_client(client, session_id.to_string());
 
         sender
             .send(CoreSessionEvent::RawAcpMessage {
@@ -2353,17 +2461,19 @@ mod tests {
                 })
                 .to_string(),
                 method: Some("session/update".to_string()),
-                session_id: Some("sess-99".to_string()),
+                session_id: Some(session_id.to_string()),
                 ts: Utc::now(),
             })
             .expect("send");
+        drop(sender);
 
-        let msg = TaskManagerMessage::read_from(&mut stream).await.expect("message");
-        match msg {
-            TaskManagerMessage::SessionEvent(SessionEvent::Status(ev)) => {
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = wait_for_event_count(&events_path, 1, Duration::from_secs(10)).await;
+        match &events[0] {
+            SessionEvent::Status(ev) => {
                 assert_eq!(ev.status, SessionStatus::Paused);
             }
-            other => panic!("unexpected message {other:?}"),
+            other => panic!("unexpected event variant: {other:?}"),
         }
     }
 

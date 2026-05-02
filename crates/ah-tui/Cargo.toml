@@ -17,6 +17,7 @@ ah-acp-bridge = { workspace = true }
 ah-agents = { workspace = true }
 ah-client-api = { workspace = true }
 ah-core = { workspace = true }
+ah-daemon = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-logging = { workspace = true }
@@ -81,6 +82,7 @@ acp-raw-log = []
 
 [dev-dependencies]
 ah-rest-mock-client = { workspace = true }
+ah-rest-server = { workspace = true }
 ah-test-scenarios = { workspace = true }
 ci-skip-tracker = { workspace = true }
 expectrl = "0.3"

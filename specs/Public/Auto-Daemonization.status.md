@@ -857,16 +857,16 @@ Smallest tractable producer-site migration; validates the M9
 reconnect-with-resume machinery in production and establishes the
 pattern for the other four sites.
 
-- [ ] N1a `crates/ah-tui/src/acp_client.rs::spawn_task_event_forwarder`
+- [x] N1a `crates/ah-tui/src/acp_client.rs::spawn_task_event_forwarder`
       replaces its current legacy `task_manager_socket` open-and-
       write with a `DaemonSessionClient` from `ah_daemon::recorder`.
       The function's existing signature and call sites are unchanged.
-- [ ] N1b The TODO(M9-followup) marker at `acp_client.rs:1606` is
+- [x] N1b The TODO(M9-followup) marker at `acp_client.rs:1606` is
       removed.
-- [ ] N1c Integration test exercising an ACP session through the
+- [x] N1c Integration test exercising an ACP session through the
       TUI ACP client surfaces events at the daemon's
       `task_manager_sock` and they appear in `events.ahr`.
-- [ ] N1d No regressions in the existing ACP test surface
+- [x] N1d No regressions in the existing ACP test surface
       (`just test-rust-package ah-cli` baseline preserved).
 
 ##### M13b — Migrate the remaining four producer sites
