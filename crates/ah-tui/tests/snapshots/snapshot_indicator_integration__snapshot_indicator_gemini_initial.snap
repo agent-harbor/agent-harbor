@@ -1,0 +1,44 @@
+---
+source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+expression: normalized
+---
+                                                                                                                        
+    ▝▜▄     Gemini CLI v0.33.0                                                                                          
+      ▝▜▄                                                                                                               
+     ▗▟▀                                                                                                                
+    ▝▀                                                                                                                  
+                                                                                                                        
+   ╭──────────────────────────────────────────────────────────────────────────────────────────────────────────────╮     
+   │                                                                                                              │     
+   │ Do you trust the files in this folder?                                                                       │     
+   │                                                                                                              │     
+   │ Trusting a folder allows Gemini CLI to load its local configurations, including custom commands, hooks, MCP  │     
+   │ servers, agent skills, and settings. These configurations could execute code on your behalf or change the    │     
+   │ behavior of the CLI.                                                                                         │     
+   │                                                                                                              │     
+   │                                                                                                              │     
+   │ ● 1. Trust folder (workspace)                                                                                │     
+   │   2. Trust parent folder (.tmpgWtBcW)                                                                        │     
+   │   3. Don't trust                                                                                             │     
+   │                                                                                                              │     
+   ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────╯     
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+  Scroll: [N]/[N] • Snapshots: 0 • NORMAL

@@ -242,6 +242,13 @@ pub struct TerminalState {
     /// Since snapshots are recorded chronologically, line numbers are strictly increasing
     snapshots: Vec<crate::Snapshot>,
 
+    /// Whether `compute_indicator_lines()` has been called.
+    ///
+    /// Set to `true` after the first call to avoid redundant work. Reset to
+    /// `false` when new snapshots are added so the next render pass will
+    /// recompute.
+    indicator_lines_computed: bool,
+
     /// Virtual scrollback for cursor-addressed TUI applications (Codex, Claude Code, etc.).
     ///
     /// These apps redraw the screen in-place using cursor positioning (`ESC[H` etc.) and
@@ -285,6 +292,7 @@ impl TerminalState {
             parser,
             term_features,
             snapshots: Vec::new(),
+            indicator_lines_computed: false,
             frame_scrollback_formatted: Vec::new(),
             frame_scrollback_plain: Vec::new(),
             last_captured_frame_plain: None,
@@ -411,10 +419,12 @@ impl TerminalState {
             anchor_byte: 0, // Not used in new approach
             line: absolute_line,
             column: ColumnIndex(cursor_col),
+            indicator_line: None,
         };
 
         // Since line numbers are strictly increasing, we can just push to maintain sorted order
         self.snapshots.push(full_snapshot.clone());
+        self.indicator_lines_computed = false;
         full_snapshot
     }
 
@@ -707,6 +717,7 @@ impl TerminalState {
         positioned_snapshot.line = LineIndex(line);
         positioned_snapshot.column = ColumnIndex(column);
         self.snapshots.push(positioned_snapshot);
+        self.indicator_lines_computed = false;
     }
 
     /// Add a snapshot associated with a specific line (for backward compatibility)
@@ -715,33 +726,120 @@ impl TerminalState {
         self.add_snapshot_at_position(line.as_usize(), 0, snapshot);
     }
 
-    /// Check if an absolute line has any snapshots associated with it
+    /// Check whether a line's content starts with a tool-use marker.
     ///
-    /// Uses binary search on the sorted snapshots vector for O(log n) lookup.
-    /// Since snapshots are recorded chronologically and line numbers increase,
-    /// we maintain sorted order for efficient queries.
+    /// Currently recognises:
+    /// - `⏺` (U+23FA) — Claude Code tool blocks
     ///
-    /// This works with absolute line indices (LineIndex), so it continues to work
-    /// correctly even when lines have scrolled out of the scrollback buffer.
-    pub fn has_snapshot_at_line(&self, line_idx: LineIndex) -> bool {
-        self.snapshots.binary_search_by_key(&line_idx, |snapshot| snapshot.line).is_ok()
+    /// Extend this function to support additional agent patterns.
+    fn is_tool_marker(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('\u{23FA}') // ⏺ Claude Code
     }
 
-    /// Get all snapshots associated with a specific absolute line
-    /// Uses binary search to find the snapshot for this line
-    pub fn get_snapshots_for_line(&self, line_idx: LineIndex) -> Vec<&crate::Snapshot> {
-        // Use binary search to find the snapshot for this line
-        if let Ok(index) = self.snapshots.binary_search_by_key(&line_idx, |snapshot| snapshot.line)
-        {
-            vec![&self.snapshots[index]]
-        } else {
-            Vec::new()
+    /// Snap snapshot indicators to the blank line before the nearest tool marker.
+    ///
+    /// For each snapshot whose `indicator_line` is still `None`, this scans
+    /// nearby lines (forward up to 30, then backward up to 30) for a line
+    /// matching `is_tool_marker()`. When found, the indicator is placed on
+    /// the blank line immediately before that marker. If no marker is found
+    /// in either direction, `indicator_line` stays `None` and the indicator
+    /// renders at the raw cursor position.
+    ///
+    /// This method is idempotent — calling it multiple times is harmless.
+    /// It should be called once after all PTY data has been processed (or
+    /// lazily before the first gutter render).
+    pub fn compute_indicator_lines(&mut self) {
+        if self.indicator_lines_computed {
+            return;
+        }
+        self.indicator_lines_computed = true;
+
+        let total = self.total_output_lines_in_memory();
+        let fallen = self.parser.screen().dropped_off_scrollback_lines();
+
+        for snap_idx in 0..self.snapshots.len() {
+            if self.snapshots[snap_idx].indicator_line.is_some() {
+                continue; // already computed
+            }
+
+            let raw_line = self.snapshots[snap_idx].line;
+
+            // Convert to in-memory index; skip if the line has fallen out
+            let Some(base_mem) = self.line_index_to_in_memory(raw_line) else {
+                continue;
+            };
+
+            let mut found_marker_mem: Option<usize> = None;
+
+            // Scan forward up to 30 lines
+            for offset in 1..=30 {
+                let mem = base_mem.as_usize() + offset;
+                if mem >= total {
+                    break;
+                }
+                let content = self.line_content(InMemoryLineIndex(mem));
+                if Self::is_tool_marker(&content) {
+                    found_marker_mem = Some(mem);
+                    break;
+                }
+            }
+
+            // If not found forward, scan backward up to 30 lines
+            if found_marker_mem.is_none() {
+                for offset in 1..=30 {
+                    if base_mem.as_usize() < offset {
+                        break;
+                    }
+                    let mem = base_mem.as_usize() - offset;
+                    let content = self.line_content(InMemoryLineIndex(mem));
+                    if Self::is_tool_marker(&content) {
+                        found_marker_mem = Some(mem);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(marker_mem) = found_marker_mem {
+                // Place indicator on the blank line *before* the marker.
+                // If the marker is at the very first line, fall back to the marker line itself.
+                let indicator_mem = if marker_mem > 0 {
+                    marker_mem - 1
+                } else {
+                    marker_mem
+                };
+
+                // Convert back to absolute LineIndex
+                let indicator_abs = LineIndex(fallen + indicator_mem);
+                self.snapshots[snap_idx].indicator_line = Some(indicator_abs);
+            }
         }
     }
 
-    /// Get the first snapshot associated with an absolute line (for backwards compatibility)
+    /// Check if an absolute line has any snapshot indicator associated with it.
+    ///
+    /// After `compute_indicator_lines()` has been called, this checks the
+    /// effective indicator position (snapped to a blank line before a tool
+    /// marker) rather than the raw cursor position. Before that call, it
+    /// falls back to the raw `line` field.
+    ///
+    /// Uses linear scan because snapped indicator lines may not be sorted.
+    /// For the typical number of snapshots per session (tens) this is fine.
+    pub fn has_snapshot_at_line(&self, line_idx: LineIndex) -> bool {
+        self.snapshots.iter().any(|s| s.effective_indicator_line() == line_idx)
+    }
+
+    /// Get all snapshots whose effective indicator line matches `line_idx`.
+    pub fn get_snapshots_for_line(&self, line_idx: LineIndex) -> Vec<&crate::Snapshot> {
+        self.snapshots
+            .iter()
+            .filter(|s| s.effective_indicator_line() == line_idx)
+            .collect()
+    }
+
+    /// Get the first snapshot whose effective indicator line matches (for backwards compatibility)
     pub fn get_snapshot_for_line(&self, line_idx: LineIndex) -> Option<&crate::Snapshot> {
-        self.get_snapshots_for_line(line_idx).first().copied()
+        self.snapshots.iter().find(|s| s.effective_indicator_line() == line_idx)
     }
 
     /// Find the last snapshot that occurred before the given line index
@@ -777,7 +875,10 @@ impl TerminalState {
         &self.snapshots
     }
 
-    /// Get the LineIndex of a snapshot by its index in the snapshots array
+    /// Get the effective indicator LineIndex of a snapshot by its index.
+    ///
+    /// Returns the snapped indicator line if `compute_indicator_lines()` has
+    /// been called, otherwise falls back to the raw cursor-position line.
     ///
     /// # Preconditions
     /// - `snapshot_idx` must be a valid index into the snapshots array
@@ -786,7 +887,7 @@ impl TerminalState {
     /// # Panics
     /// Panics if `snapshot_idx` is out of bounds.
     pub fn snapshot_line_index(&self, snapshot_idx: usize) -> LineIndex {
-        self.snapshots[snapshot_idx].line
+        self.snapshots[snapshot_idx].effective_indicator_line()
     }
 
     /// Get the terminal dimensions

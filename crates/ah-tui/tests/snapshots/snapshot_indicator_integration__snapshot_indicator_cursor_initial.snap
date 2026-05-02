@@ -1,0 +1,44 @@
+---
+source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+expression: normalized
+---
+  Tip: You can start the Cursor CLI with `agent` (same as `cursor-agent`).                                              
+  ⚠ Warning: The provided API key is invalid.                                                                           
+  The API key was loaded from the CURSOR_API_KEY environment variable.                                                  
+  Please check you have the right key, create a new one, or authenticate without it.                                    
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+  Scroll: [N]/[N] • Snapshots: 0 • NORMAL

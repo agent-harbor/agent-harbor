@@ -432,6 +432,11 @@ fn render_terminal_content(
         GutterPosition::None => (None, content_area),
     };
 
+    // Snap snapshot indicators to tool-marker boundaries so the `▶` gutter
+    // symbol appears on a clean blank line rather than mid-output. This is
+    // idempotent and skips work when already computed.
+    view_model.recording_terminal_state.borrow_mut().compute_indicator_lines();
+
     // Render content starting from row 0.
     // Use the view model's actual focus state so the cursor is drawn on terminal
     // lines whenever the terminal is focused, regardless of whether the inline

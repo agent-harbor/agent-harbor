@@ -33,10 +33,22 @@ pub struct Snapshot {
     pub kind: Option<String>,
     /// Byte offset anchor in the PTY stream
     pub anchor_byte: u64,
-    /// Line index where this snapshot was taken (0-based)
+    /// Line index where this snapshot was taken (0-based).
+    /// This is the raw cursor position at record time.
     pub line: LineIndex,
     /// Column index where this snapshot was taken (0-based)
     pub column: ColumnIndex,
+    /// Snapped indicator line, computed at render time.
+    ///
+    /// When set, the `▶` gutter indicator is displayed at this line instead
+    /// of `line`. This is the blank line immediately before the next tool
+    /// marker (e.g. `⏺` for Claude Code), giving the indicator a visually
+    /// clean position rather than landing mid-output.
+    ///
+    /// Populated by `TerminalState::compute_indicator_lines()`. When `None`,
+    /// falls back to `line`.
+    #[serde(skip)]
+    pub indicator_line: Option<LineIndex>,
 }
 
 impl Snapshot {
@@ -49,7 +61,17 @@ impl Snapshot {
             anchor_byte,
             line: LineIndex(0),
             column: ColumnIndex(0),
+            indicator_line: None,
         }
+    }
+
+    /// Return the line where the `▶` indicator should be rendered.
+    ///
+    /// If `compute_indicator_lines()` has snapped this snapshot to a
+    /// better position, returns that; otherwise falls back to the raw
+    /// cursor-position `line`.
+    pub fn effective_indicator_line(&self) -> LineIndex {
+        self.indicator_line.unwrap_or(self.line)
     }
 
     /// Set the label for this snapshot

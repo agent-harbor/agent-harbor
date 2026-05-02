@@ -2,7 +2,7 @@
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
 expression: normalized
 ---
-                                                                                                                        
+▶                                                                                                                       
   ⏺ Created src/utils.rs. I notice I forgot to add a module-level                                                       
     example. Let me edit the file to add one.                                                                           
                                                                                                                         
@@ -14,12 +14,12 @@ expression: normalized
          4 +//!                                                                                                         
          5 +//! ```                                                                                                     
          6 +//! use example_project::utils::format_greeting;                                                            
-▶        7 +//! assert_eq!(format_greeting("World"), "Hello, World!");                                                  
+         7 +//! assert_eq!(format_greeting("World"), "Hello, World!");                                                  
          8 +//! ```                                                                                                     
          9                                                                                                              
         10  use std::fmt;                                                                                               
         11                                                                                                              
-                                                                                                                        
+▶                                                                                                                       
   ⏺ Added module documentation with an example. Let me run                                                              
     clippy to make sure everything compiles cleanly.                                                                    
                                                                                                                         
@@ -32,7 +32,7 @@ expression: normalized
                                                                                                                         
   ⏺ Agent(Create unit tests for src/utils.rs)                                                                           
     ⎿  Done (1 tool use · 150 tokens · 0s)                                                                              
-▶   (ctrl+o to expand)                                                                                                  
+    (ctrl+o to expand)                                                                                                  
                                                                                                                         
   ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
   ❯                                                                                                                     

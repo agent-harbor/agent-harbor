@@ -1,0 +1,44 @@
+---
+source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+expression: normalized
+---
+  ╭──────────────────────────────────────────────────────────────────────────────────────────────────╮                  
+  │  ╭─╮╭─╮                                                                                          │                  
+  │  ╰─╯╰─╯  GitHub Copilot v1.0.21                                                                  │                  
+  │  █ ▘▝ █  Describe a task to get started.                                                         │                  
+  │   ▔▔▔▔                                                                                           │                  
+  │  Tip: /model Select AI model to use                                                              │                  
+  │  Copilot uses AI, so always check for mistakes.                                                  │                  
+  ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯                  
+                                                                                                                        
+  ● 💡  No copilot instructions found. Run /init to generate a copilot-instructions.md file for this project.           
+                                                                                                                        
+  ● Environment loaded: 1 skill                                                                                         
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+  Please use /login to sign in to use Copilot                                                                           
+   [TMPPATH] [⎇ main]                               
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
+  ❯  Type @ to mention files, # for issues/PRs, / for commands, or ? for shortcuts                                      
+  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────────    
+   v1.0.40 available · run /update · shift+tab switch mode                                                              
+                                                                                                                        
+  Scroll: [N]/[N] • Snapshots: 0 • NORMAL

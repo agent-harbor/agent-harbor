@@ -699,12 +699,509 @@ impl ToolProfiles {
         self.tool_mappings.insert(AgentSoftware::Claude, claude_mappings);
     }
 
-    /// Initialize other agents (placeholder implementations)
+    /// Initialize other agents
     fn initialize_other_agents(&mut self) {
-        // Gemini - placeholder
-        self.valid_tools.insert(AgentSoftware::Gemini, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentSoftware::Gemini, HashMap::new());
+        self.initialize_gemini_tools();
+        self.initialize_goose_tools();
+        self.initialize_copilot_tools();
+        self.initialize_cursor_cli_tools();
+        self.initialize_amp_tools();
+        self.initialize_qwen_tools();
+        self.initialize_opencode_tools();
+    }
 
+    /// Initialize Gemini tool mappings.
+    ///
+    /// Gemini CLI uses OpenAI-compatible function calling with snake_case
+    /// tool names: `write_file`, `read_file`, `run_command`.
+    fn initialize_gemini_tools(&mut self) {
+        let mut gemini_tools = std::collections::HashSet::new();
+        gemini_tools.insert("write_file".to_string());
+        gemini_tools.insert("read_file".to_string());
+        gemini_tools.insert("run_command".to_string());
+        gemini_tools.insert("edit_file".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Gemini, gemini_tools);
+
+        let mut gemini_mappings = HashMap::new();
+
+        gemini_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "write_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        gemini_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        gemini_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "run_command".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        gemini_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "edit_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::Gemini, gemini_mappings);
+    }
+
+    /// Initialize Goose tool mappings.
+    ///
+    /// Goose uses Anthropic API format with `developer__` prefixed tool names:
+    /// - `developer__shell` for shell commands
+    /// - `developer__text_editor` for all file operations (read, write, edit)
+    fn initialize_goose_tools(&mut self) {
+        let mut goose_tools = std::collections::HashSet::new();
+        goose_tools.insert("developer__shell".to_string());
+        goose_tools.insert("developer__text_editor".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Goose, goose_tools);
+
+        let mut goose_mappings = HashMap::new();
+
+        goose_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "developer__text_editor".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        goose_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "developer__text_editor".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        goose_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "developer__text_editor".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        goose_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "developer__shell".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::Goose, goose_mappings);
+    }
+
+    /// Initialize Copilot tool mappings.
+    ///
+    /// GitHub Copilot CLI uses OpenAI API format with snake_case tool names:
+    /// `write_file`, `read_file`, `shell`.
+    fn initialize_copilot_tools(&mut self) {
+        let mut copilot_tools = std::collections::HashSet::new();
+        copilot_tools.insert("write_file".to_string());
+        copilot_tools.insert("read_file".to_string());
+        copilot_tools.insert("shell".to_string());
+        copilot_tools.insert("edit_file".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Copilot, copilot_tools);
+
+        let mut copilot_mappings = HashMap::new();
+
+        copilot_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "write_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        copilot_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        copilot_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "shell".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        copilot_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "edit_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::Copilot, copilot_mappings);
+    }
+
+    /// Initialize Cursor CLI tool mappings.
+    ///
+    /// Cursor CLI uses OpenAI API format with tool names like `file_editor`
+    /// and `shell`.
+    fn initialize_cursor_cli_tools(&mut self) {
+        let mut cursor_tools = std::collections::HashSet::new();
+        cursor_tools.insert("file_editor".to_string());
+        cursor_tools.insert("shell".to_string());
+        cursor_tools.insert("read_file".to_string());
+
+        self.valid_tools.insert(AgentSoftware::CursorCli, cursor_tools);
+
+        let mut cursor_mappings = HashMap::new();
+
+        cursor_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "file_editor".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        cursor_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        cursor_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "file_editor".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        cursor_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "shell".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::CursorCli, cursor_mappings);
+    }
+
+    /// Initialize Amp tool mappings.
+    ///
+    /// Amp (Sourcegraph) uses Anthropic API format with snake_case tool names:
+    /// `write_file`, `read_file`, `run_command`.
+    fn initialize_amp_tools(&mut self) {
+        let mut amp_tools = std::collections::HashSet::new();
+        amp_tools.insert("write_file".to_string());
+        amp_tools.insert("read_file".to_string());
+        amp_tools.insert("run_command".to_string());
+        amp_tools.insert("edit_file".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Amp, amp_tools);
+
+        let mut amp_mappings = HashMap::new();
+
+        amp_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "write_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        amp_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        amp_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "run_command".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        amp_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "edit_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::Amp, amp_mappings);
+    }
+
+    /// Initialize Qwen tool mappings.
+    ///
+    /// Qwen Code uses OpenAI API format with snake_case tool names:
+    /// `write_file`, `read_file`, `run_command`.
+    fn initialize_qwen_tools(&mut self) {
+        let mut qwen_tools = std::collections::HashSet::new();
+        qwen_tools.insert("write_file".to_string());
+        qwen_tools.insert("read_file".to_string());
+        qwen_tools.insert("run_command".to_string());
+        qwen_tools.insert("edit_file".to_string());
+
+        self.valid_tools.insert(AgentSoftware::Qwen, qwen_tools);
+
+        let mut qwen_mappings = HashMap::new();
+
+        qwen_mappings.insert(
+            "writeFile".to_string(),
+            ToolMapping {
+                name: "write_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("text".to_string(), "content".to_string()),
+                    ("content".to_string(), "content".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        qwen_mappings.insert(
+            "readFile".to_string(),
+            ToolMapping {
+                name: "read_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        qwen_mappings.insert(
+            "runCmd".to_string(),
+            ToolMapping {
+                name: "run_command".to_string(),
+                direct: true,
+                args_map: [
+                    ("cmd".to_string(), "command".to_string()),
+                    ("command".to_string(), "command".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        qwen_mappings.insert(
+            "editFile".to_string(),
+            ToolMapping {
+                name: "edit_file".to_string(),
+                direct: true,
+                args_map: [
+                    ("path".to_string(), "path".to_string()),
+                    ("file_path".to_string(), "path".to_string()),
+                    ("old_string".to_string(), "old_string".to_string()),
+                    ("new_string".to_string(), "new_string".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        self.tool_mappings.insert(AgentSoftware::Qwen, qwen_mappings);
+    }
+
+    /// Initialize OpenCode tool mappings.
+    fn initialize_opencode_tools(&mut self) {
         // OpenCode tools
         let mut opencode_tools = std::collections::HashSet::new();
         opencode_tools.insert("shell".to_string());
@@ -812,18 +1309,5 @@ impl ToolProfiles {
         );
 
         self.tool_mappings.insert(AgentSoftware::Opencode, opencode_mappings);
-
-        // Qwen - placeholder
-        self.valid_tools.insert(AgentSoftware::Qwen, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentSoftware::Qwen, HashMap::new());
-
-        // Cursor CLI - placeholder
-        self.valid_tools
-            .insert(AgentSoftware::CursorCli, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentSoftware::CursorCli, HashMap::new());
-
-        // Goose - placeholder
-        self.valid_tools.insert(AgentSoftware::Goose, std::collections::HashSet::new());
-        self.tool_mappings.insert(AgentSoftware::Goose, HashMap::new());
     }
 }

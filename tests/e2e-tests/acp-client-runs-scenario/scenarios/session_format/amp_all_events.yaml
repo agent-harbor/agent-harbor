@@ -1,0 +1,57 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: amp_all_events
+#
+# Purpose: Minimal scenario exercising Amp file write for snapshot testing.
+#
+# Amp-specific notes:
+#   - Uses Anthropic API format
+#   - Tools use function names like write_file, read_file, run_command
+#   - No sub-agent dispatch in this minimal scenario
+#   - Canonical tool names used here are mapped by tool_profiles.rs
+
+name: amp_all_events
+description: 'Minimal scenario exercising file write for snapshot testing'
+tags: [e2e, amp, snapshot-test]
+
+server:
+  mode: mock
+  llmApiStyle: anthropic
+
+timeline:
+  # Step 1: User sends initial prompt
+
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file named test.txt with content hello'
+
+  # Step 2: Agent responds with plan
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll create the file for you."
+
+  # Step 3: Agent writes a file (writeFile -> write_file)
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: amp-write-test
+      args:
+        path: 'test.txt'
+        text: 'hello'
+      result: 'Created test.txt'
+      status: ok
+
+  # Step 4: Agent responds with summary
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Done. Created test.txt with content hello.'
+
+  - complete: true
+
+expect:
+  exitCode: 0
