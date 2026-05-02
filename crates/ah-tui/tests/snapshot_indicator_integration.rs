@@ -165,6 +165,10 @@ struct AgentTestConfig {
     mock_agent_type: &'static str,
     /// API base URL env var name (e.g., "ANTHROPIC_BASE_URL" or "OPENAI_BASE_URL")
     api_base_env: &'static str,
+    /// Path suffix appended to the mock server URL for this agent's base URL.
+    /// Codex expects OPENAI_BASE_URL to include "/v1" (it appends "/responses"),
+    /// while Claude uses ANTHROPIC_BASE_URL without a path prefix (it adds "/v1/messages").
+    api_base_path_suffix: &'static str,
     /// API key env var name (e.g., "ANTHROPIC_API_KEY" or "OPENAI_API_KEY")
     api_key_env: &'static str,
     /// API key value (must follow test-key-<role> pattern for role matching)
@@ -224,8 +228,33 @@ impl TestHarness {
         let workspace = temp_canonical.join("workspace");
         std::fs::create_dir_all(&workspace)?;
 
-        // Agent-specific home directory setup
+        // Agent-specific home directory and workspace setup
         let agent_name = config.agent_cmd;
+        if agent_name == "codex" {
+            // Codex supports PostToolUse hooks via hooks.json in .codex/ directories.
+            // Install a hook in the workspace's .codex/ that triggers snapshots after
+            // each tool execution, matching Claude Code's PostToolUse mechanism.
+            let codex_dir = workspace.join(".codex");
+            std::fs::create_dir_all(&codex_dir)?;
+            let hooks_json = serde_json::json!({
+                "hooks": {
+                    "PostToolUse": [{
+                        "hooks": [{
+                            "type": "command",
+                            "command": format!(
+                                "{} agent fs snapshot 2>/dev/null || true",
+                                find_binary("ah").unwrap().display()
+                            ),
+                            "async": true
+                        }]
+                    }]
+                }
+            });
+            std::fs::write(
+                codex_dir.join("hooks.json"),
+                serde_json::to_string_pretty(&hooks_json)?,
+            )?;
+        }
         if agent_name == "claude" {
             // Pre-seed an empty statsig cache to avoid network fetches during test.
             let claude_dir = temp_canonical.join(".claude");
@@ -289,19 +318,31 @@ impl TestHarness {
         );
 
         // Spawn `ah <agent>` which internally handles recording + session viewer.
+        // Codex and other OpenAI-format agents need --non-interactive to skip
+        // TUI onboarding dialogs that cannot be automated.
+        let needs_non_interactive = matches!(agent_name, "codex");
+        let cwd_str = workspace.to_str().unwrap().to_string();
+        let mut args_vec = vec![
+            config.agent_cmd.to_string(),
+            "--no-sandbox".to_string(),
+            "--working-copy".to_string(),
+            "in-place".to_string(),
+            "--cwd".to_string(),
+            cwd_str,
+        ];
+        if needs_non_interactive {
+            args_vec.push("--non-interactive".to_string());
+        }
+        args_vec.push("Create a file named test.txt with content hello".to_string());
+        let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
         let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_str().unwrap())
-            .args([
-                config.agent_cmd,
-                "--no-sandbox",
-                "--working-copy",
-                "in-place",
-                "--cwd",
-                workspace.to_str().unwrap(),
-                "Create a file named test.txt with content hello",
-            ])
+            .args(args_refs)
             .width(width)
             .height(height)
-            .env(config.api_base_env, format!("http://127.0.0.1:{}", port))
+            .env(
+                config.api_base_env,
+                format!("http://127.0.0.1:{}{}", port, config.api_base_path_suffix),
+            )
             .env(config.api_key_env, test_api_key)
             .env("HOME", temp_canonical.to_str().unwrap())
             // Override real-user-home resolution so prepare_session_*_home
@@ -723,6 +764,7 @@ fn claude_config() -> AgentTestConfig {
                          session_format/claude_code_all_events.yaml",
         mock_agent_type: "claude-code",
         api_base_env: "ANTHROPIC_BASE_URL",
+        api_base_path_suffix: "",
         api_key_env: "ANTHROPIC_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
@@ -735,9 +777,13 @@ fn codex_config() -> AgentTestConfig {
         agent_cmd: "codex",
         agent_binary: "codex",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
-                         session_format/codex_all_events.yaml",
+                         session_format/codex_simple_file_write.yaml",
         mock_agent_type: "codex",
         api_base_env: "OPENAI_BASE_URL",
+        // Codex treats OPENAI_BASE_URL as a complete base including /v1
+        // (it appends "/responses" directly). The mock server routes are
+        // at /v1/responses, so we include /v1 in the suffix.
+        api_base_path_suffix: "/v1",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![
@@ -745,15 +791,32 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_API_KEY", "test-key-main_agent"),
             ("CODEX_QUIET_MODE", "1"),
         ],
-        // Codex supports OPENAI_BASE_URL but `ah codex` uses `exec` subcommand
-        // for non-interactive mode, and the mock server's OpenAI Responses API
-        // (/v1/responses) streaming format may not match what Codex expects.
-        // The test hangs waiting for the status bar because Codex's TUI never
-        // renders properly with mock responses. Skip until the mock server's
-        // OpenAI streaming is verified to work with Codex.
+        // Codex connects to the mock server and executes tools successfully
+        // (verified: apply_patch creates files, exec_command runs shell
+        // commands). However, snapshots cannot be triggered because:
+        //
+        // 1. Codex's PostToolUse hooks only fire for shell/exec tools
+        //    (not apply_patch), so a hooks.json in .codex/ only helps
+        //    when the scenario includes exec_command calls.
+        //
+        // 2. Even with exec_command in the scenario, the hook runs
+        //    `ah agent fs snapshot` which requires the AHR recorder to
+        //    have a snapshot provider registered. In the test environment,
+        //    the git provider is set but the hook command may not find
+        //    the `ah` binary or the recorder socket.
+        //
+        // 3. The primary snapshot mechanism for Codex is the command
+        //    trace shim (DYLD_INSERT_LIBRARIES), which is not available
+        //    in the test environment (requires SIP-disabled macOS or
+        //    Linux with LD_PRELOAD support).
+        //
+        // To fully enable: build libah_command_trace_shim.dylib, set up
+        // the session socket, and inject the shim into the test process.
+        // Or: implement Codex PostToolUse hooks for apply_patch.
         skip_reason: Some(
-            "Codex hangs with mock server: the mock OpenAI Responses API \
-             streaming format is not yet compatible with Codex's expectations",
+            "Codex connects to mock server and executes tools, but snapshots \
+             cannot fire: PostToolUse hooks only trigger for shell tools, \
+             and the command trace shim is not available in tests",
         ),
     }
 }
@@ -766,6 +829,7 @@ fn copilot_config() -> AgentTestConfig {
                          session_format/copilot_all_events.yaml",
         mock_agent_type: "copilot",
         api_base_env: "COPILOT_API_BASE",
+        api_base_path_suffix: "",
         api_key_env: "GH_TOKEN",
         api_key: "test-key-main_agent",
         extra_env: vec![
@@ -794,6 +858,7 @@ fn gemini_config() -> AgentTestConfig {
         // Gemini doesn't support custom API base URL via env var yet,
         // but we set GEMINI_API_KEY for authentication
         api_base_env: "GEMINI_API_BASE",
+        api_base_path_suffix: "",
         api_key_env: "GEMINI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
@@ -819,6 +884,7 @@ fn cursor_config() -> AgentTestConfig {
         // Cursor doesn't have a standard base URL env var; API key is
         // passed via --api-key flag or CURSOR_API_KEY env var
         api_base_env: "CURSOR_API_BASE",
+        api_base_path_suffix: "",
         api_key_env: "CURSOR_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
@@ -842,6 +908,7 @@ fn goose_config() -> AgentTestConfig {
         mock_agent_type: "goose",
         // Goose uses Anthropic/OpenAI env vars depending on provider config
         api_base_env: "OPENAI_BASE_URL",
+        api_base_path_suffix: "",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
@@ -857,6 +924,7 @@ fn amp_config() -> AgentTestConfig {
                          session_format/amp_all_events.yaml",
         mock_agent_type: "amp",
         api_base_env: "AMP_URL",
+        api_base_path_suffix: "",
         api_key_env: "AMP_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
@@ -873,6 +941,7 @@ fn opencode_config() -> AgentTestConfig {
         mock_agent_type: "opencode",
         // OpenCode sets both OPENAI_BASE_URL and ANTHROPIC_BASE_URL
         api_base_env: "OPENAI_BASE_URL",
+        api_base_path_suffix: "",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![
@@ -902,6 +971,7 @@ fn qwen_config() -> AgentTestConfig {
         mock_agent_type: "qwen",
         // Qwen likely uses OpenAI-compatible env vars
         api_base_env: "OPENAI_BASE_URL",
+        api_base_path_suffix: "",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],

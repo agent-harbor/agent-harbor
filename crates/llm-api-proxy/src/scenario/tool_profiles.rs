@@ -264,8 +264,10 @@ impl ToolProfiles {
                 name: "exec_command".to_string(),
                 direct: true,
                 args_map: [
-                    ("cmd".to_string(), "command".to_string()),
-                    ("cwd".to_string(), "cwd".to_string()),
+                    // Codex's exec_command expects `cmd` (not `command`)
+                    // and `workdir` (not `cwd`)
+                    ("cmd".to_string(), "cmd".to_string()),
+                    ("cwd".to_string(), "workdir".to_string()),
                 ]
                 .into_iter()
                 .collect(),

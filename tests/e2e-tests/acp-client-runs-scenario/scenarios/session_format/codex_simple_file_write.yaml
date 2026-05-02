@@ -1,0 +1,79 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: codex_simple_file_write
+#
+# Purpose: Simple scenario for snapshot indicator integration test.
+# Creates a file via apply_patch and then verifies via exec_command.
+# The exec_command (shell) tool is needed because Codex's PostToolUse
+# hooks only fire for shell/exec tools, not for apply_patch.
+#
+# The prompt is: "Create a file named test.txt with content hello"
+
+name: codex_simple_file_write
+description: 'Simple file write for Codex snapshot indicator test'
+tags: [e2e, codex, simple, session-format]
+
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+
+timeline:
+  # Step 1: User sends initial prompt
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file named test.txt with content hello'
+
+  # Step 2: Agent responds with text + writes the file
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              I'll create the file test.txt with the content "hello".
+
+  - role: main_agent
+    agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test
+      args:
+        path: 'test.txt'
+        text: 'hello'
+      result: 'File written: test.txt'
+      status: ok
+
+  # Step 3: Agent verifies the file was created via shell command.
+  # This exec_command triggers the PostToolUse hook which fires
+  # the snapshot.
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              File created. Let me verify it.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-verify-file
+      args:
+        cmd: 'cat test.txt'
+      result: 'hello'
+      status: ok
+
+  # Step 4: Agent confirms completion
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: |
+              Done! I've created the file test.txt with the content "hello" and verified it exists.
+
+  - role: main_agent
+    complete: true
+
+expect:
+  exitCode: 0
