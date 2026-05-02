@@ -26,6 +26,7 @@ use ah_core::EventStoragePolicy;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel};
 use ah_rest_server::ahr_events::AhrEventWriterRegistry;
+use ah_rest_server::tray_metrics::TokenRateAggregator;
 use anyhow::{Context, Result, bail};
 use tokio::net::UnixStream;
 use tracing::{debug, warn};
@@ -43,6 +44,7 @@ pub struct RecordingAggregator {
 struct RecordingAggregatorInner {
     registry: AhrEventWriterRegistry,
     next_event_idx: AtomicU32,
+    tray_metrics: Option<Arc<TokenRateAggregator>>,
 }
 
 impl RecordingAggregator {
@@ -53,11 +55,22 @@ impl RecordingAggregator {
     /// against the same recordings dir, but the aggregator is only
     /// responsible for AHR writes — it does not own any SQLite handle.
     pub fn new(recordings_dir: PathBuf) -> Self {
+        Self::with_tray_metrics(recordings_dir, None)
+    }
+
+    /// M8: build an aggregator that also pipes every recorded
+    /// `SessionEvent` into a shared [`TokenRateAggregator`] so the
+    /// daemon-hosted REST server can serve the tray SSE feed.
+    pub fn with_tray_metrics(
+        recordings_dir: PathBuf,
+        tray_metrics: Option<Arc<TokenRateAggregator>>,
+    ) -> Self {
         let registry = AhrEventWriterRegistry::new(recordings_dir, EventStoragePolicy::AhrOnly);
         Self {
             inner: Arc::new(RecordingAggregatorInner {
                 registry,
                 next_event_idx: AtomicU32::new(0),
+                tray_metrics,
             }),
         }
     }
@@ -193,6 +206,9 @@ impl RecordingAggregator {
     }
 
     fn write_event(&self, session_id: &str, event: &SessionEvent) {
+        if let Some(tray) = self.inner.tray_metrics.as_ref() {
+            tray.record_event(session_id, event);
+        }
         let idx = self.inner.next_event_idx.fetch_add(1, Ordering::Relaxed);
         if let Err(err) = self.inner.registry.write_event(session_id, event, idx) {
             warn!(

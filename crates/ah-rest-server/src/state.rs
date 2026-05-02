@@ -5,7 +5,7 @@
 
 use crate::{
     ahr_events::AhrEventWriterRegistry, config::ServerConfig, dependencies::TaskController,
-    fleet_assignment::DynamicHostRegistry, models::SessionStore,
+    fleet_assignment::DynamicHostRegistry, models::SessionStore, tray_metrics::TokenRateAggregator,
 };
 use ah_domain_types::AgentCatalog;
 use ah_local_db::Database;
@@ -61,4 +61,12 @@ pub struct AppState {
     /// according to the configured `EventStoragePolicy`. When `None`, AHR event
     /// writing is disabled (e.g., no recordings_dir configured).
     pub ahr_event_writers: Option<Arc<AhrEventWriterRegistry>>,
+
+    /// Tray-icon token-rate aggregator (M8).
+    ///
+    /// When `Some`, the `GET /api/v1/metrics/tokens` SSE endpoint emits
+    /// `TrayActivity` snapshots driven by this aggregator. When `None`,
+    /// the endpoint returns 503; the daemon constructs and shares the
+    /// aggregator with its recording aggregator.
+    pub tray_metrics: Option<Arc<TokenRateAggregator>>,
 }

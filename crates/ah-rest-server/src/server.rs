@@ -372,7 +372,9 @@ impl Server {
             )
             // User preferences
             .route("/user/preferences", get(handlers::user::get_preferences))
-            .route("/user/preferences", put(handlers::user::update_preferences));
+            .route("/user/preferences", put(handlers::user::update_preferences))
+            // Tray-icon metrics SSE feed (M8)
+            .route("/metrics/tokens", get(handlers::metrics::tokens_stream));
 
         // Onboarding routes (separate from /api/v1 namespace)
         let onboard_routes = Router::new()

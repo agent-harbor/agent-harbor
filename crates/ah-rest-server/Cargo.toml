@@ -108,7 +108,7 @@ thiserror = { workspace = true }
 
 # Async runtime
 tokio = { workspace = true }
-tokio-stream = { version = "0.1", features = ["sync"] }
+tokio-stream = { version = "0.1", features = ["sync", "time"] }
 tokio-tungstenite = "0.23"
 tokio-util = { version = "0.7", features = ["codec"] }
 toml = { workspace = true }

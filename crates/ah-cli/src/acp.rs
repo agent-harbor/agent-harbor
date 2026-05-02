@@ -250,6 +250,7 @@ impl AcpServerArgs {
                 no_recording: false,
                 recordings_dir: None,
                 remote_server: self.remote_server.clone(),
+                target_tokens_per_sec: None,
             };
             return serve.run().await;
         }

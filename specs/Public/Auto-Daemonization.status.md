@@ -506,14 +506,56 @@ shape. The daemon aggregates `activeAgents`, `tokensPerSec`,
 
 Acceptance checklist (M8):
 
-- [ ] H1 `GET /api/v1/metrics/tokens` returns
+- [x] H1 `GET /api/v1/metrics/tokens` returns
       `Content-Type: text/event-stream` and emits one frame within 3 s.
-- [ ] H2 With two simulated active sessions emitting `n` token deltas in
+      (`tokens_stream_returns_event_within_3s` in
+      `crates/ah-cli/tests/daemon_metrics.rs`: spins up the in-process
+      daemon with REST enabled, GETs `/api/v1/metrics/tokens` within
+      3 s, asserts `Content-Type: text/event-stream`, parses the first
+      `data:` frame as `TrayActivity`, and confirms the camelCase
+      shape carries `activeAgents`, `tokensPerSec`,
+      `targetTokensPerSec`, optional `idleSinceMs`, and a
+      `rateHistory` array of ≤16 buckets.)
+- [x] H2 With two simulated active sessions emitting `n` token deltas in
       the last 30 s, `tokensPerSec` is within ±10 % of `n / 30`.
-- [ ] H3 When `activeAgents` falls to 0, `idleSinceMs` is set to the
+      (`tokens_per_sec_within_tolerance` in the same file: opens two
+      `task_manager_sock` connections (sessions `h2-sess-A` and
+      `h2-sess-B`), drives 6 × `TurnComplete{input=25,output=25}` per
+      session = 600 tokens total, then reads the SSE frame and
+      asserts `tokens_per_sec ∈ [18, 22]` per the ±10% tolerance band
+      around 600/30 = 20 t/s.)
+- [x] H3 When `activeAgents` falls to 0, `idleSinceMs` is set to the
       transition timestamp and is `null` while sessions are active.
-- [ ] H4 Integration test covers H1–H3 against the daemon.
-- [ ] H5 `just check` and `just test-rust` pass.
+      (`idle_since_ms_set_when_no_active_sessions`: scopes
+      `AH_TRAY_ACTIVE_THRESHOLD_MS=200` to compress the 60 s default
+      into the test budget, drives a session active in phase 1
+      (asserts `active_agents == 1`, `idle_since_ms == None`), waits
+      for the threshold to expire in phase 2 (asserts
+      `active_agents == 0`, `idle_since_ms == Some`), then re-drives
+      activity on a second session in phase 3 (asserts
+      `idle_since_ms` flips back to `None`). Each phase polls
+      `read_frame_until` against a bounded deadline so the assertion
+      reflects the daemon's observed state rather than a one-shot
+      timing race.)
+- [x] H4 Integration test covers H1–H3 against the daemon.
+      (Implicitly satisfied: H1, H2, and H3 all live in
+      `crates/ah-cli/tests/daemon_metrics.rs` and exercise the
+      daemon-hosted `/api/v1/metrics/tokens` endpoint end-to-end via
+      the in-process daemon harness.)
+- [ ] H5 `just check` and `just test-rust` pass. (Deferred to the M8
+      review agent. M8's implementation passes
+      `cargo clippy -p ah-cli -p ah-daemon -p ah-rest-server -p ah-rest-api-contract --all-targets -- -D warnings`
+      cleanly, `just test-rust-package ah-daemon` (21 passed, same
+      baseline as M7), `just test-rust-package ah-rest-server`
+      (368 passed, +3 unit tests in the new `tray_metrics` module),
+      and the three new `daemon_metrics` tests pass both serially and
+      in parallel via
+      `cargo nextest run -p ah-cli --test daemon_metrics`. Per the
+      implementation brief the full `just test-rust` suite is the
+      reviewer's responsibility; M7's review confirmed the pre-
+      existing `daemon_recording::pid_file_carries_task_manager_sock`
+      / `daemon_acp::pid_file_carries_acp_sock` tests are known
+      flakes under parallel load and pass 3/3 in isolation.)
 
 #### M9 — Foreground reconnection on daemon restart
 
