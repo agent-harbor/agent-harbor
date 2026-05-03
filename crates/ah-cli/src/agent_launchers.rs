@@ -185,6 +185,15 @@ macro_rules! define_agent_launcher {
                     // expensive full TUI dependency chain (multiplexer, task
                     // manager, etc.) that requires a running dashboard.
                     // The recorder creates its own lightweight TUI.
+                    // Debug: trace that we're about to call execute
+                    if let Ok(trace_path) = std::env::var("AH_SNAPSHOT_TRACE_LOG") {
+                        use std::io::Write;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true).append(true).open(&trace_path)
+                        {
+                            let _ = writeln!(f, "[launcher] run_with_recording: about to call execute(), headless={}", headless);
+                        }
+                    }
                     let deps = crate::tui::TuiArgs::get_headless_record_dependencies(
                         None,               // repo
                         None,               // experimental_features

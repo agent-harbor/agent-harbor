@@ -1738,7 +1738,8 @@ fn extract_and_broadcast_openai_responses_sse_events(
             continue;
         };
         let item_type = item.get("type").and_then(|t| t.as_str());
-        if item_type != Some("function_call") {
+        // Accept both function_call (standard) and custom_tool_call (Codex apply_patch)
+        if !matches!(item_type, Some("function_call") | Some("custom_tool_call")) {
             continue;
         }
 
@@ -1750,9 +1751,14 @@ fn extract_and_broadcast_openai_responses_sse_events(
             .unwrap_or("unknown")
             .to_string();
         let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("unknown").to_string();
-        let args_str = item.get("arguments").and_then(|a| a.as_str()).unwrap_or("{}");
+        // function_call uses "arguments" (JSON string), custom_tool_call uses "input" (plain string)
+        let args_str = item
+            .get("arguments")
+            .or_else(|| item.get("input"))
+            .and_then(|a| a.as_str())
+            .unwrap_or("{}");
         let args: serde_json::Value =
-            serde_json::from_str(args_str).unwrap_or(serde_json::json!({}));
+            serde_json::from_str(args_str).unwrap_or(serde_json::json!({"input": args_str}));
 
         let event = ExpectedEvent::new(id, event_index as usize, name, args, ApiFormat::OpenAi);
         let event_data = ExpectedEventData::from_expected_event(&event, session_id);

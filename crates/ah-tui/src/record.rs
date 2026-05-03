@@ -1068,6 +1068,18 @@ enum PendingState {
 
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
+    // Debug: verify trace log env var is visible in the recorder process
+    if let Ok(trace_path) = env::var("AH_SNAPSHOT_TRACE_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&trace_path) {
+            let _ = writeln!(
+                f,
+                "[recorder] execute() started, notification_socket={:?}, AH_NOTIFICATION_SOCKET={:?}",
+                args.notification_socket,
+                env::var("AH_NOTIFICATION_SOCKET").ok()
+            );
+        }
+    }
     debug!("Starting agent record command, headless={}", args.headless);
     debug!("Command: {}, args: {:?}", args.command, args.args);
     info!(
@@ -1536,19 +1548,66 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
 
             if let Some(mut client) = client {
+                // Deduplicate expected events by tool_use_id
+                let mut seen_tool_use_ids = std::collections::HashSet::<String>::new();
+                // Trace log for debugging snapshot correlation
+                let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
+                let mut trace_idx: u32 = 0;
+                let write_trace = |idx: u32, msg: &str| {
+                    if let Some(ref path) = trace_path {
+                        use std::io::Write;
+                        if let Ok(mut f) =
+                            std::fs::OpenOptions::new().create(true).append(true).open(path)
+                        {
+                            let _ = writeln!(f, "[expected #{:03}] {}", idx, msg);
+                        }
+                    }
+                };
+
                 loop {
                     match client.recv_request().await {
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::Event(data)) => {
                             let tool_name = data.tool_name_str().unwrap_or("unknown");
-                            let prev = pending.fetch_add(1, Ordering::SeqCst);
-                            debug!(
-                                tool_name,
-                                tool_use_id = data.tool_use_id_str().unwrap_or("?"),
-                                pending_count = prev + 1,
-                                "Received expected event from LLM proxy"
-                            );
+                            let tool_use_id = data.tool_use_id_str().unwrap_or("?").to_string();
+
+                            // Deduplicate by tool_use_id — the mock server may
+                            // emit the same tool_use_id in multiple SSE events
+                            // (streaming chunks) or across request-response rounds.
+                            if seen_tool_use_ids.contains(&tool_use_id) {
+                                trace_idx += 1;
+                                write_trace(
+                                    trace_idx,
+                                    &format!("EXPECTED tool={} id={} SKIPPED(duplicate)", tool_name, tool_use_id),
+                                );
+                            } else if !data.may_modify_fs {
+                                // Read-only tools don't need snapshots
+                                trace_idx += 1;
+                                write_trace(
+                                    trace_idx,
+                                    &format!("EXPECTED tool={} id={} SKIPPED(read_only)", tool_name, tool_use_id),
+                                );
+                                seen_tool_use_ids.insert(tool_use_id);
+                            } else {
+                                seen_tool_use_ids.insert(tool_use_id.clone());
+                                let prev = pending.fetch_add(1, Ordering::SeqCst);
+                                trace_idx += 1;
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "EXPECTED tool={} id={} may_modify_fs=true pending={}",
+                                        tool_name, tool_use_id, prev + 1,
+                                    ),
+                                );
+                                debug!(
+                                    tool_name,
+                                    tool_use_id = tool_use_id.as_str(),
+                                    pending_count = prev + 1,
+                                    "Received expected event from LLM proxy"
+                                );
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SessionEnd(_)) => {
+                            write_trace(trace_idx, "SESSION_END");
                             debug!("Received SessionEnd from LLM proxy");
                         }
                         Ok(_) => {
@@ -1584,6 +1643,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
     tokio::spawn(async move {
         let mut direct_children = std::collections::HashSet::<String>::new();
+        // Trace log for debugging snapshot acceptance/rejection
+        let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
+        let write_trace = |msg: &str| {
+            if let Some(ref path) = trace_path {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+                {
+                    let _ = writeln!(f, "[cmdtrace] {}", msg);
+                }
+            }
+        };
+        write_trace(&format!(
+            "task started, agent_pid={:?}, has_notification_socket={}",
+            agent_pid, has_notification_socket
+        ));
 
         loop {
             match cmdtrace_event_rx.recv().await {
@@ -1596,6 +1670,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }) => {
                     // Track processes whose parent is the agent
                     let is_direct = agent_pid.is_some() && parent_pid == agent_pid;
+                    write_trace(&format!(
+                        "START exe={} pid={} ppid={:?} direct={}",
+                        executable, pid, parent_pid, is_direct
+                    ));
 
                     if is_direct {
                         debug!(
@@ -1623,53 +1701,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }) => {
                     if direct_children.remove(&execution_id) {
                         // Suppress shim snapshots when hooks are active.
-                        // The hooks_active flag is set when the first IPC
-                        // snapshot arrives from a PostToolUse hook or plugin.
-                        // Hook-based snapshots are more precise (one per tool
-                        // use), while shim CommandEnd fires for every direct
-                        // child process (including non-tool processes).
-                        //
-                        // For agents WITHOUT hooks, shim snapshots are the
-                        // only trigger and will fire here.
                         if hooks_active_for_shim.load(std::sync::atomic::Ordering::Relaxed) {
+                            write_trace(&format!(
+                                "END {} exit={:?} REJECTED(hooks_active)",
+                                execution_id, exit_code
+                            ));
                             continue;
                         }
 
-                        // When a notification socket is connected, gate
-                        // shim snapshots on the expected events counter:
-                        // only trigger when the LLM proxy has notified us
-                        // of a pending tool_use, consuming one per snapshot.
-                        // This produces exactly N snapshots for N tool_use
-                        // blocks, making the count deterministic.
-                        //
-                        // When no notification socket is configured, every
-                        // direct child exit triggers a snapshot (backward-
-                        // compatible behavior).
+                        // Gate on expected events counter for determinism.
                         if has_notification_socket {
                             let pending = pending_expected_for_shim.load(Ordering::SeqCst);
                             if pending == 0 {
-                                trace!(
-                                    execution_id = %execution_id,
-                                    exit_code = ?exit_code,
-                                    "Direct child completed — no pending expected events, skipping snapshot"
-                                );
+                                write_trace(&format!(
+                                    "END {} exit={:?} REJECTED(no_pending_expected)",
+                                    execution_id, exit_code
+                                ));
                                 continue;
                             }
-                            pending_expected_for_shim.fetch_sub(1, Ordering::SeqCst);
+                            let remaining =
+                                pending_expected_for_shim.fetch_sub(1, Ordering::SeqCst) - 1;
+                            write_trace(&format!(
+                                "END {} exit={:?} ACCEPTED(pending_remaining={})",
+                                execution_id, exit_code, remaining
+                            ));
+                        } else {
+                            write_trace(&format!(
+                                "END {} exit={:?} ACCEPTED(no_gating)",
+                                execution_id, exit_code
+                            ));
                         }
 
-                        debug!(
-                            execution_id = %execution_id,
-                            exit_code = ?exit_code,
-                            "Direct child completed — triggering snapshot"
-                        );
                         let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
                     } else {
-                        trace!(
-                            execution_id = %execution_id,
-                            exit_code = ?exit_code,
-                            "CommandEnd for non-direct child — skipping snapshot"
-                        );
+                        // Not a direct child — don't log (too noisy)
                     }
                 }
                 Ok(_) => {

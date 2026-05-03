@@ -22,9 +22,7 @@ expression: normalized
     clippy to make sure everything compiles cleanly.                                                                    
                                                                                                                         
   ⏺ Bash(cargo clippy -- -D warnings 2>&1 | head -20)                                                                   
-    ⎿  [TIMESTAMP]  INFO ah_command_trace_shim::core: Socket path configured socket_path=/var/f         
        [CMDTRACE_SOCKET]                                              
-       [TIMESTAMP]  INFO ah_command_trace_shim::core: Shim logging configuration resolved log_e         
        … +55 lines (ctrl+o to expand)                                                                                   
                                                                                                                         
   ⏺ Clippy reports no warnings. Now I'll dispatch a sub-agent                                                           

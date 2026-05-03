@@ -101,7 +101,21 @@ async fn wait_for_proxy_health(port: u16, timeout: Duration) -> anyhow::Result<(
 
 /// Normalize screen content for deterministic golden snapshots.
 fn normalize_screen(content: &str) -> String {
-    let mut s = content.to_string();
+    // Filter out dyld error lines (non-deterministic shim loading errors)
+    // and command-trace shim log lines (contain variable socket paths/PIDs)
+    let mut s: String = content
+        .lines()
+        .filter(|line| {
+            let t = line.trim();
+            !t.starts_with("dyld[")
+                && !t.contains("libah_command_trace_shim")
+                && !t.contains("ah_command_trace_shim::")
+                && !t.contains("could not be loaded")
+                && !t.contains("incompatible architecture")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    s.push('\n'); // Preserve trailing newline
     // ISO timestamps
     s = regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*")
         .unwrap()
@@ -392,6 +406,12 @@ impl TestHarness {
                 "AH_NOTIFICATION_SOCKET",
                 notification_socket_path.to_str().unwrap(),
             );
+
+        // Forward snapshot trace log path if set (for debugging)
+        if let Ok(trace_log) = std::env::var("AH_SNAPSHOT_TRACE_LOG") {
+            program = program.env("AH_SNAPSHOT_TRACE_LOG", &trace_log);
+            eprintln!("Snapshot trace log: {}", trace_log);
+        }
 
         // Add agent-specific extra env vars
         for (key, value) in &config.extra_env {

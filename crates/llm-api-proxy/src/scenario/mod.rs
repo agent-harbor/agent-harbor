@@ -2011,10 +2011,11 @@ impl ScenarioSession {
                     }
                 }
                 ResponsePart::ToolUse(tool_data) => {
-                    if let Some(call) = self.tool_profiles.map_tool_call(
+                    if let Some(call) = self.tool_profiles.map_tool_call_with_id(
                         self.agent_type,
                         &tool_data.tool_name,
                         &tool_data.args,
+                        tool_data.tool_call_id.as_deref(),
                     ) {
                         aggregate.tool_calls.push(call);
                     }

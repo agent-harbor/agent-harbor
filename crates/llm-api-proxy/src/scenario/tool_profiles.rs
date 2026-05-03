@@ -95,6 +95,19 @@ impl ToolProfiles {
         scenario_event_type: &str,
         scenario_args: &HashMap<String, serde_yaml::Value>,
     ) -> Option<super::ToolCall> {
+        self.map_tool_call_with_id(agent, scenario_event_type, scenario_args, None)
+    }
+
+    /// Map a scenario tool event to an agent-native tool call, optionally
+    /// using a stable call ID from the scenario's `toolCallId` field.
+    /// When `scenario_call_id` is None, a random UUID is generated.
+    pub fn map_tool_call_with_id(
+        &self,
+        agent: AgentSoftware,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
         if mapping.direct {
@@ -113,8 +126,11 @@ impl ToolProfiles {
                 }
             }
 
+            let id = scenario_call_id
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4()));
             Some(super::ToolCall {
-                id: format!("call_{}", uuid::Uuid::new_v4()),
+                id,
                 name: mapping.name.clone(),
                 args: mapped_args,
             })
@@ -160,8 +176,11 @@ impl ToolProfiles {
                 }
             }
 
+            let id = scenario_call_id
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4()));
             Some(super::ToolCall {
-                id: format!("call_{}", uuid::Uuid::new_v4()),
+                id,
                 name: mapping.name.clone(),
                 args: mapped_args,
             })
