@@ -6,8 +6,9 @@
 # Purpose: Minimal scenario exercising Gemini file write for snapshot testing.
 #
 # Gemini-specific notes:
-#   - Uses OpenAI API format
-#   - Tools use function calling with snake_case names
+#   - Gemini CLI uses native GenerateContent requests against the proxy.
+#   - The scenario engine responds through its OpenAI-shaped internal model.
+#   - Tool calls are translated to Gemini 0.33.x native tool names.
 #   - No sub-agent dispatch in this minimal scenario
 #   - Canonical tool names used here are mapped by tool_profiles.rs
 
@@ -26,12 +27,15 @@ timeline:
       - relativeTime: 0
         input: 'Create a file named test.txt with content hello'
 
-  # Step 2: Agent responds with plan
+  # Step 2: Agent requests the file write. Headless Gemini does not render
+  # native tool rows, so this response intentionally contains no assistant
+  # prose before the tool call; the boundary under test is the tool result
+  # received before the next assistant response.
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: "I'll create the file for you."
+            content: ''
 
   # Step 3: Agent writes a file (writeFile -> write_file)
 

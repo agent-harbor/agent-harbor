@@ -284,6 +284,7 @@ struct AgentTestConfig {
 enum ShimTraceValidation {
     DirectChildCommand,
     TerminalMarker,
+    ToolResult,
 }
 
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
@@ -1097,24 +1098,12 @@ fn gemini_config() -> AgentTestConfig {
         api_base_path_suffix: "",
         api_key_env: "GEMINI_API_KEY",
         api_key: "test-key-main_agent",
-        extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
-        model: None,
-        expected_min_snapshots: 0,
-        shim_trace_validation: None,
-        force_non_interactive: false,
-        // Gemini CLI can redirect API traffic via GOOGLE_GEMINI_BASE_URL,
-        // but uses the native Gemini API format (v1beta/models/{model}:
-        // streamGenerateContent?alt=sse), not OpenAI/Anthropic format.
-        // The mock server only handles OpenAI (/v1/chat/completions,
-        // /v1/responses) and Anthropic (/v1/messages) routes. Adding
-        // Gemini API format support to the mock server is required before
-        // this test can work end-to-end.
-        skip_reason: Some(
-            "Gemini CLI uses native Google GenAI API format (v1beta/models/ \
-             {model}:streamGenerateContent), but the mock server only handles \
-             OpenAI and Anthropic API formats. GOOGLE_GEMINI_BASE_URL can \
-             redirect traffic, but the mock server needs Gemini API routes.",
-        ),
+        extra_env: vec![],
+        model: Some("gemini-2.5-flash"),
+        expected_min_snapshots: 1,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        force_non_interactive: true,
+        skip_reason: None,
     }
 }
 
@@ -1285,7 +1274,7 @@ fn validate_shim_trace_log(
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("read snapshot trace log {}", path.display()))?;
     let expected_re = regex::Regex::new(
-        r"^\[expected #\d+\] EXPECTED tool=\S+ id=\S+ may_modify_fs=true pending=(\d+)$",
+        r"^\[expected #\d+\] EXPECTED tool=\S+ id=(\S+) may_modify_fs=true pending=(\d+)$",
     )?;
     let direct_start_re = regex::Regex::new(r"^\[cmdtrace\] START .* pid=(\d+) .* direct=true$")?;
     let accepted_end_re = regex::Regex::new(
@@ -1297,24 +1286,31 @@ fn validate_shim_trace_log(
     let accepted_terminal_marker_re = regex::Regex::new(
         r#"^\[terminal-marker\] COPILOT_NATIVE_FILE_TOOL line=("(?:[^"\\]|\\.)*") ACCEPTED\(pending_remaining=(\d+)\)$"#,
     )?;
+    let accepted_tool_result_re = regex::Regex::new(
+        r"^\[expected #\d+\] TOOL_RESULT tool=\S+ id=(\S+) ACCEPTED\(pending_remaining=(\d+)\)$",
+    )?;
 
     let mut expected_modify_count = 0usize;
     let mut accepted = Vec::<AcceptedShimSnapshot>::new();
     let mut direct_start_pids = std::collections::HashSet::<u32>::new();
     let mut accepted_file_write_count = 0usize;
     let mut accepted_terminal_marker_count = 0usize;
+    let mut accepted_tool_result_count = 0usize;
     let mut pending_expected_events = 0usize;
     let mut accepted_by_pid = std::collections::HashSet::<u32>::new();
+    let mut pending_tool_result_ids = std::collections::HashSet::<String>::new();
 
     for line in content.lines() {
         if let Some(caps) = expected_re.captures(line) {
             expected_modify_count += 1;
-            let logged_pending: usize = caps[1].parse()?;
+            let expected_id = caps[1].to_string();
+            let logged_pending: usize = caps[2].parse()?;
             anyhow::ensure!(
                 logged_pending >= 1,
                 "expected-event pending counter must be positive in {line:?}"
             );
             pending_expected_events += 1;
+            pending_tool_result_ids.insert(expected_id);
             anyhow::ensure!(
                 logged_pending == pending_expected_events,
                 "expected-event pending counter mismatch in {line:?}; test-side pending={pending_expected_events}"
@@ -1364,6 +1360,26 @@ fn validate_shim_trace_log(
             anyhow::ensure!(
                 pending_remaining == pending_expected_events,
                 "accepted terminal-marker snapshot pending_remaining mismatch in {line:?}; test-side pending={pending_expected_events}"
+            );
+            continue;
+        }
+
+        if let Some(caps) = accepted_tool_result_re.captures(line) {
+            accepted_tool_result_count += 1;
+            let tool_result_id = caps[1].to_string();
+            let pending_remaining: usize = caps[2].parse()?;
+            anyhow::ensure!(
+                pending_expected_events > 0,
+                "accepted tool-result snapshot consumed without a pending expected event: {line:?}"
+            );
+            anyhow::ensure!(
+                pending_tool_result_ids.remove(&tool_result_id),
+                "accepted tool-result snapshot id did not match a pending expected event: {line:?}"
+            );
+            pending_expected_events -= 1;
+            anyhow::ensure!(
+                pending_remaining == pending_expected_events,
+                "accepted tool-result snapshot pending_remaining mismatch in {line:?}; test-side pending={pending_expected_events}"
             );
             continue;
         }
@@ -1464,6 +1480,34 @@ fn validate_shim_trace_log(
                 diagnostic()
             );
         }
+        ShimTraceValidation::ToolResult => {
+            anyhow::ensure!(
+                accepted_tool_result_count >= expected_min_snapshots,
+                "expected at least {expected_min_snapshots} accepted tool-result snapshots, observed {accepted_tool_result_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted.is_empty(),
+                "tool-result validation expects no accepted direct-child command snapshots, observed {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_file_write_count == 0,
+                "tool-result validation expects no accepted FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_terminal_marker_count == 0,
+                "tool-result validation expects no accepted terminal-marker snapshots, observed {accepted_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                observed_snapshot_count >= accepted_tool_result_count,
+                "status-bar snapshot count {observed_snapshot_count} is lower than accepted tool-result snapshots {accepted_tool_result_count}\n{}",
+                diagnostic()
+            );
+        }
     }
 
     let mut keys = std::collections::HashSet::<String>::new();
@@ -1501,10 +1545,11 @@ fn validate_shim_trace_log(
     );
 
     eprintln!(
-        "Validated shim trace: modifying_expected={}, accepted_direct_child={}, accepted_terminal_marker={}, reused_zero={}, log={}",
+        "Validated shim trace: modifying_expected={}, accepted_direct_child={}, accepted_terminal_marker={}, accepted_tool_result={}, reused_zero={}, log={}",
         expected_modify_count,
         accepted.len(),
         accepted_terminal_marker_count,
+        accepted_tool_result_count,
         reused_zero_snapshots.len(),
         path.display()
     );
@@ -1613,6 +1658,212 @@ fn validates_copilot_terminal_marker_trace_log() -> anyhow::Result<()> {
     )?;
 
     validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::TerminalMarker)
+}
+
+#[test]
+fn validates_gemini_tool_result_trace_log() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("validates_gemini_tool_result_trace_log")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=write_file id=gemini-write-test may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=write_file id=gemini-write-test ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::ToolResult)
+}
+
+#[test]
+fn rejects_gemini_tool_result_trace_log_with_mismatched_id() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("rejects_gemini_tool_result_trace_log_with_mismatched_id")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=write_file id=gemini-write-test may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=write_file id=gemini-other-test ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::ToolResult)
+        .expect_err("mismatched Gemini tool-result id must be rejected");
+    assert!(
+        err.to_string().contains("did not match a pending expected event"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_gemini_tool_result_trace_log_with_duplicate_acceptance() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture =
+        TraceFixture::new("rejects_gemini_tool_result_trace_log_with_duplicate_acceptance")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=write_file id=gemini-write-test may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=write_file id=gemini-write-test ACCEPTED(pending_remaining=0)
+[expected #003] TOOL_RESULT tool=write_file id=gemini-write-test ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 2, ShimTraceValidation::ToolResult)
+        .expect_err("duplicate Gemini tool-result acceptance must be rejected");
+    assert!(
+        err.to_string().contains("without a pending expected event")
+            || err.to_string().contains("did not match a pending expected event"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_gemini_tool_result_trace_log_with_read_only_acceptance() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture =
+        TraceFixture::new("rejects_gemini_tool_result_trace_log_with_read_only_acceptance")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=read_file id=gemini-read-test SKIPPED(read_only)
+[expected #002] TOOL_RESULT tool=read_file id=gemini-read-test ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 0, 1, ShimTraceValidation::ToolResult)
+        .expect_err("read-only Gemini tool-result acceptance must be rejected");
+    assert!(
+        err.to_string().contains("without a pending expected event"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
 }
 
 #[test]

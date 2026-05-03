@@ -128,6 +128,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::Gemini {
+            if let Some(call) =
+                self.map_gemini_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -277,6 +284,107 @@ impl ToolProfiles {
                             serde_yaml::Value::String("sync".to_string()),
                         ),
                     ]),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn map_gemini_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "writeFile" | "write_file" => {
+                let file_path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["text", "content"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "write_file".to_string(),
+                    args: HashMap::from([
+                        (
+                            "file_path".to_string(),
+                            serde_yaml::Value::String(file_path.to_string()),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "readFile" | "read_file" => {
+                let file_path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "read_file".to_string(),
+                    args: HashMap::from([(
+                        "file_path".to_string(),
+                        serde_yaml::Value::String(file_path.to_string()),
+                    )]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let file_path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let instruction = Self::first_string_arg(scenario_args, &["instruction"])
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Replace text in {file_path}."));
+                let mut args = HashMap::from([
+                    (
+                        "file_path".to_string(),
+                        serde_yaml::Value::String(file_path.to_string()),
+                    ),
+                    (
+                        "instruction".to_string(),
+                        serde_yaml::Value::String(instruction),
+                    ),
+                    (
+                        "old_string".to_string(),
+                        serde_yaml::Value::String(old_string.to_string()),
+                    ),
+                    (
+                        "new_string".to_string(),
+                        serde_yaml::Value::String(new_string.to_string()),
+                    ),
+                ]);
+                if let Some(value) = scenario_args.get("allow_multiple") {
+                    args.insert("allow_multiple".to_string(), value.clone());
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "replace".to_string(),
+                    args,
+                })
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let mut args = HashMap::from([(
+                    "command".to_string(),
+                    serde_yaml::Value::String(command.to_string()),
+                )]);
+                if let Some(description) = Self::first_string_arg(scenario_args, &["description"]) {
+                    args.insert(
+                        "description".to_string(),
+                        serde_yaml::Value::String(description.to_string()),
+                    );
+                }
+                if let Some(dir_path) = Self::first_string_arg(scenario_args, &["dir_path", "cwd"])
+                {
+                    args.insert(
+                        "dir_path".to_string(),
+                        serde_yaml::Value::String(dir_path.to_string()),
+                    );
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "run_shell_command".to_string(),
+                    args,
                 })
             }
             _ => None,
@@ -923,14 +1031,22 @@ impl ToolProfiles {
 
     /// Initialize Gemini tool mappings.
     ///
-    /// Gemini CLI uses OpenAI-compatible function calling with snake_case
-    /// tool names: `write_file`, `read_file`, `run_command`.
+    /// Gemini CLI 0.33.x uses the native Google GenerateContent function
+    /// calling shape with tool names such as `write_file`, `read_file`,
+    /// `replace`, and `run_shell_command`.
     fn initialize_gemini_tools(&mut self) {
         let mut gemini_tools = std::collections::HashSet::new();
         gemini_tools.insert("write_file".to_string());
         gemini_tools.insert("read_file".to_string());
-        gemini_tools.insert("run_command".to_string());
-        gemini_tools.insert("edit_file".to_string());
+        gemini_tools.insert("replace".to_string());
+        gemini_tools.insert("run_shell_command".to_string());
+        gemini_tools.insert("list_directory".to_string());
+        gemini_tools.insert("grep_search".to_string());
+        gemini_tools.insert("glob".to_string());
+        gemini_tools.insert("web_fetch".to_string());
+        gemini_tools.insert("google_web_search".to_string());
+        gemini_tools.insert("save_memory".to_string());
+        gemini_tools.insert("write_todos".to_string());
 
         self.valid_tools.insert(AgentSoftware::Gemini, gemini_tools);
 
@@ -942,8 +1058,8 @@ impl ToolProfiles {
                 name: "write_file".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "file_path".to_string()),
+                    ("file_path".to_string(), "file_path".to_string()),
                     ("text".to_string(), "content".to_string()),
                     ("content".to_string(), "content".to_string()),
                 ]
@@ -959,8 +1075,8 @@ impl ToolProfiles {
                 name: "read_file".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "file_path".to_string()),
+                    ("file_path".to_string(), "file_path".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -971,11 +1087,14 @@ impl ToolProfiles {
         gemini_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "run_command".to_string(),
+                name: "run_shell_command".to_string(),
                 direct: true,
                 args_map: [
                     ("cmd".to_string(), "command".to_string()),
                     ("command".to_string(), "command".to_string()),
+                    ("cwd".to_string(), "dir_path".to_string()),
+                    ("dir_path".to_string(), "dir_path".to_string()),
+                    ("description".to_string(), "description".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -986,13 +1105,15 @@ impl ToolProfiles {
         gemini_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "edit_file".to_string(),
+                name: "replace".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "file_path".to_string()),
+                    ("file_path".to_string(), "file_path".to_string()),
                     ("old_string".to_string(), "old_string".to_string()),
                     ("new_string".to_string(), "new_string".to_string()),
+                    ("instruction".to_string(), "instruction".to_string()),
+                    ("allow_multiple".to_string(), "allow_multiple".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1730,6 +1851,67 @@ mod tests {
             .expect("grep should map for Qwen");
         assert_eq!(grep.name, "grep_search");
         assert_eq!(grep.args.get("include"), Some(&string_arg("*.rs")));
+    }
+
+    #[test]
+    fn test_tool_profiles_gemini_mapping_uses_native_generate_content_tools() {
+        let profiles = ToolProfiles::new();
+
+        assert!(profiles.is_valid_tool(AgentSoftware::Gemini, "write_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Gemini, "read_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Gemini, "replace"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Gemini, "run_shell_command"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Gemini, "run_command"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Gemini, "edit_file"));
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello"));
+        let write = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Gemini,
+                "writeFile",
+                &write_args,
+                Some("gemini-write-test"),
+            )
+            .expect("writeFile should map for Gemini");
+        assert_eq!(write.id, "gemini-write-test");
+        assert_eq!(write.name, "write_file");
+        assert_eq!(write.args.get("file_path"), Some(&string_arg("test.txt")));
+        assert_eq!(write.args.get("content"), Some(&string_arg("hello")));
+        assert!(!write.args.contains_key("path"));
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));
+        shell_args.insert("cwd".to_string(), string_arg("/workspace"));
+        let shell = profiles
+            .map_tool_call(AgentSoftware::Gemini, "runCmd", &shell_args)
+            .expect("runCmd should map for Gemini");
+        assert_eq!(shell.name, "run_shell_command");
+        assert_eq!(
+            shell.args.get("command"),
+            Some(&string_arg("printf hi > test.txt"))
+        );
+        assert_eq!(shell.args.get("dir_path"), Some(&string_arg("/workspace")));
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("file_path".to_string(), string_arg("test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello gemini"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Gemini, "editFile", &edit_args)
+            .expect("editFile should map for Gemini");
+        assert_eq!(edit.name, "replace");
+        assert_eq!(edit.args.get("file_path"), Some(&string_arg("test.txt")));
+        assert_eq!(
+            edit.args.get("instruction"),
+            Some(&string_arg("Replace text in test.txt."))
+        );
+        assert_eq!(edit.args.get("old_string"), Some(&string_arg("hello")));
+        assert_eq!(
+            edit.args.get("new_string"),
+            Some(&string_arg("hello gemini"))
+        );
     }
 
     #[test]

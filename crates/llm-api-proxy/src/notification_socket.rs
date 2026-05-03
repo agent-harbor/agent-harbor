@@ -92,6 +92,12 @@ pub enum ExpectedEventRequest {
     /// that a sub-agent has been spawned or has returned control to the
     /// main agent.
     SubAgentBoundary(SubAgentBoundaryData),
+    /// A tool result was observed in a client request before the next LLM
+    /// response is returned.
+    ///
+    /// This is used by native protocols whose tools execute silently inside
+    /// the agent process: receipt of the result proves the tool has completed.
+    ToolResult(ExpectedEventData),
 }
 
 /// Data for an LLM API call notification (full request tracking).
@@ -227,6 +233,8 @@ pub mod source_formats {
     pub const OPENAI: u8 = 0;
     /// Anthropic API format
     pub const ANTHROPIC: u8 = 1;
+    /// Google Gemini API format
+    pub const GEMINI: u8 = 2;
 }
 
 impl ExpectedEventData {
@@ -256,6 +264,7 @@ impl ExpectedEventData {
         let source_format = match event.source_format {
             ApiFormat::OpenAi => source_formats::OPENAI,
             ApiFormat::Anthropic => source_formats::ANTHROPIC,
+            ApiFormat::Gemini => source_formats::GEMINI,
         };
 
         Self {
@@ -557,6 +566,24 @@ pub fn send_expected_event(
     }
 }
 
+/// Send a tool-result completion event through the broadcast channel.
+pub fn send_tool_result_event(
+    tx: &broadcast::Sender<ExpectedEventRequest>,
+    event: ExpectedEventData,
+) -> Result<(), broadcast::error::SendError<ExpectedEventRequest>> {
+    let request = ExpectedEventRequest::ToolResult(event);
+    match tx.send(request) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            if tx.receiver_count() == 0 {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,6 +764,7 @@ mod tests {
     fn test_source_format_constants() {
         assert_eq!(source_formats::OPENAI, 0);
         assert_eq!(source_formats::ANTHROPIC, 1);
+        assert_eq!(source_formats::GEMINI, 2);
     }
 
     /// Test encoding size is reasonable.

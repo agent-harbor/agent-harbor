@@ -460,6 +460,8 @@ pub enum ApiFormat {
     OpenAi,
     /// Anthropic API format (Messages)
     Anthropic,
+    /// Google Gemini API format (GenerateContent)
+    Gemini,
 }
 
 impl std::fmt::Display for ApiFormat {
@@ -467,6 +469,7 @@ impl std::fmt::Display for ApiFormat {
         match self {
             ApiFormat::OpenAi => write!(f, "openai"),
             ApiFormat::Anthropic => write!(f, "anthropic"),
+            ApiFormat::Gemini => write!(f, "gemini"),
         }
     }
 }
@@ -863,6 +866,7 @@ mod tests {
     fn test_api_format_display() {
         assert_eq!(format!("{}", ApiFormat::OpenAi), "openai");
         assert_eq!(format!("{}", ApiFormat::Anthropic), "anthropic");
+        assert_eq!(format!("{}", ApiFormat::Gemini), "gemini");
     }
 
     /// Test tool name normalization.

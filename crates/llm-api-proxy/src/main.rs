@@ -552,12 +552,14 @@ async fn run_proxy_server(
     let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let proxy_for_prepare_session = proxy.clone();
     let proxy_for_end_session = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
+    let event_tx_gemini = notification_event_tx.clone();
     let capture_all_chat = capture_all;
     let capture_all_responses = capture_all;
     let capture_all_messages = capture_all;
@@ -618,6 +620,18 @@ async fn run_proxy_server(
                     event_tx_messages.clone(),
                     capture_all_messages,
                     tracker_messages.clone(),
+                )
+            }),
+        )
+        .route(
+            "/v1beta/models/{model_method}",
+            post(move |path: Path<String>, headers: HeaderMap, body| {
+                handle_gemini_generate_content(
+                    proxy_for_gemini.clone(),
+                    path,
+                    headers,
+                    body,
+                    event_tx_gemini.clone(),
                 )
             }),
         )
@@ -774,10 +788,12 @@ async fn run_test_server(
     let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
+    let proxy_for_gemini = proxy.clone();
     let proxy_for_models = proxy.clone();
     let event_tx_chat = notification_event_tx.clone();
     let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
+    let event_tx_gemini = notification_event_tx.clone();
     let app = Router::new()
         .route(
             "/v1/chat/completions",
@@ -833,6 +849,18 @@ async fn run_test_server(
                     event_tx_messages.clone(),
                     false,
                     None,
+                )
+            }),
+        )
+        .route(
+            "/v1beta/models/{model_method}",
+            post(move |path: Path<String>, headers: HeaderMap, body| {
+                handle_gemini_generate_content(
+                    proxy_for_gemini.clone(),
+                    path,
+                    headers,
+                    body,
+                    event_tx_gemini.clone(),
                 )
             }),
         )
@@ -933,6 +961,7 @@ fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<S
         "authorization",
         "api-key",
         "x-api-key",
+        "x-goog-api-key",
         "anthropic-version",
         "user-agent",
     ];
@@ -946,6 +975,594 @@ fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<S
     }
 
     result
+}
+
+fn normalize_gemini_headers(headers: &mut std::collections::HashMap<String, String>) {
+    if let Some(api_key) = headers.get("x-goog-api-key").cloned() {
+        headers.entry("x-api-key".to_string()).or_insert(api_key);
+    }
+}
+
+fn gemini_parts_text(parts: &[serde_json::Value]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn gemini_generate_content_to_openai_chat(
+    body: &serde_json::Value,
+    model: &str,
+) -> serde_json::Value {
+    let mut messages = Vec::<serde_json::Value>::new();
+
+    if let Some(parts) = body
+        .get("systemInstruction")
+        .and_then(|instruction| instruction.get("parts"))
+        .and_then(|parts| parts.as_array())
+    {
+        let system_text = gemini_parts_text(parts);
+        if !system_text.is_empty() {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": system_text,
+            }));
+        }
+    }
+
+    if let Some(contents) = body.get("contents").and_then(|contents| contents.as_array()) {
+        for content in contents {
+            let role = content.get("role").and_then(|role| role.as_str()).unwrap_or("user");
+            let Some(parts) = content.get("parts").and_then(|parts| parts.as_array()) else {
+                continue;
+            };
+
+            let text = gemini_parts_text(parts);
+            let mut tool_calls = Vec::<serde_json::Value>::new();
+            let mut function_responses = Vec::<serde_json::Value>::new();
+
+            for (part_index, part) in parts.iter().enumerate() {
+                if let Some(function_call) = part.get("functionCall") {
+                    let name = function_call
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .unwrap_or("unknown");
+                    let id = function_call
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{name}_{part_index}"));
+                    let args =
+                        function_call.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+                    tool_calls.push(serde_json::json!({
+                        "id": id,
+                        "type": "function",
+                        "function": {
+                            "name": name,
+                            "arguments": serde_json::to_string(&args).unwrap_or_else(|_| "{}".to_string()),
+                        },
+                    }));
+                }
+
+                if let Some(function_response) = part.get("functionResponse") {
+                    let name = function_response
+                        .get("name")
+                        .and_then(|name| name.as_str())
+                        .unwrap_or("unknown");
+                    let response = function_response
+                        .get("response")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    let mut message = serde_json::json!({
+                        "role": "tool",
+                        "name": name,
+                        "content": response,
+                    });
+                    if let Some(id) = function_response.get("id").and_then(|id| id.as_str()) {
+                        message["tool_call_id"] = serde_json::Value::String(id.to_string());
+                    }
+                    function_responses.push(message);
+                }
+            }
+
+            if !function_responses.is_empty() {
+                messages.extend(function_responses);
+                continue;
+            }
+
+            match role {
+                "model" => {
+                    let mut message = serde_json::json!({
+                        "role": "assistant",
+                        "content": if text.is_empty() {
+                            serde_json::Value::Null
+                        } else {
+                            serde_json::Value::String(text)
+                        },
+                    });
+                    if !tool_calls.is_empty() {
+                        message["tool_calls"] = serde_json::Value::Array(tool_calls);
+                    }
+                    messages.push(message);
+                }
+                _ => {
+                    if !text.is_empty() {
+                        messages.push(serde_json::json!({
+                            "role": "user",
+                            "content": text,
+                        }));
+                    }
+                }
+            }
+        }
+    }
+
+    serde_json::json!({
+        "model": model,
+        "messages": messages,
+    })
+}
+
+fn openai_chat_response_to_gemini_payload(payload: &serde_json::Value) -> serde_json::Value {
+    let candidates = payload
+        .get("choices")
+        .and_then(|choices| choices.as_array())
+        .map(|choices| {
+            choices
+                .iter()
+                .map(|choice| {
+                    let message = choice.get("message").cloned().unwrap_or_else(|| {
+                        serde_json::json!({
+                            "role": "assistant",
+                            "content": ""
+                        })
+                    });
+                    let mut parts = Vec::<serde_json::Value>::new();
+
+                    match message.get("content") {
+                        Some(serde_json::Value::String(text)) if !text.is_empty() => {
+                            parts.push(serde_json::json!({ "text": text }));
+                        }
+                        Some(serde_json::Value::Array(blocks)) => {
+                            let text = blocks
+                                .iter()
+                                .filter_map(|block| {
+                                    block.get("text").and_then(|text| text.as_str())
+                                })
+                                .filter(|text| !text.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            if !text.is_empty() {
+                                parts.push(serde_json::json!({ "text": text }));
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    if let Some(tool_calls) =
+                        message.get("tool_calls").and_then(|tool_calls| tool_calls.as_array())
+                    {
+                        for tool_call in tool_calls {
+                            let Some(function) = tool_call.get("function") else {
+                                continue;
+                            };
+                            let name = function
+                                .get("name")
+                                .and_then(|name| name.as_str())
+                                .unwrap_or("unknown");
+                            let args = function
+                                .get("arguments")
+                                .and_then(|arguments| arguments.as_str())
+                                .and_then(|arguments| serde_json::from_str(arguments).ok())
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            let mut function_call = serde_json::json!({
+                                "name": name,
+                                "args": args,
+                            });
+                            if let Some(id) = tool_call.get("id").and_then(|id| id.as_str()) {
+                                function_call["id"] = serde_json::Value::String(id.to_string());
+                            }
+                            parts.push(serde_json::json!({
+                                "functionCall": function_call,
+                            }));
+                        }
+                    }
+
+                    if parts.is_empty() {
+                        parts.push(serde_json::json!({ "text": "" }));
+                    }
+
+                    serde_json::json!({
+                        "content": {
+                            "role": "model",
+                            "parts": parts,
+                        },
+                        "finishReason": "STOP",
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .filter(|candidates| !candidates.is_empty())
+        .unwrap_or_else(|| {
+            vec![serde_json::json!({
+                "content": {
+                    "role": "model",
+                    "parts": [{ "text": "" }],
+                },
+                "finishReason": "STOP",
+            })]
+        });
+
+    serde_json::json!({
+        "candidates": candidates,
+        "usageMetadata": {
+            "promptTokenCount": payload
+                .get("usage")
+                .and_then(|usage| usage.get("prompt_tokens"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            "candidatesTokenCount": payload
+                .get("usage")
+                .and_then(|usage| usage.get("completion_tokens"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+            "totalTokenCount": payload
+                .get("usage")
+                .and_then(|usage| usage.get("total_tokens"))
+                .and_then(|value| value.as_u64())
+                .unwrap_or(0),
+        },
+    })
+}
+
+fn gemini_sse_payload(payload: &serde_json::Value) -> String {
+    format!("data: {}\n\n", payload)
+}
+
+fn extract_gemini_expected_events(
+    payload: &serde_json::Value,
+    start_index: usize,
+) -> Vec<ah_core::expected_events::ExpectedEvent> {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let mut events = Vec::new();
+    let Some(candidates) = payload.get("candidates").and_then(|candidates| candidates.as_array())
+    else {
+        return events;
+    };
+
+    for candidate in candidates {
+        let Some(parts) = candidate
+            .get("content")
+            .and_then(|content| content.get("parts"))
+            .and_then(|parts| parts.as_array())
+        else {
+            continue;
+        };
+
+        for part in parts {
+            let Some(function_call) = part.get("functionCall") else {
+                continue;
+            };
+            let name = function_call
+                .get("name")
+                .and_then(|name| name.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let id = function_call
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("gemini_{}_{}", name, start_index + events.len()));
+            let args = function_call.get("args").cloned().unwrap_or_else(|| serde_json::json!({}));
+
+            events.push(ExpectedEvent::new(
+                id,
+                start_index + events.len(),
+                name,
+                args,
+                ApiFormat::Gemini,
+            ));
+        }
+    }
+
+    events
+}
+
+#[cfg(test)]
+fn extract_gemini_expected_events_from_sse(
+    sse_data: &str,
+    start_index: usize,
+) -> Vec<ah_core::expected_events::ExpectedEvent> {
+    let mut events = Vec::new();
+    for line in sse_data.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+        if let Ok(payload) = serde_json::from_str::<serde_json::Value>(data) {
+            events.extend(extract_gemini_expected_events(
+                &payload,
+                start_index + events.len(),
+            ));
+        }
+    }
+    events
+}
+
+fn gemini_text_indicates_failed_tool_result(text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+
+    let lower = text.to_ascii_lowercase();
+    lower.starts_with("error:")
+        || lower.starts_with("error ")
+        || lower.starts_with("failed:")
+        || lower.starts_with("failure:")
+        || lower.starts_with("exception:")
+        || lower.starts_with("traceback")
+        || lower.contains("permission denied")
+        || lower.contains("no such file or directory")
+        || lower.contains("tool execution failed")
+        || lower.contains("command failed")
+        || lower.contains("failed to ")
+}
+
+fn gemini_value_indicates_failed_tool_result(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => gemini_text_indicates_failed_tool_result(text),
+        serde_json::Value::Array(values) => {
+            values.iter().any(gemini_value_indicates_failed_tool_result)
+        }
+        serde_json::Value::Object(object) => object.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase();
+            match key.as_str() {
+                "success" => value.as_bool() == Some(false),
+                "is_error" | "failed" => value.as_bool() == Some(true),
+                "status" => value.as_str().is_some_and(|status| {
+                    matches!(
+                        status.trim().to_ascii_lowercase().as_str(),
+                        "error" | "failed" | "failure" | "errored"
+                    )
+                }),
+                "error" => match value {
+                    serde_json::Value::Null => false,
+                    serde_json::Value::Bool(value) => *value,
+                    serde_json::Value::String(text) => {
+                        let text = text.trim();
+                        !text.is_empty()
+                            && !matches!(
+                                text.to_ascii_lowercase().as_str(),
+                                "false" | "none" | "null"
+                            )
+                    }
+                    serde_json::Value::Array(values) => {
+                        values.iter().any(gemini_value_indicates_failed_tool_result)
+                    }
+                    serde_json::Value::Object(object) => !object.is_empty(),
+                    _ => false,
+                },
+                _ => gemini_value_indicates_failed_tool_result(value),
+            }
+        }),
+        _ => false,
+    }
+}
+
+fn gemini_value_indicates_incomplete_tool_result(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => {
+            text.contains("<command with shellId:")
+                && text.contains(" is still running after ")
+                && text.contains("The command is still running")
+        }
+        serde_json::Value::Array(values) => {
+            values.iter().any(gemini_value_indicates_incomplete_tool_result)
+        }
+        serde_json::Value::Object(object) => {
+            object.values().any(gemini_value_indicates_incomplete_tool_result)
+        }
+        _ => false,
+    }
+}
+
+fn extract_gemini_tool_result_events(
+    request_body: &serde_json::Value,
+    start_index: usize,
+) -> Vec<ah_core::expected_events::ExpectedEvent> {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let mut events = Vec::new();
+    let Some(contents) = request_body.get("contents").and_then(|contents| contents.as_array())
+    else {
+        return events;
+    };
+
+    for content in contents {
+        let Some(parts) = content.get("parts").and_then(|parts| parts.as_array()) else {
+            continue;
+        };
+        for part in parts {
+            let Some(function_response) = part.get("functionResponse") else {
+                continue;
+            };
+            let response = function_response
+                .get("response")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!({}));
+            if gemini_value_indicates_failed_tool_result(&response)
+                || gemini_value_indicates_incomplete_tool_result(&response)
+            {
+                continue;
+            }
+
+            let name = function_response
+                .get("name")
+                .and_then(|name| name.as_str())
+                .unwrap_or("unknown")
+                .to_string();
+            let id = function_response
+                .get("id")
+                .and_then(|id| id.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("gemini_result_{}_{}", name, start_index + events.len())
+                });
+
+            events.push(ExpectedEvent::new(
+                id,
+                start_index + events.len(),
+                name,
+                serde_json::json!({}),
+                ApiFormat::Gemini,
+            ));
+        }
+    }
+
+    events
+}
+
+fn extract_and_broadcast_gemini_events(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+) {
+    for event in extract_gemini_expected_events(payload, 0) {
+        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+        if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
+            tracing::warn!(
+                "Failed to broadcast expected event from Gemini response: {:?}",
+                e
+            );
+        } else {
+            tracing::debug!(
+                "Broadcasted expected event from Gemini response: tool={}, id={}, session={}",
+                event.tool_name,
+                event.id,
+                session_id
+            );
+        }
+    }
+}
+
+fn extract_and_broadcast_gemini_tool_results(
+    request_body: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+) {
+    for event in extract_gemini_tool_result_events(request_body, 0) {
+        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+        if let Err(e) = llm_api_proxy::notification_socket::send_tool_result_event(tx, event_data) {
+            tracing::warn!(
+                "Failed to broadcast Gemini tool-result completion event: {:?}",
+                e
+            );
+        } else {
+            tracing::debug!(
+                "Broadcasted Gemini tool-result completion event: tool={}, id={}, session={}",
+                event.tool_name,
+                event.id,
+                session_id
+            );
+        }
+    }
+}
+
+fn parse_gemini_model_method(model_method: &str) -> (&str, bool) {
+    if let Some(model) = model_method.strip_suffix(":streamGenerateContent") {
+        (model, true)
+    } else if let Some(model) = model_method.strip_suffix(":generateContent") {
+        (model, false)
+    } else {
+        (model_method, false)
+    }
+}
+
+/// Handle Google Gemini GenerateContent requests.
+///
+/// The scenario engine is chat-shaped internally, so this translates Gemini's
+/// native `contents[].parts[].functionCall/functionResponse` conversation into
+/// an OpenAI Chat-like request, then converts the scenario response back to the
+/// native Gemini response shape.
+async fn handle_gemini_generate_content(
+    proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    Path(model_method): Path<String>,
+    headers: HeaderMap,
+    axum::extract::Json(body): axum::extract::Json<serde_json::Value>,
+    event_tx: EventSender,
+) -> Response {
+    tracing::info!("Received Gemini GenerateContent request");
+    let proxy_guard = proxy.read().await;
+    let (model, stream_response) = parse_gemini_model_method(&model_method);
+
+    let mode = if proxy_guard.is_scenario_mode() {
+        llm_api_proxy::proxy::ProxyMode::Scenario
+    } else {
+        llm_api_proxy::proxy::ProxyMode::Live
+    };
+
+    let mut request_headers = extract_headers_for_proxy(&headers);
+    normalize_gemini_headers(&mut request_headers);
+    let request_id = format!("req-{}", uuid::Uuid::new_v4());
+    let openai_payload = gemini_generate_content_to_openai_chat(&body, model);
+
+    if let Some(tx) = &event_tx {
+        extract_and_broadcast_gemini_tool_results(&body, &request_id, tx);
+    }
+
+    let proxy_request = llm_api_proxy::proxy::ProxyRequest {
+        client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
+        mode,
+        payload: openai_payload,
+        headers: request_headers,
+        request_id: request_id.clone(),
+        streaming: false,
+    };
+
+    match proxy_guard.proxy_request(proxy_request).await {
+        Ok(response) => {
+            let gemini_payload = openai_chat_response_to_gemini_payload(&response.payload);
+            if let Some(tx) = &event_tx {
+                extract_and_broadcast_gemini_events(&gemini_payload, &request_id, tx);
+            }
+
+            if stream_response {
+                proxy_response_to_axum_response(ProxyResponse {
+                    status: response.status,
+                    payload: serde_json::Value::Null,
+                    headers: std::collections::HashMap::from([
+                        ("content-type".to_string(), "text/event-stream".to_string()),
+                        ("cache-control".to_string(), "no-cache".to_string()),
+                    ]),
+                    sse_data: Some(gemini_sse_payload(&gemini_payload)),
+                })
+            } else {
+                proxy_response_to_axum_response(ProxyResponse {
+                    status: response.status,
+                    payload: gemini_payload,
+                    headers: std::collections::HashMap::new(),
+                    sse_data: None,
+                })
+            }
+        }
+        Err(e) => {
+            tracing::error!("Gemini proxy error: {}", e);
+            axum::response::Json(serde_json::json!({
+                "error": {
+                    "message": format!("Proxy error: {}", e),
+                    "status": "INTERNAL",
+                }
+            }))
+            .into_response()
+        }
+    }
 }
 
 /// Handle OpenAI chat completion requests.
@@ -2216,6 +2833,320 @@ data: [DONE]
         assert_eq!(String::from_utf8_lossy(&event.session_id), "stream-session");
         assert!(event.may_modify_fs);
         assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[test]
+    fn gemini_request_conversion_preserves_function_response_call_id() {
+        let body = serde_json::json!({
+            "systemInstruction": {
+                "parts": [{ "text": "system prompt" }]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{ "text": "Create a file" }]
+                },
+                {
+                    "role": "model",
+                    "parts": [{
+                        "functionCall": {
+                            "id": "gemini-write-test",
+                            "name": "write_file",
+                            "args": {
+                                "file_path": "test.txt",
+                                "content": "hello"
+                            }
+                        }
+                    }]
+                },
+                {
+                    "role": "user",
+                    "parts": [{
+                        "functionResponse": {
+                            "id": "gemini-write-test",
+                            "name": "write_file",
+                            "response": {
+                                "output": "Successfully created test.txt"
+                            }
+                        }
+                    }]
+                }
+            ]
+        });
+
+        let converted = gemini_generate_content_to_openai_chat(&body, "gemini-test");
+        let messages = converted["messages"].as_array().expect("messages array");
+
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(messages[2]["role"], "assistant");
+        assert_eq!(
+            messages[2]["tool_calls"][0]["id"],
+            serde_json::json!("gemini-write-test")
+        );
+        assert_eq!(messages[3]["role"], "tool");
+        assert_eq!(
+            messages[3]["tool_call_id"],
+            serde_json::json!("gemini-write-test")
+        );
+        assert_eq!(
+            messages[3]["content"]["output"],
+            serde_json::json!("Successfully created test.txt")
+        );
+    }
+
+    #[test]
+    fn gemini_response_conversion_emits_native_function_call_ids() {
+        let openai_payload = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "I will create the file.",
+                    "tool_calls": [{
+                        "id": "gemini-write-test",
+                        "type": "function",
+                        "function": {
+                            "name": "write_file",
+                            "arguments": "{\"file_path\":\"test.txt\",\"content\":\"hello\"}"
+                        }
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }],
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5
+            }
+        });
+
+        let gemini_payload = openai_chat_response_to_gemini_payload(&openai_payload);
+        let parts = gemini_payload["candidates"][0]["content"]["parts"]
+            .as_array()
+            .expect("Gemini parts");
+
+        assert_eq!(
+            parts[0]["text"],
+            serde_json::json!("I will create the file.")
+        );
+        assert_eq!(
+            parts[1]["functionCall"]["id"],
+            serde_json::json!("gemini-write-test")
+        );
+        assert_eq!(
+            parts[1]["functionCall"]["name"],
+            serde_json::json!("write_file")
+        );
+        assert_eq!(
+            parts[1]["functionCall"]["args"]["file_path"],
+            serde_json::json!("test.txt")
+        );
+        assert_eq!(
+            gemini_payload["usageMetadata"]["totalTokenCount"],
+            serde_json::json!(5)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_gemini_function_calls_broadcast_expected_events() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let tx = Arc::new(tx);
+        let gemini_payload = serde_json::json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        { "text": "I will create the file." },
+                        {
+                            "functionCall": {
+                                "id": "gemini-write-test",
+                                "name": "write_file",
+                                "args": {
+                                    "file_path": "test.txt",
+                                    "content": "hello"
+                                }
+                            }
+                        }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+
+        extract_and_broadcast_gemini_events(&gemini_payload, "gemini-session", &tx);
+
+        let event = match rx.try_recv().expect("expected Gemini tool event") {
+            ExpectedEventRequest::Event(data) => data,
+            other => panic!("expected Event, got {other:?}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "gemini-write-test"
+        );
+        assert_eq!(String::from_utf8_lossy(&event.tool_name), "write_file");
+        assert_eq!(String::from_utf8_lossy(&event.session_id), "gemini-session");
+        assert_eq!(
+            event.source_format,
+            llm_api_proxy::notification_socket::source_formats::GEMINI
+        );
+        assert!(event.may_modify_fs);
+        assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[test]
+    fn gemini_tool_result_events_skip_failed_results() {
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "gemini-write-test",
+                        "name": "write_file",
+                        "response": {
+                            "output": "Error: permission denied"
+                        }
+                    }
+                }]
+            }]
+        });
+
+        let events = extract_gemini_tool_result_events(&body, 0);
+
+        assert!(
+            events.is_empty(),
+            "failed tool results must not trigger snapshots"
+        );
+    }
+
+    #[test]
+    fn gemini_tool_result_events_skip_incomplete_results() {
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "gemini-write-test",
+                        "name": "write_file",
+                        "response": {
+                            "output": "<command with shellId: 0 is still running after 30 seconds>\nThe command is still running"
+                        }
+                    }
+                }]
+            }]
+        });
+
+        let events = extract_gemini_tool_result_events(&body, 0);
+
+        assert!(
+            events.is_empty(),
+            "incomplete tool results must not trigger snapshots"
+        );
+    }
+
+    #[test]
+    fn gemini_tool_result_events_classify_read_only_results() {
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "gemini-read-test",
+                        "name": "read_file",
+                        "response": {
+                            "output": "hello"
+                        }
+                    }
+                }]
+            }]
+        });
+
+        let events = extract_gemini_tool_result_events(&body, 0);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "gemini-read-test");
+        assert_eq!(events[0].tool_name, "read_file");
+        assert!(
+            !events[0].may_modify_fs,
+            "read-only tool results should be broadcast only as non-modifying events"
+        );
+    }
+
+    #[test]
+    fn gemini_tool_result_events_include_successful_modifying_tools() {
+        let body = serde_json::json!({
+            "contents": [{
+                "role": "user",
+                "parts": [{
+                    "functionResponse": {
+                        "id": "gemini-write-test",
+                        "name": "write_file",
+                        "response": {
+                            "output": "Successfully created and wrote to new file: test.txt"
+                        }
+                    }
+                }]
+            }]
+        });
+
+        let events = extract_gemini_tool_result_events(&body, 3);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].index, 3);
+        assert_eq!(events[0].id, "gemini-write-test");
+        assert_eq!(events[0].tool_name, "write_file");
+        assert!(events[0].may_modify_fs);
+    }
+
+    #[test]
+    fn gemini_sse_expected_event_extraction_handles_multiple_data_events() {
+        let sse_data = format!(
+            "{}{}",
+            gemini_sse_payload(&serde_json::json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "call-read",
+                                "name": "read_file",
+                                "args": { "file_path": "test.txt" }
+                            }
+                        }]
+                    }
+                }]
+            })),
+            gemini_sse_payload(&serde_json::json!({
+                "candidates": [{
+                    "content": {
+                        "role": "model",
+                        "parts": [{
+                            "functionCall": {
+                                "id": "call-write",
+                                "name": "write_file",
+                                "args": {
+                                    "file_path": "test.txt",
+                                    "content": "hello"
+                                }
+                            }
+                        }]
+                    }
+                }]
+            }))
+        );
+
+        let events = extract_gemini_expected_events_from_sse(&sse_data, 4);
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].index, 4);
+        assert_eq!(events[0].tool_name, "read_file");
+        assert!(!events[0].may_modify_fs);
+        assert_eq!(events[1].index, 5);
+        assert_eq!(events[1].tool_name, "write_file");
+        assert!(events[1].may_modify_fs);
+        assert_eq!(
+            events[1].source_format,
+            ah_core::expected_events::ApiFormat::Gemini
+        );
     }
 
     #[test]

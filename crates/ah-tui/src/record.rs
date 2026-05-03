@@ -1729,6 +1729,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
+        let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
@@ -1768,6 +1769,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             if let Some(mut client) = client {
                 // Deduplicate expected events by tool_use_id
                 let mut seen_tool_use_ids = std::collections::HashSet::<String>::new();
+                let mut seen_modifying_tool_use_ids = std::collections::HashSet::<String>::new();
+                let mut seen_tool_result_ids = std::collections::HashSet::<String>::new();
                 // Trace log for debugging snapshot correlation
                 let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
                 let mut trace_idx: u32 = 0;
@@ -1807,6 +1810,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 seen_tool_use_ids.insert(tool_use_id);
                             } else {
                                 seen_tool_use_ids.insert(tool_use_id.clone());
+                                seen_modifying_tool_use_ids.insert(tool_use_id.clone());
                                 let prev = pending.fetch_add(1, Ordering::SeqCst);
                                 trace_idx += 1;
                                 write_trace(
@@ -1827,6 +1831,67 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::SessionEnd(_)) => {
                             write_trace(trace_idx, "SESSION_END");
                             debug!("Received SessionEnd from LLM proxy");
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::ToolResult(data)) => {
+                            let tool_name = data.tool_name_str().unwrap_or("unknown");
+                            let tool_use_id = data.tool_use_id_str().unwrap_or("?").to_string();
+
+                            trace_idx += 1;
+                            if seen_tool_result_ids.contains(&tool_use_id) {
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "TOOL_RESULT tool={} id={} SKIPPED(duplicate)",
+                                        tool_name, tool_use_id
+                                    ),
+                                );
+                            } else if !data.may_modify_fs {
+                                seen_tool_result_ids.insert(tool_use_id);
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "TOOL_RESULT tool={} id={} SKIPPED(read_only)",
+                                        tool_name, data.tool_use_id_str().unwrap_or("?")
+                                    ),
+                                );
+                            } else if !seen_modifying_tool_use_ids.contains(&tool_use_id) {
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "TOOL_RESULT tool={} id={} REJECTED(no_matching_expected)",
+                                        tool_name, tool_use_id
+                                    ),
+                                );
+                            } else {
+                                seen_tool_result_ids.insert(tool_use_id.clone());
+                                match try_consume_pending_expected_event(&pending) {
+                                    Some(pending_remaining) => {
+                                        write_trace(
+                                            trace_idx,
+                                            &format!(
+                                                "TOOL_RESULT tool={} id={} ACCEPTED(pending_remaining={})",
+                                                tool_name, tool_use_id, pending_remaining
+                                            ),
+                                        );
+                                        let _ = tool_result_snapshot_tx.send(
+                                            CmdTraceSnapshotRequest {
+                                                execution_id: format!(
+                                                    "tool-result-{tool_use_id}"
+                                                ),
+                                            },
+                                        );
+                                    }
+                                    None => {
+                                        write_trace(
+                                            trace_idx,
+                                            &format!(
+                                                "TOOL_RESULT tool={} id={} REJECTED(no_pending_expected)",
+                                                tool_name, tool_use_id
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Ok(_) => {
                             // LlmApiCall, SubAgentBoundary — skip

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Copilot non-interactive snapshot-indicator milestone complete; review live interactive Copilot TUI behavior separately before claiming interactive support.
+  :next_steps: Gemini non-interactive snapshot-indicator milestone complete; review live interactive Gemini TUI behavior separately before claiming interactive support.
   :last_updated: 2026-05-03
   :current_milestone: M13
   :END:
@@ -986,7 +986,8 @@
     - [X] Generalized snapshot indicator snapping in =TerminalState= using
           tool marker recognition instead of scenario-specific golden text
     - [X] Recognize Claude Code, OpenCode, Codex non-interactive, Qwen
-          non-interactive, Copilot native file-tool rows, Goose
+          non-interactive, Gemini native tool-result completions,
+          Copilot native file-tool rows, Goose
           =developer__*:= / text headers, and known regular Codex TUI
           tool/activity marker families
     - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
@@ -1037,6 +1038,12 @@
       status: completed
       location: crates/ah-tui/tests/snapshot_indicator_integration.rs
       note: Verified Claude Code interactive and Claude Code --print paths.
+
+    - test_name: e2e_session_viewer_snapshot_indicators_gemini
+      description: E2E test that Gemini non-interactive native tool-result completions create snapshot indicators
+      status: completed
+      location: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      note: Verified Gemini CLI 0.33.0 non-interactive =--prompt= path against the mock Gemini GenerateContent API.
 
     - test_name: e2e_session_viewer_click_to_fork
       description: E2E test that clicking snapshot indicator triggers fork workflow
@@ -1310,6 +1317,84 @@
      - =just test-rust-package llm-api-proxy openai_chat --no-capture= (10 passed)
      - =just lint-rust= (passed)
      - =prek run= (passed on staged Copilot milestone files)
+
+**** 2026-05-03 Gemini Milestone Verification
+     Gemini CLI 0.33.0 is now verified for deterministic non-interactive
+     snapshot-indicator coverage against the mock Gemini native
+     GenerateContent API. This does not claim live interactive Gemini TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/gemini.rs= launches deterministic
+       non-interactive runs with =gemini --prompt <prompt>=. Interactive
+       prompt seeding uses =--prompt-interactive=, matching the installed
+       CLI help for Gemini 0.33.0.
+     - =llm-api-proxy= handles Gemini native
+       =/v1beta/models/<model>:generateContent= and
+       =:streamGenerateContent?alt=sse= requests by translating
+       =contents[].parts[].functionCall/functionResponse= to the internal
+       OpenAI-chat scenario shape and translating responses back to native
+       Gemini payloads.
+     - Gemini expected events are extracted from native =functionCall= parts
+       and tagged with =ApiFormat::Gemini=. Tool-result completion events are
+       extracted from successful native =functionResponse= parts before the
+       next model response is generated.
+     - The recorder accepts Gemini tool-result snapshots only when the same
+       tool ID was previously observed as a modifying expected event, and it
+       rejects duplicate, read-only, missing-expected, failed, or incomplete
+       tool results.
+     - Review tightened recorder-side matching so a tool result can consume a
+       pending snapshot only when its id was observed on a modifying expected
+       event, not merely on any expected event.
+     - Gemini tool profiles map canonical scenario tools to the tool names
+       Gemini 0.33.0 advertises in native mode: =write_file=, =read_file=,
+       =replace=, and =run_shell_command=.
+     - The Gemini E2E uses a single native =write_file= tool result. Headless
+       Gemini does not render native tool rows, so the snapshot indicator is
+       anchored at the first terminal segment available after the successful
+       =functionResponse= boundary. The proxy emits the tool-result boundary
+       before returning the next Gemini model response.
+
+     Known limitations:
+     - Coverage is non-interactive Gemini with the mock native Gemini API.
+       Live interactive Gemini terminal behavior remains to be reviewed
+       separately.
+     - Native Gemini tool-result snapshotting requires a matching
+       =functionCall.id= / =functionResponse.id= pair. Missing IDs are not
+       treated as verified completion boundaries.
+     - Shared E2E regression attempts had unrelated blockers:
+       =snapshot_indicator_goose= is blocked by a missing committed
+       =snapshot_indicator_goose_initial= golden, and =snapshot_indicator_qwen=
+       exits before the viewer status bar appears. No Goose or Qwen snapshots
+       were accepted for this Gemini milestone.
+     - No fresh complete =just test-rust= full-suite result is claimed for
+       this Gemini-only milestone.
+
+     Verification commands:
+     - =which gemini && gemini --version && gemini --help= (reported Gemini
+       CLI =0.33.0= and confirmed =--prompt= / =--prompt-interactive=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-core api_format --no-capture= (1 passed)
+     - =just test-rust-package ah-agents gemini --no-capture= (40 passed)
+     - =just test-rust-package llm-api-proxy gemini --no-capture= (9 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration gemini_tool_result_trace_log --no-capture= (4 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini --no-capture= (passed with tool-result trace validation)
+     - =just test-rust-package llm-api-proxy openai_chat --no-capture= (10 passed)
+     - =just test-rust-package llm-api-proxy tool_result --no-capture= (12 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_copilot --no-capture= (passed)
+     - =just test-rust-package ah-tui trace_log --no-capture= (8 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_goose --no-capture= (blocked by missing =snapshot_indicator_goose_initial= golden; generated =.snap.new= was removed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_qwen --no-capture= (blocked by fast exit before viewer status bar appeared)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on staged Gemini milestone files during review)
+     - =prek run --all-files= (failed on unrelated repository-wide issues:
+       =prettier= and =shfmt= reformatted existing files outside this
+       milestone, =webui type-check= failed in
+       =webui/app/src/viewmodel/sub-agent-card-vm.ts= on existing union
+       mismatches for =thought=, =tool_use=, and =tool_result=. Hook-generated
+       unrelated edits were restored.)
 
 *** Implementation Details
     *Challenges*:

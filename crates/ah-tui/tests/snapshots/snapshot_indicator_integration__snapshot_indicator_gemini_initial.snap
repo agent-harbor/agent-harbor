@@ -1,0 +1,44 @@
+---
+source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+assertion_line: 865
+expression: normalized
+---
+  YOLO mode is enabled. All tool calls will be automatically approved.
+  YOLO mode is enabled. All tool calls will be automatically approved.
+  Done. Created test.txt with content hello.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Scroll: [N]/[N] • Snapshots: [N] • NORMAL

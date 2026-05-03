@@ -87,6 +87,9 @@ pub enum ExpectedEventRequest {
     /// that a sub-agent has been spawned or has returned control to the
     /// main agent.
     SubAgentBoundary(SubAgentBoundaryData),
+    /// A tool result was observed in a client request before the next LLM
+    /// response is returned.
+    ToolResult(ExpectedEventData),
 }
 
 /// Data for an LLM API call notification (full request tracking).
@@ -384,6 +387,8 @@ pub mod source_formats {
     pub const OPENAI: u8 = 0;
     /// Anthropic API format
     pub const ANTHROPIC: u8 = 1;
+    /// Google Gemini API format
+    pub const GEMINI: u8 = 2;
 }
 
 #[cfg(test)]
@@ -502,5 +507,6 @@ mod tests {
     fn test_source_format_constants() {
         assert_eq!(source_formats::OPENAI, 0);
         assert_eq!(source_formats::ANTHROPIC, 1);
+        assert_eq!(source_formats::GEMINI, 2);
     }
 }

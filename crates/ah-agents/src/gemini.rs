@@ -610,13 +610,15 @@ impl AgentExecutor for GeminiAgent {
             cmd.stderr(Stdio::piped());
         }
 
-        if config.interactive {
-            cmd.arg("--prompt-interactive");
-        }
-
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
-                cmd.arg(prompt);
+                if config.interactive {
+                    cmd.arg("--prompt-interactive");
+                    cmd.arg(prompt);
+                } else {
+                    cmd.arg("--prompt");
+                    cmd.arg(prompt);
+                }
             }
         }
 
@@ -1877,6 +1879,61 @@ mod tests {
         assert_eq!(
             settings["mcpServers"]["server2"]["cwd"],
             temp_dir.path().to_string_lossy().to_string()
+        );
+    }
+
+    /// Verifies non-interactive prompt launch uses Gemini's print-mode flag.
+    #[tokio::test]
+    async fn test_prepare_launch_uses_prompt_flag_for_non_interactive_mode() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .prompt("test prompt")
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args_vec: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(args_vec.contains(&"--prompt".to_string()));
+        assert!(!args_vec.contains(&"--prompt-interactive".to_string()));
+        let prompt_flag = args_vec
+            .iter()
+            .position(|arg| arg == "--prompt")
+            .expect("--prompt flag should be present");
+        assert_eq!(
+            args_vec.get(prompt_flag + 1).map(String::as_str),
+            Some("test prompt")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_uses_prompt_interactive_for_interactive_mode() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .prompt("test prompt")
+            .interactive(true);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args_vec: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(args_vec.contains(&"--prompt-interactive".to_string()));
+        assert!(!args_vec.contains(&"--prompt".to_string()));
+        let prompt_flag = args_vec
+            .iter()
+            .position(|arg| arg == "--prompt-interactive")
+            .expect("--prompt-interactive flag should be present");
+        assert_eq!(
+            args_vec.get(prompt_flag + 1).map(String::as_str),
+            Some("test prompt")
         );
     }
 

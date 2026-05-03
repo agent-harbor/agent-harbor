@@ -1739,10 +1739,10 @@ impl TaskExecutor {
                                     Err(_) => serde_json::json!({}),
                                 };
 
-                                let source_format = if event_data.source_format == 0 {
-                                    ApiFormat::OpenAi
-                                } else {
-                                    ApiFormat::Anthropic
+                                let source_format = match event_data.source_format {
+                                    0 => ApiFormat::OpenAi,
+                                    2 => ApiFormat::Gemini,
+                                    _ => ApiFormat::Anthropic,
                                 };
 
                                 let event_id = match event_data.tool_use_id_str() {
@@ -1788,10 +1788,11 @@ impl TaskExecutor {
                                 break;
                             }
                             Ok(ExpectedEventRequest::SubAgentBoundary(_))
-                            | Ok(ExpectedEventRequest::LlmApiCall(_)) => {
-                                // Sub-agent boundary and LLM API call notifications
-                                // are handled by the sub-agent tracking in the
-                                // command-trace event loop, or currently unused.
+                            | Ok(ExpectedEventRequest::LlmApiCall(_))
+                            | Ok(ExpectedEventRequest::ToolResult(_)) => {
+                                // Sub-agent boundary, LLM API call, and tool-result
+                                // notifications are handled by recorder-side flows,
+                                // or currently unused by this expected-event policy.
                             }
                             Err(e) => {
                                 debug!(
