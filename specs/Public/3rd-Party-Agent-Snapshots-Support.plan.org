@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Gemini non-interactive snapshot-indicator milestone complete; review live interactive Gemini TUI behavior separately before claiming interactive support.
-  :last_updated: 2026-05-03
+  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock; live interactive behavior remains separate for non-interactive-only agents.
+  :last_updated: 2026-05-04
   :current_milestone: M13
   :END:
 
