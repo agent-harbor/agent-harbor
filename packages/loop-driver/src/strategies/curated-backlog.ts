@@ -229,6 +229,8 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
         });
       }
 
+      dispatchPrompt = await this.applyInstructionInbox(context, dispatchPrompt, nextIterationId);
+
       const sessionResult = await this.runDispatchedSession(context, dispatchPrompt, contextFiles);
 
       // Compute and persist meta-review metrics for this iteration.
@@ -544,6 +546,64 @@ Leverage: high (unblocks the rest of the campaign).
       return this.runDirectClaude(context, dispatchPrompt);
     }
     return this.runViaDaemon(context, dispatchPrompt, contextFiles);
+  }
+
+  private async applyInstructionInbox(
+    context: StrategyExecutionContext,
+    dispatchPrompt: string,
+    iterationId: string,
+  ): Promise<string> {
+    const instructionsPath = path.join(context.config.workspace, '.ah/instructions.md');
+    let text: string;
+    try {
+      text = await fs.readFile(instructionsPath, 'utf8');
+    } catch (err) {
+      if (this.isMissingFileError(err)) return dispatchPrompt;
+      context.log(
+        `[curated-backlog] Could not read instructions inbox at ${instructionsPath}: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+      return dispatchPrompt;
+    }
+
+    const instructions = this.unappliedInstructionText(text).trim();
+    if (!instructions) return dispatchPrompt;
+
+    const appliedAt = new Date().toISOString();
+    await fs.appendFile(
+      instructionsPath,
+      `\n\n# Applied ${appliedAt} by iteration ${iterationId}\n`,
+      'utf8',
+    );
+
+    context.log(
+      `[curated-backlog] Applied instructions inbox for iteration ${iterationId} ` +
+        `(${instructions.length} chars)`,
+    );
+
+    return (
+      `# USER INSTRUCTIONS (received before ${appliedAt})\n\n` +
+      `${instructions}\n\n---\n\n` +
+      dispatchPrompt
+    );
+  }
+
+  private unappliedInstructionText(text: string): string {
+    const marker = /^# Applied .+ by iteration .+\s*$/gm;
+    let lastAppliedEnd = 0;
+    while (marker.exec(text) !== null) {
+      lastAppliedEnd = marker.lastIndex;
+    }
+    return text.slice(lastAppliedEnd);
+  }
+
+  private isMissingFileError(err: unknown): boolean {
+    return (
+      typeof err === 'object' &&
+      err !== null &&
+      'code' in err &&
+      (err as { code?: unknown }).code === 'ENOENT'
+    );
   }
 
   /**
