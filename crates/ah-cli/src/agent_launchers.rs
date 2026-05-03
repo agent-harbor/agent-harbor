@@ -146,6 +146,11 @@ macro_rules! define_agent_launcher {
                 let session_id = uuid::Uuid::new_v4().to_string();
                 let out_file = compute_ahr_path(Some(&session_id));
 
+                // Agents with native hook support (PostToolUse, plugins) provide
+                // precise snapshot timing. When hooks are available, suppress
+                // shim-triggered snapshots to avoid duplicates.
+                let hooks_available = $agent.has_snapshot_hooks();
+
                 let record_args = ah_tui::record::RecordArgs {
                     command,
                     args,
@@ -161,6 +166,7 @@ macro_rules! define_agent_launcher {
                     gutter: ah_tui::record::CliGutterPosition::Left,
                     line_numbers: false,
                     agent_activity_ui: false,
+                    hooks_available,
                     task_manager_socket: None,
                     passthrough: false,
                     cmd: None,

@@ -359,6 +359,16 @@ impl AgentSoftware {
     }
 
     /// Whether this agent has a session watcher for parsing native session files
+    /// Whether this agent has native hook-based snapshot support.
+    ///
+    /// Agents with hooks (PostToolUse, plugins) provide precise snapshot timing
+    /// — one snapshot per tool use, triggered at the right moment. When hooks
+    /// are available, shim-triggered snapshots should be suppressed to avoid
+    /// duplicates and spurious snapshots from non-tool processes.
+    pub fn has_snapshot_hooks(&self) -> bool {
+        matches!(self, Self::Claude | Self::Opencode)
+    }
+
     pub fn has_session_watcher(&self) -> bool {
         matches!(
             self,

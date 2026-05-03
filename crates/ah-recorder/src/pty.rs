@@ -361,6 +361,14 @@ impl PtyRecorder {
         Ok(())
     }
 
+    /// Get the PID of the child process spawned in the PTY.
+    ///
+    /// Returns `None` if the platform/backend doesn't support PID retrieval
+    /// or if the child has already exited.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Kill the child process
     pub fn kill(&mut self) -> Result<()> {
         self.child.kill().context("Failed to kill child process")

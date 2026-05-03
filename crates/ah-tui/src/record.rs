@@ -243,6 +243,12 @@ pub struct RecordArgs {
     #[arg(long, default_value_t = false)]
     pub agent_activity_ui: bool,
 
+    /// Whether the agent has hook-based snapshot support (PostToolUse hooks,
+    /// plugins). When true, shim-triggered snapshots are suppressed because
+    /// hooks provide more precise snapshot timing (one per tool use).
+    #[arg(long, default_value_t = false)]
+    pub hooks_available: bool,
+
     /// Path to the task manager socket for event streaming and coordination
     #[arg(long, value_name = "PATH")]
     pub task_manager_socket: Option<String>,
@@ -1319,54 +1325,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Forward CommandEnd events from the bridge to the main event loop via
     // an mpsc channel so we can trigger snapshots without holding a borrow
     // on the broadcast receiver inside tokio::select!.
-    let (_cmdtrace_snapshot_tx, mut cmdtrace_snapshot_rx) =
+    //
+    // The forwarding task is spawned after PtyRecorder::spawn() so we can
+    // filter by agent PID (only direct children trigger snapshots).
+    let (cmdtrace_snapshot_tx, mut cmdtrace_snapshot_rx) =
         mpsc::unbounded_channel::<CmdTraceSnapshotRequest>();
-    tokio::spawn(async move {
-        // TODO: Shim-triggered snapshots are wired but currently disabled.
-        //
-        // The shim captures EVERY process exit in the tree (shells, interpreters,
-        // git internals, etc.), producing hundreds of spurious snapshots. The
-        // AHR-Event-Fusion spec defines a hooks_available policy:
-        //   - When hooks available (Claude, OpenCode): suppress shim snapshots
-        //   - When hooks unavailable: shim snapshots are the only trigger
-        //
-        // To properly enable shim snapshots we need:
-        //   1. Correlation with LLM API expected events (tool_use_id matching)
-        //   2. Depth tracking (only snapshot direct children of the agent process)
-        //   3. The hooks_available flag from the agent configuration
-        //
-        // For now, the bridge runs and logs events for debugging, but does NOT
-        // trigger snapshots. Agents use their native hook mechanisms instead.
-        loop {
-            match cmdtrace_event_rx.recv().await {
-                Ok(CoreSessionEvent::CommandEnd {
-                    execution_id,
-                    exit_code,
-                    ..
-                }) => {
-                    debug!(
-                        execution_id = %execution_id,
-                        exit_code = ?exit_code,
-                        "CommandEnd received from shim (snapshot triggering disabled, \
-                         see AHR-Event-Fusion.md for correlation requirements)"
-                    );
-                    // Snapshot triggering intentionally disabled — see TODO above.
-                    // When enabled, this would send:
-                    // let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
-                }
-                Ok(_) => {
-                    // Other event types (CommandStart, CommandChunk) — logged for debugging.
-                }
-                Err(broadcast::error::RecvError::Lagged(n)) => {
-                    warn!(skipped = n, "Command trace event receiver lagged");
-                }
-                Err(broadcast::error::RecvError::Closed) => {
-                    debug!("Command trace event channel closed");
-                    break;
-                }
-            }
-        }
-    });
     // Counter for shim-triggered snapshot IDs (start high to avoid collision
     // with hook-triggered IDs which start from 0).
     let mut shim_snapshot_id_counter: u64 = 1_000_000;
@@ -1491,6 +1454,107 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         .context("Failed to spawn command in PTY")?;
 
     info!("Command spawned, starting capture");
+
+    // Get the agent's PID so the command trace forwarding task can filter
+    // events to only direct children of the agent process.
+    let agent_pid = recorder.child_pid();
+    debug!(agent_pid = ?agent_pid, "Agent process PID for command trace filtering");
+
+    // AHR-Event-Fusion spec hooks_available policy:
+    //   - hooks available → shim snapshots suppressed (hooks are more precise)
+    //   - hooks unavailable → shim snapshots are the only trigger
+    //
+    // Initialized from RecordArgs.hooks_available (set by the launcher based
+    // on AgentSoftware::has_snapshot_hooks()). Also set dynamically when the
+    // first IPC snapshot arrives from a hook.
+    let hooks_active = Arc::new(std::sync::atomic::AtomicBool::new(args.hooks_available));
+    let hooks_active_for_shim = hooks_active.clone();
+
+    // Spawn the command trace forwarding task now that we know the agent PID.
+    // Only direct children of the agent process (parent_pid == agent_pid)
+    // trigger snapshots — this filters out git internals, node workers, etc.
+    //
+    // TODO: Add a has_changes check to skip snapshots when the workspace is
+    // clean. AgentFS can track dirty state internally (cheapest). Git needs
+    // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
+    tokio::spawn(async move {
+        let mut direct_children = std::collections::HashSet::<String>::new();
+
+        loop {
+            match cmdtrace_event_rx.recv().await {
+                Ok(CoreSessionEvent::CommandStart {
+                    execution_id,
+                    parent_pid,
+                    pid,
+                    executable,
+                    ..
+                }) => {
+                    // Track processes whose parent is the agent
+                    let is_direct = agent_pid.is_some() && parent_pid == agent_pid;
+                    if is_direct {
+                        debug!(
+                            execution_id = %execution_id,
+                            pid = pid,
+                            parent_pid = ?parent_pid,
+                            executable = %executable,
+                            "Tracking direct child of agent process"
+                        );
+                        direct_children.insert(execution_id);
+                    } else {
+                        trace!(
+                            execution_id = %execution_id,
+                            pid = pid,
+                            parent_pid = ?parent_pid,
+                            agent_pid = ?agent_pid,
+                            "Ignoring non-direct child process"
+                        );
+                    }
+                }
+                Ok(CoreSessionEvent::CommandEnd {
+                    execution_id,
+                    exit_code,
+                    ..
+                }) => {
+                    if direct_children.remove(&execution_id) {
+                        // Suppress shim snapshots when hooks are active.
+                        // The hooks_active flag is set when the first IPC
+                        // snapshot arrives from a PostToolUse hook or plugin.
+                        // Hook-based snapshots are more precise (one per tool
+                        // use), while shim CommandEnd fires for every direct
+                        // child process (including non-tool processes).
+                        //
+                        // For agents WITHOUT hooks, shim snapshots are the
+                        // only trigger and will fire here.
+                        if hooks_active_for_shim.load(std::sync::atomic::Ordering::Relaxed) {
+                            continue;
+                        }
+                        debug!(
+                            execution_id = %execution_id,
+                            exit_code = ?exit_code,
+                            "Direct child completed (no hooks) — triggering snapshot"
+                        );
+                        let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
+                    } else {
+                        trace!(
+                            execution_id = %execution_id,
+                            exit_code = ?exit_code,
+                            "CommandEnd for non-direct child — skipping snapshot"
+                        );
+                    }
+                }
+                Ok(_) => {
+                    // Other event types (CommandChunk) — ignore.
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!(skipped = n, "Command trace event receiver lagged");
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    debug!("Command trace event channel closed");
+                    break;
+                }
+            }
+        }
+    });
 
     // Send initial status event if SSE streaming is enabled
     if events_sender.is_some() {
@@ -2478,6 +2542,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);
                         info!(snapshot_id, label = %label, tool_use_id = ?tool_use_id, "Processing snapshot notification");
 
+                        // Mark hooks as active — this suppresses shim-triggered
+                        // snapshots since hooks are more precise.
+                        hooks_active.store(true, std::sync::atomic::Ordering::Relaxed);
+
                         // Process snapshot through the pipeline: AHR writer -> TerminalState -> viewer
                         // Use correlation-aware method when tool_use_id is available
                         if let Err(e) = session.process_snapshot_event_with_correlation(
@@ -2517,6 +2585,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // triggers a filesystem snapshot here, making snapshots agent-agnostic.
             cmdtrace_req = cmdtrace_snapshot_rx.recv() => {
                 if let Some(req) = cmdtrace_req {
+                    // Suppress shim snapshots when hooks are active.
+                    // hooks_available is set from agent type at startup.
+                    if hooks_active.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Hooks operational — shim snapshots redundant
+                    } else {
                     let snapshot_id = shim_snapshot_id_counter;
                     shim_snapshot_id_counter += 1;
                     let ts_ns = ah_recorder::now_ns();
@@ -2538,6 +2611,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         error!(error = %e, "Failed to process shim-triggered snapshot");
                     }
                     needs_redraw = true;
+                    }
                 }
             }
             // SIGHUP — sent by the kernel when the controlling terminal (tmux pane)
