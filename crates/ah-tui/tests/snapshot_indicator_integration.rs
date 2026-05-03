@@ -148,6 +148,11 @@ fn normalize_screen(content: &str) -> String {
         .unwrap()
         .replace_all(&s, "[TMPPATH_CONT]")
         .to_string();
+    // dyld error PIDs vary per run
+    s = regex::Regex::new(r"dyld\[\d+\]")
+        .unwrap()
+        .replace_all(&s, "dyld[PID]")
+        .to_string();
     // Scroll position varies with terminal content
     s = regex::Regex::new(r"Scroll: \d+/\d+")
         .unwrap()
@@ -813,7 +818,7 @@ fn codex_config() -> AgentTestConfig {
         agent_cmd: "codex",
         agent_binary: "codex",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
-                         session_format/codex_simple_file_write.yaml",
+                         session_format/codex_all_events.yaml",
         mock_agent_type: "codex",
         api_base_env: "OPENAI_BASE_URL",
         // Codex treats OPENAI_BASE_URL as a complete base including /v1
