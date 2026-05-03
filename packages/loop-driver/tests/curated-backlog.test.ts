@@ -134,7 +134,7 @@ Fix the panel that's blocking 3 tests.
 (a) Sub-item — 3 tests
 (b) Sub-item — 2 tests
 
-5.3 IsoNim app shell beyond the per-panel views
+5.3 App shell beyond the per-panel views
 -----------------------------------------------
 
 Body text here.
