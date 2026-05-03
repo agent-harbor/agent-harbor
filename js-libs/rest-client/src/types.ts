@@ -241,10 +241,108 @@ export interface CreateTaskRequest {
    */
   contextFiles?: string[];
   /**
+   * Task-associated context files to register with the daemon for the new
+   * task. Each entry advertises a file (typically inside `<workspace>/.ah/`)
+   * that the user is encouraged to inspect or edit while the task runs.
+   *
+   * The daemon stores the list per task and exposes it via:
+   *
+   * - `GET    /api/v1/tasks/{taskId}/context-files`
+   * - `GET    /api/v1/tasks/{taskId}/context-files/{name}`
+   * - `PUT    /api/v1/tasks/{taskId}/context-files/{name}`
+   * - `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`
+   *
+   * The listing endpoint merges these registered entries with files
+   * auto-discovered under `<workspace>/.ah/`; registered entries win on
+   * `name` collisions. The API is intentionally agnostic about what any
+   * individual file means — interpretation of edits is the manager
+   * agent's responsibility.
+   */
+  taskContextFiles?: ContextFile[];
+  /**
    * Parent session ID for event fan-out. Child session events are
    * automatically wrapped in SubAgent events and broadcast to the parent.
    */
   parentSessionId?: string;
+}
+
+/**
+ * Source of a {@link ContextFile} entry — distinguishes files explicitly
+ * registered by a task spawner (typically the loop driver) from files the
+ * daemon discovered automatically by scanning `<workspace>/.ah/`.
+ */
+export type ContextFileSource = 'registered' | 'auto-discovered';
+
+/**
+ * A single task-associated context file.
+ *
+ * Task-associated context files are files in (or near) a task's workspace
+ * that the user is encouraged to inspect or edit while the task is
+ * running — for example a curated backlog, a dispatcher prompt template,
+ * a learned-context cache, an audit checklist, or a user-instruction
+ * inbox. The daemon exposes them via the `context-files` REST endpoints.
+ *
+ * Filesystem-derived metadata (`lastModified`, `size`, `etag`) is
+ * populated by the listing endpoint at request time; clients submitting
+ * a `CreateTaskRequest` should leave them empty/undefined.
+ */
+export interface ContextFile {
+  /**
+   * Short stable identifier for this file, unique per task. Must match
+   * `^[a-z0-9][a-z0-9-]{0,62}$` (lowercase kebab-case, 1–63 chars). The
+   * name is used as the `{name}` URL segment in the per-file endpoints.
+   */
+  name: string;
+  /** Absolute path on the daemon host where the file lives. */
+  path: string;
+  /**
+   * One-line human description of what the file is for. Used by the UI
+   * to label the entry in surfaces such as a "task context" panel.
+   */
+  purpose?: string;
+  /**
+   * True if the user is encouraged to edit this file. False for files
+   * the loop driver expects to own exclusively (e.g. process
+   * observation logs). The daemon rejects `PUT` requests against
+   * non-editable entries with HTTP 403.
+   */
+  editable?: boolean;
+  /**
+   * True if writes should be limited to appends. The daemon rejects
+   * full-content `PUT` requests against append-only entries and exposes
+   * a sibling `POST .../{name}/append` endpoint instead.
+   */
+  appendOnly?: boolean;
+  /** RFC3339 last-modified timestamp populated by the listing endpoint. */
+  lastModified?: string;
+  /** Size in bytes populated by the listing endpoint. */
+  size?: number;
+  /**
+   * Strong ETag derived from path+mtime+size. Clients pass this back
+   * in `If-Match` headers on `PUT` to get optimistic concurrency
+   * control. Populated by the listing endpoint.
+   */
+  etag?: string;
+  /** Whether the entry was registered explicitly or auto-discovered. */
+  source?: ContextFileSource;
+}
+
+/**
+ * Response body for `GET /api/v1/tasks/{taskId}/context-files`.
+ */
+export interface ListContextFilesResponse {
+  files: ContextFile[];
+}
+
+/**
+ * Body for `POST /api/v1/tasks/{taskId}/context-files/{name}/append`.
+ */
+export interface AppendContextFileRequest {
+  /**
+   * Text to append. The daemon writes the bytes verbatim; callers are
+   * responsible for any leading/trailing newlines they want.
+   */
+  text: string;
 }
 
 /**

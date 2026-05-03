@@ -221,6 +221,7 @@ async fn create_task_with_scenario(
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,

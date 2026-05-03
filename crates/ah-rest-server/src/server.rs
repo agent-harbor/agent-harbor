@@ -222,6 +222,23 @@ impl Server {
                 "/tasks/:id/milestones",
                 get(handlers::milestones::get_task_milestones),
             )
+            // Task-associated context files (loop-driver-managed workspace files)
+            .route(
+                "/tasks/:id/context-files",
+                get(handlers::context_files::list_context_files),
+            )
+            .route(
+                "/tasks/:id/context-files/:name",
+                get(handlers::context_files::get_context_file),
+            )
+            .route(
+                "/tasks/:id/context-files/:name",
+                put(handlers::context_files::put_context_file),
+            )
+            .route(
+                "/tasks/:id/context-files/:name/append",
+                post(handlers::context_files::append_context_file),
+            )
             // Session management
             // POST /sessions - create a new session within a task
             .route("/sessions", post(handlers::sessions::create_session))

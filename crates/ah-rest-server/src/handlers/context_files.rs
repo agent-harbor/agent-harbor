@@ -1,0 +1,543 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Task-associated context-files REST API.
+//!
+//! Long-horizon loop drivers (and their manager agents) accumulate
+//! mid-run state in files inside the task workspace's `.ah/` directory:
+//! curated backlogs, dispatcher prompt templates, learned-context caches,
+//! process-observation logs, user-instruction inboxes, and so on. This
+//! module exposes those files over the REST API so an external UI (or
+//! the user, via a CLI / extension) can inspect and edit them while
+//! the loop is running.
+//!
+//! The API is **deliberately generic**: it lists files without
+//! interpreting their content. Each entry advertises a stable `name`,
+//! the absolute `path`, a one-line `purpose`, plus `editable` and
+//! `appendOnly` flags. Interpretation of edits is the manager agent's
+//! job. See [`specs/Public/Long-Horizon-Task-Execution.md`] for the
+//! design intent.
+//!
+//! Endpoints
+//! ---------
+//! - `GET    /api/v1/tasks/{taskId}/context-files`
+//! - `GET    /api/v1/tasks/{taskId}/context-files/{name}`
+//! - `PUT    /api/v1/tasks/{taskId}/context-files/{name}`
+//! - `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`
+//!
+//! Listing merges entries explicitly registered at task creation time
+//! (`CreateTaskRequest.taskContextFiles`) with files auto-discovered
+//! under `<workspace>/.ah/` at request time. Registered entries win on
+//! `name` collisions.
+//!
+//! Path-traversal safety: the per-file endpoints look up the absolute
+//! path **through the registered/auto-discovered list**, never by
+//! interpreting the URL `{name}` as a path. `{name}` is additionally
+//! constrained to `^[a-z0-9][a-z0-9-]{0,62}$`.
+
+use crate::error::{ServerError, ServerResult};
+use crate::state::AppState;
+use ah_local_db::{TaskStore, TenantContext};
+use ah_rest_api_contract::{
+    AppendContextFileRequest, ContextFile, ContextFileSource, ListContextFilesResponse,
+};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use std::collections::BTreeMap;
+use std::path::{Path as FilePath, PathBuf};
+
+// =============================================================================
+// Discovery + lookup helpers
+// =============================================================================
+
+/// Build the merged list of context files for a task, populating the
+/// filesystem-derived metadata fields (`last_modified`, `size`, `etag`).
+///
+/// The merge rule: registered entries (from `CreateTaskRequest`) win on
+/// `name` collisions; auto-discovered entries from `<workspace>/.ah/`
+/// fill in everything else. Auto-discovered entries are always
+/// `editable: true`, `append_only: false`, with `purpose` left empty —
+/// the daemon has no semantic knowledge of unregistered files.
+async fn build_listing(
+    state: &AppState,
+    task_id: &str,
+    tenant_ctx: &TenantContext,
+) -> ServerResult<Vec<ContextFile>> {
+    // Verify the task exists. We use the database TaskStore so the
+    // semantics line up with the rest of the task endpoints.
+    let task_store = TaskStore::new(state.db.pool(), tenant_ctx);
+    let task = task_store
+        .get(&ah_local_db::TaskId(task_id.to_string()))
+        .await
+        .map_err(|e| ServerError::Internal(format!("Failed to look up task: {e}")))?
+        .ok_or_else(|| ServerError::TaskNotFound(task_id.to_string()))?;
+
+    let registered = state.task_context_files.get(task_id).await.unwrap_or_default();
+
+    // Start with registered entries by name.
+    let mut by_name: BTreeMap<String, ContextFile> = BTreeMap::new();
+    for mut file in registered {
+        file.source = ContextFileSource::Registered;
+        populate_fs_metadata(&mut file);
+        by_name.insert(file.name.clone(), file);
+    }
+
+    // Auto-discover under `<workspace>/.ah/` and merge in anything not
+    // already covered by name (files of the same name registered
+    // explicitly take precedence — that's the contract).
+    if let Some(ref ws_path) = task.workspace_path {
+        for mut auto in auto_discover(ws_path) {
+            if !by_name.contains_key(&auto.name) {
+                auto.source = ContextFileSource::AutoDiscovered;
+                populate_fs_metadata(&mut auto);
+                by_name.insert(auto.name.clone(), auto);
+            }
+        }
+    }
+
+    Ok(by_name.into_values().collect())
+}
+
+/// Stat the file at `file.path` and populate `last_modified`, `size`,
+/// and `etag`. If the file does not yet exist or stat fails, the
+/// fields are left empty/None — the entry is still reported (so the
+/// UI can surface a "not yet created" placeholder).
+fn populate_fs_metadata(file: &mut ContextFile) {
+    let path = FilePath::new(&file.path);
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            file.size = Some(meta.len());
+            if let Ok(modified) = meta.modified() {
+                file.last_modified = httpdate_or_rfc3339(modified);
+            }
+            file.etag = compute_etag(&file.path, &meta);
+        }
+        Err(_) => {
+            file.size = None;
+            file.last_modified = String::new();
+            file.etag = String::new();
+        }
+    }
+}
+
+/// Format a [`SystemTime`] as RFC3339 (UTC). Used for the `lastModified`
+/// JSON field. The HTTP `Last-Modified` header uses the IMF-fixdate
+/// format, formatted separately via [`format_http_date`].
+fn httpdate_or_rfc3339(time: std::time::SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Utc> = time.into();
+    dt.to_rfc3339()
+}
+
+/// Format a [`SystemTime`] as an HTTP `Last-Modified` IMF-fixdate string,
+/// e.g. `Sun, 06 Nov 1994 08:49:37 GMT`.
+fn format_http_date(time: std::time::SystemTime) -> String {
+    httpdate::fmt_http_date(time)
+}
+
+/// Compute a strong ETag from path + mtime + size. The mtime is
+/// expressed in nanos-since-epoch so two writes inside the same second
+/// produce different ETags as long as the underlying filesystem
+/// supports sub-second precision. The path is included to keep ETags
+/// distinct across registered entries that happen to coincide in size
+/// and mtime.
+fn compute_etag(path: &str, meta: &std::fs::Metadata) -> String {
+    let nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // Hash to keep the ETag short and avoid leaking the path verbatim.
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    nanos.hash(&mut h);
+    meta.len().hash(&mut h);
+    format!("\"{:016x}\"", h.finish())
+}
+
+/// Auto-discover regular files directly inside `<workspace>/.ah/` and
+/// turn each into an unregistered [`ContextFile`] entry.
+///
+/// Discovery is intentionally shallow (one directory level) to keep the
+/// listing small and avoid surprising the user with deeply-nested loop
+/// driver state. Hidden files (leading `.`) and any file whose name
+/// can't be normalised into a valid `name` (per the public regex) are
+/// skipped silently.
+fn auto_discover(workspace_path: &str) -> Vec<ContextFile> {
+    let dir = FilePath::new(workspace_path).join(".ah");
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(it) => it,
+        Err(_) => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let file_name = match path.file_name().and_then(|s| s.to_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        if file_name.starts_with('.') {
+            continue;
+        }
+        let Some(name) = derive_name(file_name) else {
+            continue;
+        };
+        out.push(ContextFile {
+            name,
+            path: path.to_string_lossy().into_owned(),
+            purpose: String::new(),
+            editable: true,
+            append_only: false,
+            last_modified: String::new(),
+            size: None,
+            etag: String::new(),
+            source: ContextFileSource::AutoDiscovered,
+        });
+    }
+    out
+}
+
+/// Derive a kebab-case `name` from a filename. Strips the file
+/// extension and lowercases ASCII letters; underscores become dashes.
+/// Returns `None` if the resulting name doesn't validate.
+fn derive_name(file_name: &str) -> Option<String> {
+    let stem = FilePath::new(file_name).file_stem().and_then(|s| s.to_str())?;
+    let mut out = String::with_capacity(stem.len());
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if ch == '_' || ch == '-' || ch == '.' {
+            out.push('-');
+        } else {
+            // Drop unsupported characters; tolerated since this is
+            // best-effort discovery, not a contract.
+            return None;
+        }
+    }
+    if ContextFile::validate_name(&out).is_ok() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Locate a single context file entry by `name`. Builds the merged
+/// listing and picks the entry. Returns 404 if no entry matches —
+/// **never** treats the URL `{name}` as a path. Validates `name`
+/// against the public regex first.
+async fn lookup_entry(
+    state: &AppState,
+    task_id: &str,
+    tenant_ctx: &TenantContext,
+    name: &str,
+) -> ServerResult<ContextFile> {
+    ContextFile::validate_name(name).map_err(ServerError::BadRequest)?;
+    let listing = build_listing(state, task_id, tenant_ctx).await?;
+    listing
+        .into_iter()
+        .find(|f| f.name == name)
+        .ok_or_else(|| ServerError::NotFound(format!("context file '{}' not found for task", name)))
+}
+
+// =============================================================================
+// Handlers
+// =============================================================================
+
+/// `GET /api/v1/tasks/{taskId}/context-files`
+///
+/// Returns the merged list of registered + auto-discovered context
+/// files for the task, with filesystem metadata populated.
+pub async fn list_context_files(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(task_id): Path<String>,
+) -> ServerResult<Json<ListContextFilesResponse>> {
+    let files = build_listing(&state, &task_id, &tenant_ctx).await?;
+    Ok(Json(ListContextFilesResponse { files }))
+}
+
+/// `GET /api/v1/tasks/{taskId}/context-files/{name}`
+///
+/// Returns the file's UTF-8 content with `Content-Type: text/plain`,
+/// plus `ETag` and `Last-Modified` headers. 404 if the name isn't in
+/// the listing.
+pub async fn get_context_file(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, name)): Path<(String, String)>,
+) -> ServerResult<Response> {
+    let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
+
+    let bytes = std::fs::read(&entry.path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            ServerError::NotFound(format!("context file '{}' not yet created on disk", name))
+        } else {
+            ServerError::Internal(format!("Failed to read context file: {e}"))
+        }
+    })?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    if !entry.etag.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&entry.etag) {
+            headers.insert(header::ETAG, v);
+        }
+    }
+    if let Ok(meta) = std::fs::metadata(&entry.path) {
+        if let Ok(modified) = meta.modified() {
+            if let Ok(v) = HeaderValue::from_str(&format_http_date(modified)) {
+                headers.insert(header::LAST_MODIFIED, v);
+            }
+        }
+    }
+
+    Ok((StatusCode::OK, headers, bytes).into_response())
+}
+
+/// `PUT /api/v1/tasks/{taskId}/context-files/{name}`
+///
+/// Replaces the file's content with the request body (UTF-8 text).
+/// Honours `If-Match` and `If-Unmodified-Since` for optimistic
+/// concurrency; mismatches yield 412. 403 for non-editable entries.
+/// Append-only entries are rejected with 405-style 403 instructing
+/// the caller to use the sibling `/append` endpoint (we use 403 here
+/// because the resource exists and the method is allowed at the path
+/// level — the daemon is just refusing to overwrite).
+pub async fn put_context_file(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, name)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: String,
+) -> ServerResult<Response> {
+    let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
+
+    if !entry.editable {
+        return Err(ServerError::Forbidden(format!(
+            "context file '{}' is registered as non-editable",
+            name
+        )));
+    }
+    if entry.append_only {
+        return Err(ServerError::Forbidden(format!(
+            "context file '{}' is append-only; use POST .../{}/append instead",
+            name, name
+        )));
+    }
+
+    // Optimistic concurrency. Only enforced when present.
+    if let Some(if_match) = headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
+        let trimmed = if_match.trim();
+        if trimmed != "*" && trimmed != entry.etag {
+            return Err(ServerError::PreconditionFailed(format!(
+                "If-Match '{}' does not match current ETag '{}'",
+                trimmed, entry.etag
+            )));
+        }
+    }
+    if let Some(if_unmod) = headers.get(header::IF_UNMODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
+        if let Ok(parsed) = httpdate::parse_http_date(if_unmod) {
+            if let Ok(meta) = std::fs::metadata(&entry.path) {
+                if let Ok(modified) = meta.modified() {
+                    if modified > parsed {
+                        return Err(ServerError::PreconditionFailed(format!(
+                            "context file modified after If-Unmodified-Since: {}",
+                            if_unmod
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    write_atomic(&entry.path, body.as_bytes()).map_err(|e| {
+        ServerError::Internal(format!("Failed to write context file '{}': {}", name, e))
+    })?;
+
+    // Re-stat to produce a fresh ETag for the response.
+    let new_meta = std::fs::metadata(&entry.path).ok();
+    let new_etag = new_meta.as_ref().map(|m| compute_etag(&entry.path, m)).unwrap_or_default();
+    let new_modified = new_meta.as_ref().and_then(|m| m.modified().ok()).map(format_http_date);
+
+    let mut resp_headers = HeaderMap::new();
+    if !new_etag.is_empty() {
+        if let Ok(v) = HeaderValue::from_str(&new_etag) {
+            resp_headers.insert(header::ETAG, v);
+        }
+    }
+    if let Some(d) = new_modified {
+        if let Ok(v) = HeaderValue::from_str(&d) {
+            resp_headers.insert(header::LAST_MODIFIED, v);
+        }
+    }
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+
+    let body = serde_json::json!({
+        "name": entry.name,
+        "size": new_meta.map(|m| m.len()).unwrap_or(0),
+        "etag": new_etag,
+    });
+
+    Ok((StatusCode::OK, resp_headers, Json(body)).into_response())
+}
+
+/// `POST /api/v1/tasks/{taskId}/context-files/{name}/append`
+///
+/// Appends `text` to the file. The file is created if it does not yet
+/// exist. Refused for entries with `editable: false`. Useful for
+/// `appendOnly` inboxes (process-observation logs, user-instruction
+/// queues) where multiple writers should not race on full-file PUTs.
+pub async fn append_context_file(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path((task_id, name)): Path<(String, String)>,
+    Json(req): Json<AppendContextFileRequest>,
+) -> ServerResult<Response> {
+    let entry = lookup_entry(&state, &task_id, &tenant_ctx, &name).await?;
+
+    if !entry.editable && !entry.append_only {
+        return Err(ServerError::Forbidden(format!(
+            "context file '{}' is non-editable",
+            name
+        )));
+    }
+
+    let path: PathBuf = entry.path.clone().into();
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ServerError::Internal(format!(
+                    "Failed to create parent directory for '{}': {}",
+                    name, e
+                ))
+            })?;
+        }
+    }
+
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| {
+        ServerError::Internal(format!(
+            "Failed to open '{}' for append: {}",
+            path.display(),
+            e
+        ))
+    })?;
+    f.write_all(req.text.as_bytes()).map_err(|e| {
+        ServerError::Internal(format!("Failed to append to '{}': {}", path.display(), e))
+    })?;
+
+    let meta = std::fs::metadata(&path).ok();
+    let etag = meta.as_ref().map(|m| compute_etag(&entry.path, m)).unwrap_or_default();
+    let body = serde_json::json!({
+        "name": entry.name,
+        "size": meta.map(|m| m.len()).unwrap_or(0),
+        "etag": etag,
+        "appendedBytes": req.text.len(),
+    });
+    Ok((StatusCode::OK, Json(body)).into_response())
+}
+
+/// Write `bytes` to `path`, replacing any existing file, via a temp +
+/// rename so concurrent readers never observe a half-written file. The
+/// parent directory is created if needed.
+fn write_atomic(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = target.with_extension("tmp.ah-context-write");
+    {
+        let mut f =
+            std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, target)
+}
+
+// =============================================================================
+// Tests
+// =============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_name_lowercases_and_strips_extension() {
+        assert_eq!(derive_name("backlog.md"), Some("backlog".to_string()));
+        assert_eq!(
+            derive_name("Process_Observations.md"),
+            Some("process-observations".to_string())
+        );
+        // Files starting with a digit are allowed (regex permits it).
+        assert_eq!(derive_name("01-todo.md"), Some("01-todo".to_string()));
+    }
+
+    #[test]
+    fn derive_name_rejects_invalid_chars() {
+        assert_eq!(derive_name("file with spaces.md"), None);
+        assert_eq!(derive_name("emoji-😀.md"), None);
+    }
+
+    #[test]
+    fn validate_name_accepts_lowercase_kebab() {
+        assert!(ContextFile::validate_name("backlog").is_ok());
+        assert!(ContextFile::validate_name("dispatcher-prompt").is_ok());
+        assert!(ContextFile::validate_name("a").is_ok());
+        assert!(ContextFile::validate_name("0").is_ok());
+    }
+
+    #[test]
+    fn validate_name_rejects_traversal_and_uppercase() {
+        assert!(ContextFile::validate_name("..").is_err());
+        assert!(ContextFile::validate_name("../etc/passwd").is_err());
+        assert!(ContextFile::validate_name("/absolute").is_err());
+        assert!(ContextFile::validate_name("Backlog").is_err());
+        assert!(ContextFile::validate_name("backlog_md").is_err()); // underscore
+        assert!(ContextFile::validate_name("backlog.md").is_err()); // dot
+        assert!(ContextFile::validate_name("-leading-dash").is_err());
+        assert!(ContextFile::validate_name("").is_err());
+        let too_long = "a".repeat(64);
+        assert!(ContextFile::validate_name(&too_long).is_err());
+    }
+
+    #[test]
+    fn auto_discover_skips_hidden_and_directories() {
+        let tmp =
+            std::env::temp_dir().join(format!("ah-context-files-test-{}", std::process::id()));
+        let ah = tmp.join(".ah");
+        std::fs::create_dir_all(&ah).unwrap();
+        std::fs::write(ah.join("backlog.md"), b"x").unwrap();
+        std::fs::write(ah.join(".hidden"), b"x").unwrap();
+        std::fs::create_dir_all(ah.join("loop-state")).unwrap();
+
+        let entries = auto_discover(tmp.to_str().unwrap());
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "backlog");
+        assert!(matches!(
+            entries[0].source,
+            ContextFileSource::AutoDiscovered
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

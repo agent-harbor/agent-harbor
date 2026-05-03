@@ -4,6 +4,7 @@
 //! Request handlers
 
 pub mod capabilities;
+pub mod context_files;
 pub mod delta;
 pub mod drafts;
 pub mod executors;

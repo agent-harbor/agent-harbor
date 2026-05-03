@@ -169,6 +169,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");

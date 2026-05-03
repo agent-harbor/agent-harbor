@@ -41,6 +41,15 @@ pub enum ServerError {
     #[error("Invalid request: {0}")]
     BadRequest(String),
 
+    #[error("Forbidden: {0}")]
+    Forbidden(String),
+
+    #[error("Not found: {0}")]
+    NotFound(String),
+
+    #[error("Precondition failed: {0}")]
+    PreconditionFailed(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -111,6 +120,27 @@ impl ServerError {
                 problem_type: "https://docs.example.com/errors/bad-request".to_string(),
                 title: "Bad Request".to_string(),
                 status: Some(StatusCode::BAD_REQUEST.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::Forbidden(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/forbidden".to_string(),
+                title: "Forbidden".to_string(),
+                status: Some(StatusCode::FORBIDDEN.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::NotFound(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/not-found".to_string(),
+                title: "Not Found".to_string(),
+                status: Some(StatusCode::NOT_FOUND.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::PreconditionFailed(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/precondition-failed".to_string(),
+                title: "Precondition Failed".to_string(),
+                status: Some(StatusCode::PRECONDITION_FAILED.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
             },

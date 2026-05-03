@@ -328,6 +328,26 @@ pub async fn create_task(
         ServerError::Internal(format!("Failed to create task: {}", e))
     })?;
 
+    // Register task-associated context files (the new typed listing,
+    // distinct from the prompt-context `contextFiles` field). The
+    // listing endpoint merges these with auto-discovered entries under
+    // `<workspace>/.ah/`. We validate names up front so a bad payload
+    // is rejected before any executor is spawned.
+    if let Some(ref entries) = request.task_context_files {
+        for entry in entries {
+            ah_rest_api_contract::ContextFile::validate_name(&entry.name).map_err(|e| {
+                tracing::warn!(error = %e, "taskContextFiles entry has invalid name");
+                ServerError::BadRequest(e)
+            })?;
+        }
+        state.task_context_files.register(&task_id, entries.clone()).await;
+        tracing::debug!(
+            task_id = %task_id,
+            count = entries.len(),
+            "Registered task-associated context files"
+        );
+    }
+
     let db_session_store = ah_local_db::SessionStore::new(state.db.pool(), &tenant_ctx);
     let task_launch_params_store = TaskLaunchParamsStore::new(state.db.pool(), &tenant_ctx);
 

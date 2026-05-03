@@ -50,6 +50,10 @@ ah-workspace-delta = { workspace = true }
 # Error handling
 anyhow = { workspace = true }
 
+# RFC 2616 / IMF-fixdate parsing for the context-files API's
+# `Last-Modified` and `If-Unmodified-Since` headers.
+httpdate = "1.0"
+
 # Async traits
 async-trait = { workspace = true }
 # Axum web framework

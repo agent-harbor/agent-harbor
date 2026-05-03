@@ -267,6 +267,7 @@ impl MockServerDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
         };
 
         Ok(Self {
@@ -1453,6 +1454,7 @@ impl RealAgentDependencies {
             server_port: None,
             ahr_event_writers: None,
             tray_metrics: None,
+            task_context_files: std::sync::Arc::new(crate::state::TaskContextFileRegistry::new()),
         };
 
         Ok(Self {
