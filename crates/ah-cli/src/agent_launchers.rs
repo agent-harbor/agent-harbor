@@ -172,6 +172,7 @@ macro_rules! define_agent_launcher {
                     cmd: None,
                     session_socket: None,
                     parent_recorder_socket: None,
+                    notification_socket: None,
                 };
 
                 if headless {

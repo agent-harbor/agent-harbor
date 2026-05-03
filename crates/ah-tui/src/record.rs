@@ -46,7 +46,7 @@ use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread;
 use tokio::io::AsyncWriteExt;
@@ -268,6 +268,14 @@ pub struct RecordArgs {
     /// Optional parent recorder socket (when nested)
     #[arg(long, value_name = "PATH")]
     pub parent_recorder_socket: Option<String>,
+
+    /// Path to the LLM proxy notification socket for receiving expected events.
+    /// When set, the recorder connects to this socket to receive tool_use
+    /// notifications from the LLM proxy, enabling deterministic shim snapshots
+    /// (only trigger snapshots for expected tool calls, not arbitrary child
+    /// process exits).
+    #[arg(long = "notification-socket", value_name = "PATH")]
+    pub notification_socket: Option<String>,
 }
 
 /// Extract branch points from a recorded session
@@ -1470,6 +1478,103 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let hooks_active = Arc::new(std::sync::atomic::AtomicBool::new(args.hooks_available));
     let hooks_active_for_shim = hooks_active.clone();
 
+    // ── Expected events from LLM proxy (for deterministic shim snapshots) ──
+    //
+    // When a notification socket is configured, the recorder connects to the
+    // LLM proxy and receives expected event notifications (one per tool_use
+    // block in LLM responses). A counter tracks how many tool calls are
+    // pending. The shim CommandEnd handler only triggers a snapshot when the
+    // counter is positive, consuming one expected event per snapshot. This
+    // makes shim-triggered snapshots deterministic: exactly N snapshots for
+    // N tool_use blocks, regardless of how many child processes the agent
+    // spawns.
+    let pending_expected_events = Arc::new(AtomicUsize::new(0));
+    let pending_expected_for_shim = pending_expected_events.clone();
+
+    // Also check AH_NOTIFICATION_SOCKET env var as fallback (set by test harness)
+    let notification_socket_path = args
+        .notification_socket
+        .clone()
+        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok());
+
+    if let Some(socket_path) = notification_socket_path {
+        let pending = pending_expected_events.clone();
+        tokio::spawn(async move {
+            // Retry connection with backoff — the proxy may not be ready yet
+            let mut client = None;
+            for attempt in 0..20 {
+                match ah_core::expected_events_client::ExpectedEventsClient::connect(
+                    std::path::Path::new(&socket_path),
+                )
+                .await
+                {
+                    Ok(c) => {
+                        info!(
+                            socket_path = %socket_path,
+                            attempt,
+                            "Connected to LLM proxy notification socket"
+                        );
+                        client = Some(c);
+                        break;
+                    }
+                    Err(e) => {
+                        if attempt < 19 {
+                            debug!(
+                                attempt,
+                                error = %e,
+                                "Notification socket not ready, retrying..."
+                            );
+                            tokio::time::sleep(Duration::from_millis(250)).await;
+                        } else {
+                            warn!(
+                                error = %e,
+                                "Failed to connect to notification socket after retries"
+                            );
+                        }
+                    }
+                }
+            }
+
+            if let Some(mut client) = client {
+                loop {
+                    match client.recv_request().await {
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::Event(data)) => {
+                            let tool_name = data.tool_name_str().unwrap_or("unknown");
+                            let prev = pending.fetch_add(1, Ordering::SeqCst);
+                            debug!(
+                                tool_name,
+                                tool_use_id = data.tool_use_id_str().unwrap_or("?"),
+                                pending_count = prev + 1,
+                                "Received expected event from LLM proxy"
+                            );
+                        }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::SessionEnd(_)) => {
+                            debug!("Received SessionEnd from LLM proxy");
+                        }
+                        Ok(_) => {
+                            // LlmApiCall, SubAgentBoundary — skip
+                        }
+                        Err(ah_core::expected_events_client::ExpectedEventsClientError::ConnectionClosed) => {
+                            debug!("Notification socket connection closed");
+                            break;
+                        }
+                        Err(e) => {
+                            warn!(error = %e, "Error receiving from notification socket");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Whether a notification socket was configured. When true, the shim
+    // snapshot handler gates on the pending_expected_events counter for
+    // deterministic snapshot counts. When false, every direct child exit
+    // triggers a snapshot (backward-compatible behavior).
+    let has_notification_socket =
+        args.notification_socket.is_some() || env::var("AH_NOTIFICATION_SOCKET").is_ok();
+
     // Spawn the command trace forwarding task now that we know the agent PID.
     // Only direct children of the agent process (parent_pid == agent_pid)
     // trigger snapshots — this filters out git internals, node workers, etc.
@@ -1529,10 +1634,34 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         if hooks_active_for_shim.load(std::sync::atomic::Ordering::Relaxed) {
                             continue;
                         }
+
+                        // When a notification socket is connected, gate
+                        // shim snapshots on the expected events counter:
+                        // only trigger when the LLM proxy has notified us
+                        // of a pending tool_use, consuming one per snapshot.
+                        // This produces exactly N snapshots for N tool_use
+                        // blocks, making the count deterministic.
+                        //
+                        // When no notification socket is configured, every
+                        // direct child exit triggers a snapshot (backward-
+                        // compatible behavior).
+                        if has_notification_socket {
+                            let pending = pending_expected_for_shim.load(Ordering::SeqCst);
+                            if pending == 0 {
+                                trace!(
+                                    execution_id = %execution_id,
+                                    exit_code = ?exit_code,
+                                    "Direct child completed — no pending expected events, skipping snapshot"
+                                );
+                                continue;
+                            }
+                            pending_expected_for_shim.fetch_sub(1, Ordering::SeqCst);
+                        }
+
                         debug!(
                             execution_id = %execution_id,
                             exit_code = ?exit_code,
-                            "Direct child completed (no hooks) — triggering snapshot"
+                            "Direct child completed — triggering snapshot"
                         );
                         let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
                     } else {

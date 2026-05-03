@@ -345,6 +345,12 @@ enum Commands {
         /// Symbols for scenario rule evaluation (KEY=VAL). Repeatable.
         #[arg(long = "scenario-define", value_name = "KEY=VAL", action = clap::ArgAction::Append)]
         scenario_defines: Vec<String>,
+
+        /// Unix socket path for sending expected event notifications.
+        /// When set, the test server extracts tool_use blocks from LLM responses
+        /// and broadcasts them to connected clients (e.g., the recorder).
+        #[arg(long = "notification-socket")]
+        notification_socket: Option<PathBuf>,
     },
 }
 
@@ -392,6 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             scenario_defines,
+            notification_socket,
         } => {
             run_test_server(
                 port,
@@ -406,6 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 scenario_defines,
+                notification_socket,
             )
             .await?;
         }
@@ -582,11 +590,13 @@ async fn run_proxy_server(
             })
             .get({
                 let p = proxy_for_responses_ws.clone();
+                let tx = notification_event_tx.clone();
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_headers_for_proxy(&headers);
+                    let event_tx = tx.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(p, socket, request_headers)
+                            handle_openai_responses_websocket(p, socket, request_headers, event_tx)
                         })
                     }
                 }
@@ -667,6 +677,7 @@ async fn run_test_server(
     log_responses: bool,
     minimize_logs: bool,
     scenario_defines: Vec<String>,
+    notification_socket: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy test server on port {}", port);
     tracing::info!("Scenario file: {}", scenario_file.display());
@@ -733,33 +744,74 @@ async fn run_test_server(
     };
     let proxy = std::sync::Arc::new(tokio::sync::RwLock::new(proxy));
 
+    // Start notification socket server if configured.
+    // When present, handlers extract tool_use blocks from LLM responses and
+    // broadcast them to connected listeners (e.g., the session recorder).
+    let notification_event_tx: EventSender = if let Some(socket_path) = notification_socket {
+        tracing::info!("Starting notification socket server at {:?}", socket_path);
+        match NotificationSocketServer::bind(&socket_path).await {
+            Ok(server) => {
+                let event_tx = Arc::new(server.event_sender());
+                tokio::spawn(async move {
+                    if let Err(e) = server.run().await {
+                        tracing::error!("Notification socket server error: {}", e);
+                    }
+                });
+                Some(event_tx)
+            }
+            Err(e) => {
+                tracing::error!("Failed to bind notification socket: {}", e);
+                return Err(e.into());
+            }
+        }
+    } else {
+        None
+    };
+
     // Create Axum router for HTTP endpoints
-    // Test server does not use notification socket, so pass None for event sender
     let proxy_for_chat = proxy.clone();
     let proxy_for_responses = proxy.clone();
     let proxy_for_responses_ws = proxy.clone();
     let proxy_for_responses_stream = proxy.clone();
     let proxy_for_messages = proxy.clone();
     let proxy_for_models = proxy.clone();
+    let event_tx_chat = notification_event_tx.clone();
+    let event_tx_responses = notification_event_tx.clone();
+    let event_tx_messages = notification_event_tx.clone();
     let app = Router::new()
         .route(
             "/v1/chat/completions",
             post(move |headers: HeaderMap, body| {
-                handle_chat_completion(proxy_for_chat.clone(), headers, body, None, false, None)
+                handle_chat_completion(
+                    proxy_for_chat.clone(),
+                    headers,
+                    body,
+                    event_tx_chat.clone(),
+                    false,
+                    None,
+                )
             }),
         )
         .route(
             "/v1/responses",
             post(move |headers: HeaderMap, body| {
-                handle_openai_responses(proxy_for_responses.clone(), headers, body, None, false)
+                handle_openai_responses(
+                    proxy_for_responses.clone(),
+                    headers,
+                    body,
+                    event_tx_responses.clone(),
+                    false,
+                )
             })
             .get({
                 let p = proxy_for_responses_ws.clone();
+                let tx = notification_event_tx.clone();
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
                     let request_headers = extract_headers_for_proxy(&headers);
+                    let event_tx = tx.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(p, socket, request_headers)
+                            handle_openai_responses_websocket(p, socket, request_headers, event_tx)
                         })
                     }
                 }
@@ -778,7 +830,7 @@ async fn run_test_server(
                     proxy_for_messages.clone(),
                     headers,
                     body,
-                    None,
+                    event_tx_messages.clone(),
                     false,
                     None,
                 )
@@ -1275,6 +1327,7 @@ async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     mut socket: axum::extract::ws::WebSocket,
     upgrade_headers: std::collections::HashMap<String, String>,
+    event_tx: EventSender,
 ) {
     use axum::extract::ws::Message;
 
@@ -1413,9 +1466,25 @@ async fn handle_openai_responses_websocket(
                             return;
                         }
                     }
+                    // Extract and broadcast expected events from the SSE data
+                    if let Some(ref tx) = event_tx {
+                        extract_and_broadcast_openai_responses_sse_events(
+                            sse_data,
+                            &format!("ws-{}", uuid::Uuid::new_v4()),
+                            tx,
+                        );
+                    }
                 } else {
                     let json = serde_json::to_string(&response.payload).unwrap_or_default();
                     let _ = socket.send(Message::Text(json.into())).await;
+                    // Extract from non-streaming response
+                    if let Some(ref tx) = event_tx {
+                        extract_and_broadcast_openai_responses_events(
+                            &response.payload,
+                            &format!("ws-{}", uuid::Uuid::new_v4()),
+                            tx,
+                        );
+                    }
                 }
             }
             Err(e) => {

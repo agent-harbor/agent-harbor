@@ -308,6 +308,14 @@ impl TestHarness {
             .stderr(Stdio::null())
             .output()?;
 
+        // Create a notification socket path for expected event forwarding.
+        // The mock proxy broadcasts tool_use blocks over this socket, and the
+        // recorder connects to it so shim snapshots are gated on actual tool
+        // calls — producing deterministic snapshot counts.
+        let notification_socket_dir = tempfile::tempdir()?;
+        let notification_socket_path =
+            notification_socket_dir.path().canonicalize()?.join("events.sock");
+
         // Start mock LLM proxy
         let port = allocate_free_port()?;
         let proxy = tokio::process::Command::new(&proxy_bin)
@@ -318,6 +326,8 @@ impl TestHarness {
             .arg(port.to_string())
             .arg("--agent-type")
             .arg(config.mock_agent_type)
+            .arg("--notification-socket")
+            .arg(&notification_socket_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
@@ -325,8 +335,10 @@ impl TestHarness {
         wait_for_proxy_health(port, Duration::from_secs(10)).await?;
 
         eprintln!(
-            "Mock proxy started on port {} for agent '{}'",
-            port, agent_name
+            "Mock proxy started on port {} for agent '{}' (notification socket: {})",
+            port,
+            agent_name,
+            notification_socket_path.display()
         );
 
         // Spawn `ah <agent>` which internally handles recording + session viewer.
@@ -368,7 +380,13 @@ impl TestHarness {
             // Force git provider for snapshots -- auto-detection on macOS selects
             // AgentFS/FSKit (score 80) over Git (score 10), but AgentFS requires
             // a registered workspace which doesn't exist in tests.
-            .env("AH_SNAPSHOT_PROVIDER", "git");
+            .env("AH_SNAPSHOT_PROVIDER", "git")
+            // Pass the notification socket so the recorder can connect to
+            // the LLM proxy and gate shim snapshots on expected tool calls.
+            .env(
+                "AH_NOTIFICATION_SOCKET",
+                notification_socket_path.to_str().unwrap(),
+            );
 
         // Add agent-specific extra env vars
         for (key, value) in &config.extra_env {
@@ -387,8 +405,9 @@ impl TestHarness {
 
         let recorder = program.spawn().await?;
 
-        // Keep temp_dir alive by leaking it (cleaned up on process exit)
+        // Keep temp dirs alive by leaking them (cleaned up on process exit)
         std::mem::forget(temp_dir);
+        std::mem::forget(notification_socket_dir);
 
         Ok(Self {
             recorder,
@@ -809,21 +828,7 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_QUIET_MODE", "1"),
         ],
         model: None,
-        // Codex connects and processes tools via the mock server, and the
-        // command trace shim detects tool process exits. However, shim
-        // snapshots are non-deterministic: the number of direct child
-        // processes varies by run (startup helpers, WebSocket retries, etc.).
-        // Deterministic snapshots require EventFusionBuffer correlation
-        // with LLM API expected events (tool_use_id matching).
-        // Codex connects and processes tools via the mock server, and the
-        // command trace shim detects tool process exits. However, shim
-        // snapshots are non-deterministic (number of direct child processes
-        // varies by run). Needs EventFusionBuffer correlation with LLM API
-        // expected events for deterministic snapshot count.
-        skip_reason: Some(
-            "shim snapshots non-deterministic; needs EventFusionBuffer correlation \
-             with LLM API expected events for deterministic snapshot count",
-        ),
+        skip_reason: None,
     }
 }
 
