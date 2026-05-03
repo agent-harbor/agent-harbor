@@ -582,8 +582,13 @@ async fn run_proxy_server(
             })
             .get({
                 let p = proxy_for_responses_ws.clone();
-                move |ws: axum::extract::WebSocketUpgrade| async move {
-                    ws.on_upgrade(move |socket| handle_openai_responses_websocket(p, socket))
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                    let request_headers = extract_headers_for_proxy(&headers);
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_openai_responses_websocket(p, socket, request_headers)
+                        })
+                    }
                 }
             }),
         )
@@ -750,8 +755,13 @@ async fn run_test_server(
             })
             .get({
                 let p = proxy_for_responses_ws.clone();
-                move |ws: axum::extract::WebSocketUpgrade| async move {
-                    ws.on_upgrade(move |socket| handle_openai_responses_websocket(p, socket))
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                    let request_headers = extract_headers_for_proxy(&headers);
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_openai_responses_websocket(p, socket, request_headers)
+                        })
+                    }
                 }
             }),
         )
@@ -1264,99 +1274,167 @@ async fn handle_openai_responses(
 async fn handle_openai_responses_websocket(
     proxy: std::sync::Arc<tokio::sync::RwLock<LlmApiProxy>>,
     mut socket: axum::extract::ws::WebSocket,
+    upgrade_headers: std::collections::HashMap<String, String>,
 ) {
     use axum::extract::ws::Message;
 
     tracing::info!("WebSocket connection opened for /v1/responses");
 
-    // Wait for the request message from the client
-    let request_body: serde_json::Value = loop {
-        match socket.recv().await {
-            Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
-                Ok(val) => break val,
-                Err(e) => {
-                    tracing::warn!("Invalid JSON in WebSocket message: {}", e);
-                    let _ = socket.send(Message::Close(None)).await;
+    // Process multiple requests on the same WebSocket connection.
+    // Codex sends a warmup request (`generate: false`) first, then the real
+    // turn request on the same connection. Each request is a text message
+    // containing a JSON `{"type": "response.create", ...}` envelope.
+    loop {
+        // Wait for the next request message from the client
+        let request_body: serde_json::Value = loop {
+            match socket.recv().await {
+                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                    Ok(val) => break val,
+                    Err(e) => {
+                        tracing::warn!("Invalid JSON in WebSocket message: {}", e);
+                        let _ = socket.send(Message::Close(None)).await;
+                        return;
+                    }
+                },
+                Some(Ok(Message::Ping(data))) => {
+                    let _ = socket.send(Message::Pong(data)).await;
+                    continue;
+                }
+                Some(Ok(Message::Close(_))) => {
+                    tracing::info!("WebSocket closed by client");
                     return;
                 }
-            },
-            Some(Ok(Message::Ping(data))) => {
-                let _ = socket.send(Message::Pong(data)).await;
-                continue;
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => {
+                    tracing::warn!("WebSocket receive error: {}", e);
+                    return;
+                }
+                None => {
+                    tracing::info!("WebSocket connection ended");
+                    return;
+                }
             }
-            Some(Ok(_)) => continue,
-            Some(Err(e)) => {
-                tracing::warn!("WebSocket receive error: {}", e);
-                return;
-            }
-            None => {
-                tracing::info!("WebSocket closed before request received");
-                return;
-            }
-        }
-    };
+        };
 
-    tracing::info!("Received WebSocket request for OpenAI Responses API");
-    let proxy_guard = proxy.read().await;
+        tracing::info!("Received WebSocket request for OpenAI Responses API");
 
-    let mode = if proxy_guard.is_scenario_mode() {
-        llm_api_proxy::proxy::ProxyMode::Scenario
-    } else {
-        llm_api_proxy::proxy::ProxyMode::Live
-    };
+        // Codex wraps WebSocket messages in {"type": "response.create", ...}.
+        // Unwrap the envelope if present so the scenario player sees the same
+        // payload shape as HTTP POST requests.
+        let payload =
+            if request_body.get("type").and_then(|t| t.as_str()) == Some("response.create") {
+                let mut obj = request_body.clone();
+                if let Some(map) = obj.as_object_mut() {
+                    map.remove("type");
+                    map.remove("client_metadata");
+                }
+                obj
+            } else {
+                request_body.clone()
+            };
 
-    let request_id = format!("req-{}", uuid::Uuid::new_v4());
-    let proxy_request = llm_api_proxy::proxy::ProxyRequest {
-        client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
-        mode,
-        payload: request_body,
-        headers: Default::default(),
-        request_id,
-        streaming: true,
-    };
+        // Handle warmup requests: Codex sends `"generate": false` to pre-warm
+        // the WebSocket connection without expecting a real response.
+        let is_warmup = payload.get("generate").and_then(|v| v.as_bool()) == Some(false);
 
-    match proxy_guard.proxy_request(proxy_request).await {
-        Ok(response) => {
-            // Send SSE events as WebSocket text messages.
-            // The response may contain SSE data (for streaming) or a JSON payload.
-            if let Some(sse_data) = &response.sse_data {
-                // Split SSE data into individual events and extract JSON data payloads.
-                // SSE format is "event: <type>\ndata: <json>\n\n" but WebSocket
-                // clients (e.g. codex) expect raw JSON objects, not SSE framing.
-                for chunk in sse_data.split("\n\n") {
-                    let chunk = chunk.trim();
-                    if chunk.is_empty() {
-                        continue;
-                    }
-                    // Extract the JSON payload from the "data: " line
-                    let json_data =
-                        chunk.lines().find_map(|line| line.strip_prefix("data: ")).unwrap_or(chunk);
-                    if let Err(e) = socket.send(Message::Text(json_data.to_string().into())).await {
-                        tracing::warn!("Failed to send WebSocket message: {}", e);
-                        break;
+        if is_warmup {
+            let response_id = format!("resp-{}", uuid::Uuid::new_v4());
+            let created = serde_json::json!({
+                "type": "response.created",
+                "response": { "id": &response_id, "status": "in_progress" }
+            });
+            let completed = serde_json::json!({
+                "type": "response.completed",
+                "response": {
+                    "id": &response_id,
+                    "status": "completed",
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 0,
+                        "input_tokens_details": { "cached_tokens": 0 },
+                        "output_tokens": 0,
+                        "output_tokens_details": { "reasoning_tokens": 0 },
+                        "total_tokens": 0
                     }
                 }
-            } else {
-                // Non-streaming: send the full response as a single message
-                let json = serde_json::to_string(&response.payload).unwrap_or_default();
-                let _ = socket.send(Message::Text(json.into())).await;
-            }
-        }
-        Err(e) => {
-            tracing::error!("Proxy error in WebSocket handler: {}", e);
-            let error_msg = serde_json::json!({
-                "type": "error",
-                "error": { "message": format!("Proxy error: {}", e) }
             });
             let _ = socket
                 .send(Message::Text(
-                    serde_json::to_string(&error_msg).unwrap_or_default().into(),
+                    serde_json::to_string(&created).unwrap().into(),
                 ))
                 .await;
+            let _ = socket
+                .send(Message::Text(
+                    serde_json::to_string(&completed).unwrap().into(),
+                ))
+                .await;
+            // Don't close -- wait for the next request on this connection
+            continue;
         }
-    }
 
-    let _ = socket.send(Message::Close(None)).await;
+        // Process the request through the proxy. Acquire and release the proxy
+        // lock within a limited scope so it doesn't span the WebSocket send phase.
+        let result = {
+            let proxy_guard = proxy.read().await;
+            let mode = if proxy_guard.is_scenario_mode() {
+                llm_api_proxy::proxy::ProxyMode::Scenario
+            } else {
+                llm_api_proxy::proxy::ProxyMode::Live
+            };
+            let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let proxy_request = llm_api_proxy::proxy::ProxyRequest {
+                client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
+                mode,
+                payload,
+                headers: upgrade_headers.clone(),
+                request_id,
+                streaming: true,
+            };
+            proxy_guard.proxy_request(proxy_request).await
+        };
+
+        match result {
+            Ok(response) => {
+                // Send SSE events as WebSocket text messages.
+                if let Some(sse_data) = &response.sse_data {
+                    for chunk in sse_data.split("\n\n") {
+                        let chunk = chunk.trim();
+                        if chunk.is_empty() {
+                            continue;
+                        }
+                        let json_data = chunk
+                            .lines()
+                            .find_map(|line| line.strip_prefix("data: "))
+                            .unwrap_or(chunk);
+                        if let Err(e) =
+                            socket.send(Message::Text(json_data.to_string().into())).await
+                        {
+                            tracing::warn!("Failed to send WebSocket message: {}", e);
+                            return;
+                        }
+                    }
+                } else {
+                    let json = serde_json::to_string(&response.payload).unwrap_or_default();
+                    let _ = socket.send(Message::Text(json.into())).await;
+                }
+            }
+            Err(e) => {
+                tracing::error!("Proxy error in WebSocket handler: {}", e);
+                let error_msg = serde_json::json!({
+                    "type": "error",
+                    "error": { "message": format!("Proxy error: {}", e) }
+                });
+                let _ = socket
+                    .send(Message::Text(
+                        serde_json::to_string(&error_msg).unwrap_or_default().into(),
+                    ))
+                    .await;
+            }
+        }
+
+        // After sending the response, continue listening for more requests.
+        // Codex may send multiple turns on the same WebSocket connection.
+    }
 }
 
 /// Handle OpenAI responses streaming endpoint with deterministic events

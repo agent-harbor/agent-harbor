@@ -809,32 +809,20 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_QUIET_MODE", "1"),
         ],
         model: None,
-        // Codex connects to the mock server and executes tools successfully
-        // (verified: apply_patch creates files, exec_command runs shell
-        // commands). However, snapshots cannot be triggered because:
-        //
-        // 1. Codex's PostToolUse hooks only fire for shell/exec tools
-        //    (not apply_patch), so a hooks.json in .codex/ only helps
-        //    when the scenario includes exec_command calls.
-        //
-        // 2. Even with exec_command in the scenario, the hook runs
-        //    `ah agent fs snapshot` which requires the AHR recorder to
-        //    have a snapshot provider registered. In the test environment,
-        //    the git provider is set but the hook command may not find
-        //    the `ah` binary or the recorder socket.
-        //
-        // 3. The primary snapshot mechanism for Codex is the command
-        //    trace shim (DYLD_INSERT_LIBRARIES), which is not available
-        //    in the test environment (requires SIP-disabled macOS or
-        //    Linux with LD_PRELOAD support).
-        //
-        // To fully enable: build libah_command_trace_shim.dylib, set up
-        // the session socket, and inject the shim into the test process.
-        // Or: implement Codex PostToolUse hooks for apply_patch.
+        // Codex connects and processes tools via the mock server, and the
+        // command trace shim detects tool process exits. However, shim
+        // snapshots are non-deterministic: the number of direct child
+        // processes varies by run (startup helpers, WebSocket retries, etc.).
+        // Deterministic snapshots require EventFusionBuffer correlation
+        // with LLM API expected events (tool_use_id matching).
+        // Codex connects and processes tools via the mock server, and the
+        // command trace shim detects tool process exits. However, shim
+        // snapshots are non-deterministic (number of direct child processes
+        // varies by run). Needs EventFusionBuffer correlation with LLM API
+        // expected events for deterministic snapshot count.
         skip_reason: Some(
-            "Codex connects to mock server and executes tools, but snapshots \
-             cannot fire: PostToolUse hooks only trigger for shell tools, \
-             and the command trace shim is not available in tests",
+            "shim snapshots non-deterministic; needs EventFusionBuffer correlation \
+             with LLM API expected events for deterministic snapshot count",
         ),
     }
 }

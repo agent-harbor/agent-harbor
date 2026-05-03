@@ -1491,6 +1491,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                 }) => {
                     // Track processes whose parent is the agent
                     let is_direct = agent_pid.is_some() && parent_pid == agent_pid;
+
                     if is_direct {
                         debug!(
                             execution_id = %execution_id,

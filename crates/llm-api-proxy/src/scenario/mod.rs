@@ -1451,17 +1451,21 @@ impl ScenarioSession {
             message: "Empty messages array".to_string(),
         })?;
 
-        // Handle Responses API format where tool results come as "function_call_output" items
+        // Handle Responses API format where tool results come as "function_call_output"
+        // or "custom_tool_call_output" items (Codex uses custom_tool_call for freeform tools
+        // like apply_patch).
         if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
-            // For Responses API, find the last function_call_output item
+            // For Responses API, find the last function_call_output or custom_tool_call_output
             let tool_item = messages
                 .iter()
                 .rev()
                 .find(|item| {
-                    item.get("type").and_then(|t| t.as_str()) == Some("function_call_output")
+                    let t = item.get("type").and_then(|t| t.as_str());
+                    t == Some("function_call_output") || t == Some("custom_tool_call_output")
                 })
                 .ok_or_else(|| Error::Scenario {
-                    message: "No function_call_output found in input".to_string(),
+                    message: "No function_call_output/custom_tool_call_output found in input"
+                        .to_string(),
                 })?;
 
             // Extract the output field
@@ -1671,11 +1675,11 @@ impl ScenarioSession {
                         _ => Ok(AgentExpectation::AssistantResponse),
                     }
                 }
-                Some("function_call_output") => {
+                Some("function_call_output") | Some("custom_tool_call_output") => {
                     // Tool result - agent expects next response
                     Ok(AgentExpectation::NextResponse)
                 }
-                Some("function_call") => {
+                Some("function_call") | Some("custom_tool_call") => {
                     // Function call item - agent expects tool results
                     Ok(AgentExpectation::ToolResults)
                 }

@@ -712,15 +712,10 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("--full-auto");
         }
 
-        // Codex rollout hooks are disabled — they relied on a Codex patch
-        // (--rollout-hook flag) that we no longer maintain. Snapshots for
-        // Codex are now triggered by the command trace shim, which detects
-        // top-level tool execution completion at the syscall level.
-        //
-        // See: specs/Public/AHR-Event-Fusion.md § Snapshot Trigger Policy
-        if config.snapshot_cmd.is_some() {
-            debug!("Codex snapshot hooks disabled; using command trace shim instead");
-        }
+        // Codex does not use hook-based snapshots. Snapshots are triggered
+        // by the command trace shim detecting tool process completion.
+        // The --rollout-hook flag exists but we intentionally don't use it
+        // to keep the snapshot mechanism unified across agents via the shim.
 
         // Add model specification
         let mut model = config.model.as_deref().unwrap_or("gpt-5.2-codex");
