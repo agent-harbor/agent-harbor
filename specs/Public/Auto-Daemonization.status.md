@@ -1050,59 +1050,115 @@ path, snapshot_ref, cleanup_token, host_handle }` where
       task with `remote-server` configured, daemon proxies to the
       mock, the response carries a remote `host_handle` and path.
 
-##### M13e — Remote-mode session-socket tunnel for `show-sandbox-execution`
+##### M13e1 — Refactor: split `show-sandbox-execution` into transport-agnostic protocol + client/server
 
-When `remote-server` is configured, the user's local pane needs
-interactive PTY access to the agent running on a remote executor.
-We already have the right primitive on the agent side: the
-**passthrough recorder** in
-`crates/ah-recorder/src/passthrough_recorder.rs` (used today by the
-ACP terminal/create path) wraps the agent process and exposes a
-per-session UDS that:
+**Prerequisite for M13e2.** Today the session-socket protocol is
+entangled with its UDS transport in two places:
 
-- streams PTY output,
-- accepts keystrokes from any attached follower (multi-follower),
-- forwards terminal resize and final exit code,
-- preserves a configurable backlog (default 5 s post-completion)
-  for late joiners.
+- **Server side** — `crates/ah-recorder/src/passthrough_recorder.rs`:
+  `handle_follower` (around line 289) accepts `UnixStream`s from a
+  `UnixListener`, owns the per-session backlog ring buffer (line
+  170), broadcasts to attached followers, and forwards keystrokes
+  back into the PTY master.
+- **Client side** — `crates/ah-cli/src/show_execution.rs` (112
+  lines): `ShowExecArgs::run` opens
+  `UnixStream::connect(session_socket)` and bridges between local
+  stdio and the stream.
 
-The follower-side primitive is **`ah show-sandbox-execution`**,
-which is already wired up across multiple test suites
-(`acp_recorder_follow.rs`, `acp_terminal_follow.rs`,
-`passthrough_recorder_multi_follower.rs`,
-`acp_session_joining.rs`, `acp_full_relay.rs`). It connects to a
-session socket and bridges its own stdio to the remote PTY.
+Bolting QUIC onto this without first abstracting the transport
+would either (a) ossify the current implicit wire format with two
+divergent code paths (UDS-direct vs. tunneled), or (b) leak QUIC
+specifics into the client. M13e1 separates the protocol from the
+transport so M13e2 (and M13f's predictive echo) can be implemented
+once against a typed abstraction.
 
-M13e's job is to make that session socket reachable through the
-local daemon when the agent runs on a remote executor. **No ssh, no
-mosh, no separate auth** — the QUIC mTLS connection (Multi-OS-Testing
-§_Connectivity Layer_) IS the auth, and the session-socket protocol
-is already designed for our use case.
+**Be careful here.** The wire format isn't fully documented today
+— `passthrough_recorder.rs::handle_follower` and
+`show_execution.rs::run` together define it implicitly. The
+implementation agent must:
 
-This explicitly **replaces** both the prior "passive event-follower"
-sketch and the brief ssh/mosh detour: the existing recorder +
-follower is the right answer; M13e just makes it work across hosts.
+1. Survey both files to enumerate every frame type (PTY output,
+   keystrokes, terminal resize, exit code, backlog request/reply,
+   any keepalive/control), their byte layout, and any ordering
+   invariants.
+2. Lift the format into typed messages **without changing it on
+   the wire** — existing follower binaries and existing
+   integration tests must remain interoperable byte-for-byte.
+3. Define the transport surface as the smallest possible — typically
+   `AsyncRead + AsyncWrite + Unpin + Send + 'static` for connected
+   streams, with a separate `Acceptor`/`Connector` concept for
+   pluggable listen/dial.
 
-- [ ] N5a New control-plane RPC `OpenSessionSocketTunnel
-{ session_id, execution_id } -> bidirectional byte stream`
-      on the local daemon. Resolves the executor that owns the
-      session, opens an HTTP CONNECT through the existing remote
-      `ah serve` over QUIC, and bridges to the remote-side
-      session-socket UDS path (which the remote daemon advertises
-      when the task was created via M13d).
-- [ ] N5b `ah show-sandbox-execution` gains a
-      `--remote-via-daemon` mode. When set, instead of opening the
-      session-socket UDS directly, it opens the M13e/N5a RPC
-      against the local daemon and bridges that stream as the
-      session socket. Existing local-mode code path is unchanged.
-- [ ] N5c TUI's remote-mode pane runs
-      `ah show-sandbox-execution --remote-via-daemon
---session-id=<id> --execution-id=<id>` per M13c/N3d. On the
-      executor side, the agent process is already running under the
-      remote daemon's passthrough recorder; the user gets full
-      interactive PTY bytes, can send keystrokes, and sees the
-      backlog if joining late.
-- [ ] N5d Mock-server integration test: spawn the local
+Sub-milestones:
+
+- [ ] N5a **New crate `crates/ah-passthrough-protocol`** (or a new
+      module under `ah-recorder` if the dep direction works
+      cleaner — `ah-recorder` has no `ah-cli` dep today, so a new
+      sibling crate that both depend on is the safer choice).
+      Defines: - `pub enum FollowerToServer { Keystrokes(Vec<u8>), Resize { cols, rows }, Detach, ... }` - `pub enum ServerToFollower { PtyData(Vec<u8>), Resize { cols, rows }, ExitCode(u32), BacklogReplay { ... }, ... }` - Length-prefixed SSZ framing (consistent with
+      `task_manager_wire.rs` / `control_plane_wire.rs`), with
+      `read_from`/`write_to` helpers parameterized over
+      `AsyncRead`/`AsyncWrite`. - **Round-trip tests for every variant**, plus a
+      compatibility test that decodes a hand-written byte
+      sequence matching the current implicit format and asserts
+      the typed message matches the current behavior. This is
+      the load-bearing test that proves the lift was faithful.
+
+- [ ] N5b **Server-side refactor** in `passthrough_recorder.rs`:
+      `handle_follower` is split into: - `pub async fn serve_follower<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream: S, hub: Arc<SessionHub>)` — accepts an arbitrary connected byte stream, runs the typed protocol against it, multiplexes the hub's broadcast (PTY → follower) and the keystroke channel (follower → PTY). - The existing UDS acceptor loop builds `UnixStream`s and
+      hands them to `serve_follower`. Behavior unchanged. - All 5+ existing follower tests
+      (`acp_recorder_follow.rs`, `acp_terminal_follow.rs`,
+      `passthrough_recorder_multi_follower.rs`,
+      `acp_session_joining.rs`, `acp_full_relay.rs`) pass
+      unchanged.
+
+- [ ] N5c **Client-side refactor** in `show_execution.rs`:
+      `ShowExecArgs::run` is split into: - `pub async fn run_follower<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream: S, stdio: FollowerStdio)` — drives the typed protocol against an arbitrary connected stream, bridges to local PTY/stdio. - `ShowExecArgs::run` itself becomes a thin wrapper that
+      opens the UDS, then calls `run_follower(uds_stream, ...)`. - The mode (UDS vs. future tunneled) is selected by which
+      stream is passed in; the protocol code never knows the
+      difference.
+
+- [ ] N5d **In-memory transport** for tests: a duplex pair
+      (`tokio::io::duplex(...)`) plugged into both `serve_follower`
+      and `run_follower` exercises the full protocol round-trip
+      with no socket at all. At least one test drives a full PTY
+      session over the in-memory transport and asserts keystrokes
+      round-trip, output is delivered in order, exit code arrives,
+      and backlog replay works for late joiners.
+
+- [ ] N5e **No regressions.** Every existing follower test passes
+      byte-for-byte against the refactored implementation. Existing
+      ACP-driven sandbox-execution flows (terminal/create →
+      `show-sandbox-execution`) work end-to-end with no behavioral
+      change. `cargo clippy` and `just test-rust-package
+ah-recorder` / `ah-cli` are clean.
+
+##### M13e2 — Remote-mode session-socket tunnel
+
+**Depends on M13e1.** With the protocol/transport split landed,
+the cross-host tunnel is a small new transport implementation plus
+a control-plane RPC and a CLI flag.
+
+- [ ] N6a **Local-daemon control-plane RPC**
+      `OpenSessionSocketTunnel { session_id, execution_id } ->
+bidirectional byte stream`. Resolves the executor that owns
+      the session (from M13d's `host_handle`), opens an HTTP CONNECT
+      through the existing remote `ah serve` over QUIC, bridges to
+      the remote-side session-socket UDS path (which the remote
+      daemon advertises when the task was created).
+
+- [ ] N6b **Tunnel-stream transport.** A type implementing
+      `AsyncRead + AsyncWrite + Unpin + Send + 'static` over the
+      M13e2/N6a RPC stream. Plugged into M13e1's `run_follower`
+      with no client-side branching.
+
+- [ ] N6c **`ah show-sandbox-execution --remote-via-daemon`** mode.
+      Instead of `UnixStream::connect`, opens N6a against the
+      local daemon and constructs the N6b transport. The
+      M13e1-refactored `run_follower` is called with that stream
+      — protocol code doesn't know it's tunneled.
+
+- [ ] N6d Mock-server integration test: spawn the local
       `ah daemon` with `remote-server` pointing at an in-process
       mock that itself wraps a real `passthrough_recorder` running
       a deterministic child (e.g. `cat`). Run
@@ -1111,7 +1167,8 @@ follower is the right answer; M13e just makes it work across hosts.
       follower's stdin, assert they reach the recorded child;
       assert child output reaches the follower's stdout in order;
       assert exit code propagates.
-- [ ] N5e Multi-follower over the tunnel: a second
+
+- [ ] N6e Multi-follower over the tunnel: a second
       `show-sandbox-execution --remote-via-daemon` attaches to the
       same session, sees the backlog, and both followers receive
       live output (validates the existing multi-follower contract
