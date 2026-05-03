@@ -494,10 +494,11 @@ fn normalize_tool_name(tool_name: &str) -> String {
 
         // Shell execution
         "bash" | "shell" | "execute" | "run" | "exec" | "terminal" | "run_command"
-        | "execute_command" => "bash".to_string(),
+        | "run_shell_command" | "execute_command" => "bash".to_string(),
 
         // Search operations
-        "search" | "grep" | "ripgrep" | "rg" | "find" | "glob" => "search".to_string(),
+        "search" | "grep" | "grep_search" | "ripgrep" | "rg" | "find" | "glob"
+        | "list_directory" | "listdirectory" | "list_dir" | "listdir" => "search".to_string(),
 
         // Keep others as-is (lowercased)
         _ => lower,
@@ -773,7 +774,9 @@ mod tests {
         assert!(!ExpectedEvent::determine_may_modify_fs("Read"));
         assert!(!ExpectedEvent::determine_may_modify_fs("search"));
         assert!(!ExpectedEvent::determine_may_modify_fs("grep"));
+        assert!(!ExpectedEvent::determine_may_modify_fs("grep_search"));
         assert!(!ExpectedEvent::determine_may_modify_fs("glob"));
+        assert!(!ExpectedEvent::determine_may_modify_fs("list_directory"));
         assert!(!ExpectedEvent::determine_may_modify_fs("web_search"));
 
         // Write tools
@@ -787,6 +790,7 @@ mod tests {
         // Shell commands (can modify)
         assert!(ExpectedEvent::determine_may_modify_fs("bash"));
         assert!(ExpectedEvent::determine_may_modify_fs("shell"));
+        assert!(ExpectedEvent::determine_may_modify_fs("run_shell_command"));
         assert!(ExpectedEvent::determine_may_modify_fs("execute"));
 
         // Unknown tools (conservative - assume may modify)

@@ -1011,7 +1011,11 @@ async fn handle_chat_completion(
         Ok(response) => {
             // Extract and broadcast expected events from the response
             if let Some(tx) = &event_tx {
-                extract_and_broadcast_openai_events(&response.payload, &request_id, tx);
+                if let Some(sse_data) = &response.sse_data {
+                    extract_and_broadcast_openai_chat_sse_events(sse_data, &request_id, tx);
+                } else {
+                    extract_and_broadcast_openai_events(&response.payload, &request_id, tx);
+                }
 
                 // Capture full LLM request/response if enabled
                 if capture_all_llm_requests {
@@ -1701,6 +1705,31 @@ fn extract_and_broadcast_openai_events(
     }
 }
 
+/// Extract tool calls from OpenAI Chat Completions SSE data and broadcast as expected events.
+fn extract_and_broadcast_openai_chat_sse_events(
+    sse_data: &str,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+) {
+    for event in llm_api_proxy::expected_events::extract_openai_streaming_sse(sse_data, 0) {
+        let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+
+        if let Err(e) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
+            tracing::warn!(
+                "Failed to broadcast expected event from OpenAI SSE: {:?}",
+                e
+            );
+        } else {
+            tracing::debug!(
+                "Broadcasted expected event from OpenAI SSE: tool={}, id={}, session={}",
+                event.tool_name,
+                event.id,
+                session_id
+            );
+        }
+    }
+}
+
 /// Extract function_call items from OpenAI Responses API SSE data.
 ///
 /// In the Responses API streaming format, function calls appear as
@@ -2144,6 +2173,8 @@ fn extract_and_broadcast_anthropic_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
 
     #[test]
     fn test_sub_agent_tracker_first_request_establishes_main() {
@@ -2152,6 +2183,39 @@ mod tests {
         assert!(result.is_none(), "First request should not emit a boundary");
         assert!(tracker.main_system_prompt_hash.is_some());
         assert!(!tracker.in_sub_agent);
+    }
+
+    #[tokio::test]
+    async fn test_openai_chat_sse_tool_calls_broadcast_expected_events() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let tx = Arc::new(tx);
+        let sse_data = r#"data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_stream_broadcast","type":"function","function":{"name":"run_shell_command","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":\"printf hi > test.txt\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+
+        extract_and_broadcast_openai_chat_sse_events(sse_data, "stream-session", &tx);
+
+        let event = match rx.try_recv().expect("expected streamed tool event") {
+            ExpectedEventRequest::Event(data) => data,
+            other => panic!("expected Event, got {other:?}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "call_stream_broadcast"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_name),
+            "run_shell_command"
+        );
+        assert_eq!(String::from_utf8_lossy(&event.session_id), "stream-session");
+        assert!(event.may_modify_fs);
+        assert!(rx.try_recv().is_err(), "expected exactly one event");
     }
 
     #[test]

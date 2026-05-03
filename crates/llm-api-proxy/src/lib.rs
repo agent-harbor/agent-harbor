@@ -41,6 +41,7 @@ pub use scenario::ScenarioPlayer;
 /// Expected event extraction from LLM responses
 pub use expected_events::{
     StreamingToolCallAccumulator, extract_anthropic_complete, extract_openai_complete,
+    extract_openai_streaming_sse,
 };
 
 /// SSZ notification protocol types and server for expected events

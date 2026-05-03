@@ -412,11 +412,8 @@ impl ScenarioPlayer {
         let agent_type = config_guard.scenario.agent_type.as_deref().unwrap_or("claude");
         let agent_version = config_guard.scenario.agent_version.as_deref().unwrap_or("unknown");
 
-        let agent_type_enum = match agent_type {
-            "claude" => tool_profiles::AgentSoftware::Claude,
-            "codex" => tool_profiles::AgentSoftware::Codex,
-            _ => tool_profiles::AgentSoftware::Claude, // Default to Claude
-        };
+        let agent_type_enum = tool_profiles::AgentSoftware::from_str_flexible(agent_type)
+            .unwrap_or(tool_profiles::AgentSoftware::Claude);
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
 
@@ -675,11 +672,8 @@ impl ScenarioPlayer {
         let agent_type = config_guard.scenario.agent_type.as_deref().unwrap_or("claude");
         let agent_version = config_guard.scenario.agent_version.as_deref().unwrap_or("unknown");
 
-        let agent_type_enum = match agent_type {
-            "claude" => tool_profiles::AgentSoftware::Claude,
-            "codex" => tool_profiles::AgentSoftware::Codex,
-            _ => tool_profiles::AgentSoftware::Claude, // Default to Claude
-        };
+        let agent_type_enum = tool_profiles::AgentSoftware::from_str_flexible(agent_type)
+            .unwrap_or(tool_profiles::AgentSoftware::Claude);
 
         let valid_tools = self.tool_profiles.valid_tools_for_agent_type(agent_type_enum);
 
@@ -3053,6 +3047,48 @@ fn env_flag(name: &str, default: bool) -> bool {
 mod tests {
     use super::*;
     use ah_scenario_format::{Scenario, TaggedTimelineEvent, TimelineEvent};
+    use std::io::Write;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("llm_api_proxy_scenario_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
 
     const MULTI_ROLE_SCENARIO: &str = r#"
 name: multi_role_test
@@ -3315,6 +3351,37 @@ timeline:
             active_sessions: HashMap::new(),
             tool_profiles: Arc::new(tool_profiles::ToolProfiles::new()),
         }
+    }
+
+    #[tokio::test]
+    async fn validate_tool_calls_uses_flexible_agent_type_profiles() {
+        let mut log = TestLog::new("validate_tool_calls_uses_flexible_agent_type_profiles");
+        let player = make_player();
+        {
+            let mut config = player.config.write().await;
+            config.scenario.agent_type = Some("qwen-code".to_string());
+            config.scenario.strict_tools_validation = true;
+        }
+
+        let tool_calls = vec![serde_json::json!({
+            "function": {
+                "name": "run_shell_command"
+            }
+        })];
+        let result = player
+            .validate_tool_calls_with_strict(
+                &tool_calls,
+                &serde_json::json!({"messages": []}),
+                true,
+                &std::collections::HashMap::new(),
+            )
+            .await;
+
+        let _ = writeln!(log.file, "validation_result={result:?}");
+        assert!(
+            result.is_ok(),
+            "Qwen tool calls should validate through the shared flexible agent parser"
+        );
     }
 
     #[test]

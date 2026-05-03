@@ -7,7 +7,7 @@ expression: normalized
   Clippy passes with no warnings. Now I'll dispatch a
   sub-agent to create comprehensive unit tests for the
   validation module.
-
+▶
   collab: SpawnAgent
   codex
   The sub-agent created 15 unit tests and they all pass.

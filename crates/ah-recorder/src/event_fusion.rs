@@ -523,6 +523,7 @@ impl EventFusionBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::SNAPSHOT_NO_EXPECTED_EVENT;
     use crate::format::{
         EVENT_TAG_AGENT_MESSAGE, EVENT_TAG_TOOL_EXECUTION, EVENT_TAG_USER_MESSAGE,
     };
@@ -819,7 +820,7 @@ mod tests {
         assert_eq!(output.records.len(), 2);
         match &output.records[0] {
             Record::Snapshot(snap) => {
-                assert_eq!(snap.expected_event_idx, 0);
+                assert_eq!(snap.expected_event_idx, SNAPSHOT_NO_EXPECTED_EVENT);
                 assert_eq!(snap.label, "unknown-tool");
             }
             other => panic!("Expected Snapshot, got {:?}", other),

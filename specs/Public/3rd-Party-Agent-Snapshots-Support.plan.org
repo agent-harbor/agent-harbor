@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: All milestones complete. Consider additional agent integrations or UX improvements.
+  :next_steps: Qwen non-interactive snapshot-indicator milestone complete; review live interactive Qwen TUI behavior before claiming interactive support.
   :last_updated: 2026-05-03
   :current_milestone: M13
   :END:
@@ -985,7 +985,8 @@
 *** Deliverables
     - [X] Generalized snapshot indicator snapping in =TerminalState= using
           tool marker recognition instead of scenario-specific golden text
-    - [X] Recognize Claude Code, OpenCode, Codex non-interactive, and known
+    - [X] Recognize Claude Code, OpenCode, Codex non-interactive, Qwen
+          non-interactive, and known
           regular Codex TUI tool/activity marker families
     - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
     - [ ] Implement GooseOutputMatcher with patterns for developer__* tools
@@ -1063,6 +1064,74 @@
      - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_print --no-capture=
      - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
      - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_opencode --no-capture=
+     - =just lint-rust=
+     - =prek run=
+
+**** 2026-05-03 Qwen Milestone Verification
+     Qwen Code 0.10.5 is now wired through the =ah-agents= executor path and
+     =ah qwen= no longer falls back to the legacy "not implemented" branch.
+     The verified path is deterministic non-interactive OpenAI-compatible E2E
+     against the mock proxy; this does not claim live interactive Qwen TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/qwen.rs= launches Qwen with an isolated session
+       home, OpenAI-compatible auth/base-url flags and environment, disabled
+       telemetry/onboarding settings, non-interactive prompt mode, and
+       unrestricted approval via =--approval-mode yolo=.
+     - Qwen tool profiles map canonical scenario tools to Qwen 0.10.x native
+       tool names: =write_file=, =read_file=, =run_shell_command=, =edit=,
+       =glob=, =grep_search=.
+     - OpenAI Chat Completions streaming expected events are extracted from SSE
+       frames with =StreamingToolCallAccumulator= and broadcast before tool
+       execution snapshots are accepted.
+     - Qwen snapshots are shim-triggered and expected-event gated. The passing
+       E2E observes three filesystem-modifying tool events and three visible
+       snapshot indicators.
+     - Review tightened generalized behavior after the initial implementation:
+       flexible agent-type tool-call validation is used for scenario profiles,
+       Qwen read-only tool aliases are classified through normal expected-event
+       normalization, snapshot gating rejects duplicate execution IDs without
+       consuming pending expected events, and no-expected-event recorder
+       snapshots assert the documented sentinel value.
+
+     Known limitations:
+     - Qwen native file tools validate absolute paths. The snapshot E2E uses
+       Qwen's shell tool for dynamic workspace-relative file write/edit/verify
+       operations, while unit coverage verifies canonical native read/write/edit
+       tool mappings.
+     - The current coverage is non-interactive Qwen with the mock
+       OpenAI-compatible server. Interactive Qwen terminal behavior remains to
+       be reviewed separately.
+     - File-write shim snapshots remain conservative and expected-event gated;
+       high-volume write events are not used without proxy notifications.
+     - =just test-rust= was attempted after a local disk-space rebuild blocker
+       was resolved. It was later interrupted after broad, non-Qwen failures were
+       captured in =target/nextest/default/junit.xml= (=just test-results=
+       summary: 9701 completed, 9651 passed, 50 failed before interruption;
+       2415 tests were not run because the run was stopped). The captured
+       blockers were outside this Qwen/proxy/snapshot milestone: existing
+       Claude/Codex ACP session-writer and live-client shape failures, OpenCode
+       and Codex live matrix timeouts, AgentFS/FsKit macOS/resource failures
+       including =ENOSPC= under the FsKit cache/mount, docs link validation for
+       =docs/starting-points.md=, and terminal multiplexer tests requiring an
+       interactive iTerm2/kitty/tmux environment. The only expected-event
+       adjacent unit failure was corrected and verified with
+       =just test-rust-package ah-recorder test_correlated_without_expected_event --no-capture=.
+
+     Verification commands:
+     - =cargo build -p ah-cli -p llm-api-proxy=
+     - =just test-rust-package ah-agents test_qwen_prepare_launch_openai_noninteractive_flags --no-capture=
+     - =just test-rust-package llm-api-proxy test_tool_profiles_qwen_mapping --no-capture=
+     - =just test-rust-package llm-api-proxy test_openai_chat_sse_tool_calls_broadcast_expected_events --no-capture=
+     - =just test-rust-package llm-api-proxy test_expected_event_extraction_openai_streaming_sse --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_qwen --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_code --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_print --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_opencode --no-capture=
+     - =just test-rust-package ah-recorder test_correlated_without_expected_event --no-capture=
+     - =just test-rust= (blocked as described above)
      - =just lint-rust=
      - =prek run=
 

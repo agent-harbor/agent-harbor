@@ -181,6 +181,9 @@ pub mod amp;
 // The full AgentExecutor implementation is feature-gated, but credential helpers are always available
 pub mod opencode;
 
+#[cfg(feature = "qwen")]
+pub mod qwen;
+
 // Common types module
 pub mod common;
 
@@ -296,6 +299,11 @@ pub fn opencode() -> opencode::OpenCode {
     opencode::OpenCode::new()
 }
 
+#[cfg(feature = "qwen")]
+pub fn qwen() -> qwen::QwenAgent {
+    qwen::QwenAgent::new()
+}
+
 #[cfg(feature = "amp")]
 pub fn amp() -> amp::AmpAgent {
     amp::AmpAgent::new()
@@ -336,6 +344,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "opencode")]
         "opencode" => Some(Box::new(opencode::OpenCode::new())),
+
+        #[cfg(feature = "qwen")]
+        "qwen" => Some(Box::new(qwen::QwenAgent::new())),
 
         #[cfg(feature = "amp")]
         "amp" => Some(Box::new(amp::AmpAgent::new())),

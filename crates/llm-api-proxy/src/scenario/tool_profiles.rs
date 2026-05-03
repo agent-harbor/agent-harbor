@@ -1151,14 +1151,17 @@ impl ToolProfiles {
 
     /// Initialize Qwen tool mappings.
     ///
-    /// Qwen Code uses OpenAI API format with snake_case tool names:
-    /// `write_file`, `read_file`, `run_command`.
+    /// Qwen Code 0.10.x uses OpenAI API format with snake_case tool names:
+    /// `write_file`, `read_file`, `run_shell_command`, and `edit`.
     fn initialize_qwen_tools(&mut self) {
         let mut qwen_tools = std::collections::HashSet::new();
         qwen_tools.insert("write_file".to_string());
         qwen_tools.insert("read_file".to_string());
-        qwen_tools.insert("run_command".to_string());
-        qwen_tools.insert("edit_file".to_string());
+        qwen_tools.insert("run_shell_command".to_string());
+        qwen_tools.insert("edit".to_string());
+        qwen_tools.insert("glob".to_string());
+        qwen_tools.insert("grep_search".to_string());
+        qwen_tools.insert("list_directory".to_string());
 
         self.valid_tools.insert(AgentSoftware::Qwen, qwen_tools);
 
@@ -1170,8 +1173,8 @@ impl ToolProfiles {
                 name: "write_file".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "file_path".to_string()),
+                    ("file_path".to_string(), "file_path".to_string()),
                     ("text".to_string(), "content".to_string()),
                     ("content".to_string(), "content".to_string()),
                 ]
@@ -1187,8 +1190,11 @@ impl ToolProfiles {
                 name: "read_file".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "absolute_path".to_string()),
+                    ("file_path".to_string(), "absolute_path".to_string()),
+                    ("absolute_path".to_string(), "absolute_path".to_string()),
+                    ("offset".to_string(), "offset".to_string()),
+                    ("limit".to_string(), "limit".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1199,11 +1205,16 @@ impl ToolProfiles {
         qwen_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "run_command".to_string(),
+                name: "run_shell_command".to_string(),
                 direct: true,
                 args_map: [
                     ("cmd".to_string(), "command".to_string()),
                     ("command".to_string(), "command".to_string()),
+                    ("description".to_string(), "description".to_string()),
+                    ("cwd".to_string(), "directory".to_string()),
+                    ("directory".to_string(), "directory".to_string()),
+                    ("timeout".to_string(), "timeout".to_string()),
+                    ("is_background".to_string(), "is_background".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1214,13 +1225,45 @@ impl ToolProfiles {
         qwen_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "edit_file".to_string(),
+                name: "edit".to_string(),
                 direct: true,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
-                    ("file_path".to_string(), "path".to_string()),
+                    ("path".to_string(), "file_path".to_string()),
+                    ("file_path".to_string(), "file_path".to_string()),
                     ("old_string".to_string(), "old_string".to_string()),
                     ("new_string".to_string(), "new_string".to_string()),
+                    ("replace_all".to_string(), "replace_all".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        qwen_mappings.insert(
+            "listDir".to_string(),
+            ToolMapping {
+                name: "glob".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "pattern".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
+        qwen_mappings.insert(
+            "grep".to_string(),
+            ToolMapping {
+                name: "grep_search".to_string(),
+                direct: true,
+                args_map: [
+                    ("pattern".to_string(), "pattern".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                    ("include".to_string(), "include".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1354,5 +1397,96 @@ impl ToolProfiles {
         );
 
         self.tool_mappings.insert(AgentSoftware::Opencode, opencode_mappings);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn string_arg(value: &str) -> serde_yaml::Value {
+        serde_yaml::Value::String(value.to_string())
+    }
+
+    #[test]
+    fn test_tool_profiles_qwen_mapping() {
+        let profiles = ToolProfiles::new();
+
+        assert!(profiles.is_valid_tool(AgentSoftware::Qwen, "write_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Qwen, "read_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Qwen, "run_shell_command"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Qwen, "edit"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Qwen, "glob"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Qwen, "grep_search"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Qwen, "run_command"));
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Qwen, "writeFile", &write_args)
+            .expect("writeFile should map for Qwen");
+        assert_eq!(write.name, "write_file");
+        assert_eq!(
+            write.args.get("file_path"),
+            Some(&string_arg("/workspace/test.txt"))
+        );
+        assert_eq!(write.args.get("content"), Some(&string_arg("hello")));
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("/workspace/test.txt"));
+        let read = profiles
+            .map_tool_call(AgentSoftware::Qwen, "readFile", &read_args)
+            .expect("readFile should map for Qwen");
+        assert_eq!(read.name, "read_file");
+        assert_eq!(
+            read.args.get("absolute_path"),
+            Some(&string_arg("/workspace/test.txt"))
+        );
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));
+        shell_args.insert("cwd".to_string(), string_arg("/workspace"));
+        let shell = profiles
+            .map_tool_call(AgentSoftware::Qwen, "runCmd", &shell_args)
+            .expect("runCmd should map for Qwen");
+        assert_eq!(shell.name, "run_shell_command");
+        assert_eq!(
+            shell.args.get("command"),
+            Some(&string_arg("printf hi > test.txt"))
+        );
+        assert_eq!(shell.args.get("directory"), Some(&string_arg("/workspace")));
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello qwen"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Qwen, "editFile", &edit_args)
+            .expect("editFile should map for Qwen");
+        assert_eq!(edit.name, "edit");
+        assert_eq!(
+            edit.args.get("file_path"),
+            Some(&string_arg("/workspace/test.txt"))
+        );
+
+        let mut list_args = HashMap::new();
+        list_args.insert("pattern".to_string(), string_arg("src/**/*.rs"));
+        list_args.insert("path".to_string(), string_arg("/workspace"));
+        let list = profiles
+            .map_tool_call(AgentSoftware::Qwen, "listDir", &list_args)
+            .expect("listDir should map for Qwen");
+        assert_eq!(list.name, "glob");
+        assert_eq!(list.args.get("pattern"), Some(&string_arg("src/**/*.rs")));
+
+        let mut grep_args = HashMap::new();
+        grep_args.insert("pattern".to_string(), string_arg("hello"));
+        grep_args.insert("path".to_string(), string_arg("/workspace"));
+        grep_args.insert("include".to_string(), string_arg("*.rs"));
+        let grep = profiles
+            .map_tool_call(AgentSoftware::Qwen, "grep", &grep_args)
+            .expect("grep should map for Qwen");
+        assert_eq!(grep.name, "grep_search");
+        assert_eq!(grep.args.get("include"), Some(&string_arg("*.rs")));
     }
 }

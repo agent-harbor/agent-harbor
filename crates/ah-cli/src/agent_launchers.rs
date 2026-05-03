@@ -145,6 +145,11 @@ macro_rules! define_agent_launcher {
                 let (command, args) = build_no_record_command();
                 let session_id = uuid::Uuid::new_v4().to_string();
                 let out_file = compute_ahr_path(Some(&session_id));
+                let repo = self
+                    .common
+                    .cwd
+                    .as_ref()
+                    .map(|cwd| cwd.to_string_lossy().to_string());
 
                 // Agents with native hook support (PostToolUse, plugins) provide
                 // precise snapshot timing. When hooks are available, suppress
@@ -157,7 +162,7 @@ macro_rules! define_agent_launcher {
                     env_vars: Vec::new(),
                     out_file,
                     brotli_q: 4,
-                    repo: None,
+                    repo,
                     cols: None,
                     session_id: Some(session_id),
                     rows: None,

@@ -3,16 +3,18 @@
 
 # Scenario: qwen_all_events
 #
-# Purpose: Minimal scenario exercising Qwen file write for snapshot testing.
+# Purpose: Scenario exercising Qwen shell-backed file writes for snapshot testing.
 #
 # Qwen-specific notes:
 #   - Uses OpenAI API format
-#   - Tools use function names like write_file, read_file, run_command
-#   - No sub-agent dispatch in this minimal scenario
+#   - Qwen's native file tools require absolute paths, but the snapshot
+#     integration test creates a dynamic temporary workspace. This scenario
+#     uses Qwen's run_shell_command tool for portable workspace-relative file
+#     writes while tool_profiles.rs still covers native read/write/edit mapping.
 #   - Canonical tool names used here are mapped by tool_profiles.rs
 
 name: qwen_all_events
-description: 'Minimal scenario exercising file write for snapshot testing'
+description: 'Qwen scenario exercising file write, edit, and verify operations for snapshot testing'
 tags: [e2e, qwen, snapshot-test]
 
 server:
@@ -31,25 +33,47 @@ timeline:
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: "I'll create the file for you."
+            content: "I'll create the file, update it, and verify the contents."
 
-  # Step 3: Agent writes a file (writeFile -> write_file)
+  # Step 3: Agent writes a file through Qwen's shell tool
 
   - agentToolUse:
-      toolName: writeFile
-      toolCallId: qwen-write-test
+      toolName: runCmd
+      toolCallId: qwen-shell-write-test
       args:
-        path: 'test.txt'
-        text: 'hello'
+        cmd: 'printf "%s\n" "hello" > test.txt'
+        description: 'Create test.txt with initial content'
       result: 'Created test.txt'
       status: ok
 
-  # Step 4: Agent responds with summary
+  # Step 4: Agent edits the file through Qwen's shell tool
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: qwen-shell-edit-test
+      args:
+        cmd: 'printf "%s\n" "qwen" >> test.txt'
+        description: 'Append a second line to test.txt'
+      result: 'Updated test.txt'
+      status: ok
+
+  # Step 5: Agent verifies the file through Qwen's shell tool
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: qwen-shell-verify-test
+      args:
+        cmd: 'test "$(cat test.txt)" = "$(printf "%s\n%s" "hello" "qwen")"'
+        description: 'Verify test.txt content'
+      result: 'Verified test.txt'
+      status: ok
+
+  # Step 6: Agent responds with summary
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Done. Created test.txt with content hello.'
+            content: 'Done. Created test.txt and verified the final content.'
 
   - complete: true
 

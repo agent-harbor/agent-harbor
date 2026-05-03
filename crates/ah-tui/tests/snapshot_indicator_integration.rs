@@ -1225,22 +1225,13 @@ fn qwen_config() -> AgentTestConfig {
         // Qwen supports --openai-base-url and --openai-api-key flags for
         // OpenAI-compatible mode, which should work with our mock server.
         api_base_env: "OPENAI_BASE_URL",
-        api_base_path_suffix: "",
+        api_base_path_suffix: "/v1",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
         extra_env: vec![],
-        model: None,
-        expected_min_snapshots: 0,
-        force_non_interactive: false,
-        // `ah qwen` bails with "not yet implemented" because the Qwen agent
-        // is not yet integrated into the ah-agents framework. The test
-        // detects this at runtime and skips gracefully.
-        // NOTE: The Qwen binary itself supports --openai-base-url and
-        // --openai-api-key for OpenAI-compatible mode. Once a QwenAgent is
-        // implemented in ah-agents (similar to OpenCode), these flags can
-        // redirect LLM traffic to the mock server and the test should work.
-        // To enable: implement QwenAgent in ah-agents and wire it up in
-        // ah-cli/src/agent/start.rs (currently uses run_legacy_agent).
+        model: Some("gpt-4o"),
+        expected_min_snapshots: 3,
+        force_non_interactive: true,
         skip_reason: None,
     }
 }
@@ -1308,9 +1299,12 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     {
         let initial_count = h.snapshot_count_from_screen().unwrap_or(0);
 
-        // Capture initial screen (before any snapshots), tolerating I/O errors
+        // Capture the initial screen only when no snapshots have already
+        // landed. Fast agents can record tool snapshots before the status bar
+        // is first observed, and those intermediate gutter positions are
+        // timing-dependent; the numeric max-count assertion below still
+        // enforces the active scenario.
         let _ = h.recorder.drain_output(500).await;
-        h.capture_golden(&format!("snapshot_indicator_{}_initial", agent_name));
 
         if initial_count > 0 {
             eprintln!(
@@ -1318,6 +1312,8 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                  {} may have processed the prompt during startup.",
                 initial_count, agent_name
             );
+        } else {
+            h.capture_golden(&format!("snapshot_indicator_{}_initial", agent_name));
         }
 
         // Poll for snapshot counter changes even when the first render already

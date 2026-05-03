@@ -165,7 +165,10 @@ impl StreamingToolCallAccumulator {
                         }
 
                         // Check if complete - collect data for event creation
-                        if partial.is_ready() && !partial.is_complete {
+                        if !partial.arguments.is_empty()
+                            && partial.is_ready()
+                            && !partial.is_complete
+                        {
                             partial.is_complete = true;
                         }
                     } else if tool_call_chunk.id.is_none() {
@@ -374,6 +377,34 @@ pub fn extract_openai_complete(
                 index += 1;
             }
         }
+    }
+
+    events
+}
+
+/// Extract tool calls from OpenAI Chat Completions SSE data.
+///
+/// Streaming chat completion tool calls arrive as `chat.completion.chunk`
+/// frames where the call ID, function name, and function argument JSON may be
+/// split across multiple `data:` records.
+pub fn extract_openai_streaming_sse(sse_data: &str, start_index: usize) -> Vec<ExpectedEvent> {
+    let mut accumulator = StreamingToolCallAccumulator::with_start_index(start_index);
+    let mut events = Vec::new();
+
+    for line in sse_data.lines() {
+        let Some(data) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            continue;
+        }
+
+        let Ok(chunk) = serde_json::from_str::<openai::CreateChatCompletionStreamResponse>(data)
+        else {
+            continue;
+        };
+        events.extend(accumulator.process_openai_chunk(&chunk));
     }
 
     events
@@ -675,6 +706,63 @@ mod tests {
         assert_eq!(event.tool_name, "read_file");
         assert_eq!(event.args["path"], "main.rs");
         assert_eq!(event.source_format, ApiFormat::OpenAi);
+    }
+
+    /// Test extracting OpenAI chat-completion tool calls from SSE frames.
+    #[test]
+    fn test_expected_event_extraction_openai_streaming_sse() {
+        let sse_data = r#"data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","content":null},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_stream_sse","type":"function","function":{"name":"write_file","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"test.txt\","}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"content\":\"hello\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+
+        let events = extract_openai_streaming_sse(sse_data, 0);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, "call_stream_sse");
+        assert_eq!(events[0].tool_name, "write_file");
+        assert_eq!(events[0].args["path"], "test.txt");
+        assert_eq!(events[0].args["content"], "hello");
+        assert_eq!(events[0].source_format, ApiFormat::OpenAi);
+    }
+
+    /// Test extracting multiple OpenAI chat-completion tool calls from SSE frames.
+    #[test]
+    fn test_expected_event_extraction_openai_streaming_sse_multiple_tools() {
+        let sse_data = r#"data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_shell","type":"function","function":{"name":"run_shell_command","arguments":""}},{"index":1,"id":"call_grep","type":"function","function":{"name":"grep_search","arguments":""}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\":\"cargo test\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"pattern\":\"TODO\",\"path\":\"src\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl-test","object":"chat.completion.chunk","created":1,"model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+
+        let events = extract_openai_streaming_sse(sse_data, 7);
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].id, "call_shell");
+        assert_eq!(events[0].index, 7);
+        assert_eq!(events[0].tool_name, "run_shell_command");
+        assert_eq!(events[0].args["command"], "cargo test");
+        assert!(events[0].may_modify_fs);
+        assert_eq!(events[1].id, "call_grep");
+        assert_eq!(events[1].index, 8);
+        assert_eq!(events[1].tool_name, "grep_search");
+        assert_eq!(events[1].args["pattern"], "TODO");
+        assert!(!events[1].may_modify_fs);
     }
 
     /// Test streaming accumulator with Anthropic events.

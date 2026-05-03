@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -132,6 +132,47 @@ enum EscAction {
     ExitSearch,
     InterruptAgent,
     ExitRecorder,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ShimSnapshotGateDecision {
+    Accepted { pending_remaining: usize },
+    RejectedNoPending,
+    RejectedAlreadySnapshotted,
+}
+
+#[derive(Default)]
+struct ShimSnapshotGate {
+    snapshotted_executions: HashSet<String>,
+}
+
+impl ShimSnapshotGate {
+    fn mark_snapshotted(&mut self, execution_id: &str) {
+        self.snapshotted_executions.insert(execution_id.to_string());
+    }
+
+    fn has_snapshotted(&self, execution_id: &str) -> bool {
+        self.snapshotted_executions.contains(execution_id)
+    }
+
+    fn try_accept_expected(
+        &mut self,
+        execution_id: &str,
+        pending_expected_events: &AtomicUsize,
+    ) -> ShimSnapshotGateDecision {
+        if self.has_snapshotted(execution_id) {
+            return ShimSnapshotGateDecision::RejectedAlreadySnapshotted;
+        }
+
+        let pending = pending_expected_events.load(Ordering::SeqCst);
+        if pending == 0 {
+            return ShimSnapshotGateDecision::RejectedNoPending;
+        }
+
+        let pending_remaining = pending_expected_events.fetch_sub(1, Ordering::SeqCst) - 1;
+        self.mark_snapshotted(execution_id);
+        ShimSnapshotGateDecision::Accepted { pending_remaining }
+    }
 }
 
 /// If the child has produced output recently, treat ESC as an interrupt first.
@@ -1489,6 +1530,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // first IPC snapshot arrives from a hook.
     let hooks_active = Arc::new(std::sync::atomic::AtomicBool::new(args.hooks_available));
     let hooks_active_for_shim = hooks_active.clone();
+    let workspace_root = args
+        .repo
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .and_then(|path| path.canonicalize().ok());
 
     // ── Expected events from LLM proxy (for deterministic shim snapshots) ──
     //
@@ -1643,6 +1690,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
     tokio::spawn(async move {
         let mut direct_children = std::collections::HashSet::<String>::new();
+        let mut snapshot_gate = ShimSnapshotGate::default();
         // Trace log for debugging snapshot acceptance/rejection
         let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
         let write_trace = |msg: &str| {
@@ -1700,6 +1748,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     ..
                 }) => {
                     if direct_children.remove(&execution_id) {
+                        if snapshot_gate.has_snapshotted(&execution_id) {
+                            write_trace(&format!(
+                                "END {} exit={:?} REJECTED(already_snapshotted)",
+                                execution_id, exit_code
+                            ));
+                            continue;
+                        }
+
                         // Suppress shim snapshots when hooks are active.
                         if hooks_active_for_shim.load(std::sync::atomic::Ordering::Relaxed) {
                             write_trace(&format!(
@@ -1711,21 +1767,32 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                         // Gate on expected events counter for determinism.
                         if has_notification_socket {
-                            let pending = pending_expected_for_shim.load(Ordering::SeqCst);
-                            if pending == 0 {
-                                write_trace(&format!(
-                                    "END {} exit={:?} REJECTED(no_pending_expected)",
-                                    execution_id, exit_code
-                                ));
-                                continue;
+                            match snapshot_gate
+                                .try_accept_expected(&execution_id, &pending_expected_for_shim)
+                            {
+                                ShimSnapshotGateDecision::Accepted { pending_remaining } => {
+                                    write_trace(&format!(
+                                        "END {} exit={:?} ACCEPTED(pending_remaining={})",
+                                        execution_id, exit_code, pending_remaining
+                                    ));
+                                }
+                                ShimSnapshotGateDecision::RejectedNoPending => {
+                                    write_trace(&format!(
+                                        "END {} exit={:?} REJECTED(no_pending_expected)",
+                                        execution_id, exit_code
+                                    ));
+                                    continue;
+                                }
+                                ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
+                                    write_trace(&format!(
+                                        "END {} exit={:?} REJECTED(already_snapshotted)",
+                                        execution_id, exit_code
+                                    ));
+                                    continue;
+                                }
                             }
-                            let remaining =
-                                pending_expected_for_shim.fetch_sub(1, Ordering::SeqCst) - 1;
-                            write_trace(&format!(
-                                "END {} exit={:?} ACCEPTED(pending_remaining={})",
-                                execution_id, exit_code, remaining
-                            ));
                         } else {
+                            snapshot_gate.mark_snapshotted(&execution_id);
                             write_trace(&format!(
                                 "END {} exit={:?} ACCEPTED(no_gating)",
                                 execution_id, exit_code
@@ -1736,6 +1803,81 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     } else {
                         // Not a direct child — don't log (too noisy)
                     }
+                }
+                Ok(CoreSessionEvent::FileWrite {
+                    execution_id,
+                    file_path,
+                    bytes_written,
+                    ..
+                }) => {
+                    if hooks_active_for_shim.load(std::sync::atomic::Ordering::Relaxed) {
+                        write_trace(&format!(
+                            "FILE_WRITE path={} bytes={} REJECTED(hooks_active)",
+                            file_path, bytes_written
+                        ));
+                        continue;
+                    }
+
+                    if bytes_written == 0 {
+                        write_trace(&format!(
+                            "FILE_WRITE path={} REJECTED(empty_write)",
+                            file_path
+                        ));
+                        continue;
+                    }
+
+                    let in_workspace = workspace_root.as_ref().is_none_or(|root| {
+                        std::path::Path::new(&file_path)
+                            .canonicalize()
+                            .map(|path| path.starts_with(root))
+                            .unwrap_or_else(|_| std::path::Path::new(&file_path).starts_with(root))
+                    });
+                    if !in_workspace {
+                        write_trace(&format!(
+                            "FILE_WRITE path={} bytes={} REJECTED(outside_workspace)",
+                            file_path, bytes_written
+                        ));
+                        continue;
+                    }
+
+                    // FileWrite events are high-volume. Only use them when the
+                    // LLM proxy has provided expected tool events; the pending
+                    // counter keeps this to one snapshot per filesystem-writing
+                    // tool call and prevents session/log writes from producing
+                    // extra indicators.
+                    if !has_notification_socket {
+                        write_trace(&format!(
+                            "FILE_WRITE path={} bytes={} REJECTED(no_gating)",
+                            file_path, bytes_written
+                        ));
+                        continue;
+                    }
+
+                    match snapshot_gate
+                        .try_accept_expected(&execution_id, &pending_expected_for_shim)
+                    {
+                        ShimSnapshotGateDecision::Accepted { pending_remaining } => {
+                            write_trace(&format!(
+                                "FILE_WRITE path={} bytes={} ACCEPTED(pending_remaining={})",
+                                file_path, bytes_written, pending_remaining
+                            ));
+                        }
+                        ShimSnapshotGateDecision::RejectedNoPending => {
+                            write_trace(&format!(
+                                "FILE_WRITE path={} bytes={} REJECTED(no_pending_expected)",
+                                file_path, bytes_written
+                            ));
+                            continue;
+                        }
+                        ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
+                            write_trace(&format!(
+                                "FILE_WRITE path={} bytes={} REJECTED(already_snapshotted)",
+                                file_path, bytes_written
+                            ));
+                            continue;
+                        }
+                    }
+                    let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
                 }
                 Ok(_) => {
                     // Other event types (CommandChunk) — ignore.
@@ -3412,6 +3554,116 @@ mod esc_action_tests {
                  armed={armed}, exited={exited}, recent={recent}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod shim_snapshot_gate_tests {
+    use super::{ShimSnapshotGate, ShimSnapshotGateDecision};
+    use std::io::Write;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::SystemTime;
+
+    struct TestLog {
+        file: std::fs::File,
+        path: std::path::PathBuf,
+    }
+
+    impl TestLog {
+        fn new(test_name: &str) -> Self {
+            let mut dir = std::env::temp_dir();
+            dir.push("ah_tui_logs");
+            std::fs::create_dir_all(&dir).expect("create log directory");
+
+            let timestamp =
+                SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("valid time");
+            let file_name = format!(
+                "{}_{}_{}.log",
+                test_name,
+                std::process::id(),
+                timestamp.as_nanos()
+            );
+            dir.push(file_name);
+            let file = std::fs::File::create(&dir).expect("create log file");
+            Self { file, path: dir }
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let _ = self.file.flush();
+            if std::thread::panicking() {
+                let size = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gate_accepts_distinct_executions_from_existing_pending_batch() {
+        let mut log = TestLog::new("gate_accepts_distinct_executions_from_existing_pending_batch");
+        let pending = AtomicUsize::new(3);
+        let mut gate = ShimSnapshotGate::default();
+
+        let first = gate.try_accept_expected("exec-1", &pending);
+        let second = gate.try_accept_expected("exec-2", &pending);
+        let third = gate.try_accept_expected("exec-3", &pending);
+
+        let _ = writeln!(
+            log.file,
+            "first={first:?} second={second:?} third={third:?} pending={}",
+            pending.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            first,
+            ShimSnapshotGateDecision::Accepted {
+                pending_remaining: 2
+            }
+        );
+        assert_eq!(
+            second,
+            ShimSnapshotGateDecision::Accepted {
+                pending_remaining: 1
+            }
+        );
+        assert_eq!(
+            third,
+            ShimSnapshotGateDecision::Accepted {
+                pending_remaining: 0
+            }
+        );
+    }
+
+    #[test]
+    fn gate_rejects_duplicate_execution_without_consuming_pending() {
+        let mut log = TestLog::new("gate_rejects_duplicate_execution_without_consuming_pending");
+        let pending = AtomicUsize::new(2);
+        let mut gate = ShimSnapshotGate::default();
+
+        let first = gate.try_accept_expected("exec-1", &pending);
+        let duplicate = gate.try_accept_expected("exec-1", &pending);
+
+        let _ = writeln!(
+            log.file,
+            "first={first:?} duplicate={duplicate:?} pending={}",
+            pending.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            first,
+            ShimSnapshotGateDecision::Accepted {
+                pending_remaining: 1
+            }
+        );
+        assert_eq!(
+            duplicate,
+            ShimSnapshotGateDecision::RejectedAlreadySnapshotted
+        );
+        assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 
