@@ -97,6 +97,24 @@ fn build_no_record_command() -> (String, Vec<String>) {
     (program, env_args)
 }
 
+fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
+    let keys: &[&str] = match agent {
+        AgentSoftware::CursorCli => &[
+            "CURSOR_API_ENDPOINT",
+            "CURSOR_AUTH_TOKEN",
+            "CURSOR_API_KEY",
+            "AH_CURSOR_FORCE_FILE_CREDENTIALS",
+            "AH_CURSOR_FORCE_HTTP1_AGENT",
+            "NODE_OPTIONS",
+        ],
+        _ => &[],
+    };
+
+    keys.iter()
+        .filter_map(|key| std::env::var(key).ok().map(|value| format!("{key}={value}")))
+        .collect()
+}
+
 /// Generate a direct-launcher Args struct for a specific agent.
 macro_rules! define_agent_launcher {
     ($struct_name:ident, $agent:expr, $doc:literal) => {
@@ -159,7 +177,7 @@ macro_rules! define_agent_launcher {
                 let record_args = ah_tui::record::RecordArgs {
                     command,
                     args,
-                    env_vars: Vec::new(),
+                    env_vars: recording_env_vars_for_agent($agent),
                     out_file,
                     brotli_q: 4,
                     repo,
@@ -250,3 +268,73 @@ define_agent_launcher!(
 );
 
 define_agent_launcher!(QwenArgs, AgentSoftware::Qwen, "Launch Qwen Code agent");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct EnvGuard {
+        key: &'static str,
+        old: Option<String>,
+    }
+
+    impl EnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let old = std::env::var(key).ok();
+            #[allow(unused_unsafe)]
+            {
+                std::env::set_var(key, value);
+            }
+            Self { key, old }
+        }
+
+        fn unset(key: &'static str) -> Self {
+            let old = std::env::var(key).ok();
+            #[allow(unused_unsafe)]
+            {
+                std::env::remove_var(key);
+            }
+            Self { key, old }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            #[allow(unused_unsafe)]
+            {
+                if let Some(value) = &self.old {
+                    std::env::set_var(self.key, value);
+                } else {
+                    std::env::remove_var(self.key);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn cursor_recording_forwards_mock_protocol_environment() {
+        let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
+        let _token = EnvGuard::set("CURSOR_AUTH_TOKEN", "test-token");
+        let _force_file = EnvGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
+        let _force_http = EnvGuard::set("AH_CURSOR_FORCE_HTTP1_AGENT", "1");
+        let _node = EnvGuard::unset("NODE_OPTIONS");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::CursorCli);
+
+        assert!(env_vars.contains(&"CURSOR_API_ENDPOINT=http://127.0.0.1:12345".to_string()));
+        assert!(env_vars.contains(&"CURSOR_AUTH_TOKEN=test-token".to_string()));
+        assert!(env_vars.contains(&"AH_CURSOR_FORCE_FILE_CREDENTIALS=1".to_string()));
+        assert!(env_vars.contains(&"AH_CURSOR_FORCE_HTTP1_AGENT=1".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn non_cursor_recording_does_not_forward_cursor_environment() {
+        let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::Codex);
+
+        assert!(env_vars.is_empty());
+    }
+}

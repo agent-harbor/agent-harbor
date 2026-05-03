@@ -1,0 +1,733 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Minimal Cursor CLI Connect/protobuf support for deterministic mock tests.
+//!
+//! Cursor's bundled CLI currently talks to `agent.v1.AgentService/RunSSE` and
+//! `aiserver.v1.BidiService/BidiAppend` using Connect's binary stream framing:
+//! one flag byte, a big-endian u32 payload length, then protobuf bytes. The
+//! helpers here implement only the message fields needed for non-interactive
+//! CLI runs, but they use normal protobuf field parsing/encoding rather than
+//! fixed byte fixtures.
+
+use serde_json::Value as JsonValue;
+use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorWriteCommand {
+    pub exec_id: u32,
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub path: String,
+    pub file_text: String,
+    pub expected_args: JsonValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedBidiAppend {
+    pub request_id: String,
+    pub append_seqno: Option<u64>,
+    pub message: CursorClientMessage,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorClientMessage {
+    RunRequest { prompt: Option<String> },
+    WriteResult(CursorWriteResult),
+    Heartbeat,
+    Other,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorWriteResult {
+    pub exec_id: u32,
+    pub status: CursorWriteResultStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CursorWriteResultStatus {
+    Success { path: Option<String> },
+    Failed { reason: String },
+    Unknown,
+}
+
+impl CursorWriteResultStatus {
+    pub fn is_success(&self) -> bool {
+        matches!(self, Self::Success { .. })
+    }
+
+    pub fn success_path(&self) -> Option<&str> {
+        match self {
+            Self::Success { path } => path.as_deref(),
+            Self::Failed { .. } | Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ProtoField<'a> {
+    number: u32,
+    value: ProtoValue<'a>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ProtoValue<'a> {
+    Varint(u64),
+    LengthDelimited(&'a [u8]),
+    Fixed,
+}
+
+pub fn encode_cursor_model_list(model: &str) -> Vec<u8> {
+    let model_details = encode_model_details(model);
+    let mut out = Vec::new();
+    encode_len_field(&mut out, 1, &model_details);
+    out
+}
+
+pub fn encode_cursor_default_model(model: &str) -> Vec<u8> {
+    let model_details = encode_model_details(model);
+    let mut out = Vec::new();
+    encode_len_field(&mut out, 1, &model_details);
+    out
+}
+
+fn encode_model_details(model: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_string_field(&mut out, 1, model);
+    encode_string_field(&mut out, 3, model);
+    encode_string_field(&mut out, 4, model);
+    encode_string_field(&mut out, 5, model);
+    encode_string_field(&mut out, 6, model);
+    out
+}
+
+pub fn encode_agent_text_delta(text: &str) -> Vec<u8> {
+    let mut text_delta = Vec::new();
+    encode_string_field(&mut text_delta, 1, text);
+
+    let mut interaction_update = Vec::new();
+    encode_len_field(&mut interaction_update, 1, &text_delta);
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 1, &interaction_update);
+    server_message
+}
+
+pub fn encode_agent_turn_ended() -> Vec<u8> {
+    let mut interaction_update = Vec::new();
+    encode_len_field(&mut interaction_update, 14, &[]);
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 1, &interaction_update);
+    server_message
+}
+
+pub fn encode_agent_write_command(command: &CursorWriteCommand) -> Vec<u8> {
+    let mut write_args = Vec::new();
+    encode_string_field(&mut write_args, 1, &command.path);
+    encode_string_field(&mut write_args, 2, &command.file_text);
+    encode_string_field(&mut write_args, 3, &command.tool_call_id);
+    encode_bool_field(&mut write_args, 4, false);
+
+    let mut exec_message = Vec::new();
+    encode_varint_field(&mut exec_message, 1, u64::from(command.exec_id));
+    encode_string_field(
+        &mut exec_message,
+        15,
+        &format!("agent-harbor-{}", command.exec_id),
+    );
+    encode_len_field(&mut exec_message, 3, &write_args);
+
+    let mut server_message = Vec::new();
+    encode_len_field(&mut server_message, 2, &exec_message);
+    server_message
+}
+
+pub fn encode_connect_frame(flags: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(flags);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+pub fn encode_connect_end_stream() -> Vec<u8> {
+    encode_connect_frame(0x02, b"{}")
+}
+
+pub fn parse_bidi_request_id_body(body: &[u8]) -> Option<String> {
+    let payload = first_connect_payload(body).unwrap_or(body);
+    let fields = parse_proto_fields(payload).ok()?;
+    fields.iter().find_map(|field| {
+        if field.number == 1 {
+            field.as_utf8_string()
+        } else {
+            None
+        }
+    })
+}
+
+pub fn parse_bidi_append_request_body(body: &[u8]) -> Result<ParsedBidiAppend, String> {
+    let payload = first_connect_payload(body).unwrap_or(body);
+    parse_bidi_append_request(payload)
+}
+
+fn parse_bidi_append_request(payload: &[u8]) -> Result<ParsedBidiAppend, String> {
+    let fields = parse_proto_fields(payload)?;
+    let mut data_hex = None;
+    let mut request_id = None;
+    let mut append_seqno = None;
+
+    for field in fields {
+        match (field.number, field.value) {
+            (1, ProtoValue::LengthDelimited(bytes)) => {
+                data_hex = std::str::from_utf8(bytes).ok().map(str::to_string);
+            }
+            (2, ProtoValue::LengthDelimited(bytes)) => {
+                request_id = std::str::from_utf8(bytes).ok().map(str::to_string);
+            }
+            (3, ProtoValue::Varint(value)) => append_seqno = Some(value),
+            _ => {}
+        }
+    }
+
+    let data_hex = data_hex.ok_or_else(|| "BidiAppendRequest missing data field".to_string())?;
+    let request_id =
+        request_id.ok_or_else(|| "BidiAppendRequest missing request_id field".to_string())?;
+    let data = decode_hex(&data_hex)?;
+    let message = parse_agent_client_message(&data);
+
+    Ok(ParsedBidiAppend {
+        request_id,
+        append_seqno,
+        message,
+    })
+}
+
+fn parse_agent_client_message(bytes: &[u8]) -> CursorClientMessage {
+    let Ok(fields) = parse_proto_fields(bytes) else {
+        return CursorClientMessage::Other;
+    };
+
+    for field in &fields {
+        if let (1, ProtoValue::LengthDelimited(run_request)) = (field.number, field.value) {
+            return CursorClientMessage::RunRequest {
+                prompt: parse_run_request_prompt(run_request),
+            };
+        }
+    }
+
+    for field in &fields {
+        if let (2, ProtoValue::LengthDelimited(exec_client_message)) = (field.number, field.value) {
+            if let Some(result) = parse_exec_client_message(exec_client_message) {
+                return CursorClientMessage::WriteResult(result);
+            }
+            return CursorClientMessage::Other;
+        }
+    }
+
+    if fields.iter().any(|field| field.number == 7) {
+        CursorClientMessage::Heartbeat
+    } else {
+        CursorClientMessage::Other
+    }
+}
+
+fn parse_run_request_prompt(bytes: &[u8]) -> Option<String> {
+    // Known Cursor shape:
+    // AgentRunRequest.action(2).user_message_action(1).user_message(1).text(1).
+    if let Some(action) = length_field(bytes, 2) {
+        if let Some(user_message_action) = length_field(action, 1) {
+            if let Some(user_message) = length_field(user_message_action, 1) {
+                if let Some(text) = string_field(user_message, 1) {
+                    if !text.trim().is_empty() {
+                        return Some(text);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut strings = Vec::new();
+    collect_printable_strings(bytes, 0, &mut strings);
+    strings
+        .into_iter()
+        .filter(|value| value.trim().len() > 3)
+        .max_by_key(|value| value.len())
+}
+
+fn parse_exec_client_message(bytes: &[u8]) -> Option<CursorWriteResult> {
+    let fields = parse_proto_fields(bytes).ok()?;
+    let exec_id = fields.iter().find_map(|field| {
+        if let (1, ProtoValue::Varint(value)) = (field.number, field.value) {
+            Some(value as u32)
+        } else {
+            None
+        }
+    })?;
+
+    for field in fields {
+        if let (3, ProtoValue::LengthDelimited(write_result)) = (field.number, field.value) {
+            return Some(CursorWriteResult {
+                exec_id,
+                status: parse_write_result(write_result),
+            });
+        }
+    }
+
+    None
+}
+
+fn parse_write_result(bytes: &[u8]) -> CursorWriteResultStatus {
+    let Ok(fields) = parse_proto_fields(bytes) else {
+        return CursorWriteResultStatus::Unknown;
+    };
+
+    for field in &fields {
+        if let (1, ProtoValue::LengthDelimited(success)) = (field.number, field.value) {
+            return CursorWriteResultStatus::Success {
+                path: extract_success_path(success),
+            };
+        }
+    }
+
+    for field in &fields {
+        if matches!(field.number, 3..=6) {
+            return CursorWriteResultStatus::Failed {
+                reason: format!("write_result failure field {}", field.number),
+            };
+        }
+    }
+
+    CursorWriteResultStatus::Unknown
+}
+
+fn extract_success_path(bytes: &[u8]) -> Option<String> {
+    let mut strings = Vec::new();
+    collect_printable_strings(bytes, 0, &mut strings);
+    strings
+        .iter()
+        .find(|value| looks_like_path(value))
+        .cloned()
+        .or_else(|| strings.into_iter().next())
+}
+
+pub fn cursor_write_from_openai_tool_call(
+    tool_call: &JsonValue,
+    exec_id: u32,
+) -> Option<CursorWriteCommand> {
+    let id = tool_call
+        .get("id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("cursor-tool-call")
+        .to_string();
+    let function = tool_call.get("function")?;
+    let raw_name = function.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
+    let args_text = function.get("arguments").and_then(|value| value.as_str()).unwrap_or("{}");
+    let args: JsonValue = serde_json::from_str(args_text).unwrap_or(JsonValue::Null);
+
+    let path = first_string_arg(&args, &["path", "file_path"])?;
+    let file_text = first_string_arg(&args, &["file_text", "content", "text"])
+        .or_else(|| first_string_arg(&args, &["new_string", "new_str"]))?;
+    let supported_write = matches!(
+        raw_name.to_ascii_lowercase().as_str(),
+        "file_editor" | "write_file" | "writefile" | "write" | "create" | "create_file"
+    );
+    if !supported_write {
+        return None;
+    }
+
+    Some(CursorWriteCommand {
+        exec_id,
+        tool_call_id: id,
+        tool_name: "write_file".to_string(),
+        path: path.clone(),
+        file_text: file_text.clone(),
+        expected_args: serde_json::json!({
+            "path": path,
+            "file_text": file_text,
+        }),
+    })
+}
+
+pub fn cursor_paths_match(expected: &str, actual: &str) -> bool {
+    if expected.is_empty() || actual.is_empty() {
+        return false;
+    }
+    if expected == actual {
+        return true;
+    }
+
+    let expected_path = Path::new(expected);
+    let actual_path = Path::new(actual);
+    if expected_path.is_relative() && actual_path.ends_with(expected_path) {
+        return true;
+    }
+
+    false
+}
+
+fn first_string_arg(args: &JsonValue, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        let value = args.get(*key)?;
+        if let Some(text) = value.as_str() {
+            return Some(text.to_string());
+        }
+        if value.is_null() {
+            return None;
+        }
+        serde_json::to_string(value).ok()
+    })
+}
+
+fn first_connect_payload(body: &[u8]) -> Option<&[u8]> {
+    let payloads = parse_connect_payloads(body).ok()?;
+    payloads.into_iter().next()
+}
+
+fn parse_connect_payloads(mut body: &[u8]) -> Result<Vec<&[u8]>, String> {
+    let mut payloads = Vec::new();
+    while !body.is_empty() {
+        if body.len() < 5 {
+            return Err("truncated Connect frame header".to_string());
+        }
+        let flags = body[0];
+        let len = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        body = &body[5..];
+        if body.len() < len {
+            return Err("truncated Connect frame payload".to_string());
+        }
+        let payload = &body[..len];
+        body = &body[len..];
+        if flags == 0x00 {
+            payloads.push(payload);
+        }
+    }
+    Ok(payloads)
+}
+
+fn length_field(bytes: &[u8], number: u32) -> Option<&[u8]> {
+    parse_proto_fields(bytes).ok()?.into_iter().find_map(|field| {
+        if field.number == number {
+            if let ProtoValue::LengthDelimited(value) = field.value {
+                return Some(value);
+            }
+        }
+        None
+    })
+}
+
+fn string_field(bytes: &[u8], number: u32) -> Option<String> {
+    length_field(bytes, number)
+        .and_then(|value| std::str::from_utf8(value).ok().map(str::to_string))
+}
+
+fn collect_printable_strings(bytes: &[u8], depth: usize, out: &mut Vec<String>) {
+    if depth > 8 || bytes.is_empty() {
+        return;
+    }
+
+    if let Ok(fields) = parse_proto_fields(bytes) {
+        for field in fields {
+            if let ProtoValue::LengthDelimited(value) = field.value {
+                if let Ok(text) = std::str::from_utf8(value) {
+                    if is_printable_text(text) {
+                        out.push(text.to_string());
+                    }
+                }
+                collect_printable_strings(value, depth + 1, out);
+            }
+        }
+    }
+}
+
+fn looks_like_path(value: &str) -> bool {
+    value.contains('/') || value.contains('\\') || value.contains('.')
+}
+
+fn is_printable_text(text: &str) -> bool {
+    !text.is_empty() && text.chars().all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn parse_proto_fields(bytes: &[u8]) -> Result<Vec<ProtoField<'_>>, String> {
+    let mut fields = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let tag =
+            read_varint(bytes, &mut cursor).ok_or_else(|| "invalid protobuf tag".to_string())?;
+        if tag == 0 {
+            return Err("protobuf field tag zero".to_string());
+        }
+        let number = (tag >> 3) as u32;
+        let wire_type = (tag & 0x07) as u8;
+        let value = match wire_type {
+            0 => {
+                let value =
+                    read_varint(bytes, &mut cursor).ok_or_else(|| "invalid varint".to_string())?;
+                ProtoValue::Varint(value)
+            }
+            1 => {
+                cursor = cursor.checked_add(8).ok_or_else(|| "fixed64 overflow".to_string())?;
+                if cursor > bytes.len() {
+                    return Err("truncated fixed64".to_string());
+                }
+                ProtoValue::Fixed
+            }
+            2 => {
+                let len = read_varint(bytes, &mut cursor)
+                    .ok_or_else(|| "invalid length-delimited length".to_string())?
+                    as usize;
+                let end = cursor
+                    .checked_add(len)
+                    .ok_or_else(|| "length-delimited overflow".to_string())?;
+                if end > bytes.len() {
+                    return Err("truncated length-delimited field".to_string());
+                }
+                let value = &bytes[cursor..end];
+                cursor = end;
+                ProtoValue::LengthDelimited(value)
+            }
+            5 => {
+                cursor = cursor.checked_add(4).ok_or_else(|| "fixed32 overflow".to_string())?;
+                if cursor > bytes.len() {
+                    return Err("truncated fixed32".to_string());
+                }
+                ProtoValue::Fixed
+            }
+            _ => return Err(format!("unsupported protobuf wire type {wire_type}")),
+        };
+        fields.push(ProtoField { number, value });
+    }
+    Ok(fields)
+}
+
+impl<'a> ProtoField<'a> {
+    fn as_utf8_string(&self) -> Option<String> {
+        match self.value {
+            ProtoValue::LengthDelimited(bytes) => {
+                std::str::from_utf8(bytes).ok().map(str::to_string)
+            }
+            ProtoValue::Varint(_) | ProtoValue::Fixed => None,
+        }
+    }
+}
+
+fn read_varint(bytes: &[u8], cursor: &mut usize) -> Option<u64> {
+    let mut result = 0u64;
+    for shift in (0..64).step_by(7) {
+        let byte = *bytes.get(*cursor)?;
+        *cursor += 1;
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(result);
+        }
+    }
+    None
+}
+
+fn encode_key(out: &mut Vec<u8>, field_number: u32, wire_type: u8) {
+    encode_varint(out, (u64::from(field_number) << 3) | u64::from(wire_type));
+}
+
+fn encode_varint_field(out: &mut Vec<u8>, field_number: u32, value: u64) {
+    encode_key(out, field_number, 0);
+    encode_varint(out, value);
+}
+
+fn encode_bool_field(out: &mut Vec<u8>, field_number: u32, value: bool) {
+    encode_varint_field(out, field_number, u64::from(value));
+}
+
+fn encode_string_field(out: &mut Vec<u8>, field_number: u32, value: &str) {
+    encode_len_field(out, field_number, value.as_bytes());
+}
+
+fn encode_len_field(out: &mut Vec<u8>, field_number: u32, value: &[u8]) {
+    encode_key(out, field_number, 2);
+    encode_varint(out, value.len() as u64);
+    out.extend_from_slice(value);
+}
+
+fn encode_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn decode_hex(value: &str) -> Result<Vec<u8>, String> {
+    let value = value.trim();
+    if !value.len().is_multiple_of(2) {
+        return Err("hex string has odd length".to_string());
+    }
+    let mut out = Vec::with_capacity(value.len() / 2);
+    let bytes = value.as_bytes();
+    for index in (0..bytes.len()).step_by(2) {
+        let high = hex_digit(bytes[index])?;
+        let low = hex_digit(bytes[index + 1])?;
+        out.push((high << 4) | low);
+    }
+    Ok(out)
+}
+
+fn hex_digit(byte: u8) -> Result<u8, String> {
+    match byte {
+        b'0'..=b'9' => Ok(byte - b'0'),
+        b'a'..=b'f' => Ok(byte - b'a' + 10),
+        b'A'..=b'F' => Ok(byte - b'A' + 10),
+        _ => Err(format!("invalid hex digit {}", byte as char)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_test_bidi_append(request_id: &str, message: &[u8]) -> Vec<u8> {
+        let hex = message.iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+        let mut payload = Vec::new();
+        encode_string_field(&mut payload, 1, &hex);
+        encode_string_field(&mut payload, 2, request_id);
+        encode_varint_field(&mut payload, 3, 1);
+        encode_connect_frame(0x00, &payload)
+    }
+
+    fn encode_test_write_success(exec_id: u32, path: &str) -> Vec<u8> {
+        let mut success = Vec::new();
+        encode_string_field(&mut success, 1, path);
+
+        let mut write_result = Vec::new();
+        encode_len_field(&mut write_result, 1, &success);
+
+        let mut exec_client = Vec::new();
+        encode_varint_field(&mut exec_client, 1, u64::from(exec_id));
+        encode_len_field(&mut exec_client, 3, &write_result);
+
+        let mut client_message = Vec::new();
+        encode_len_field(&mut client_message, 2, &exec_client);
+        client_message
+    }
+
+    fn encode_test_write_failure(exec_id: u32) -> Vec<u8> {
+        let mut write_result = Vec::new();
+        encode_len_field(&mut write_result, 5, b"permission denied");
+
+        let mut exec_client = Vec::new();
+        encode_varint_field(&mut exec_client, 1, u64::from(exec_id));
+        encode_len_field(&mut exec_client, 3, &write_result);
+
+        let mut client_message = Vec::new();
+        encode_len_field(&mut client_message, 2, &exec_client);
+        client_message
+    }
+
+    #[test]
+    fn parses_cursor_write_success_from_bidi_append() {
+        let body = encode_test_bidi_append(
+            "cursor-request",
+            &encode_test_write_success(7, "/tmp/work/test.txt"),
+        );
+
+        let parsed = parse_bidi_append_request_body(&body).expect("parse append");
+        assert_eq!(parsed.request_id, "cursor-request");
+        assert_eq!(parsed.append_seqno, Some(1));
+        assert_eq!(
+            parsed.message,
+            CursorClientMessage::WriteResult(CursorWriteResult {
+                exec_id: 7,
+                status: CursorWriteResultStatus::Success {
+                    path: Some("/tmp/work/test.txt".to_string())
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn parses_cursor_write_failure_without_success() {
+        let body = encode_test_bidi_append("cursor-request", &encode_test_write_failure(3));
+
+        let parsed = parse_bidi_append_request_body(&body).expect("parse append");
+        let CursorClientMessage::WriteResult(result) = parsed.message else {
+            panic!("expected write result");
+        };
+        assert_eq!(result.exec_id, 3);
+        assert!(!result.status.is_success());
+    }
+
+    #[test]
+    fn converts_openai_file_editor_tool_to_cursor_write() {
+        let tool_call = serde_json::json!({
+            "id": "cursor-write-test",
+            "type": "function",
+            "function": {
+                "name": "file_editor",
+                "arguments": "{\"path\":\"test.txt\",\"content\":\"hello\"}"
+            }
+        });
+
+        let command = cursor_write_from_openai_tool_call(&tool_call, 1).expect("write command");
+        assert_eq!(command.tool_call_id, "cursor-write-test");
+        assert_eq!(command.tool_name, "write_file");
+        assert_eq!(command.path, "test.txt");
+        assert_eq!(command.file_text, "hello");
+    }
+
+    #[test]
+    fn converts_openai_file_editor_edit_to_cursor_write() {
+        let tool_call = serde_json::json!({
+            "id": "cursor-edit-test",
+            "type": "function",
+            "function": {
+                "name": "file_editor",
+                "arguments": "{\"path\":\"test.txt\",\"old_string\":\"hello\",\"new_string\":\"hello cursor\"}"
+            }
+        });
+
+        let command = cursor_write_from_openai_tool_call(&tool_call, 2).expect("edit command");
+        assert_eq!(command.tool_call_id, "cursor-edit-test");
+        assert_eq!(command.tool_name, "write_file");
+        assert_eq!(command.path, "test.txt");
+        assert_eq!(command.file_text, "hello cursor");
+        assert_eq!(
+            command.expected_args,
+            serde_json::json!({"path": "test.txt", "file_text": "hello cursor"})
+        );
+    }
+
+    #[test]
+    fn does_not_convert_read_only_tool_to_cursor_write() {
+        let tool_call = serde_json::json!({
+            "id": "cursor-read-test",
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "arguments": "{\"path\":\"test.txt\"}"
+            }
+        });
+
+        assert!(cursor_write_from_openai_tool_call(&tool_call, 1).is_none());
+    }
+
+    #[test]
+    fn cursor_path_matching_requires_path_match() {
+        assert!(cursor_paths_match("test.txt", "/tmp/work/test.txt"));
+        assert!(cursor_paths_match(
+            "/tmp/work/test.txt",
+            "/tmp/work/test.txt"
+        ));
+        assert!(!cursor_paths_match("test.txt", "/tmp/work/other.txt"));
+        assert!(!cursor_paths_match("", "/tmp/work/test.txt"));
+    }
+
+    #[test]
+    fn encodes_connect_end_stream_frame() {
+        let frame = encode_connect_end_stream();
+        assert_eq!(frame[0], 0x02);
+        assert_eq!(
+            u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]),
+            2
+        );
+        assert_eq!(&frame[5..], b"{}");
+    }
+}

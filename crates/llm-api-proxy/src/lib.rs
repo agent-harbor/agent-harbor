@@ -5,6 +5,7 @@ pub mod anti_halting;
 pub mod browser_backend;
 pub mod config;
 pub mod converters;
+pub mod cursor_proto;
 pub mod error;
 pub mod expected_events;
 pub mod metrics;

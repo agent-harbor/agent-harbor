@@ -74,6 +74,150 @@ impl CursorAgent {
         }
     }
 
+    fn env_flag(name: &str) -> bool {
+        std::env::var(name)
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    fn append_node_options(cmd: &mut Command, option: String) {
+        let mut node_options = std::env::var("NODE_OPTIONS").unwrap_or_default();
+        if !node_options.split_whitespace().any(|existing| existing == option) {
+            if !node_options.trim().is_empty() {
+                node_options.push(' ');
+            }
+            node_options.push_str(&option);
+        }
+        cmd.env("NODE_OPTIONS", node_options);
+    }
+
+    /// Force Cursor's bundled credential helper to use file credentials.
+    ///
+    /// Cursor's macOS build uses the Keychain for `--auth-token` by default,
+    /// which is unavailable in isolated automated homes. The hidden
+    /// `AH_CURSOR_FORCE_FILE_CREDENTIALS=1` flag is used only by tests/mock
+    /// launches and preloads this tiny Node.js shim before Cursor's bundled CLI
+    /// code runs.
+    fn configure_file_credentials_preload(home_dir: &Path, cmd: &mut Command) -> AgentResult<()> {
+        let cursor_dir = home_dir.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Cursor config directory {:?}: {}",
+                cursor_dir, e
+            ))
+        })?;
+
+        let preload_path = cursor_dir.join("agent-harbor-file-credentials-preload.cjs");
+        std::fs::write(
+            &preload_path,
+            "const os = require(\"node:os\");\nos.platform = () => \"linux\";\n",
+        )
+        .map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Cursor credential preload {:?}: {}",
+                preload_path, e
+            ))
+        })?;
+
+        Self::append_node_options(cmd, format!("--require={}", preload_path.display()));
+        Ok(())
+    }
+
+    /// Write the minimal Cursor CLI config needed for the local mock server.
+    ///
+    /// Cursor's agent stream prefers HTTP/2 unless `network.useHttp1ForAgent`
+    /// is set. The mock server intentionally serves HTTP/1.1, so tests opt in
+    /// with `AH_CURSOR_FORCE_HTTP1_AGENT=1` rather than mutating real user
+    /// Cursor configuration.
+    fn configure_mock_cli_config(home_dir: &Path) -> AgentResult<()> {
+        let cursor_dir = home_dir.join(".cursor");
+        std::fs::create_dir_all(&cursor_dir).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Cursor config directory {:?}: {}",
+                cursor_dir, e
+            ))
+        })?;
+
+        let config_path = cursor_dir.join("cli-config.json");
+        let mut config = std::fs::read_to_string(&config_path)
+            .ok()
+            .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+
+        config.insert("version".to_string(), serde_json::json!(1));
+        config.insert(
+            "approvalMode".to_string(),
+            serde_json::json!("unrestricted"),
+        );
+        config.insert(
+            "hasChangedDefaultModel".to_string(),
+            serde_json::json!(false),
+        );
+
+        let mut permissions = config
+            .remove("permissions")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        permissions
+            .entry("allow".to_string())
+            .or_insert_with(|| serde_json::json!(["Shell(*)"]));
+        permissions.entry("deny".to_string()).or_insert_with(|| serde_json::json!([]));
+        config.insert(
+            "permissions".to_string(),
+            serde_json::Value::Object(permissions),
+        );
+
+        let mut network = config
+            .remove("network")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        network.insert("useHttp1ForAgent".to_string(), serde_json::json!(true));
+        config.insert("network".to_string(), serde_json::Value::Object(network));
+
+        let mut sandbox = config
+            .remove("sandbox")
+            .and_then(|value| value.as_object().cloned())
+            .unwrap_or_default();
+        sandbox.insert("mode".to_string(), serde_json::json!("disabled"));
+        sandbox.insert("networkAccess".to_string(), serde_json::json!("allow_all"));
+        config.insert("sandbox".to_string(), serde_json::Value::Object(sandbox));
+
+        let content =
+            serde_json::to_string_pretty(&serde_json::Value::Object(config)).map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to serialize Cursor CLI config: {}",
+                    e
+                ))
+            })?;
+        Self::write_mock_cli_config_file(&config_path, &content)?;
+
+        let xdg_cursor_dir = home_dir.join(".config").join("cursor");
+        std::fs::create_dir_all(&xdg_cursor_dir).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to create Cursor XDG config directory {:?}: {}",
+                xdg_cursor_dir, e
+            ))
+        })?;
+        Self::write_mock_cli_config_file(&xdg_cursor_dir.join("cli-config.json"), &content)?;
+
+        Ok(())
+    }
+
+    fn write_mock_cli_config_file(path: &Path, content: &str) -> AgentResult<()> {
+        std::fs::write(path, content).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to write Cursor CLI config {:?}: {}",
+                path, e
+            ))
+        })
+    }
+
     /// Set up Cursor CLI configuration for authentication
     async fn setup_auth_config(&self, home_dir: &Path, api_key: Option<&str>) -> AgentResult<()> {
         debug!("Setting up Cursor CLI authentication configuration");
@@ -359,6 +503,7 @@ impl AgentExecutor for CursorAgent {
 
         // Set custom HOME directory
         cmd.env("HOME", &config.home_dir);
+        cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
 
         // Set current directory
         cmd.current_dir(&config.working_dir);
@@ -370,27 +515,55 @@ impl AgentExecutor for CursorAgent {
             || !config.interactive
         {
             cmd.arg("--print");
+            cmd.arg("--trust");
         }
 
-        // Add API key if specified (command-line flag takes precedence over env var)
-        if let Some(api_key) = &config.api_key {
+        let cursor_endpoint =
+            std::env::var("CURSOR_API_ENDPOINT").ok().or_else(|| config.api_server.clone());
+        let auth_token = std::env::var("CURSOR_AUTH_TOKEN")
+            .ok()
+            .or_else(|| cursor_endpoint.as_ref().and(config.api_key.clone()));
+
+        // Add API key/auth token if specified. Cursor's native endpoint mode
+        // expects an auth token; using --api-key still triggers hosted API-key
+        // validation and does not work with the local Connect/protobuf mock.
+        if let Some(auth_token) = &auth_token {
+            cmd.arg("--auth-token").arg(auth_token);
+            cmd.env("CURSOR_AUTH_TOKEN", auth_token);
+        } else if let Some(api_key) = &config.api_key {
             cmd.arg("--api-key").arg(api_key);
         } else if let Ok(env_key) = std::env::var("CURSOR_API_KEY") {
             cmd.env("CURSOR_API_KEY", env_key);
         }
 
         // Forward custom API endpoint if set. Cursor CLI supports --endpoint
-        // and CURSOR_API_ENDPOINT to redirect all API traffic (ConnectRPC/
-        // protobuf) to a custom server. When using --auth-token alongside
-        // --endpoint, API key validation is skipped entirely.
-        if let Ok(endpoint) = std::env::var("CURSOR_API_ENDPOINT") {
-            cmd.arg("--endpoint").arg(&endpoint);
+        // and CURSOR_API_ENDPOINT to redirect API traffic. The agent stream and
+        // repo client also have separate hidden endpoint flags in current
+        // Cursor builds, so pass all three when redirecting to a mock server.
+        if let Some(endpoint) = &cursor_endpoint {
+            cmd.arg("--endpoint").arg(endpoint);
+            cmd.arg("--agent-endpoint").arg(endpoint);
+            cmd.arg("--repo-endpoint").arg(endpoint);
+            cmd.arg("--http-version").arg("1.1");
             cmd.env("CURSOR_API_ENDPOINT", endpoint);
         }
 
         // Add additional environment variables
         for (key, value) in &config.env_vars {
             cmd.env(key, value);
+        }
+
+        let force_file_credentials =
+            Self::env_flag("AH_CURSOR_FORCE_FILE_CREDENTIALS") || auth_token.is_some();
+        if force_file_credentials {
+            Self::configure_file_credentials_preload(&config.home_dir, &mut cmd)?;
+        }
+
+        if Self::env_flag("AH_CURSOR_FORCE_HTTP1_AGENT")
+            || force_file_credentials
+            || cursor_endpoint.is_some()
+        {
+            Self::configure_mock_cli_config(&config.home_dir)?;
         }
 
         // Configure output format based on output_config
@@ -817,6 +990,78 @@ mod tests {
     async fn test_agent_name() {
         let agent = CursorAgent::new();
         assert_eq!(agent.name(), "cursor-cli");
+    }
+
+    /// Verifies mock-endpoint launches use Cursor's native endpoint/auth flags.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_cursor_mock_endpoint_flags() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let endpoint = "http://127.0.0.1:18081";
+        let _endpoint_guard = EnvVarGuard::set("CURSOR_API_ENDPOINT", endpoint);
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "test-token");
+        let _api_guard = EnvVarGuard::remove("CURSOR_API_KEY");
+        let _node_options_guard = EnvVarGuard::remove("NODE_OPTIONS");
+        let _file_creds_guard = EnvVarGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
+        let _http1_guard = EnvVarGuard::set("AH_CURSOR_FORCE_HTTP1_AGENT", "1");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(false)
+            .prompt("Create a file");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(args.contains(&"--print".to_string()));
+        assert!(args.contains(&"--trust".to_string()));
+        assert!(args.windows(2).any(|pair| pair[0] == "--auth-token" && pair[1] == "test-token"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--endpoint" && pair[1] == endpoint));
+        assert!(args.windows(2).any(|pair| pair[0] == "--agent-endpoint" && pair[1] == endpoint));
+        assert!(args.windows(2).any(|pair| pair[0] == "--repo-endpoint" && pair[1] == endpoint));
+        assert!(args.windows(2).any(|pair| pair[0] == "--http-version" && pair[1] == "1.1"));
+
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|value| {
+                    (
+                        key.to_string_lossy().to_string(),
+                        value.to_string_lossy().to_string(),
+                    )
+                })
+            })
+            .collect();
+        let node_options = envs.get("NODE_OPTIONS").expect("NODE_OPTIONS set");
+        assert!(node_options.contains("agent-harbor-file-credentials-preload.cjs"));
+        assert_eq!(
+            envs.get("XDG_CONFIG_HOME").map(String::as_str),
+            Some(temp_dir.path().join(".config").to_string_lossy().as_ref())
+        );
+        assert!(
+            temp_dir
+                .path()
+                .join(".cursor/agent-harbor-file-credentials-preload.cjs")
+                .exists()
+        );
+
+        let cli_config_path = temp_dir.path().join(".cursor/cli-config.json");
+        let cli_config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cli_config_path).unwrap()).unwrap();
+        assert_eq!(cli_config["network"]["useHttp1ForAgent"], true);
+        assert_eq!(cli_config["approvalMode"], "unrestricted");
+        assert_eq!(cli_config["sandbox"]["mode"], "disabled");
+
+        let xdg_cli_config_path = temp_dir.path().join(".config/cursor/cli-config.json");
+        let xdg_cli_config: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(xdg_cli_config_path).unwrap()).unwrap();
+        assert_eq!(xdg_cli_config["network"]["useHttp1ForAgent"], true);
     }
 
     /// Verifies config directory is ~/.cursor under home.

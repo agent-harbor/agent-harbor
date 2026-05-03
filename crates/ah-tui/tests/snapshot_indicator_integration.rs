@@ -1115,36 +1115,22 @@ fn cursor_config() -> AgentTestConfig {
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
         mock_agent_type: "cursor",
-        // Cursor supports CURSOR_API_ENDPOINT and --endpoint to redirect
-        // its API base URL to a custom server. With --auth-token it skips
-        // API key validation and connects directly to the endpoint.
+        // Cursor uses native Connect/protobuf endpoints. The Cursor launch
+        // abstraction maps this endpoint to Cursor's hidden endpoint flags and
+        // the mock server handles the RunSSE/BidiAppend flow.
         api_base_env: "CURSOR_API_ENDPOINT",
         api_base_path_suffix: "",
-        api_key_env: "CURSOR_API_KEY",
+        api_key_env: "CURSOR_AUTH_TOKEN",
         api_key: "test-key-main_agent",
-        extra_env: vec![],
+        extra_env: vec![
+            ("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1"),
+            ("AH_CURSOR_FORCE_HTTP1_AGENT", "1"),
+        ],
         model: None,
-        expected_min_snapshots: 0,
-        shim_trace_validation: None,
-        force_non_interactive: false,
-        // Cursor CLI uses a protobuf/ConnectRPC protocol (aiserver.v1.
-        // AiService with methods like StreamChat, StreamGenerate) over
-        // HTTP/2, not standard OpenAI/Anthropic REST API. The mock server
-        // only handles REST endpoints (/v1/messages, /v1/chat/completions,
-        // /v1/responses).
-        //
-        // With --auth-token + --endpoint, Cursor does skip API key
-        // validation and connects to the custom endpoint, but the mock
-        // server cannot speak the ConnectRPC protobuf protocol that
-        // Cursor expects. Adding Cursor protocol support to the mock
-        // server would require implementing the aiserver.v1.AiService
-        // protobuf service definition.
-        skip_reason: Some(
-            "Cursor CLI uses ConnectRPC/protobuf protocol (aiserver.v1.AiService), \
-             not REST API. The mock server only handles OpenAI/Anthropic REST \
-             endpoints. --auth-token + --endpoint can redirect traffic, but the \
-             mock server cannot speak Cursor's protobuf wire format",
-        ),
+        expected_min_snapshots: 2,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        force_non_interactive: true,
+        skip_reason: None,
     }
 }
 
@@ -2018,6 +2004,30 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 "SKIP: {} agent exited early (not implemented, binary not found, or no output), skipping",
                 agent_name
             );
+            h.shutdown().await;
+            return Ok(());
+        }
+        let has_indicator = TestHarness::has_gutter_indicator_in(&screen);
+        if expected_min_snapshots > 0 && has_indicator {
+            eprintln!(
+                "{} exited before the status bar appeared, but the final screen contains a snapshot gutter indicator",
+                agent_name
+            );
+            h.capture_golden(&format!(
+                "snapshot_indicator_{}_after_{}",
+                agent_name, expected_min_snapshots
+            ));
+            if let Some(validation) = shim_trace_validation {
+                let trace_log_path = h.trace_log_path.as_ref().with_context(|| {
+                    format!("{agent_name} requested shim trace validation without a trace log path")
+                })?;
+                validate_shim_trace_log(
+                    trace_log_path,
+                    expected_min_snapshots,
+                    expected_min_snapshots,
+                    validation,
+                )?;
+            }
             h.shutdown().await;
             return Ok(());
         }

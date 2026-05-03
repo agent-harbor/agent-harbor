@@ -1396,6 +1396,75 @@
        mismatches for =thought=, =tool_use=, and =tool_result=. Hook-generated
        unrelated edits were restored.)
 
+**** 2026-05-03 Cursor Milestone Verification
+     Cursor Agent CLI 2026.02.27-e7d2ef6 is now verified for deterministic
+     non-interactive snapshot-indicator coverage against a mock native
+     Cursor Connect/protobuf endpoint. This does not claim live interactive
+     Cursor TUI support.
+
+     Implementation status:
+     - =crates/ah-agents/src/cursor.rs= launches mock-endpoint
+       non-interactive runs with =--print=, =--trust=, =--auth-token=,
+       =--endpoint=, =--agent-endpoint=, =--repo-endpoint=, and
+       =--http-version 1.1=. Test-only environment flags opt into file-backed
+       credentials and HTTP/1.1 agent traffic without mutating the user's real
+       Cursor configuration.
+     - =crates/ah-cli/src/agent_launchers.rs= forwards only the Cursor mock
+       protocol environment variables into recorded Cursor runs, so other
+       agents do not inherit Cursor-specific endpoint/auth settings.
+     - =llm-api-proxy= now serves the Cursor AgentService/BidiService paths
+       used by the installed CLI and encodes/decodes Connect binary stream
+       frames with protobuf field parsing rather than byte-for-byte fixture
+       matching.
+     - The Cursor mock converts scenario =writeFile= and =editFile= calls through the
+       existing internal OpenAI-shaped scenario engine, then emits native
+       Cursor write commands. Expected events are tagged
+       =ApiFormat::Cursor= and completion boundaries are broadcast only after
+       a successful Cursor write result whose path matches the pending
+       modifying tool.
+     - The recorder uses the shared tool-result snapshot path for Cursor:
+       a snapshot is accepted only when the result id matches a previously
+       observed modifying expected event, and the trace validator proves that
+       no direct-child, =FILE_WRITE=, or terminal-marker fallback snapshot was
+       accepted for this milestone.
+     - The Cursor snapshot E2E is intentionally fast-exit tolerant: Cursor
+       non-interactive output can close before the viewer status bar renders,
+       so the harness accepts the run only when the final screen already
+       contains a gutter indicator and the trace log validates the tool-result
+       snapshot.
+
+     Known limitations:
+     - Coverage is non-interactive Cursor Agent with the mock native
+       Connect/protobuf endpoint. Live interactive Cursor terminal behavior
+       remains to be reviewed separately.
+     - The mock implements the subset of Cursor's native protocol needed for
+       deterministic file-write/edit scenario playback: model discovery, basic
+       dashboard/config probes, AgentService Run/RunSSE, and BidiAppend write
+       results. It is not a complete Cursor backend.
+     - Cursor write-result correlation falls back to matching the pending run
+       exchange by exec id when BidiAppend uses a different request id from
+       RunSSE. This matches the observed CLI behavior in the verified run, but
+       concurrent Cursor runs against the same mock server remain a separate
+       stress case.
+     - No fresh complete =just test-rust= full-suite result is claimed for
+       this Cursor-only milestone.
+
+     Verification commands:
+     - =which cursor-agent && cursor-agent --version && cursor-agent --help=
+       (reported Cursor Agent CLI =2026.02.27-e7d2ef6= and confirmed
+       =--print= / =--trust=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-agents cursor --no-capture= (15 passed)
+     - =just test-rust-package ah-cli cursor_recording --no-capture= (2 passed)
+     - =just test-rust-package ah-core cursor --no-capture= (1 passed)
+     - =just test-rust-package llm-api-proxy cursor --no-capture= (12 passed)
+     - =just test-rust-package llm-api-proxy test_source_format_constants --no-capture= (1 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor --no-capture= (passed with two tool-result snapshots validating create and edit)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on the staged Cursor milestone files)
+
 *** Implementation Details
     *Challenges*:
     - Agent output patterns may change between versions

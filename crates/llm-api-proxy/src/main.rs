@@ -3,6 +3,7 @@
 
 //! LLM API Proxy - Library usage and test server
 
+use axum::body::{Body, Bytes};
 use axum::extract::Path;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -26,7 +27,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::broadcast;
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast};
 use tower_http::cors::CorsLayer;
 
 /// Type alias for the optional expected event notification sender.
@@ -36,6 +37,174 @@ type EventSender = Option<Arc<broadcast::Sender<ExpectedEventRequest>>>;
 
 /// Type alias for the shared sub-agent tracker state.
 type SharedSubAgentTracker = Arc<Mutex<HashMap<String, SubAgentTracker>>>;
+
+type CursorFrameSender = futures::channel::mpsc::Sender<Result<Vec<u8>, std::io::Error>>;
+
+#[derive(Clone)]
+struct CursorMockState {
+    proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>,
+    event_tx: EventSender,
+    exchanges: Arc<AsyncMutex<HashMap<String, Arc<CursorRunExchange>>>>,
+}
+
+#[derive(Default)]
+struct CursorRunExchange {
+    prompt: AsyncMutex<Option<String>>,
+    pending_tools: AsyncMutex<HashMap<u32, PendingCursorTool>>,
+    write_results: AsyncMutex<HashMap<u32, llm_api_proxy::cursor_proto::CursorWriteResult>>,
+    prompt_notify: Notify,
+    result_notify: Notify,
+}
+
+#[derive(Debug, Clone)]
+struct PendingCursorTool {
+    event_index: usize,
+    tool_call_id: String,
+    tool_name: String,
+    path: String,
+    args: serde_json::Value,
+}
+
+impl CursorMockState {
+    fn new(proxy: Arc<tokio::sync::RwLock<LlmApiProxy>>, event_tx: EventSender) -> Self {
+        Self {
+            proxy,
+            event_tx,
+            exchanges: Arc::new(AsyncMutex::new(HashMap::new())),
+        }
+    }
+
+    async fn exchange(&self, request_id: &str) -> Arc<CursorRunExchange> {
+        let mut exchanges = self.exchanges.lock().await;
+        exchanges
+            .entry(request_id.to_string())
+            .or_insert_with(|| Arc::new(CursorRunExchange::default()))
+            .clone()
+    }
+
+    async fn set_prompt(&self, request_id: &str, prompt: Option<String>) {
+        if prompt.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return;
+        }
+        let exchange = self.exchange(request_id).await;
+        *exchange.prompt.lock().await = prompt;
+        exchange.prompt_notify.notify_waiters();
+    }
+
+    async fn wait_for_prompt(&self, request_id: &str, timeout: Duration) -> Option<String> {
+        let exchange = self.exchange(request_id).await;
+        loop {
+            if let Some(prompt) = exchange.prompt.lock().await.clone() {
+                return Some(prompt);
+            }
+            tokio::select! {
+                _ = exchange.prompt_notify.notified() => {}
+                _ = tokio::time::sleep(timeout) => return None,
+            }
+        }
+    }
+
+    async fn insert_pending_tool(
+        &self,
+        request_id: &str,
+        command: &llm_api_proxy::cursor_proto::CursorWriteCommand,
+        event_index: usize,
+    ) {
+        let exchange = self.exchange(request_id).await;
+        exchange.pending_tools.lock().await.insert(
+            command.exec_id,
+            PendingCursorTool {
+                event_index,
+                tool_call_id: command.tool_call_id.clone(),
+                tool_name: command.tool_name.clone(),
+                path: command.path.clone(),
+                args: command.expected_args.clone(),
+            },
+        );
+    }
+
+    async fn record_write_result(
+        &self,
+        request_id: &str,
+        result: llm_api_proxy::cursor_proto::CursorWriteResult,
+    ) {
+        let (target_request_id, exchange, pending) =
+            self.exchange_with_pending_tool(request_id, result.exec_id).await;
+        if let Some(pending) = pending.as_ref() {
+            maybe_broadcast_cursor_tool_result(
+                &target_request_id,
+                pending,
+                &result,
+                &self.event_tx,
+            );
+        }
+        exchange.write_results.lock().await.insert(result.exec_id, result);
+        exchange.result_notify.notify_waiters();
+    }
+
+    async fn exchange_with_pending_tool(
+        &self,
+        request_id: &str,
+        exec_id: u32,
+    ) -> (String, Arc<CursorRunExchange>, Option<PendingCursorTool>) {
+        let exchange = self.exchange(request_id).await;
+        let exact_pending = {
+            let pending_tools = exchange.pending_tools.lock().await;
+            pending_tools.get(&exec_id).cloned()
+        };
+        if let Some(pending) = exact_pending {
+            return (request_id.to_string(), exchange, Some(pending));
+        }
+
+        let candidates: Vec<(String, Arc<CursorRunExchange>)> = self
+            .exchanges
+            .lock()
+            .await
+            .iter()
+            .map(|(request_id, exchange)| (request_id.clone(), exchange.clone()))
+            .collect();
+        for (candidate_id, candidate) in candidates {
+            let pending = {
+                let pending_tools = candidate.pending_tools.lock().await;
+                pending_tools.get(&exec_id).cloned()
+            };
+            if let Some(pending) = pending {
+                tracing::debug!(
+                    append_request_id = request_id,
+                    run_request_id = candidate_id,
+                    exec_id,
+                    "Matched Cursor write result to pending Run exchange by exec id"
+                );
+                return (candidate_id, candidate, Some(pending));
+            }
+        }
+
+        (request_id.to_string(), exchange, None)
+    }
+
+    async fn wait_for_write_result(
+        &self,
+        request_id: &str,
+        exec_id: u32,
+        timeout: Duration,
+    ) -> Option<llm_api_proxy::cursor_proto::CursorWriteResult> {
+        let exchange = self.exchange(request_id).await;
+        loop {
+            if let Some(result) = exchange.write_results.lock().await.remove(&exec_id) {
+                return Some(result);
+            }
+            tokio::select! {
+                _ = exchange.result_notify.notified() => {}
+                _ = tokio::time::sleep(timeout) => return None,
+            }
+        }
+    }
+
+    async fn remove_pending_tool(&self, request_id: &str, exec_id: u32) {
+        let exchange = self.exchange(request_id).await;
+        exchange.pending_tools.lock().await.remove(&exec_id);
+    }
+}
 
 /// Tracks sub-agent context switches by monitoring system prompt changes.
 ///
@@ -565,94 +734,105 @@ async fn run_proxy_server(
     let capture_all_messages = capture_all;
     let tracker_chat = sub_agent_tracker.clone();
     let tracker_messages = sub_agent_tracker.clone();
-    let app = Router::new()
-        .route(
-            "/v1/chat/completions",
-            post(move |headers: HeaderMap, body| {
-                handle_chat_completion(
-                    proxy_for_chat.clone(),
-                    headers,
-                    body,
-                    event_tx_chat.clone(),
-                    capture_all_chat,
-                    tracker_chat.clone(),
-                )
-            }),
-        )
-        .route(
-            "/v1/responses",
-            post(move |headers: HeaderMap, body| {
-                handle_openai_responses(
-                    proxy_for_responses.clone(),
-                    headers,
-                    body,
-                    event_tx_responses.clone(),
-                    capture_all_responses,
-                )
-            })
-            .get({
-                let p = proxy_for_responses_ws.clone();
-                let tx = notification_event_tx.clone();
-                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                    let request_headers = extract_headers_for_proxy(&headers);
-                    let event_tx = tx.clone();
-                    async move {
-                        ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(p, socket, request_headers, event_tx)
-                        })
+    let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
+    let app = add_cursor_routes(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap, body| {
+                    handle_chat_completion(
+                        proxy_for_chat.clone(),
+                        headers,
+                        body,
+                        event_tx_chat.clone(),
+                        capture_all_chat,
+                        tracker_chat.clone(),
+                    )
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |headers: HeaderMap, body| {
+                    handle_openai_responses(
+                        proxy_for_responses.clone(),
+                        headers,
+                        body,
+                        event_tx_responses.clone(),
+                        capture_all_responses,
+                    )
+                })
+                .get({
+                    let p = proxy_for_responses_ws.clone();
+                    let tx = notification_event_tx.clone();
+                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                        let request_headers = extract_headers_for_proxy(&headers);
+                        let event_tx = tx.clone();
+                        async move {
+                            ws.on_upgrade(move |socket| {
+                                handle_openai_responses_websocket(
+                                    p,
+                                    socket,
+                                    request_headers,
+                                    event_tx,
+                                )
+                            })
+                        }
                     }
-                }
-            }),
-        )
-        .route(
-            "/v1/responses/{id}/events",
-            get(move |path| {
-                handle_openai_responses_stream(proxy_for_responses_stream.clone(), path)
-            }),
-        )
-        .route(
-            "/v1/messages",
-            post(move |headers: HeaderMap, body| {
-                handle_anthropic_messages(
-                    proxy_for_messages.clone(),
-                    headers,
-                    body,
-                    event_tx_messages.clone(),
-                    capture_all_messages,
-                    tracker_messages.clone(),
-                )
-            }),
-        )
-        .route(
-            "/v1beta/models/{model_method}",
-            post(move |path: Path<String>, headers: HeaderMap, body| {
-                handle_gemini_generate_content(
-                    proxy_for_gemini.clone(),
-                    path,
-                    headers,
-                    body,
-                    event_tx_gemini.clone(),
-                )
-            }),
-        )
-        .route(
-            "/v1/models",
-            get(move |headers: HeaderMap| handle_list_models(proxy_for_models.clone(), headers)),
-        )
-        .route(
-            "/prepare-session",
-            post(move |body| handle_prepare_session(proxy_for_prepare_session.clone(), body)),
-        )
-        .route(
-            "/end-session",
-            post(move |body| handle_end_session(proxy_for_end_session.clone(), body)),
-        )
-        .route("/health", axum::routing::get(|| async { "OK" }))
-        .fallback(|req: axum::http::Request<axum::body::Body>| async move {
-            tracing::warn!("Unhandled request path: {}", req.uri());
-            (axum::http::StatusCode::NOT_FOUND, "Not Found")
-        })
-        .layer(CorsLayer::permissive());
+                }),
+            )
+            .route(
+                "/v1/responses/{id}/events",
+                get(move |path| {
+                    handle_openai_responses_stream(proxy_for_responses_stream.clone(), path)
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(move |headers: HeaderMap, body| {
+                    handle_anthropic_messages(
+                        proxy_for_messages.clone(),
+                        headers,
+                        body,
+                        event_tx_messages.clone(),
+                        capture_all_messages,
+                        tracker_messages.clone(),
+                    )
+                }),
+            )
+            .route(
+                "/v1beta/models/{model_method}",
+                post(move |path: Path<String>, headers: HeaderMap, body| {
+                    handle_gemini_generate_content(
+                        proxy_for_gemini.clone(),
+                        path,
+                        headers,
+                        body,
+                        event_tx_gemini.clone(),
+                    )
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    handle_list_models(proxy_for_models.clone(), headers)
+                }),
+            )
+            .route(
+                "/prepare-session",
+                post(move |body| handle_prepare_session(proxy_for_prepare_session.clone(), body)),
+            )
+            .route(
+                "/end-session",
+                post(move |body| handle_end_session(proxy_for_end_session.clone(), body)),
+            )
+            .route("/health", axum::routing::get(|| async { "OK" }))
+            .fallback(|req: axum::http::Request<axum::body::Body>| async move {
+                tracing::warn!("Unhandled request path: {}", req.uri());
+                (axum::http::StatusCode::NOT_FOUND, "Not Found")
+            })
+            .layer(CorsLayer::permissive()),
+        cursor_state,
+    );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -794,86 +974,97 @@ async fn run_test_server(
     let event_tx_responses = notification_event_tx.clone();
     let event_tx_messages = notification_event_tx.clone();
     let event_tx_gemini = notification_event_tx.clone();
-    let app = Router::new()
-        .route(
-            "/v1/chat/completions",
-            post(move |headers: HeaderMap, body| {
-                handle_chat_completion(
-                    proxy_for_chat.clone(),
-                    headers,
-                    body,
-                    event_tx_chat.clone(),
-                    false,
-                    None,
-                )
-            }),
-        )
-        .route(
-            "/v1/responses",
-            post(move |headers: HeaderMap, body| {
-                handle_openai_responses(
-                    proxy_for_responses.clone(),
-                    headers,
-                    body,
-                    event_tx_responses.clone(),
-                    false,
-                )
-            })
-            .get({
-                let p = proxy_for_responses_ws.clone();
-                let tx = notification_event_tx.clone();
-                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                    let request_headers = extract_headers_for_proxy(&headers);
-                    let event_tx = tx.clone();
-                    async move {
-                        ws.on_upgrade(move |socket| {
-                            handle_openai_responses_websocket(p, socket, request_headers, event_tx)
-                        })
+    let cursor_state = CursorMockState::new(proxy.clone(), notification_event_tx.clone());
+    let app = add_cursor_routes(
+        Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |headers: HeaderMap, body| {
+                    handle_chat_completion(
+                        proxy_for_chat.clone(),
+                        headers,
+                        body,
+                        event_tx_chat.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            .route(
+                "/v1/responses",
+                post(move |headers: HeaderMap, body| {
+                    handle_openai_responses(
+                        proxy_for_responses.clone(),
+                        headers,
+                        body,
+                        event_tx_responses.clone(),
+                        false,
+                    )
+                })
+                .get({
+                    let p = proxy_for_responses_ws.clone();
+                    let tx = notification_event_tx.clone();
+                    move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                        let request_headers = extract_headers_for_proxy(&headers);
+                        let event_tx = tx.clone();
+                        async move {
+                            ws.on_upgrade(move |socket| {
+                                handle_openai_responses_websocket(
+                                    p,
+                                    socket,
+                                    request_headers,
+                                    event_tx,
+                                )
+                            })
+                        }
                     }
-                }
-            }),
-        )
-        .route(
-            "/v1/responses/{id}/events",
-            get(move |path| {
-                handle_openai_responses_stream(proxy_for_responses_stream.clone(), path)
-            }),
-        )
-        .route(
-            "/v1/messages",
-            post(move |headers: HeaderMap, body| {
-                handle_anthropic_messages(
-                    proxy_for_messages.clone(),
-                    headers,
-                    body,
-                    event_tx_messages.clone(),
-                    false,
-                    None,
-                )
-            }),
-        )
-        .route(
-            "/v1beta/models/{model_method}",
-            post(move |path: Path<String>, headers: HeaderMap, body| {
-                handle_gemini_generate_content(
-                    proxy_for_gemini.clone(),
-                    path,
-                    headers,
-                    body,
-                    event_tx_gemini.clone(),
-                )
-            }),
-        )
-        .route(
-            "/v1/models",
-            get(move |headers: HeaderMap| handle_list_models(proxy_for_models.clone(), headers)),
-        )
-        .route("/health", axum::routing::get(|| async { "OK" }))
-        .fallback(|req: axum::http::Request<axum::body::Body>| async move {
-            tracing::warn!("Unhandled request path: {}", req.uri());
-            (axum::http::StatusCode::NOT_FOUND, "Not Found")
-        })
-        .layer(CorsLayer::permissive());
+                }),
+            )
+            .route(
+                "/v1/responses/{id}/events",
+                get(move |path| {
+                    handle_openai_responses_stream(proxy_for_responses_stream.clone(), path)
+                }),
+            )
+            .route(
+                "/v1/messages",
+                post(move |headers: HeaderMap, body| {
+                    handle_anthropic_messages(
+                        proxy_for_messages.clone(),
+                        headers,
+                        body,
+                        event_tx_messages.clone(),
+                        false,
+                        None,
+                    )
+                }),
+            )
+            .route(
+                "/v1beta/models/{model_method}",
+                post(move |path: Path<String>, headers: HeaderMap, body| {
+                    handle_gemini_generate_content(
+                        proxy_for_gemini.clone(),
+                        path,
+                        headers,
+                        body,
+                        event_tx_gemini.clone(),
+                    )
+                }),
+            )
+            .route(
+                "/v1/models",
+                get(move |headers: HeaderMap| {
+                    handle_list_models(proxy_for_models.clone(), headers)
+                }),
+            )
+            .route("/health", axum::routing::get(|| async { "OK" }))
+            .fallback(|req: axum::http::Request<axum::body::Body>| async move {
+                tracing::warn!("Unhandled request path: {}", req.uri());
+                (axum::http::StatusCode::NOT_FOUND, "Not Found")
+            })
+            .layer(CorsLayer::permissive()),
+        cursor_state,
+    );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -947,6 +1138,423 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
 
     // Regular JSON response
     axum::response::Json(response.payload).into_response()
+}
+
+fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
+    let run_state = state.clone();
+    let run_unary_state = state.clone();
+    let append_state = state;
+
+    app.route(
+        "/aiserver.v1.DashboardService/GetMe",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.DashboardService/GetUserPrivacyMode",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.ServerConfigService/GetServerConfig",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.DashboardService/GetTeamAdminSettingsOrEmptyIfNotInTeam",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.DashboardService/GetTeamReposOrEmptyIfNotInTeam",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.DashboardService/GetCliDownloadUrl",
+        post(handle_cursor_empty_proto),
+    )
+    .route(
+        "/aiserver.v1.AiService/GetUsableModels",
+        post(handle_cursor_get_usable_models),
+    )
+    .route(
+        "/aiserver.v1.AiService/GetDefaultModelForCli",
+        post(handle_cursor_get_default_model),
+    )
+    .route(
+        "/aiserver.v1.AnalyticsService/TrackEvents",
+        post(handle_cursor_analytics_json),
+    )
+    .route(
+        "/aiserver.v1.AnalyticsService/SubmitLogs",
+        post(handle_cursor_analytics_json),
+    )
+    .route(
+        "/agent.v1.AgentService/RunSSE",
+        post(move |headers: HeaderMap, body: Bytes| {
+            handle_cursor_run_sse(run_state.clone(), headers, body)
+        }),
+    )
+    .route(
+        "/agent.v1.AgentService/Run",
+        post(move |headers: HeaderMap, body: Bytes| {
+            handle_cursor_run_sse(run_unary_state.clone(), headers, body)
+        }),
+    )
+    .route(
+        "/aiserver.v1.BidiService/BidiAppend",
+        post(move |body: Bytes| handle_cursor_bidi_append(append_state.clone(), body)),
+    )
+}
+
+async fn handle_cursor_empty_proto() -> Response {
+    cursor_proto_response(Vec::new())
+}
+
+async fn handle_cursor_get_usable_models() -> Response {
+    cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_model_list(
+        "gpt-4o",
+    ))
+}
+
+async fn handle_cursor_get_default_model() -> Response {
+    cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_default_model(
+        "gpt-4o",
+    ))
+}
+
+async fn handle_cursor_analytics_json() -> Response {
+    axum::response::Json(serde_json::json!({})).into_response()
+}
+
+async fn handle_cursor_bidi_append(state: CursorMockState, body: Bytes) -> Response {
+    match llm_api_proxy::cursor_proto::parse_bidi_append_request_body(&body) {
+        Ok(append) => {
+            match append.message {
+                llm_api_proxy::cursor_proto::CursorClientMessage::RunRequest { prompt } => {
+                    state.set_prompt(&append.request_id, prompt).await;
+                }
+                llm_api_proxy::cursor_proto::CursorClientMessage::WriteResult(result) => {
+                    state.record_write_result(&append.request_id, result).await;
+                }
+                llm_api_proxy::cursor_proto::CursorClientMessage::Heartbeat
+                | llm_api_proxy::cursor_proto::CursorClientMessage::Other => {}
+            }
+            cursor_proto_response(Vec::new())
+        }
+        Err(error) => {
+            tracing::warn!("Failed to parse Cursor BidiAppend request: {}", error);
+            cursor_proto_response(Vec::new())
+        }
+    }
+}
+
+async fn handle_cursor_run_sse(
+    state: CursorMockState,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let request_id = llm_api_proxy::cursor_proto::parse_bidi_request_id_body(&body)
+        .unwrap_or_else(|| format!("cursor-{}", uuid::Uuid::new_v4()));
+    tracing::info!("Received Cursor RunSSE request: {}", request_id);
+
+    let request_headers = extract_headers_for_proxy(&headers);
+    let (mut tx, rx) = futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(32);
+    let stream_state = state.clone();
+    let stream_request_id = request_id.clone();
+    tokio::spawn(async move {
+        use futures::SinkExt;
+
+        if let Err(error) = drive_cursor_run_sse(
+            stream_state,
+            stream_request_id.clone(),
+            request_headers,
+            &mut tx,
+        )
+        .await
+        {
+            tracing::error!(
+                request_id = %stream_request_id,
+                "Cursor RunSSE stream failed: {}",
+                error
+            );
+        }
+
+        let _ = tx.send(Ok(llm_api_proxy::cursor_proto::encode_connect_end_stream())).await;
+    });
+
+    cursor_connect_stream_response(rx)
+}
+
+async fn drive_cursor_run_sse(
+    state: CursorMockState,
+    request_id: String,
+    request_headers: HashMap<String, String>,
+    tx: &mut CursorFrameSender,
+) -> Result<(), String> {
+    let prompt = state
+        .wait_for_prompt(&request_id, Duration::from_secs(5))
+        .await
+        .unwrap_or_else(|| "continue".to_string());
+
+    let initial_payload = serde_json::json!({
+        "model": "gpt-4o",
+        "messages": [{
+            "role": "user",
+            "content": prompt,
+        }],
+    });
+
+    let mut response =
+        match cursor_proxy_openai_request(&state, request_headers.clone(), initial_payload).await {
+            Ok(response) => response,
+            Err(error) => return Err(format!("Cursor scenario error: {error}")),
+        };
+
+    let mut exec_id = 1u32;
+    let mut event_index = 0usize;
+
+    for _turn in 0..16 {
+        let (assistant_text, tool_calls) = openai_response_message_parts(&response.payload);
+        if !assistant_text.is_empty() {
+            send_cursor_message(
+                tx,
+                llm_api_proxy::cursor_proto::encode_agent_text_delta(&assistant_text),
+            )
+            .await?;
+        }
+
+        if tool_calls.is_empty() {
+            send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await?;
+            return Ok(());
+        }
+
+        let mut advanced_after_tool = false;
+        for tool_call in tool_calls {
+            let Some(command) = llm_api_proxy::cursor_proto::cursor_write_from_openai_tool_call(
+                &tool_call, exec_id,
+            ) else {
+                tracing::warn!("Cursor mock cannot translate tool call: {}", tool_call);
+                continue;
+            };
+
+            state.insert_pending_tool(&request_id, &command, event_index).await;
+            broadcast_cursor_expected_event(&request_id, &command, event_index, &state.event_tx);
+            send_cursor_message(
+                tx,
+                llm_api_proxy::cursor_proto::encode_agent_write_command(&command),
+            )
+            .await?;
+
+            let Some(result) = state
+                .wait_for_write_result(&request_id, command.exec_id, Duration::from_secs(30))
+                .await
+            else {
+                return Err(format!(
+                    "Timed out waiting for Cursor write result id={}",
+                    command.exec_id
+                ));
+            };
+
+            let result_path = result.status.success_path().unwrap_or("");
+            if !result.status.is_success()
+                || !llm_api_proxy::cursor_proto::cursor_paths_match(&command.path, result_path)
+            {
+                return Err(format!(
+                    "Cursor write result did not complete expected path: id={} expected={} actual={} status={:?}",
+                    command.exec_id, command.path, result_path, result.status
+                ));
+            }
+            state.remove_pending_tool(&request_id, command.exec_id).await;
+
+            let tool_result_payload = serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [{
+                    "role": "tool",
+                    "tool_call_id": command.tool_call_id,
+                    "content": format!("Created {}", command.path),
+                }],
+            });
+            response = match cursor_proxy_openai_request(
+                &state,
+                request_headers.clone(),
+                tool_result_payload,
+            )
+            .await
+            {
+                Ok(response) => response,
+                Err(error) => {
+                    return Err(format!("Cursor tool-result scenario error: {error}"));
+                }
+            };
+            advanced_after_tool = true;
+            exec_id += 1;
+            event_index += 1;
+        }
+
+        if !advanced_after_tool {
+            send_cursor_message(tx, llm_api_proxy::cursor_proto::encode_agent_turn_ended()).await?;
+            return Ok(());
+        }
+    }
+
+    Err("Cursor mock exceeded maximum scenario turns".to_string())
+}
+
+async fn send_cursor_message(tx: &mut CursorFrameSender, payload: Vec<u8>) -> Result<(), String> {
+    use futures::SinkExt;
+
+    tx.send(Ok(llm_api_proxy::cursor_proto::encode_connect_frame(
+        0x00, &payload,
+    )))
+    .await
+    .map_err(|_| "Cursor client closed RunSSE stream".to_string())
+}
+
+async fn cursor_proxy_openai_request(
+    state: &CursorMockState,
+    headers: HashMap<String, String>,
+    payload: serde_json::Value,
+) -> llm_api_proxy::Result<ProxyResponse> {
+    let proxy_guard = state.proxy.read().await;
+    let mode = if proxy_guard.is_scenario_mode() {
+        llm_api_proxy::proxy::ProxyMode::Scenario
+    } else {
+        llm_api_proxy::proxy::ProxyMode::Live
+    };
+
+    proxy_guard
+        .proxy_request(llm_api_proxy::proxy::ProxyRequest {
+            client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
+            mode,
+            payload,
+            headers,
+            request_id: format!("cursor-{}", uuid::Uuid::new_v4()),
+            streaming: false,
+        })
+        .await
+}
+
+fn openai_response_message_parts(payload: &serde_json::Value) -> (String, Vec<serde_json::Value>) {
+    let Some(message) = payload
+        .get("choices")
+        .and_then(|choices| choices.as_array())
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+    else {
+        return (String::new(), Vec::new());
+    };
+
+    let assistant_text = match message.get("content") {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(|text| text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    };
+    let tool_calls = message
+        .get("tool_calls")
+        .and_then(|tool_calls| tool_calls.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    (assistant_text, tool_calls)
+}
+
+fn broadcast_cursor_expected_event(
+    session_id: &str,
+    command: &llm_api_proxy::cursor_proto::CursorWriteCommand,
+    event_index: usize,
+    event_tx: &EventSender,
+) {
+    let Some(tx) = event_tx else {
+        return;
+    };
+    let event = ah_core::expected_events::ExpectedEvent::new(
+        command.tool_call_id.clone(),
+        event_index,
+        command.tool_name.clone(),
+        command.expected_args.clone(),
+        ah_core::expected_events::ApiFormat::Cursor,
+    );
+    let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+    if let Err(error) = llm_api_proxy::notification_socket::send_expected_event(tx, event_data) {
+        tracing::warn!("Failed to broadcast Cursor expected event: {:?}", error);
+    } else {
+        tracing::debug!(
+            "Broadcasted Cursor expected event: tool={}, id={}, session={}",
+            event.tool_name,
+            event.id,
+            session_id
+        );
+    }
+}
+
+fn maybe_broadcast_cursor_tool_result(
+    session_id: &str,
+    pending: &PendingCursorTool,
+    result: &llm_api_proxy::cursor_proto::CursorWriteResult,
+    event_tx: &EventSender,
+) {
+    let Some(tx) = event_tx else {
+        return;
+    };
+    let Some(result_path) = result.status.success_path() else {
+        tracing::debug!(
+            "Ignoring non-success Cursor write result for id={}: {:?}",
+            pending.tool_call_id,
+            result.status
+        );
+        return;
+    };
+    if !llm_api_proxy::cursor_proto::cursor_paths_match(&pending.path, result_path) {
+        tracing::warn!(
+            "Ignoring Cursor write result with mismatched path: id={} expected={} actual={}",
+            pending.tool_call_id,
+            pending.path,
+            result_path
+        );
+        return;
+    }
+
+    let event = ah_core::expected_events::ExpectedEvent::new(
+        pending.tool_call_id.clone(),
+        pending.event_index,
+        pending.tool_name.clone(),
+        pending.args.clone(),
+        ah_core::expected_events::ApiFormat::Cursor,
+    );
+    let event_data = ExpectedEventData::from_expected_event(&event, session_id);
+    if let Err(error) = llm_api_proxy::notification_socket::send_tool_result_event(tx, event_data) {
+        tracing::warn!("Failed to broadcast Cursor tool-result event: {:?}", error);
+    } else {
+        tracing::debug!(
+            "Broadcasted Cursor tool-result event: tool={}, id={}, session={}",
+            event.tool_name,
+            event.id,
+            session_id
+        );
+    }
+}
+
+fn cursor_proto_response(bytes: Vec<u8>) -> Response {
+    use axum::http::header;
+    Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/proto")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+fn cursor_connect_stream_response(
+    rx: futures::channel::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+) -> Response {
+    use axum::http::header;
+
+    Response::builder()
+        .status(axum::http::StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/connect+proto")
+        .header("connect-protocol-version", "1")
+        .body(Body::from_stream(rx))
+        .unwrap()
 }
 
 /// Convert Axum HeaderMap to HashMap for use in ProxyRequest.
@@ -3146,6 +3754,272 @@ data: [DONE]
         assert_eq!(
             events[1].source_format,
             ah_core::expected_events::ApiFormat::Gemini
+        );
+    }
+
+    #[test]
+    fn cursor_expected_event_broadcast_uses_cursor_source_format() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let event_tx = Some(Arc::new(tx));
+        let command = llm_api_proxy::cursor_proto::CursorWriteCommand {
+            exec_id: 1,
+            tool_call_id: "cursor-write-test".to_string(),
+            tool_name: "write_file".to_string(),
+            path: "test.txt".to_string(),
+            file_text: "hello".to_string(),
+            expected_args: serde_json::json!({
+                "path": "test.txt",
+                "file_text": "hello",
+            }),
+        };
+
+        broadcast_cursor_expected_event("cursor-session", &command, 2, &event_tx);
+
+        let event = match rx.try_recv().expect("expected Cursor event") {
+            ExpectedEventRequest::Event(data) => data,
+            other => panic!("expected Event, got {other:?}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "cursor-write-test"
+        );
+        assert_eq!(String::from_utf8_lossy(&event.tool_name), "write_file");
+        assert_eq!(String::from_utf8_lossy(&event.session_id), "cursor-session");
+        assert_eq!(
+            event.source_format,
+            llm_api_proxy::notification_socket::source_formats::CURSOR
+        );
+        assert!(event.may_modify_fs);
+    }
+
+    #[test]
+    fn cursor_tool_result_broadcast_requires_success_and_matching_path() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let event_tx = Some(Arc::new(tx));
+        let pending = PendingCursorTool {
+            event_index: 0,
+            tool_call_id: "cursor-write-test".to_string(),
+            tool_name: "write_file".to_string(),
+            path: "test.txt".to_string(),
+            args: serde_json::json!({"path": "test.txt", "file_text": "hello"}),
+        };
+
+        let failed = llm_api_proxy::cursor_proto::CursorWriteResult {
+            exec_id: 1,
+            status: llm_api_proxy::cursor_proto::CursorWriteResultStatus::Failed {
+                reason: "permission denied".to_string(),
+            },
+        };
+        maybe_broadcast_cursor_tool_result("cursor-session", &pending, &failed, &event_tx);
+        assert!(rx.try_recv().is_err(), "failed result must not broadcast");
+
+        let incomplete = llm_api_proxy::cursor_proto::CursorWriteResult {
+            exec_id: 1,
+            status: llm_api_proxy::cursor_proto::CursorWriteResultStatus::Unknown,
+        };
+        maybe_broadcast_cursor_tool_result("cursor-session", &pending, &incomplete, &event_tx);
+        assert!(
+            rx.try_recv().is_err(),
+            "incomplete result must not broadcast"
+        );
+
+        let mismatched = llm_api_proxy::cursor_proto::CursorWriteResult {
+            exec_id: 1,
+            status: llm_api_proxy::cursor_proto::CursorWriteResultStatus::Success {
+                path: Some("/tmp/work/other.txt".to_string()),
+            },
+        };
+        maybe_broadcast_cursor_tool_result("cursor-session", &pending, &mismatched, &event_tx);
+        assert!(rx.try_recv().is_err(), "mismatched path must not broadcast");
+
+        let successful = llm_api_proxy::cursor_proto::CursorWriteResult {
+            exec_id: 1,
+            status: llm_api_proxy::cursor_proto::CursorWriteResultStatus::Success {
+                path: Some("/tmp/work/test.txt".to_string()),
+            },
+        };
+        maybe_broadcast_cursor_tool_result("cursor-session", &pending, &successful, &event_tx);
+        let event = match rx.try_recv().expect("expected Cursor tool-result") {
+            ExpectedEventRequest::ToolResult(data) => data,
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "cursor-write-test"
+        );
+        assert_eq!(
+            event.source_format,
+            llm_api_proxy::notification_socket::source_formats::CURSOR
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_write_result_can_match_pending_run_exchange_by_exec_id() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let state = CursorMockState::new(
+            Arc::new(tokio::sync::RwLock::new(
+                LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy"),
+            )),
+            Some(Arc::new(tx)),
+        );
+        let command = llm_api_proxy::cursor_proto::CursorWriteCommand {
+            exec_id: 7,
+            tool_call_id: "cursor-write-test".to_string(),
+            tool_name: "write_file".to_string(),
+            path: "test.txt".to_string(),
+            file_text: "hello".to_string(),
+            expected_args: serde_json::json!({
+                "path": "test.txt",
+                "file_text": "hello",
+            }),
+        };
+        state.insert_pending_tool("run-stream-id", &command, 0).await;
+
+        state
+            .record_write_result(
+                "bidi-append-id",
+                llm_api_proxy::cursor_proto::CursorWriteResult {
+                    exec_id: 7,
+                    status: llm_api_proxy::cursor_proto::CursorWriteResultStatus::Success {
+                        path: Some("/tmp/work/test.txt".to_string()),
+                    },
+                },
+            )
+            .await;
+
+        let result = state
+            .wait_for_write_result("run-stream-id", 7, Duration::from_millis(1))
+            .await
+            .expect("write result should be recorded on the pending run exchange");
+        assert!(result.status.is_success());
+        let event = match rx.try_recv().expect("expected Cursor tool-result") {
+            ExpectedEventRequest::ToolResult(data) => data,
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert_eq!(String::from_utf8_lossy(&event.session_id), "run-stream-id");
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "cursor-write-test"
+        );
+    }
+
+    #[tokio::test]
+    async fn cursor_run_sse_streams_write_command_before_waiting_for_result() {
+        use futures::StreamExt;
+
+        let scenario = tempfile::NamedTempFile::new().expect("scenario temp file");
+        std::fs::write(
+            scenario.path(),
+            r#"
+name: cursor_streaming_write
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create test.txt'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Creating it now.'
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: cursor-write-test
+      args:
+        path: 'test.txt'
+        text: 'hello'
+      result: 'Created test.txt'
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Done. Created test.txt.'
+  - complete: true
+"#,
+        )
+        .expect("write scenario");
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario.path().to_string_lossy().to_string());
+        config.scenario.agent_type = Some("cursor".to_string());
+        config.scenario.agent_version = Some("test".to_string());
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("proxy"),
+        ));
+        let state = CursorMockState::new(proxy, None);
+        let request_id = "cursor-stream-test";
+        state.set_prompt(request_id, Some("Create test.txt".to_string())).await;
+
+        let (mut tx, mut rx) =
+            futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+        let stream_state = state.clone();
+        let driver = tokio::spawn(async move {
+            drive_cursor_run_sse(
+                stream_state,
+                request_id.to_string(),
+                HashMap::new(),
+                &mut tx,
+            )
+            .await
+        });
+
+        let first_frame = tokio::time::timeout(Duration::from_secs(2), rx.next())
+            .await
+            .expect("first frame timeout")
+            .expect("first frame")
+            .expect("first frame ok");
+        assert!(
+            first_frame
+                .windows(b"Creating it now.".len())
+                .any(|window| window == b"Creating it now."),
+            "assistant text should stream before the tool result is available"
+        );
+
+        let write_frame = tokio::time::timeout(Duration::from_secs(2), rx.next())
+            .await
+            .expect("write frame timeout")
+            .expect("write frame")
+            .expect("write frame ok");
+        assert!(
+            write_frame
+                .windows(b"cursor-write-test".len())
+                .any(|window| window == b"cursor-write-test"),
+            "write command should stream before the tool result is available"
+        );
+        assert!(
+            !driver.is_finished(),
+            "Cursor stream driver should wait for the verified write result after sending the write command"
+        );
+
+        state
+            .record_write_result(
+                request_id,
+                llm_api_proxy::cursor_proto::CursorWriteResult {
+                    exec_id: 1,
+                    status: llm_api_proxy::cursor_proto::CursorWriteResultStatus::Success {
+                        path: Some("test.txt".to_string()),
+                    },
+                },
+            )
+            .await;
+
+        let result = tokio::time::timeout(Duration::from_secs(2), driver)
+            .await
+            .expect("driver completion timeout")
+            .expect("driver join");
+        assert!(result.is_ok(), "driver error: {result:?}");
+
+        let mut remaining = Vec::new();
+        while let Some(frame) = rx.next().await {
+            remaining.extend(frame.expect("remaining frame ok"));
+        }
+        assert!(
+            remaining
+                .windows(b"Done. Created test.txt.".len())
+                .any(|window| window == b"Done. Created test.txt."),
+            "final assistant text should stream only after the write result is accepted"
         );
     }
 

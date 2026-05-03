@@ -25,7 +25,7 @@
 //! - [`ExpectedEventTimeline`]: Container for expected events from a session
 //! - [`ExpectedEvent`]: Individual expected event with tool details and signature
 //! - [`ToolArgsSignature`]: Signature for matching expected to observed events
-//! - [`ApiFormat`]: Source format of the LLM response (OpenAI or Anthropic)
+//! - [`ApiFormat`]: Source format of the LLM response
 //!
 //! # Example
 //!
@@ -210,7 +210,7 @@ pub struct ExpectedEvent {
     /// True for tools like: write_file, edit_file, bash, etc.
     /// False for tools like: read_file, search, etc.
     pub may_modify_fs: bool,
-    /// Source format (OpenAI or Anthropic)
+    /// Source format (OpenAI, Anthropic, Gemini, Cursor, etc.)
     pub source_format: ApiFormat,
     /// When the LLM response containing this tool_use was received
     pub received_at: DateTime<Utc>,
@@ -462,6 +462,8 @@ pub enum ApiFormat {
     Anthropic,
     /// Google Gemini API format (GenerateContent)
     Gemini,
+    /// Cursor CLI native Connect/protobuf format
+    Cursor,
 }
 
 impl std::fmt::Display for ApiFormat {
@@ -470,6 +472,7 @@ impl std::fmt::Display for ApiFormat {
             ApiFormat::OpenAi => write!(f, "openai"),
             ApiFormat::Anthropic => write!(f, "anthropic"),
             ApiFormat::Gemini => write!(f, "gemini"),
+            ApiFormat::Cursor => write!(f, "cursor"),
         }
     }
 }
@@ -840,6 +843,23 @@ mod tests {
         assert_eq!(modifying[1].id, "id4"); // bash
     }
 
+    /// Verifies Cursor source format is represented distinctly from REST formats.
+    #[test]
+    fn test_cursor_api_format() {
+        let event = ExpectedEvent::new(
+            "cursor-write".to_string(),
+            0,
+            "write_file".to_string(),
+            serde_json::json!({"path": "test.txt", "file_text": "hello"}),
+            ApiFormat::Cursor,
+        );
+
+        assert_eq!(event.source_format, ApiFormat::Cursor);
+        assert_eq!(event.source_format.to_string(), "cursor");
+        assert!(event.may_modify_fs);
+        assert!(matches!(event.signature, ToolArgsSignature::FilePath(_)));
+    }
+
     /// Test ToolArgsSignature matching.
     #[test]
     fn test_tool_args_signature_matching() {
@@ -867,6 +887,7 @@ mod tests {
         assert_eq!(format!("{}", ApiFormat::OpenAi), "openai");
         assert_eq!(format!("{}", ApiFormat::Anthropic), "anthropic");
         assert_eq!(format!("{}", ApiFormat::Gemini), "gemini");
+        assert_eq!(format!("{}", ApiFormat::Cursor), "cursor");
     }
 
     /// Test tool name normalization.

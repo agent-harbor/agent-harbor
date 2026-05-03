@@ -1351,8 +1351,9 @@ impl ToolProfiles {
 
     /// Initialize Cursor CLI tool mappings.
     ///
-    /// Cursor CLI uses OpenAI API format with tool names like `file_editor`
-    /// and `shell`.
+    /// The scenario engine still aggregates canonical events through an
+    /// OpenAI-shaped internal response, then the Cursor mock handler converts
+    /// writable file-editor calls to Cursor's native AgentService WriteArgs.
     fn initialize_cursor_cli_tools(&mut self) {
         let mut cursor_tools = std::collections::HashSet::new();
         cursor_tools.insert("file_editor".to_string());

@@ -235,6 +235,8 @@ pub mod source_formats {
     pub const ANTHROPIC: u8 = 1;
     /// Google Gemini API format
     pub const GEMINI: u8 = 2;
+    /// Cursor CLI native Connect/protobuf format
+    pub const CURSOR: u8 = 3;
 }
 
 impl ExpectedEventData {
@@ -265,6 +267,7 @@ impl ExpectedEventData {
             ApiFormat::OpenAi => source_formats::OPENAI,
             ApiFormat::Anthropic => source_formats::ANTHROPIC,
             ApiFormat::Gemini => source_formats::GEMINI,
+            ApiFormat::Cursor => source_formats::CURSOR,
         };
 
         Self {
@@ -765,6 +768,7 @@ mod tests {
         assert_eq!(source_formats::OPENAI, 0);
         assert_eq!(source_formats::ANTHROPIC, 1);
         assert_eq!(source_formats::GEMINI, 2);
+        assert_eq!(source_formats::CURSOR, 3);
     }
 
     /// Test encoding size is reasonable.

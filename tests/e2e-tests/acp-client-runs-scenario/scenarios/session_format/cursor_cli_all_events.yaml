@@ -3,20 +3,22 @@
 
 # Scenario: cursor_cli_all_events
 #
-# Purpose: Minimal scenario exercising Cursor CLI file write for snapshot testing.
+# Purpose: Minimal scenario exercising Cursor CLI file write/edit for snapshot testing.
 #
 # Cursor CLI-specific notes:
-#   - Uses OpenAI API format
-#   - Tools use function names like file_editor, shell
-#   - No sub-agent dispatch in this minimal scenario
-#   - Canonical tool names used here are mapped by tool_profiles.rs
+#   - The live CLI uses Cursor native Connect/protobuf endpoints.
+#   - The mock server translates this scenario through its OpenAI-shaped
+#     internal scenario engine, then emits Cursor AgentService WriteArgs.
+#   - No sub-agent dispatch in this minimal scenario.
+#   - Canonical tool names used here are mapped by tool_profiles.rs.
 
 name: cursor_cli_all_events
-description: 'Minimal scenario exercising file write for snapshot testing'
+description: 'Minimal scenario exercising file write/edit for snapshot testing'
 tags: [e2e, cursor-cli, snapshot-test]
 
 server:
   mode: mock
+  # Internal playback style; the HTTP surface for Cursor remains native.
   llmApiStyle: openai
 
 timeline:
@@ -24,7 +26,7 @@ timeline:
 
   - userInputs:
       - relativeTime: 0
-        input: 'Create a file named test.txt with content hello'
+        input: 'Create a file named test.txt with content hello, then update it to hello cursor'
 
   # Step 2: Agent responds with plan
 
@@ -44,12 +46,31 @@ timeline:
       result: 'Created test.txt'
       status: ok
 
-  # Step 4: Agent responds with summary
+  # Step 4: Agent prepares the edit
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Done. Created test.txt with content hello.'
+            content: 'Created test.txt. I will update it now.'
+
+  # Step 5: Agent edits the file (editFile -> file_editor)
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: cursor-edit-test
+      args:
+        path: 'test.txt'
+        old_string: 'hello'
+        new_string: 'hello cursor'
+      result: 'Updated test.txt'
+      status: ok
+
+  # Step 6: Agent responds with summary
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Done. Created and updated test.txt with content hello cursor.'
 
   - complete: true
 
