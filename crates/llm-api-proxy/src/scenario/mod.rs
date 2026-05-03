@@ -233,7 +233,7 @@ fn extract_text_from_content(content: &JsonValue) -> Option<String> {
 impl ScenarioPlayer {
     /// Create a new scenario player
     pub async fn new(config: Arc<RwLock<ProxyConfig>>) -> Result<Self> {
-        let scenario_records = {
+        let (scenario_records, workspace_root) = {
             let config_guard = config.read().await;
             let mut sources = Vec::new();
             if let Some(scenario_dir) = &config_guard.scenario.scenario_dir {
@@ -242,29 +242,32 @@ impl ScenarioPlayer {
             if let Some(scenario_file) = &config_guard.scenario.scenario_file {
                 sources.push(ScenarioSource::File(PathBuf::from(scenario_file)));
             }
+            let scenario_defines = config_guard.scenario.scenario_defines.clone();
             drop(config_guard);
+            let workspace_root =
+                Self::workspace_root_from_scenario_defines(scenario_defines.as_deref());
             if sources.is_empty() {
-                Vec::new()
+                (Vec::new(), workspace_root)
             } else {
-                let symbols = {
-                    let cfg = config.read().await;
-                    cfg.scenario
-                        .scenario_defines
-                        .as_ref()
-                        .map(|v| SymbolTable::from_kv_pairs(v))
-                        .unwrap_or_else(|| SymbolTable::from_env_var("AH_SCENARIO_DEFINES"))
-                };
-                ScenarioLoader::from_sources_with_symbols(sources, symbols)
+                let symbols = scenario_defines
+                    .as_ref()
+                    .map(|v| SymbolTable::from_kv_pairs(v))
+                    .unwrap_or_else(|| SymbolTable::from_env_var("AH_SCENARIO_DEFINES"));
+                let records = ScenarioLoader::from_sources_with_symbols(sources, symbols)
                     .map_err(|e| Error::Scenario {
                         message: format!("Failed to load scenarios: {}", e),
                     })?
-                    .into_records()
+                    .into_records();
+                (records, workspace_root)
             }
         };
         for record in &scenario_records {
             Self::validate_scenario(&record.scenario)?;
         }
-        let tool_profiles = Arc::new(tool_profiles::ToolProfiles::new());
+        let tool_profiles = Arc::new(match workspace_root {
+            Some(root) => tool_profiles::ToolProfiles::with_workspace_root(root),
+            None => tool_profiles::ToolProfiles::new(),
+        });
 
         Ok(Self {
             config,
@@ -272,6 +275,43 @@ impl ScenarioPlayer {
             active_sessions: HashMap::new(),
             tool_profiles,
         })
+    }
+
+    fn workspace_root_from_scenario_defines(defines: Option<&[String]>) -> Option<PathBuf> {
+        const WORKSPACE_DEFINE_KEYS: [&str; 4] =
+            ["workspace_root", "workspaceRoot", "cwd", "workspace"];
+        let env_defines;
+        let defines = if let Some(defines) = defines {
+            defines
+        } else {
+            env_defines = std::env::var("AH_SCENARIO_DEFINES")
+                .ok()
+                .map(|raw| {
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|define| !define.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            &env_defines
+        };
+
+        for wanted_key in WORKSPACE_DEFINE_KEYS {
+            for define in defines {
+                let Some((key, value)) = define.split_once('=') else {
+                    continue;
+                };
+                if key.trim() == wanted_key {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return Some(PathBuf::from(value));
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     /// Play a request using scenario playback (implements the full mock server algorithm)
@@ -1181,6 +1221,16 @@ impl ScenarioSession {
             }
             AgentExpectation::NextResponse => {
                 // Agent sent a tool result - try content-based matching first, then fall back to sequential
+                if self.last_tool_result_indicates_incomplete_execution(request)? {
+                    return Err(Error::Scenario {
+                        message: "Tool result indicates the command is still running; refusing to advance scenario playback until the tool reaches a terminal result".to_string(),
+                    });
+                }
+                if let Some(message) =
+                    self.last_tool_result_rejects_successful_agent_tool_use(scenario, request)?
+                {
+                    return Err(Error::Scenario { message });
+                }
                 match self.find_response_for_tool_result(
                     scenario,
                     request,
@@ -1188,9 +1238,7 @@ impl ScenarioSession {
                     streaming,
                 ) {
                     Ok(response) => Ok(response),
-                    Err(_) => {
-                        self.find_next_sequential_response(scenario, client_format, streaming)
-                    }
+                    Err(_) => self.generate_minimal_response(client_format),
                 }
             }
             AgentExpectation::ToolResults | AgentExpectation::UserInput => {
@@ -1334,15 +1382,17 @@ impl ScenarioSession {
             }
             if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event {
                 if let Some(actual_call_id) = tool_call_id.as_deref() {
-                    if agent_tool_use.tool_call_id.as_deref() == Some(actual_call_id) {
-                        return self.llm_response_after_index(
-                            scenario,
-                            idx,
-                            client_format,
-                            streaming,
-                        );
+                    if let Some(expected_call_id) = agent_tool_use.tool_call_id.as_deref() {
+                        if expected_call_id == actual_call_id {
+                            return self.llm_response_after_index(
+                                scenario,
+                                idx,
+                                client_format,
+                                streaming,
+                            );
+                        }
+                        continue;
                     }
-                    continue;
                 }
 
                 let agent_yaml = serde_yaml::to_value(agent_tool_use)?;
@@ -1561,6 +1611,173 @@ impl ScenarioSession {
         Ok(content.clone())
     }
 
+    fn last_tool_result_indicates_incomplete_execution(
+        &self,
+        request: &ProxyRequest,
+    ) -> Result<bool> {
+        let content = self.extract_last_tool_content(request)?;
+        Ok(Self::tool_result_indicates_incomplete_execution(&content))
+    }
+
+    fn last_tool_result_rejects_successful_agent_tool_use(
+        &self,
+        scenario: &Scenario,
+        request: &ProxyRequest,
+    ) -> Result<Option<String>> {
+        let content = self.extract_last_tool_content(request)?;
+        if !Self::tool_result_indicates_failed_execution(&content) {
+            return Ok(None);
+        }
+
+        let tool_call_id = self.extract_last_tool_call_id(request)?;
+        let matching_tool_use = if let Some(actual_call_id) = tool_call_id.as_deref() {
+            scenario.timeline.iter().find_map(|tagged| {
+                if !self.event_visible(tagged) {
+                    return None;
+                }
+                match &tagged.event {
+                    TimelineEvent::AgentToolUse { agent_tool_use, .. }
+                        if agent_tool_use.tool_call_id.as_deref() == Some(actual_call_id) =>
+                    {
+                        Some(agent_tool_use)
+                    }
+                    _ => None,
+                }
+            })
+        } else {
+            None
+        }
+        .or_else(|| self.most_recent_visible_agent_tool_use(scenario));
+
+        let Some(agent_tool_use) = matching_tool_use else {
+            return Ok(None);
+        };
+        if !Self::agent_tool_use_expects_success(agent_tool_use) {
+            return Ok(None);
+        }
+
+        Ok(Some(format!(
+            "Tool result for call id {} indicates failure/error, but scenario agentToolUse '{}' expected status ok; refusing to advance scenario playback",
+            tool_call_id.as_deref().unwrap_or("<none>"),
+            agent_tool_use.tool_name
+        )))
+    }
+
+    fn most_recent_visible_agent_tool_use<'a>(
+        &self,
+        scenario: &'a Scenario,
+    ) -> Option<&'a ToolUseData> {
+        let upper_bound = self.current_event_index.min(scenario.timeline.len());
+        scenario.timeline[..upper_bound].iter().rev().find_map(|tagged| {
+            if !self.event_visible(tagged) {
+                return None;
+            }
+            match &tagged.event {
+                TimelineEvent::AgentToolUse { agent_tool_use, .. } => Some(agent_tool_use),
+                _ => None,
+            }
+        })
+    }
+
+    fn agent_tool_use_expects_success(agent_tool_use: &ToolUseData) -> bool {
+        let status = agent_tool_use.status.as_deref().unwrap_or("ok");
+        matches!(
+            status.trim().to_ascii_lowercase().as_str(),
+            "ok" | "success" | "succeeded" | "completed"
+        )
+    }
+
+    fn tool_result_indicates_incomplete_execution(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => Self::text_indicates_incomplete_execution(text),
+            serde_json::Value::Array(values) => {
+                values.iter().any(Self::tool_result_indicates_incomplete_execution)
+            }
+            serde_json::Value::Object(object) => {
+                object.values().any(Self::tool_result_indicates_incomplete_execution)
+            }
+            _ => false,
+        }
+    }
+
+    fn text_indicates_incomplete_execution(text: &str) -> bool {
+        text.contains("<command with shellId:")
+            && text.contains(" is still running after ")
+            && text.contains("The command is still running")
+    }
+
+    fn tool_result_indicates_failed_execution(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => Self::text_indicates_failed_execution(text),
+            serde_json::Value::Array(values) => {
+                values.iter().any(Self::tool_result_indicates_failed_execution)
+            }
+            serde_json::Value::Object(object) => object.iter().any(|(key, value)| {
+                let key = key.to_ascii_lowercase();
+                match key.as_str() {
+                    "success" => value.as_bool() == Some(false),
+                    "is_error" | "failed" => value.as_bool() == Some(true),
+                    "status" => {
+                        value.as_str().is_some_and(Self::status_text_indicates_failed_execution)
+                    }
+                    "exit_code" | "exitcode" => value.as_i64().is_some_and(|code| code != 0),
+                    "error" => Self::error_value_indicates_failed_execution(value),
+                    _ => Self::tool_result_indicates_failed_execution(value),
+                }
+            }),
+            _ => false,
+        }
+    }
+
+    fn error_value_indicates_failed_execution(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Null => false,
+            serde_json::Value::Bool(value) => *value,
+            serde_json::Value::String(text) => {
+                let text = text.trim();
+                !text.is_empty()
+                    && !matches!(
+                        text.to_ascii_lowercase().as_str(),
+                        "false" | "none" | "null"
+                    )
+            }
+            serde_json::Value::Array(values) => {
+                values.iter().any(Self::error_value_indicates_failed_execution)
+            }
+            serde_json::Value::Object(object) => !object.is_empty(),
+            _ => false,
+        }
+    }
+
+    fn status_text_indicates_failed_execution(text: &str) -> bool {
+        matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "error" | "failed" | "failure" | "errored"
+        )
+    }
+
+    fn text_indicates_failed_execution(text: &str) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+
+        let lower = text.to_ascii_lowercase();
+        lower.starts_with("error:")
+            || lower.starts_with("error ")
+            || lower.starts_with("failed:")
+            || lower.starts_with("failure:")
+            || lower.starts_with("exception:")
+            || lower.starts_with("traceback")
+            || lower.contains("permission denied")
+            || lower.contains("no such file or directory")
+            || lower.contains("tool execution failed")
+            || lower.contains("command failed")
+            || lower.contains("failed to ")
+            || (lower.contains("is not absolute")
+                && lower.contains("please provide an absolute path"))
+    }
+
     /// Check new typed user input entries
     fn user_input_entries_match(&self, entries: &[UserInputEntry], actual_content: &str) -> bool {
         entries.iter().any(|entry| {
@@ -1583,8 +1800,14 @@ impl ScenarioSession {
         if let Some(result) = scenario_tool_use.get("result") {
             match (result, actual_tool_content) {
                 (serde_yaml::Value::String(expected), serde_json::Value::String(actual)) => {
-                    // Simple string match
-                    Ok(expected == actual)
+                    // Tool outputs often wrap the expected result in a short
+                    // status sentence; require the expected text to be present
+                    // instead of requiring byte-for-byte equality.
+                    Ok(if expected.is_empty() {
+                        actual.is_empty()
+                    } else {
+                        actual.contains(expected)
+                    })
                 }
                 (serde_yaml::Value::String(expected), serde_json::Value::Array(content_blocks)) => {
                     // Check if any content block contains the expected result
@@ -2177,13 +2400,14 @@ impl ScenarioSession {
         assistant_text: String,
         tool_calls: Vec<ToolCall>,
     ) -> Result<ProxyResponse> {
+        let has_tool_calls = !tool_calls.is_empty();
         let mut choices = Vec::new();
         let mut message = serde_json::json!({
             "role": "assistant",
             "content": assistant_text
         });
 
-        if !tool_calls.is_empty() {
+        if has_tool_calls {
             let openai_tool_calls: Vec<serde_json::Value> = tool_calls
                 .into_iter()
                 .map(|call| {
@@ -2207,7 +2431,7 @@ impl ScenarioSession {
         choices.push(serde_json::json!({
             "index": 0,
             "message": message,
-            "finish_reason": "stop"
+            "finish_reason": if has_tool_calls { "tool_calls" } else { "stop" }
         }));
 
         let payload = serde_json::json!({
@@ -3138,6 +3362,29 @@ timeline:
     }
 
     #[test]
+    fn workspace_root_from_scenario_defines_prefers_explicit_root() {
+        let defines = vec![
+            "cwd=/tmp/cwd".to_string(),
+            "workspace_root=/tmp/workspace-root".to_string(),
+        ];
+
+        assert_eq!(
+            ScenarioPlayer::workspace_root_from_scenario_defines(Some(&defines)),
+            Some(PathBuf::from("/tmp/workspace-root"))
+        );
+    }
+
+    #[test]
+    fn workspace_root_from_scenario_defines_accepts_cwd_fallback() {
+        let defines = vec!["cwd=/tmp/cwd".to_string()];
+
+        assert_eq!(
+            ScenarioPlayer::workspace_root_from_scenario_defines(Some(&defines)),
+            Some(PathBuf::from("/tmp/cwd"))
+        );
+    }
+
+    #[test]
     fn event_visible_no_role_tag_visible_to_all() {
         let session = make_session(Some("implementation"));
         let tagged = TaggedTimelineEvent::from(TimelineEvent::Complete { complete: true });
@@ -3343,6 +3590,192 @@ timeline:
         );
     }
 
+    #[test]
+    fn incomplete_shell_tool_result_does_not_advance_by_tool_call_id() {
+        let scenario = parse_scenario(
+            r#"
+name: incomplete_tool_result
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a file named test.txt with content hello"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll create the file for you."
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: copilot-write-test
+      args:
+        path: "test.txt"
+        text: "hello"
+      result: "Created test.txt"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Done. Created test.txt with content hello."
+"#,
+        );
+        let mut session = make_session(None);
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "I'll create the file for you.",
+                        "tool_calls": [
+                            {
+                                "id": "copilot-write-test",
+                                "type": "function",
+                                "function": {
+                                    "name": "bash",
+                                    "arguments": "{}"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "copilot-write-test",
+                        "content": "<command with shellId: 0 is still running after 30 seconds. The command is still running but hasn't produced output yet. It may be waiting for input or still processing. Use read_bash to continue waiting, write_bash if you think it needs input, or stop_bash to stop it.>"
+                    }
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-incomplete-tool-result".to_string(),
+            streaming: false,
+        };
+
+        let result = session.find_next_scenario_event(
+            &scenario,
+            AgentExpectation::NextResponse,
+            &request,
+            crate::converters::ApiFormat::OpenAI,
+            false,
+        );
+
+        let err = result.expect_err("incomplete shell result must not advance playback");
+        assert!(
+            err.to_string().contains("still running"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "scenario cursor must not advance after an incomplete tool result"
+        );
+    }
+
+    #[test]
+    fn failed_tool_result_does_not_advance_success_tool_by_tool_call_id() {
+        let scenario = parse_scenario(
+            r#"
+name: failed_tool_result
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a file named test.txt with content hello"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll create the file for you."
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: copilot-write-test
+      args:
+        path: "test.txt"
+        text: "hello"
+      result: "Created test.txt"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Done. Created test.txt with content hello."
+"#,
+        );
+        let mut session = make_session(None);
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "I'll create the file for you.",
+                        "tool_calls": [
+                            {
+                                "id": "copilot-write-test",
+                                "type": "function",
+                                "function": {
+                                    "name": "create",
+                                    "arguments": "{}"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "copilot-write-test",
+                        "content": "Path \"test.txt\" is not absolute. Please provide an absolute path."
+                    }
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-failed-tool-result".to_string(),
+            streaming: false,
+        };
+
+        let result = session.find_next_scenario_event(
+            &scenario,
+            AgentExpectation::NextResponse,
+            &request,
+            crate::converters::ApiFormat::OpenAI,
+            false,
+        );
+
+        let err = result.expect_err("failed tool result must not advance playback");
+        assert!(
+            err.to_string().contains("failure/error"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "scenario cursor must not advance after a failed tool result"
+        );
+    }
+
+    #[test]
+    fn tool_result_failure_detection_covers_structured_results() {
+        for value in [
+            serde_json::json!("Error: permission denied"),
+            serde_json::json!({"is_error": true, "content": "permission denied"}),
+            serde_json::json!({"success": false, "output": "command failed"}),
+            serde_json::json!({"status": "failed"}),
+            serde_json::json!({"exit_code": 2}),
+            serde_json::json!([{"text": "Path \"test.txt\" is not absolute. Please provide an absolute path."}]),
+        ] {
+            assert!(
+                ScenarioSession::tool_result_indicates_failed_execution(&value),
+                "{value}"
+            );
+        }
+
+        for value in [
+            serde_json::json!("Created test.txt"),
+            serde_json::json!({"success": true, "output": "ok"}),
+            serde_json::json!({"status": "ok"}),
+            serde_json::json!({"error": null}),
+            serde_json::json!({"exit_code": 0}),
+        ] {
+            assert!(
+                !ScenarioSession::tool_result_indicates_failed_execution(&value),
+                "{value}"
+            );
+        }
+    }
+
     fn make_player() -> ScenarioPlayer {
         let config = Arc::new(RwLock::new(crate::config::ProxyConfig::default()));
         ScenarioPlayer {
@@ -3381,6 +3814,93 @@ timeline:
         assert!(
             result.is_ok(),
             "Qwen tool calls should validate through the shared flexible agent parser"
+        );
+    }
+
+    #[test]
+    fn openai_chat_streaming_choices_always_include_finish_reason() {
+        let session = make_session(None);
+        let response = session
+            .generate_streaming_response(
+                AggregatedResponse {
+                    assistant_text: "Creating the file.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_create".to_string(),
+                        name: "bash".to_string(),
+                        args: HashMap::from([
+                            (
+                                "command".to_string(),
+                                serde_yaml::Value::String("printf hello > test.txt".to_string()),
+                            ),
+                            (
+                                "description".to_string(),
+                                serde_yaml::Value::String("Create test.txt".to_string()),
+                            ),
+                        ]),
+                    }],
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::OpenAI,
+            )
+            .expect("OpenAI Chat stream should be generated");
+
+        let sse_data = response.sse_data.expect("streaming response should include SSE data");
+        let mut checked_choices = 0usize;
+        for line in sse_data.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            let choices = chunk
+                .get("choices")
+                .and_then(|choices| choices.as_array())
+                .expect("chunk should include choices");
+            for choice in choices {
+                assert!(
+                    choice.as_object().is_some_and(|object| object.contains_key("finish_reason")),
+                    "streaming choice must include finish_reason key: {choice}"
+                );
+                checked_choices += 1;
+            }
+        }
+
+        assert!(
+            checked_choices > 1,
+            "test should inspect streaming delta chunks"
+        );
+    }
+
+    #[test]
+    fn openai_chat_non_streaming_tool_calls_finish_with_tool_calls() {
+        let session = make_session(None);
+        let response = session
+            .generate_api_response(
+                AggregatedResponse {
+                    assistant_text: "Creating the file.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_create".to_string(),
+                        name: "bash".to_string(),
+                        args: HashMap::from([(
+                            "command".to_string(),
+                            serde_yaml::Value::String("printf hello > test.txt".to_string()),
+                        )]),
+                    }],
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::OpenAI,
+            )
+            .expect("OpenAI Chat response should be generated");
+
+        assert_eq!(
+            response.payload["choices"][0]["finish_reason"],
+            "tool_calls"
+        );
+        assert!(
+            response.payload["choices"][0]["message"]["tool_calls"]
+                .as_array()
+                .is_some_and(|tool_calls| !tool_calls.is_empty()),
+            "tool completion should include tool_calls"
         );
     }
 

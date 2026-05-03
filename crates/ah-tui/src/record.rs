@@ -488,6 +488,135 @@ struct CmdTraceSnapshotRequest {
     execution_id: String,
 }
 
+async fn wait_for_pending_expected_event(pending_expected_events: &AtomicUsize) -> bool {
+    for _ in 0..20 {
+        if pending_expected_events.load(Ordering::SeqCst) > 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    false
+}
+
+fn try_consume_pending_expected_event(pending_expected_events: &AtomicUsize) -> Option<usize> {
+    let mut pending = pending_expected_events.load(Ordering::SeqCst);
+    while pending > 0 {
+        match pending_expected_events.compare_exchange(
+            pending,
+            pending - 1,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => return Some(pending - 1),
+            Err(observed) => pending = observed,
+        }
+    }
+    None
+}
+
+#[derive(Debug)]
+struct CopilotNativeFileToolMarker {
+    end: usize,
+    line: String,
+}
+
+#[derive(Debug, Default)]
+struct CopilotNativeFileToolMarkerDetector {
+    visible_line: Vec<u8>,
+    pending_cr_line: Option<Vec<u8>>,
+}
+
+impl CopilotNativeFileToolMarkerDetector {
+    fn observe(&mut self, data: &[u8]) -> Vec<CopilotNativeFileToolMarker> {
+        let mut markers = Vec::new();
+        let mut idx = 0usize;
+
+        if let Some(line) = self.pending_cr_line.take() {
+            if data.first() == Some(&b'\n') {
+                Self::maybe_push_marker(&mut markers, 1, line);
+                idx = 1;
+            } else {
+                Self::maybe_push_marker(&mut markers, 0, line);
+            }
+        }
+
+        while idx < data.len() {
+            match data[idx] {
+                0x1b => {
+                    idx = skip_ansi_escape_sequence(data, idx);
+                }
+                b'\r' => {
+                    let line = std::mem::take(&mut self.visible_line);
+                    if idx + 1 >= data.len() {
+                        self.pending_cr_line = Some(line);
+                        idx += 1;
+                    } else if data[idx + 1] == b'\n' {
+                        idx += 2;
+                        Self::maybe_push_marker(&mut markers, idx, line);
+                    } else {
+                        idx += 1;
+                        Self::maybe_push_marker(&mut markers, idx, line);
+                    }
+                }
+                b'\n' => {
+                    let line = std::mem::take(&mut self.visible_line);
+                    idx += 1;
+                    Self::maybe_push_marker(&mut markers, idx, line);
+                }
+                byte => {
+                    self.visible_line.push(byte);
+                    idx += 1;
+                }
+            }
+        }
+
+        markers
+    }
+
+    fn maybe_push_marker(
+        markers: &mut Vec<CopilotNativeFileToolMarker>,
+        end: usize,
+        line: Vec<u8>,
+    ) {
+        let visible_line = String::from_utf8_lossy(&line).to_string();
+        if TerminalState::is_copilot_native_file_tool_marker(&visible_line) {
+            markers.push(CopilotNativeFileToolMarker {
+                end,
+                line: visible_line.trim_end().to_string(),
+            });
+        }
+    }
+}
+
+fn skip_ansi_escape_sequence(data: &[u8], start: usize) -> usize {
+    if data.get(start + 1) == Some(&b'[') {
+        let mut idx = start + 2;
+        while idx < data.len() {
+            if (0x40..=0x7e).contains(&data[idx]) {
+                return idx + 1;
+            }
+            idx += 1;
+        }
+        return data.len();
+    }
+
+    if data.get(start + 1) == Some(&b']') {
+        let mut idx = start + 2;
+        while idx < data.len() {
+            if data[idx] == 0x07 {
+                return idx + 1;
+            }
+            if data[idx] == 0x1b && data.get(idx + 1) == Some(&b'\\') {
+                return idx + 2;
+            }
+            idx += 1;
+        }
+        return data.len();
+    }
+
+    (start + 1).min(data.len())
+}
+
 /// Locate the `libah_command_trace_shim` shared library for LD_PRELOAD injection.
 ///
 /// Search order:
@@ -1434,6 +1563,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // Counter for shim-triggered snapshot IDs (start high to avoid collision
     // with hook-triggered IDs which start from 0).
     let mut shim_snapshot_id_counter: u64 = 1_000_000;
+    let mut terminal_marker_snapshot_id_counter: u64 = 2_000_000;
+    let mut copilot_terminal_marker_detector = CopilotNativeFileToolMarkerDetector::default();
 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1720,6 +1851,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // triggers a snapshot (backward-compatible behavior).
     let has_notification_socket =
         args.notification_socket.is_some() || env::var("AH_NOTIFICATION_SOCKET").is_ok();
+    let terminal_marker_trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
+    let write_terminal_marker_trace = |msg: &str| {
+        if let Some(ref path) = terminal_marker_trace_path {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "[terminal-marker] {}", msg);
+            }
+        }
+    };
 
     // Spawn the command trace forwarding task now that we know the agent PID.
     // Only direct children of the agent process (parent_pid == agent_pid)
@@ -2805,12 +2945,107 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                     Some(pty_event) => {
                         needs_redraw = true;
-                        if let PtyEvent::Data(ref _data) = pty_event {
+                        if let PtyEvent::Data(ref data) = pty_event {
                             last_pty_output_at = Some(std::time::Instant::now());
+                            let markers =
+                                if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                    && has_notification_socket
+                                {
+                                    copilot_terminal_marker_detector.observe(data)
+                                } else {
+                                    Vec::new()
+                                };
 
-                        }
-                        // Process PTY event through the pipeline: AHR writer -> TerminalState
-                        if let Err(e) = session.process_pty_event(pty_event.clone()) {
+                            if markers.is_empty() {
+                                if let Err(e) = session.process_pty_event(pty_event.clone()) {
+                                    error!(error = %e, "Failed to process PTY event");
+                                }
+                            } else {
+                                let mut cursor = 0usize;
+                                for marker in markers {
+                                    let marker_line = marker.line;
+                                    let marker_processed = if marker.end < cursor {
+                                        false
+                                    } else if marker.end > cursor {
+                                        match session.process_pty_event(PtyEvent::Data(
+                                            data[cursor..marker.end].to_vec(),
+                                        )) {
+                                            Ok(()) => true,
+                                            Err(e) => {
+                                                error!(error = %e, "Failed to process PTY data through Copilot terminal marker row");
+                                                false
+                                            }
+                                        }
+                                    } else {
+                                        true
+                                    };
+
+                                    if !marker_processed {
+                                        write_terminal_marker_trace(&format!(
+                                            "COPILOT_NATIVE_FILE_TOOL line={:?} REJECTED(process_marker_failed)",
+                                            marker_line
+                                        ));
+                                    } else if wait_for_pending_expected_event(
+                                        &pending_expected_events,
+                                    )
+                                    .await
+                                    {
+                                        if let Some(pending_remaining) =
+                                            try_consume_pending_expected_event(
+                                                &pending_expected_events,
+                                            )
+                                        {
+                                            let snapshot_id = terminal_marker_snapshot_id_counter;
+                                            terminal_marker_snapshot_id_counter += 1;
+                                            let ts_ns = ah_recorder::now_ns();
+                                            let label = format!(
+                                                "copilot-terminal-marker-{}",
+                                                snapshot_id
+                                            );
+
+                                            write_terminal_marker_trace(&format!(
+                                                "COPILOT_NATIVE_FILE_TOOL line={:?} ACCEPTED(pending_remaining={})",
+                                                marker_line, pending_remaining
+                                            ));
+
+                                            if let Err(e) =
+                                                session.process_snapshot_event_with_correlation(
+                                                    snapshot_id,
+                                                    Some(&label),
+                                                    ts_ns,
+                                                    None,
+                                                    0,
+                                                )
+                                            {
+                                                error!(error = %e, "Failed to process Copilot terminal-marker snapshot");
+                                            }
+                                            needs_redraw = true;
+                                        } else {
+                                            write_terminal_marker_trace(&format!(
+                                                "COPILOT_NATIVE_FILE_TOOL line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                marker_line
+                                            ));
+                                        }
+                                    } else {
+                                        write_terminal_marker_trace(&format!(
+                                            "COPILOT_NATIVE_FILE_TOOL line={:?} REJECTED(no_pending_expected)",
+                                            marker_line
+                                        ));
+                                    }
+
+                                    cursor = marker.end;
+                                }
+
+                                if cursor < data.len() {
+                                    let segment = data[cursor..].to_vec();
+                                    if let Err(e) =
+                                        session.process_pty_event(PtyEvent::Data(segment))
+                                    {
+                                        error!(error = %e, "Failed to process PTY data segment after Copilot marker");
+                                    }
+                                }
+                            }
+                        } else if let Err(e) = session.process_pty_event(pty_event.clone()) {
                             error!(error = %e, "Failed to process PTY event");
                         }
 
@@ -3607,7 +3842,10 @@ mod esc_action_tests {
 
 #[cfg(test)]
 mod shim_snapshot_gate_tests {
-    use super::{DirectChildTracker, ShimSnapshotGate, ShimSnapshotGateDecision};
+    use super::{
+        CopilotNativeFileToolMarkerDetector, DirectChildTracker, ShimSnapshotGate,
+        ShimSnapshotGateDecision,
+    };
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
     use std::time::SystemTime;
@@ -3772,6 +4010,48 @@ mod shim_snapshot_gate_tests {
             }
         );
         assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn copilot_native_file_tool_markers_accept_colored_rows() {
+        let mut log = TestLog::new("copilot_native_file_tool_markers_accept_colored_rows");
+        let data =
+            b"\x1b[32m\xE2\x97\x8F\x1b[39m \x1b[1mCreate \x1b[22mtest.txt \x1b[32m+1\x1b[39m\r\n\r\n";
+
+        let mut detector = CopilotNativeFileToolMarkerDetector::default();
+        let markers = detector.observe(data);
+
+        let _ = writeln!(log.file, "markers={markers:?}");
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].end, data.len() - 2);
+        assert_eq!(markers[0].line, "● Create test.txt +1");
+    }
+
+    #[test]
+    fn copilot_native_file_tool_markers_reject_assistant_rows() {
+        let mut log = TestLog::new("copilot_native_file_tool_markers_reject_assistant_rows");
+        let data = b"\x1b[35m\xE2\x97\x8F\x1b[39m Done. Created test.txt.\r\n\r\n";
+
+        let mut detector = CopilotNativeFileToolMarkerDetector::default();
+        let markers = detector.observe(data);
+
+        let _ = writeln!(log.file, "markers={markers:?}");
+        assert!(markers.is_empty());
+    }
+
+    #[test]
+    fn copilot_native_file_tool_marker_detector_handles_split_rows() {
+        let mut log = TestLog::new("copilot_native_file_tool_marker_detector_handles_split_rows");
+        let mut detector = CopilotNativeFileToolMarkerDetector::default();
+
+        assert!(detector.observe(b"\x1b[32m\xE2\x97\x8F\x1b[39m Create te").is_empty());
+        let second = b"st.txt +1\r\n\r\n\xE2\x97\x8F Done.\r\n";
+        let markers = detector.observe(second);
+
+        let _ = writeln!(log.file, "markers={markers:?}");
+        assert_eq!(markers.len(), 1);
+        assert_eq!(markers[0].end, b"st.txt +1\r\n".len());
+        assert_eq!(markers[0].line, "● Create test.txt +1");
     }
 }
 

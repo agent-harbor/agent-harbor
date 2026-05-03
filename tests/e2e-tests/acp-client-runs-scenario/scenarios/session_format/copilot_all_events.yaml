@@ -3,16 +3,16 @@
 
 # Scenario: copilot_all_events
 #
-# Purpose: Minimal scenario exercising Copilot file write for snapshot testing.
+# Purpose: Scenario exercising sequential Copilot native file modifications for snapshot testing.
 #
 # Copilot-specific notes:
 #   - Uses OpenAI API format
-#   - Tools mirror Claude Code names (Write, Read, Bash)
-#   - No sub-agent dispatch in this minimal scenario
-#   - Canonical tool names used here are mapped by tool_profiles.rs
+#   - Canonical writeFile/editFile events map to Copilot native create/edit tools
+#   - Relative paths are resolved through the workspace_root scenario define
+#   - Modifying native file tools are split across LLM turns to avoid create/edit races
 
 name: copilot_all_events
-description: 'Minimal scenario exercising file write for snapshot testing'
+description: 'Sequential Copilot native file create/edit scenario for snapshot testing'
 tags: [e2e, copilot, snapshot-test]
 
 server:
@@ -31,9 +31,9 @@ timeline:
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: "I'll create the file for you."
+            content: "I'll create the file first."
 
-  # Step 3: Agent writes a file (writeFile -> write_file)
+  # Step 3: Agent creates a file (writeFile -> Copilot native create)
 
   - agentToolUse:
       toolName: writeFile
@@ -44,12 +44,29 @@ timeline:
       result: 'Created test.txt'
       status: ok
 
-  # Step 4: Agent responds with summary
+  # Step 4: After the create result, agent requests a native edit in the next LLM turn
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Done. Created test.txt with content hello.'
+            content: 'Created test.txt. I will update it now.'
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: copilot-edit-test
+      args:
+        path: 'test.txt'
+        old_string: 'hello'
+        new_string: 'hello copilot'
+      result: 'Updated test.txt'
+      status: ok
+
+  # Step 5: Agent responds with summary
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Done. Created and updated test.txt with content hello copilot.'
 
   - complete: true
 

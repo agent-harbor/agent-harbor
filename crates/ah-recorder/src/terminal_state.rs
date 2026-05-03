@@ -745,6 +745,8 @@ impl TerminalState {
     /// - `exec` and `collab: ...` — Codex non-interactive tool rows
     /// - known `• <Label>` rows rendered by the regular Codex TUI for
     ///   command, patch, MCP, plan, image, and multi-agent tool activity
+    /// - `● Create/Edit <path> +N [-M]` and `● <command> (shell)` —
+    ///   GitHub Copilot CLI tool rows
     /// - `developer__*:` and `─── <tool> | developer ...` — Goose developer
     ///   tool rows
     ///
@@ -758,6 +760,7 @@ impl TerminalState {
             || trimmed == "exec" // Codex shell command block
             || trimmed.starts_with("collab: ") // Codex collaboration/sub-agent block
             || Self::is_codex_tui_tool_marker(trimmed)
+            || Self::is_copilot_tool_marker(trimmed)
             || Self::is_goose_developer_tool_marker(trimmed)
             || Self::is_goose_text_tool_header_marker(trimmed)
     }
@@ -800,6 +803,50 @@ impl TerminalState {
         ];
 
         EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+    }
+
+    /// Copilot CLI text output uses `●` for both assistant rows and tool
+    /// rows. Match only the tool shapes that include either native file-tool
+    /// diff stats or the shell-tool suffix.
+    fn is_copilot_tool_marker(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("● ") else {
+            return false;
+        };
+
+        (rest.ends_with(" (shell)") && !rest.trim_end_matches(" (shell)").trim().is_empty())
+            || Self::is_copilot_native_file_tool_marker(trimmed)
+    }
+
+    /// Return true for Copilot native file-tool rows that describe a
+    /// filesystem modification with diff stats.
+    pub fn is_copilot_native_file_tool_marker(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("● ") else {
+            return false;
+        };
+
+        const FILE_TOOL_LABELS: &[&str] = &["Create", "Edit", "Delete"];
+        let Some((label, tail)) = rest.split_once(' ') else {
+            return false;
+        };
+        if !FILE_TOOL_LABELS.contains(&label) {
+            return false;
+        }
+
+        let tokens: Vec<&str> = tail.split_whitespace().collect();
+        let first_stat = tokens.iter().position(|token| Self::is_diff_stat_token(token));
+        let Some(first_stat) = first_stat else {
+            return false;
+        };
+
+        first_stat > 0 && tokens[first_stat..].iter().all(|token| Self::is_diff_stat_token(token))
+    }
+
+    fn is_diff_stat_token(token: &str) -> bool {
+        let Some(number) = token.strip_prefix('+').or_else(|| token.strip_prefix('-')) else {
+            return false;
+        };
+        !number.is_empty() && number.chars().all(|ch| ch.is_ascii_digit())
     }
 
     fn is_goose_developer_tool_marker(trimmed: &str) -> bool {
@@ -1797,6 +1844,81 @@ mod tests {
         assert!(!state.has_snapshot_at_line(marker_line));
     }
 
+    /// Verifies Copilot `●` tool rows are recognized without treating
+    /// ordinary Copilot assistant `●` rows as marker lines.
+    #[test]
+    fn test_indicator_line_snaps_before_next_copilot_tool_marker() {
+        let mut log = TestLog::new("indicator_line_snaps_before_next_copilot_tool_marker");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("● Create test.txt +1\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("copilot-create".to_string()),
+        );
+        state.process_data("● Done. Created test.txt with content hello.\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data("● Edit test.txt +1 -1\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "Edit test.txt");
+        let assistant_line = find_line_containing(&state, "Done. Created");
+        let expected_indicator_line = LineIndex(marker_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, assistant={}, marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            assistant_line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(assistant_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
+    /// Verifies a Copilot terminal-marker snapshot recorded immediately after
+    /// the completed marker row remains on the blank separator before the
+    /// final assistant row when there is no later tool marker to snap to.
+    #[test]
+    fn test_indicator_line_after_final_copilot_tool_stays_before_assistant() {
+        let mut log =
+            TestLog::new("indicator_line_after_final_copilot_tool_stays_before_assistant");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("● Edit test.txt +1 -1\r\n".as_bytes());
+        let recorded = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("copilot-edit".to_string()));
+        state.process_data(b"\r\n");
+        state.process_data("● Done. Created and updated test.txt.\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let assistant_line = find_line_containing(&state, "Done. Created");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, assistant={}, effective={}",
+            recorded.line.as_usize(),
+            assistant_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, recorded.line);
+        assert!(
+            state
+                .line_content_by_line_index(effective_indicator_line)
+                .is_some_and(|content| content.trim().is_empty())
+        );
+        assert!(state.has_snapshot_at_line(recorded.line));
+        assert!(!state.has_snapshot_at_line(assistant_line));
+    }
+
     /// Verifies ordinary Codex assistant rows are not mistaken for TUI tool
     /// markers just because the regular TUI prefixes assistant text with `•`.
     #[test]
@@ -1856,6 +1978,35 @@ mod tests {
                 !TerminalState::is_tool_marker(assistant_line),
                 "{assistant_line:?}"
             );
+        }
+    }
+
+    /// Verifies Copilot marker recognition covers native file-tool rows and
+    /// shell rows while rejecting ordinary assistant output.
+    #[test]
+    fn test_copilot_tool_marker_patterns() {
+        for marker in [
+            "● Create test.txt +1",
+            "● Create src/test file.txt +10",
+            "● Edit src/lib.rs +2 -1",
+            "● Delete stale.txt -3",
+            "● git status --short (shell)",
+            "  ● npm test -- --runInBand (shell)",
+        ] {
+            assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
+        }
+
+        for non_marker in [
+            "● I'll create the file for you.",
+            "● Done. Created test.txt with content hello.",
+            "● Create test.txt",
+            "● Create +1",
+            "● Create test.txt +",
+            "● Edit test.txt +1 and explain it",
+            "prefix ● Create test.txt +1",
+            "● I'll run that in the shell.",
+        ] {
+            assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");
         }
     }
 

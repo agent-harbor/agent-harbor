@@ -51,6 +51,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ah_recorder::TerminalState;
 use anyhow::Context;
 
 /// Locate a binary by checking the workspace `target/debug` directory first,
@@ -152,6 +153,11 @@ fn normalize_screen(content: &str) -> String {
     s = regex::Regex::new(r"PID:\s*\d+")
         .unwrap()
         .replace_all(&s, "PID: [PID]")
+        .to_string();
+    // Copilot's Node runtime warning includes a volatile process id.
+    s = regex::Regex::new(r"\(node:\d+\)")
+        .unwrap()
+        .replace_all(&s, "(node:[PID])")
         .to_string();
     // Temp paths
     s = regex::Regex::new(r"/tmp/[^\s]+")
@@ -263,7 +269,7 @@ struct AgentTestConfig {
     /// milestone tests from passing after only a partial scenario run.
     expected_min_snapshots: usize,
     /// Validate command-trace/expected-event ordering for shim snapshots.
-    validate_shim_trace: bool,
+    shim_trace_validation: Option<ShimTraceValidation>,
     /// Force `ah <agent> --non-interactive`, even for agents whose default
     /// integration test exercises the interactive TUI.
     force_non_interactive: bool,
@@ -272,6 +278,12 @@ struct AgentTestConfig {
     /// mock LLM servers (e.g. require real authentication, don't support
     /// custom API base URL).
     skip_reason: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum ShimTraceValidation {
+    DirectChildCommand,
+    TerminalMarker,
 }
 
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
@@ -470,7 +482,7 @@ impl TestHarness {
         let notification_socket_dir = tempfile::tempdir()?;
         let notification_socket_path =
             notification_socket_dir.path().canonicalize()?.join("events.sock");
-        let trace_log_path = if config.validate_shim_trace {
+        let trace_log_path = if config.shim_trace_validation.is_some() {
             let unique = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .context("system clock before UNIX_EPOCH")?
@@ -500,6 +512,8 @@ impl TestHarness {
             .arg(config.mock_agent_type)
             .arg("--notification-socket")
             .arg(&notification_socket_path)
+            .arg("--scenario-define")
+            .arg(format!("workspace_root={}", workspace.display()))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
@@ -987,7 +1001,7 @@ fn claude_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1008,7 +1022,7 @@ fn claude_print_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1036,7 +1050,7 @@ fn codex_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 7,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1063,23 +1077,10 @@ fn copilot_config() -> AgentTestConfig {
             ("COPILOT_MODEL", "gpt-4"),
         ],
         model: None,
-        expected_min_snapshots: 0,
-        validate_shim_trace: false,
+        expected_min_snapshots: 2,
+        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
         force_non_interactive: false,
-        // BYOK mode connects and the mock server streams valid OpenAI Chat
-        // Completions SSE (verified via curl). However, Copilot's Node.js
-        // client reports "Response was interrupted due to a server error"
-        // and retries 5 times before giving up. This suggests a subtle
-        // incompatibility in the streaming format that the SDK rejects but
-        // curl accepts (possibly: missing system_fingerprint field, chunk
-        // ordering, or undici/fetch SSE parser requirements).
-        skip_reason: Some(
-            "BYOK mode connects but Copilot's Node.js OpenAI SDK rejects the \
-             SSE stream with 'Response was interrupted due to a server error'. \
-             The stream is valid per curl; likely a subtle SDK-specific format \
-             requirement (system_fingerprint, chunk ordering, or Node.js \
-             undici/fetch SSE parser)",
-        ),
+        skip_reason: None,
     }
 }
 
@@ -1099,7 +1100,7 @@ fn gemini_config() -> AgentTestConfig {
         extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
         model: None,
         expected_min_snapshots: 0,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: false,
         // Gemini CLI can redirect API traffic via GOOGLE_GEMINI_BASE_URL,
         // but uses the native Gemini API format (v1beta/models/{model}:
@@ -1135,7 +1136,7 @@ fn cursor_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 0,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: false,
         // Cursor CLI uses a protobuf/ConnectRPC protocol (aiserver.v1.
         // AiService with methods like StreamChat, StreamGenerate) over
@@ -1174,7 +1175,7 @@ fn goose_config() -> AgentTestConfig {
         extra_env: vec![("OPENAI_BASE_PATH", "v1/chat/completions")],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
-        validate_shim_trace: true,
+        shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1195,7 +1196,7 @@ fn amp_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 0,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: false,
         // Amp uses AMP_URL to connect to the Amp *service* (not the LLM).
         // The Amp service proxies LLM traffic internally; there is no way
@@ -1236,7 +1237,7 @@ fn opencode_config() -> AgentTestConfig {
         // with the mock server. The format is "provider/model".
         model: Some("openai/gpt-4o"),
         expected_min_snapshots: 8,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1259,7 +1260,7 @@ fn qwen_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
-        validate_shim_trace: false,
+        shim_trace_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1279,6 +1280,7 @@ fn validate_shim_trace_log(
     path: &Path,
     expected_min_snapshots: usize,
     observed_snapshot_count: usize,
+    validation: ShimTraceValidation,
 ) -> anyhow::Result<()> {
     let content = std::fs::read_to_string(path)
         .with_context(|| format!("read snapshot trace log {}", path.display()))?;
@@ -1289,11 +1291,18 @@ fn validate_shim_trace_log(
     let accepted_end_re = regex::Regex::new(
         r"^\[cmdtrace\] END (\S+) key=(\S+) exit=.* ACCEPTED\(pending_remaining=(\d+)\)$",
     )?;
+    let accepted_file_write_re = regex::Regex::new(
+        r"^\[cmdtrace\] FILE_WRITE path=.* bytes=\d+ ACCEPTED\(pending_remaining=(\d+)\)$",
+    )?;
+    let accepted_terminal_marker_re = regex::Regex::new(
+        r#"^\[terminal-marker\] COPILOT_NATIVE_FILE_TOOL line=("(?:[^"\\]|\\.)*") ACCEPTED\(pending_remaining=(\d+)\)$"#,
+    )?;
 
     let mut expected_modify_count = 0usize;
     let mut accepted = Vec::<AcceptedShimSnapshot>::new();
     let mut direct_start_pids = std::collections::HashSet::<u32>::new();
     let mut accepted_file_write_count = 0usize;
+    let mut accepted_terminal_marker_count = 0usize;
     let mut pending_expected_events = 0usize;
     let mut accepted_by_pid = std::collections::HashSet::<u32>::new();
 
@@ -1323,8 +1332,39 @@ fn validate_shim_trace_log(
             continue;
         }
 
-        if line.contains("[cmdtrace] FILE_WRITE ") && line.contains(" ACCEPTED(") {
+        if let Some(caps) = accepted_file_write_re.captures(line) {
             accepted_file_write_count += 1;
+            let pending_remaining: usize = caps[1].parse()?;
+            anyhow::ensure!(
+                pending_expected_events > 0,
+                "accepted file-write snapshot consumed without a pending expected event: {line:?}"
+            );
+            pending_expected_events -= 1;
+            anyhow::ensure!(
+                pending_remaining == pending_expected_events,
+                "accepted file-write snapshot pending_remaining mismatch in {line:?}; test-side pending={pending_expected_events}"
+            );
+            continue;
+        }
+
+        if let Some(caps) = accepted_terminal_marker_re.captures(line) {
+            accepted_terminal_marker_count += 1;
+            let marker_line: String = serde_json::from_str(&caps[1])
+                .with_context(|| format!("parse terminal marker line in {line:?}"))?;
+            anyhow::ensure!(
+                TerminalState::is_copilot_native_file_tool_marker(&marker_line),
+                "accepted terminal-marker snapshot line is not a Copilot native file-tool row: {line:?}"
+            );
+            let pending_remaining: usize = caps[2].parse()?;
+            anyhow::ensure!(
+                pending_expected_events > 0,
+                "accepted terminal-marker snapshot consumed without a pending expected event: {line:?}"
+            );
+            pending_expected_events -= 1;
+            anyhow::ensure!(
+                pending_remaining == pending_expected_events,
+                "accepted terminal-marker snapshot pending_remaining mismatch in {line:?}; test-side pending={pending_expected_events}"
+            );
             continue;
         }
 
@@ -1376,23 +1416,55 @@ fn validate_shim_trace_log(
         "expected at least {expected_min_snapshots} modifying expected events, observed {expected_modify_count}\n{}",
         diagnostic()
     );
-    anyhow::ensure!(
-        accepted.len() >= expected_min_snapshots,
-        "expected at least {expected_min_snapshots} accepted direct-child shim snapshots, observed {}\n{}",
-        accepted.len(),
-        diagnostic()
-    );
-    anyhow::ensure!(
-        accepted_file_write_count == 0,
-        "Goose milestone expects snapshots after direct child command completion, not FILE_WRITE acceptance\n{}",
-        diagnostic()
-    );
-    anyhow::ensure!(
-        observed_snapshot_count >= accepted.len(),
-        "status-bar snapshot count {observed_snapshot_count} is lower than accepted shim snapshots {}\n{}",
-        accepted.len(),
-        diagnostic()
-    );
+    match validation {
+        ShimTraceValidation::DirectChildCommand => {
+            anyhow::ensure!(
+                accepted.len() >= expected_min_snapshots,
+                "expected at least {expected_min_snapshots} accepted direct-child shim snapshots, observed {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_file_write_count == 0,
+                "direct-child command trace validation expects snapshots after command completion, not FILE_WRITE acceptance\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_terminal_marker_count == 0,
+                "direct-child command trace validation does not expect terminal-marker acceptance\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                observed_snapshot_count >= accepted.len(),
+                "status-bar snapshot count {observed_snapshot_count} is lower than accepted shim snapshots {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+        }
+        ShimTraceValidation::TerminalMarker => {
+            anyhow::ensure!(
+                accepted_terminal_marker_count >= expected_min_snapshots,
+                "expected at least {expected_min_snapshots} accepted terminal-marker snapshots, observed {accepted_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted.is_empty(),
+                "Copilot terminal-marker validation expects no accepted direct-child command snapshots, observed {}\n{}",
+                accepted.len(),
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_file_write_count == 0,
+                "Copilot terminal-marker validation expects no accepted FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                observed_snapshot_count >= accepted_terminal_marker_count,
+                "status-bar snapshot count {observed_snapshot_count} is lower than accepted terminal-marker snapshots {accepted_terminal_marker_count}\n{}",
+                diagnostic()
+            );
+        }
+    }
 
     let mut keys = std::collections::HashSet::<String>::new();
     for snapshot in &accepted {
@@ -1406,19 +1478,21 @@ fn validate_shim_trace_log(
 
     let reused_zero_snapshots: Vec<_> =
         accepted.iter().filter(|snapshot| snapshot.execution_id == "0").collect();
-    anyhow::ensure!(
-        reused_zero_snapshots.len() >= expected_min_snapshots,
-        "expected reused command-trace execution_id=0 to be accepted with PID-disambiguated keys, observed {}\n{}",
-        reused_zero_snapshots.len(),
-        diagnostic()
-    );
-    let reused_zero_pids: std::collections::HashSet<u32> =
-        reused_zero_snapshots.iter().map(|snapshot| snapshot.pid).collect();
-    anyhow::ensure!(
-        reused_zero_pids.len() == reused_zero_snapshots.len(),
-        "reused execution_id=0 snapshots must be disambiguated by distinct direct-child PIDs\n{}",
-        diagnostic()
-    );
+    if matches!(validation, ShimTraceValidation::DirectChildCommand) {
+        anyhow::ensure!(
+            reused_zero_snapshots.len() >= expected_min_snapshots,
+            "expected reused command-trace execution_id=0 to be accepted with PID-disambiguated keys, observed {}\n{}",
+            reused_zero_snapshots.len(),
+            diagnostic()
+        );
+        let reused_zero_pids: std::collections::HashSet<u32> =
+            reused_zero_snapshots.iter().map(|snapshot| snapshot.pid).collect();
+        anyhow::ensure!(
+            reused_zero_pids.len() == reused_zero_snapshots.len(),
+            "reused execution_id=0 snapshots must be disambiguated by distinct direct-child PIDs\n{}",
+            diagnostic()
+        );
+    }
 
     anyhow::ensure!(
         pending_expected_events == 0,
@@ -1427,9 +1501,10 @@ fn validate_shim_trace_log(
     );
 
     eprintln!(
-        "Validated shim trace: modifying_expected={}, accepted_direct_child={}, reused_zero={}, log={}",
+        "Validated shim trace: modifying_expected={}, accepted_direct_child={}, accepted_terminal_marker={}, reused_zero={}, log={}",
         expected_modify_count,
         accepted.len(),
+        accepted_terminal_marker_count,
         reused_zero_snapshots.len(),
         path.display()
     );
@@ -1488,7 +1563,108 @@ fn validates_goose_shim_trace_log_direct_child_ordering() -> anyhow::Result<()> 
 ",
     )?;
 
-    validate_shim_trace_log(&fixture.path, 3, 3)
+    validate_shim_trace_log(&fixture.path, 3, 3, ShimTraceValidation::DirectChildCommand)
+}
+
+#[test]
+fn validates_copilot_terminal_marker_trace_log() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = trace_log_size(&self.path);
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("validates_copilot_terminal_marker_trace_log")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=create id=copilot-create-test may_modify_fs=true pending=1
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"● Create test.txt +1\" ACCEPTED(pending_remaining=0)
+[expected #002] EXPECTED tool=edit id=copilot-edit-test may_modify_fs=true pending=1
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"● Edit test.txt +1 -1\" ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::TerminalMarker)
+}
+
+#[test]
+fn rejects_copilot_terminal_marker_trace_log_for_assistant_row() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("rejects_copilot_terminal_marker_trace_log_for_assistant_row")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=create id=copilot-create-test may_modify_fs=true pending=1
+[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=\"● Done. Created test.txt.\" ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::TerminalMarker)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("is not a Copilot native file-tool row"),
+        "{err:#}"
+    );
+    Ok(())
 }
 
 #[test]
@@ -1537,7 +1713,8 @@ fn rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance() -> anyhow::
 ",
     )?;
 
-    let err = validate_shim_trace_log(&fixture.path, 1, 1).unwrap_err();
+    let err = validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::DirectChildCommand)
+        .unwrap_err();
     assert!(
         err.to_string().contains("followed by another direct child START"),
         "{err:#}"
@@ -1562,7 +1739,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
     let agent_name = config.snapshot_name.to_string();
     let expected_min_snapshots = config.expected_min_snapshots;
-    let validate_shim_trace = config.validate_shim_trace;
+    let shim_trace_validation = config.shim_trace_validation;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
     // Wait for TUI to render with status bar visible.
@@ -1688,11 +1865,16 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             max_count
         );
 
-        if validate_shim_trace {
+        if let Some(validation) = shim_trace_validation {
             let trace_log_path = h.trace_log_path.as_ref().with_context(|| {
                 format!("{agent_name} requested shim trace validation without a trace log path")
             })?;
-            validate_shim_trace_log(trace_log_path, expected_min_snapshots, max_count)?;
+            validate_shim_trace_log(
+                trace_log_path,
+                expected_min_snapshots,
+                max_count,
+                validation,
+            )?;
         }
     }
 

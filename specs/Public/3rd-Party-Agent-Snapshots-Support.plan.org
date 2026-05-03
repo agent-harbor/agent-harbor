@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Goose non-interactive snapshot-indicator milestone complete; review live interactive Goose TUI behavior before claiming interactive support.
+  :next_steps: Copilot non-interactive snapshot-indicator milestone complete; review live interactive Copilot TUI behavior separately before claiming interactive support.
   :last_updated: 2026-05-03
   :current_milestone: M13
   :END:
@@ -986,8 +986,9 @@
     - [X] Generalized snapshot indicator snapping in =TerminalState= using
           tool marker recognition instead of scenario-specific golden text
     - [X] Recognize Claude Code, OpenCode, Codex non-interactive, Qwen
-          non-interactive, Goose =developer__*:= / text headers, and known
-          regular Codex TUI tool/activity marker families
+          non-interactive, Copilot native file-tool rows, Goose
+          =developer__*:= / text headers, and known regular Codex TUI
+          tool/activity marker families
     - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
     - [X] Implement Goose =developer__*:= and text-header marker support
           (=ah-agents= already has =GooseOutputMatcher= for message detection;
@@ -1248,6 +1249,67 @@
        staging for final verification.
      - =just test-rust= was attempted but interrupted; no fresh complete
        broad-suite result is claimed.
+
+**** 2026-05-03 Copilot Milestone Verification
+     GitHub Copilot CLI 1.0.21 is now verified for deterministic
+     non-interactive BYOK snapshot-indicator coverage against the mock
+     OpenAI-compatible proxy. This does not claim live interactive Copilot TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/copilot.rs= launches non-interactive BYOK runs
+       with =--stream off=. Copilot 1.0.21's custom-provider adapter rejects
+       normal streamed OpenAI Chat chunks, while non-streaming responses keep
+       the mock-server path deterministic.
+     - Copilot tool profiles map canonical scenario =writeFile=, =readFile=,
+       =editFile=, and =runCmd= events to the tools Copilot advertises in
+       BYOK mode: =create=, =view=, =edit=, and =bash=. Relative native
+       file-tool paths are resolved against the =workspace_root= scenario
+       define so Copilot receives absolute paths without hardcoded temp paths.
+     - The Copilot snapshot E2E uses native =create= and =edit= tools in
+       separate LLM turns. Copilot mutates files inside its Node process, so
+       these native file tools do not emit accepted child command or
+       =FILE_WRITE= shim events. Snapshots are therefore expected-event gated
+       from completed terminal marker rows:
+       =[terminal-marker] COPILOT_NATIVE_FILE_TOOL line=... ACCEPTED(pending_remaining=N)=.
+     - =record.rs= strips ANSI styling from PTY rows before matching Copilot
+       markers, handles marker rows split across PTY reads, processes the
+       completed marker row into =TerminalState=, then records the snapshot
+       before processing the following separator or assistant text. This keeps
+       indicators on the separator after a completed native file tool, including
+       the final tool when there is no later marker to snap toward.
+     - =TerminalState= recognizes generalized Copilot tool rows such as
+       =● Create/Edit/Delete <path> +N [-M]= and =● <command> (shell)= while
+       rejecting ordinary Copilot assistant =●= rows.
+     - The trace validator now has a Copilot terminal-marker mode proving that
+       two modifying expected events are consumed by two terminal-marker
+       snapshots, with zero accepted direct-child command snapshots and zero
+       accepted =FILE_WRITE= snapshots.
+
+     Known limitations:
+     - Coverage is non-interactive Copilot BYOK with the mock
+       OpenAI-compatible server. Live interactive Copilot behavior remains a
+       separate review item.
+     - Terminal-marker fallback depends on Copilot's visible completed
+       native-file-tool rows. It is generalized for =Create=, =Edit=, and
+       =Delete= rows with diff stats, but it is still terminal-output based.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Copilot-only milestone.
+
+     Verification commands:
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-recorder copilot --no-capture= (3 passed)
+     - =just test-rust-package ah-tui trace_log --no-capture= (4 passed)
+     - =just test-rust-package ah-tui copilot_native_file_tool_markers --no-capture= (2 passed)
+     - =just test-rust-package ah-tui copilot_native_file_tool_marker_detector --no-capture= (1 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_copilot --no-capture= (passed with terminal-marker trace validation)
+     - =just test-rust-package ah-agents copilot --no-capture= (30 passed)
+     - =just test-rust-package llm-api-proxy copilot --no-capture= (4 passed)
+     - =just test-rust-package llm-api-proxy workspace_root_from_scenario_defines --no-capture= (2 passed)
+     - =just test-rust-package llm-api-proxy tool_result --no-capture= (8 passed)
+     - =just test-rust-package llm-api-proxy openai_chat --no-capture= (10 passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on staged Copilot milestone files)
 
 *** Implementation Details
     *Challenges*:

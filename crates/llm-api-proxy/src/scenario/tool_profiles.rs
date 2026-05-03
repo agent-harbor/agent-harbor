@@ -8,6 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
 
 // Re-export AgentSoftware as the agent type for tool profiles
 pub use ah_domain_types::AgentSoftware;
@@ -32,6 +33,8 @@ pub struct ToolProfiles {
     pub valid_tools: HashMap<AgentSoftware, std::collections::HashSet<String>>,
     /// Tool mappings from scenario event types to agent-specific implementations
     pub tool_mappings: HashMap<AgentSoftware, HashMap<String, ToolMapping>>,
+    /// Workspace root used when an agent requires absolute native file-tool paths.
+    workspace_root: Option<PathBuf>,
 }
 
 impl Default for ToolProfiles {
@@ -43,9 +46,19 @@ impl Default for ToolProfiles {
 impl ToolProfiles {
     /// Create tool profiles with all supported agent mappings
     pub fn new() -> Self {
+        Self::new_with_workspace_root(None)
+    }
+
+    /// Create tool profiles with a workspace root for agent-native file tools.
+    pub fn with_workspace_root(workspace_root: impl Into<PathBuf>) -> Self {
+        Self::new_with_workspace_root(Some(workspace_root.into()))
+    }
+
+    fn new_with_workspace_root(workspace_root: Option<PathBuf>) -> Self {
         let mut profiles = Self {
             valid_tools: HashMap::new(),
             tool_mappings: HashMap::new(),
+            workspace_root: workspace_root.map(Self::normalize_workspace_root),
         };
 
         profiles.initialize_codex_tools();
@@ -108,6 +121,14 @@ impl ToolProfiles {
         scenario_args: &HashMap<String, serde_yaml::Value>,
         scenario_call_id: Option<&str>,
     ) -> Option<super::ToolCall> {
+        if agent == AgentSoftware::Copilot {
+            if let Some(call) =
+                self.map_copilot_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
+
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
         if mapping.direct {
@@ -178,6 +199,165 @@ impl ToolProfiles {
                 args: mapped_args,
             })
         }
+    }
+
+    fn map_copilot_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["text", "content"])?;
+                let path = self.resolve_copilot_native_file_path(path);
+                Some(super::ToolCall {
+                    id,
+                    name: "create".to_string(),
+                    args: HashMap::from([
+                        ("path".to_string(), serde_yaml::Value::String(path)),
+                        (
+                            "file_text".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let path = self.resolve_copilot_native_file_path(path);
+                Some(super::ToolCall {
+                    id,
+                    name: "view".to_string(),
+                    args: HashMap::from([("path".to_string(), serde_yaml::Value::String(path))]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_str = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_str = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let path = self.resolve_copilot_native_file_path(path);
+                Some(super::ToolCall {
+                    id,
+                    name: "edit".to_string(),
+                    args: HashMap::from([
+                        ("path".to_string(), serde_yaml::Value::String(path)),
+                        (
+                            "old_str".to_string(),
+                            serde_yaml::Value::String(old_str.to_string()),
+                        ),
+                        (
+                            "new_str".to_string(),
+                            serde_yaml::Value::String(new_str.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let description = Self::first_string_arg(scenario_args, &["description"])
+                    .unwrap_or("Run command");
+                Some(super::ToolCall {
+                    id,
+                    name: "bash".to_string(),
+                    args: HashMap::from([
+                        (
+                            "command".to_string(),
+                            serde_yaml::Value::String(command.to_string()),
+                        ),
+                        (
+                            "description".to_string(),
+                            serde_yaml::Value::String(description.to_string()),
+                        ),
+                        (
+                            "mode".to_string(),
+                            serde_yaml::Value::String("sync".to_string()),
+                        ),
+                    ]),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_copilot_native_file_path(&self, path: &str) -> String {
+        if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
+            return path.to_string();
+        }
+
+        let Some(workspace_root) = &self.workspace_root else {
+            return path.to_string();
+        };
+
+        Self::join_workspace_relative_path(workspace_root, path)
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string())
+    }
+
+    fn normalize_workspace_root(workspace_root: PathBuf) -> PathBuf {
+        let absolute_root = if workspace_root.is_absolute() {
+            workspace_root
+        } else if let Ok(cwd) = std::env::current_dir() {
+            cwd.join(workspace_root)
+        } else {
+            workspace_root
+        };
+        Self::lexically_normalize_path(&absolute_root)
+    }
+
+    fn join_workspace_relative_path(workspace_root: &Path, relative_path: &str) -> Option<PathBuf> {
+        let workspace_root = Self::lexically_normalize_path(workspace_root);
+        let mut resolved = workspace_root.clone();
+
+        for component in Path::new(relative_path).components() {
+            match component {
+                Component::Normal(part) => resolved.push(part),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if resolved == workspace_root || !resolved.pop() {
+                        return None;
+                    }
+                    if !resolved.starts_with(&workspace_root) {
+                        return None;
+                    }
+                }
+                Component::RootDir | Component::Prefix(_) => return None,
+            }
+        }
+
+        resolved.starts_with(&workspace_root).then_some(resolved)
+    }
+
+    fn lexically_normalize_path(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+                Component::RootDir => normalized.push(component.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    normalized.pop();
+                }
+                Component::Normal(part) => normalized.push(part),
+            }
+        }
+        normalized
+    }
+
+    fn tool_call_id(scenario_call_id: Option<&str>) -> String {
+        scenario_call_id
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4()))
+    }
+
+    fn first_string_arg<'a>(
+        args: &'a HashMap<String, serde_yaml::Value>,
+        keys: &[&str],
+    ) -> Option<&'a str> {
+        keys.iter().find_map(|key| args.get(*key)?.as_str())
     }
 
     /// Substitute template variables with scenario args
@@ -958,14 +1138,24 @@ impl ToolProfiles {
 
     /// Initialize Copilot tool mappings.
     ///
-    /// GitHub Copilot CLI uses OpenAI API format with snake_case tool names:
-    /// `write_file`, `read_file`, `shell`.
+    /// GitHub Copilot CLI 1.0.21 uses OpenAI Chat format with tools such as
+    /// `bash`, `view`, `create`, and `edit`. The file paths in scenario files
+    /// are commonly workspace-relative, while Copilot's native file tools
+    /// require absolute paths, so the scenario player resolves them against
+    /// `workspace_root` when that context is available.
     fn initialize_copilot_tools(&mut self) {
         let mut copilot_tools = std::collections::HashSet::new();
-        copilot_tools.insert("write_file".to_string());
-        copilot_tools.insert("read_file".to_string());
-        copilot_tools.insert("shell".to_string());
-        copilot_tools.insert("edit_file".to_string());
+        copilot_tools.insert("bash".to_string());
+        copilot_tools.insert("write_bash".to_string());
+        copilot_tools.insert("read_bash".to_string());
+        copilot_tools.insert("stop_bash".to_string());
+        copilot_tools.insert("list_bash".to_string());
+        copilot_tools.insert("view".to_string());
+        copilot_tools.insert("create".to_string());
+        copilot_tools.insert("edit".to_string());
+        copilot_tools.insert("grep".to_string());
+        copilot_tools.insert("glob".to_string());
+        copilot_tools.insert("task".to_string());
 
         self.valid_tools.insert(AgentSoftware::Copilot, copilot_tools);
 
@@ -974,13 +1164,13 @@ impl ToolProfiles {
         copilot_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "write_file".to_string(),
+                name: "create".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
-                    ("text".to_string(), "content".to_string()),
-                    ("content".to_string(), "content".to_string()),
+                    ("text".to_string(), "file_text".to_string()),
+                    ("content".to_string(), "file_text".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -991,7 +1181,7 @@ impl ToolProfiles {
         copilot_mappings.insert(
             "readFile".to_string(),
             ToolMapping {
-                name: "read_file".to_string(),
+                name: "view".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
@@ -1006,11 +1196,11 @@ impl ToolProfiles {
         copilot_mappings.insert(
             "runCmd".to_string(),
             ToolMapping {
-                name: "shell".to_string(),
+                name: "bash".to_string(),
                 direct: true,
                 args_map: [
-                    ("cmd".to_string(), "command".to_string()),
                     ("command".to_string(), "command".to_string()),
+                    ("cmd".to_string(), "command".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1021,13 +1211,13 @@ impl ToolProfiles {
         copilot_mappings.insert(
             "editFile".to_string(),
             ToolMapping {
-                name: "edit_file".to_string(),
+                name: "edit".to_string(),
                 direct: true,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
-                    ("old_string".to_string(), "old_string".to_string()),
-                    ("new_string".to_string(), "new_string".to_string()),
+                    ("old_string".to_string(), "old_str".to_string()),
+                    ("new_string".to_string(), "new_str".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1603,5 +1793,166 @@ mod tests {
             shell.args.get("command"),
             Some(&string_arg("printf hi > test.txt"))
         );
+    }
+
+    #[test]
+    fn test_tool_profiles_copilot_mapping_uses_advertised_tools() {
+        let profiles = ToolProfiles::new();
+
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "bash"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "create"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "edit"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Copilot, "view"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Copilot, "write_file"));
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello copilot"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
+            .expect("writeFile should map for Copilot");
+        assert_eq!(write.name, "create");
+        assert_eq!(write.args.get("path"), Some(&string_arg("test.txt")));
+        assert_eq!(
+            write.args.get("file_text"),
+            Some(&string_arg("hello copilot"))
+        );
+        assert!(
+            !write.args.contains_key("command"),
+            "Copilot writeFile must not use the multiline bash command shape that can time out"
+        );
+        assert!(!write.args.contains_key("text"));
+        assert!(!write.args.contains_key("content"));
+
+        let mut quoted_write_args = HashMap::new();
+        quoted_write_args.insert("file_path".to_string(), string_arg("src/it's.txt"));
+        quoted_write_args.insert(
+            "content".to_string(),
+            string_arg("don't substitute $(pwd)\nsecond line"),
+        );
+        let quoted_write = profiles
+            .map_tool_call(AgentSoftware::Copilot, "writeFile", &quoted_write_args)
+            .expect("writeFile aliases should map for Copilot");
+        assert_eq!(quoted_write.name, "create");
+        assert_eq!(
+            quoted_write.args.get("path"),
+            Some(&string_arg("src/it's.txt"))
+        );
+        assert_eq!(
+            quoted_write.args.get("file_text"),
+            Some(&string_arg("don't substitute $(pwd)\nsecond line"))
+        );
+        assert!(!quoted_write.args.contains_key("command"));
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("test.txt"));
+        let read = profiles
+            .map_tool_call(AgentSoftware::Copilot, "readFile", &read_args)
+            .expect("readFile should map for Copilot");
+        assert_eq!(read.name, "view");
+        assert_eq!(read.args.get("path"), Some(&string_arg("test.txt")));
+        assert!(!read.args.contains_key("command"));
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));
+        let shell = profiles
+            .map_tool_call(AgentSoftware::Copilot, "runCmd", &shell_args)
+            .expect("runCmd should map for Copilot");
+        assert_eq!(shell.name, "bash");
+        assert_eq!(
+            shell.args.get("command"),
+            Some(&string_arg("printf hi > test.txt"))
+        );
+        assert_eq!(
+            shell.args.get("description"),
+            Some(&string_arg("Run command"))
+        );
+        assert_eq!(shell.args.get("mode"), Some(&string_arg("sync")));
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello copilot"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Copilot, "editFile", &edit_args)
+            .expect("editFile should map for Copilot");
+        assert_eq!(edit.name, "edit");
+        assert_eq!(edit.args.get("old_str"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("new_str"), Some(&string_arg("hello copilot")));
+        assert!(!edit.args.contains_key("old_string"));
+    }
+
+    #[test]
+    fn test_tool_profiles_copilot_relative_path_uses_workspace_root() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-copilot-workspace");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("src/test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello copilot"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
+            .expect("writeFile should map for Copilot");
+        assert_eq!(write.name, "create");
+        assert_eq!(
+            write.args.get("path"),
+            Some(&string_arg("/tmp/ah-copilot-workspace/src/test.txt"))
+        );
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("./test.txt"));
+        let read = profiles
+            .map_tool_call(AgentSoftware::Copilot, "readFile", &read_args)
+            .expect("readFile should map for Copilot");
+        assert_eq!(read.name, "view");
+        assert_eq!(
+            read.args.get("path"),
+            Some(&string_arg("/tmp/ah-copilot-workspace/test.txt"))
+        );
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("path".to_string(), string_arg("notes/test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello copilot"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Copilot, "editFile", &edit_args)
+            .expect("editFile should map for Copilot");
+        assert_eq!(edit.name, "edit");
+        assert_eq!(
+            edit.args.get("path"),
+            Some(&string_arg("/tmp/ah-copilot-workspace/notes/test.txt"))
+        );
+    }
+
+    #[test]
+    fn test_tool_profiles_copilot_absolute_path_stays_absolute() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-copilot-workspace");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("/already/absolute/test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello copilot"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
+            .expect("writeFile should map for Copilot");
+
+        assert_eq!(write.name, "create");
+        assert_eq!(
+            write.args.get("path"),
+            Some(&string_arg("/already/absolute/test.txt"))
+        );
+    }
+
+    #[test]
+    fn test_tool_profiles_copilot_relative_escape_is_not_absolutized() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-copilot-workspace");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("../outside.txt"));
+        write_args.insert("text".to_string(), string_arg("hello copilot"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Copilot, "writeFile", &write_args)
+            .expect("writeFile should map for Copilot");
+
+        assert_eq!(write.name, "create");
+        assert_eq!(write.args.get("path"), Some(&string_arg("../outside.txt")));
     }
 }

@@ -444,6 +444,12 @@ impl AgentExecutor for CopilotAgent {
             cmd.env("COPILOT_ALLOW_ALL", "true");
             cmd.arg("--add-dir");
             cmd.arg(config.working_dir.as_os_str());
+            // Copilot CLI 1.0.21's custom-provider Chat adapter validates
+            // streamed chunks as complete chat completions and rejects normal
+            // OpenAI streaming chunks with `finish_reason: null`. Prompt mode
+            // remains deterministic with non-streaming responses.
+            cmd.arg("--stream");
+            cmd.arg("off");
         }
 
         if config.unrestricted {
@@ -1698,6 +1704,10 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
+        assert!(
+            args.windows(2).any(|window| window[0] == "--stream" && window[1] == "off"),
+            "Non-interactive Copilot launches should disable streaming for BYOK compatibility"
+        );
         assert!(
             !args.contains(&"--additional-mcp-config".to_string()),
             "Command should not contain --additional-mcp-config flag when no MCP servers configured"
