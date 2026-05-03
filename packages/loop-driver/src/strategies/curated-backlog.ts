@@ -533,9 +533,195 @@ Leverage: high (unblocks the rest of the campaign).
       // taskContextFiles list isn't published to any REST endpoint;
       // it's still computed for parity with the daemon path so the
       // strategy's behaviour stays the same shape regardless of mode.
+      //
+      // The concrete CLI invocation is selected by `config.agentType`:
+      //   'codex' → `codex exec --json …`
+      //   anything else → claude (the default direct-spawn target).
+      const at = (context.config.agentType ?? '').toLowerCase();
+      if (at === 'codex') {
+        return this.runDirectCodex(context, dispatchPrompt);
+      }
       return this.runDirectClaude(context, dispatchPrompt);
     }
     return this.runViaDaemon(context, dispatchPrompt, contextFiles);
+  }
+
+  /**
+   * Direct-spawn runner for OpenAI Codex.
+   *
+   * Invocation: `codex exec --skip-git-repo-check
+   * --dangerously-bypass-approvals-and-sandbox --json --cd <workspace>
+   * [-m <model>] <prompt>`. The `--json` flag streams per-line JSON
+   * events to stdout; the meta-review metrics extractor is tolerant of
+   * the schema and matches by substring on `type` / `name` fields.
+   *
+   * Lifecycle mirrors `runDirectClaude`: emits session_start/end,
+   * captures events into the recorder, applies the timeout, and treats
+   * OUR-timeout SIGTERM as cap-reached so the outer-restart wrapper
+   * chains correctly.
+   */
+  private async runDirectCodex(
+    context: StrategyExecutionContext,
+    dispatchPrompt: string,
+  ): Promise<{
+    success: boolean;
+    sessionId: string;
+    error?: string;
+    events: unknown[];
+    finalStatus: string;
+  }> {
+    const { config, log, emit, recorder } = context;
+    const { spawn } = await import('node:child_process');
+
+    const sessionId = `direct-codex-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+    context.setActiveSessionId(sessionId);
+    context.addSessionId(sessionId);
+
+    emit({
+      type: 'session_start',
+      loopId: context.state.loopId,
+      sessionId,
+      role: 'implementation',
+      iteration: context.state.iteration,
+      timestamp: new Date(),
+    });
+
+    let sessionDir: string | undefined;
+    if (recorder) {
+      sessionDir = await recorder.startSession(
+        sessionId,
+        'implementation',
+        context.state.iteration,
+      );
+      await recorder.recordSessionPrompt(sessionDir, dispatchPrompt);
+    }
+
+    const args = [
+      'exec',
+      '--skip-git-repo-check',
+      '--dangerously-bypass-approvals-and-sandbox',
+      '--json',
+      '--cd',
+      config.workspace,
+    ];
+    if (config.model && config.model !== 'opencode/grok-code') {
+      args.push('-m', config.model);
+    }
+    args.push(dispatchPrompt);
+
+    log(`[direct-codex] spawning ${config.codexBinary} (cwd=${config.workspace})`);
+
+    const events: unknown[] = [];
+    let finalStatus = 'unknown';
+    let stderrBuf = '';
+
+    return new Promise(resolve => {
+      const child = spawn(config.codexBinary, args, {
+        cwd: config.workspace,
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let stdoutBuf = '';
+      child.stdout.on('data', (chunk: Buffer) => {
+        stdoutBuf += chunk.toString('utf8');
+        let nl = stdoutBuf.indexOf('\n');
+        while (nl !== -1) {
+          const line = stdoutBuf.slice(0, nl);
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (line.trim().length > 0) {
+            try {
+              const ev = JSON.parse(line);
+              events.push(ev);
+              if (recorder && sessionDir) {
+                recorder
+                  .recordSseEvent(ev as never)
+                  .catch((e: unknown) => log(`[direct-codex] recordSseEvent failed: ${String(e)}`));
+                recorder
+                  .recordSessionTranscriptEvent(sessionDir, ev as never)
+                  .catch((e: unknown) =>
+                    log(`[direct-codex] recordSessionTranscriptEvent failed: ${String(e)}`),
+                  );
+              }
+            } catch {
+              events.push({ type: 'raw', text: line, timestamp: Date.now() });
+            }
+          }
+          nl = stdoutBuf.indexOf('\n');
+        }
+      });
+
+      child.stderr.on('data', (chunk: Buffer) => {
+        stderrBuf += chunk.toString('utf8');
+      });
+
+      let timedOutByUs = false;
+      const timer = setTimeout(() => {
+        timedOutByUs = true;
+        log(`[direct-codex] timeout — killing codex after ${config.sessionTimeoutMs}ms`);
+        child.kill('SIGTERM');
+      }, config.sessionTimeoutMs);
+
+      child.on('close', async (code: number | null) => {
+        clearTimeout(timer);
+        const wasOurTimeout = timedOutByUs && (code === 143 || code === null);
+        finalStatus =
+          code === 0
+            ? 'completed'
+            : wasOurTimeout
+              ? 'timeout (cap reached, work-in-progress preserved)'
+              : `failed (exit ${code})`;
+        if (stderrBuf) {
+          log(`[direct-codex] stderr: ${stderrBuf.slice(0, 500)}`);
+        }
+
+        context.setActiveSessionId(null);
+        emit({
+          type: 'session_end',
+          loopId: context.state.loopId,
+          sessionId,
+          role: 'implementation',
+          status: finalStatus,
+          timestamp: new Date(),
+        });
+
+        if (recorder && sessionDir) {
+          await recorder.endSession(sessionDir, {
+            sessionId,
+            role: 'implementation',
+            iteration: context.state.iteration,
+            status: finalStatus,
+            startedAt: new Date().toISOString(),
+            endedAt: new Date().toISOString(),
+            ...(stderrBuf ? { error: stderrBuf.slice(0, 4000) } : {}),
+          });
+        }
+
+        if (code === 0 || wasOurTimeout) {
+          resolve({ success: true, sessionId, events, finalStatus });
+        } else {
+          resolve({
+            success: false,
+            sessionId,
+            error: stderrBuf || finalStatus,
+            events,
+            finalStatus,
+          });
+        }
+      });
+
+      child.on('error', (err: Error) => {
+        clearTimeout(timer);
+        log(`[direct-codex] spawn error: ${err.message}`);
+        resolve({
+          success: false,
+          sessionId,
+          error: err.message,
+          events,
+          finalStatus: 'spawn_error',
+        });
+      });
+    });
   }
 
   /**

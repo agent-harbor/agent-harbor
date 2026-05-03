@@ -300,8 +300,17 @@ export const LoopConfigSchema = z.object({
   /**
    * Path or PATH-resolvable name of the agent CLI binary used by
    * `directSpawn`. Defaults to `claude`. Ignored when directSpawn=false.
+   *
+   * Used when `agentType` selects the claude direct-spawn path.
    */
   claudeBinary: z.string().default('claude'),
+
+  /**
+   * Path or PATH-resolvable name of the codex CLI binary used by
+   * `directSpawn` when `agentType` selects the codex direct-spawn path.
+   * Defaults to `codex`.
+   */
+  codexBinary: z.string().default('codex'),
 });
 export type LoopConfig = z.infer<typeof LoopConfigSchema>;
 

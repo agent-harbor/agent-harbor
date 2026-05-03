@@ -89,7 +89,11 @@ program
   )
   .option(
     '--claude-binary <path>',
-    'Path or PATH-resolvable name of the agent CLI (used by --direct-spawn). Defaults to claude.',
+    'Path or PATH-resolvable name of the claude CLI (used by --direct-spawn when --agent claude-code). Defaults to claude.',
+  )
+  .option(
+    '--codex-binary <path>',
+    'Path or PATH-resolvable name of the codex CLI (used by --direct-spawn when --agent codex). Defaults to codex.',
   )
   // Disable on/off knobs
   .option('--no-learned-context', 'Disable the learned-context supplement (Synthesizer phase)')
@@ -208,6 +212,7 @@ interface RunOptions {
   outerMaxRestarts?: string;
   directSpawn?: boolean;
   claudeBinary?: string;
+  codexBinary?: string;
   /** Set false by `--no-learned-context`. */
   learnedContext?: boolean;
   /** Set false by `--no-process-meta-review`. */
@@ -282,6 +287,7 @@ async function runCommand(options: RunOptions): Promise<void> {
     outerMaxRestarts: options.outerMaxRestarts ? parseInt(options.outerMaxRestarts, 10) : undefined,
     directSpawn: options.directSpawn ?? false,
     claudeBinary: options.claudeBinary ?? 'claude',
+    codexBinary: options.codexBinary ?? 'codex',
   };
 
   console.log('Loop Driver Configuration:');
