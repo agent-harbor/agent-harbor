@@ -1173,16 +1173,18 @@ fn amp_config() -> AgentTestConfig {
         expected_min_snapshots: 0,
         shim_trace_validation: None,
         force_non_interactive: false,
-        // Amp uses AMP_URL to connect to the Amp *service* (not the LLM).
-        // The Amp service proxies LLM traffic internally; there is no way
-        // to redirect the LLM endpoint to our mock server via env vars.
-        // Amp does not support OPENAI_BASE_URL or similar overrides for
-        // the underlying LLM provider. AMP_API_KEY authenticates against
-        // the Amp service, not an LLM provider.
+        // Amp uses AMP_URL to connect to the Amp *service* (not an LLM API).
+        // Local CLI probing with Amp 0.0.1775693160-g23ecff showed the first
+        // redirected request is `POST /api/internal?getUserInfo` with
+        // `{"method":"getUserInfo","params":{}}`, before any model/tool
+        // traffic. That service protocol is not OpenAI/Anthropic-compatible,
+        // and the documented CLI/env surface does not expose an underlying
+        // provider base URL for the mock LLM server.
         skip_reason: Some(
-            "Amp uses AMP_URL for the Amp service, not the LLM endpoint. \
-             There is no env var to redirect LLM traffic to the mock server. \
-             Amp authenticates against its own service which proxies LLM calls.",
+            "Amp 0.0.1775693160-g23ecff uses AMP_URL for its own service protocol \
+             (observed POST /api/internal?getUserInfo), not for an OpenAI or \
+             Anthropic-compatible LLM endpoint. No documented env var redirects \
+             underlying model traffic to the mock server.",
         ),
     }
 }

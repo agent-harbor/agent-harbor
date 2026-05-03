@@ -6,10 +6,11 @@
 # Purpose: Minimal scenario exercising Amp file write for snapshot testing.
 #
 # Amp-specific notes:
-#   - Uses Anthropic API format
-#   - Tools use function names like write_file, read_file, run_command
-#   - No sub-agent dispatch in this minimal scenario
-#   - Canonical tool names used here are mapped by tool_profiles.rs
+#   - This fixture is retained for Amp profile/unit coverage and future service
+#     protocol work. The installed Amp CLI currently talks to Amp's own
+#     /api/internal service protocol via AMP_URL, not directly to an
+#     OpenAI/Anthropic-compatible LLM endpoint that this mock scenario can serve.
+#   - Canonical tool names used here are mapped by tool_profiles.rs.
 
 name: amp_all_events
 description: 'Minimal scenario exercising file write for snapshot testing'

@@ -471,8 +471,10 @@ impl AgentExecutor for AmpAgent {
             // The prompt is passed as a separate argument to avoid shell injection issues
             let mut shell_cmd = tokio::process::Command::new("/bin/sh");
             shell_cmd.arg("-c");
-            // Use heredoc-style with env var to safely pass prompt without shell escaping issues
-            shell_cmd.arg("printf '%s\\n' \"$AMP_PROMPT\" | \"$AMP_BINARY\"");
+            // Use env vars and "$@" to safely pass the prompt and preserve any
+            // later Amp flags such as --mcp-config or --dangerously-allow-all.
+            shell_cmd.arg("printf '%s\\n' \"$AMP_PROMPT\" | \"$AMP_BINARY\" \"$@\"");
+            shell_cmd.arg("amp");
             shell_cmd.env("AMP_PROMPT", prompt);
             shell_cmd.env("AMP_BINARY", &self.binary_path);
             shell_cmd
@@ -481,15 +483,14 @@ impl AgentExecutor for AmpAgent {
         };
 
         // For non-shell-wrapper mode, add --execute and prompt as arguments
-        // if needs_execute && !use_shell_wrapper {
-        //     cmd.arg("--execute");
-        //     // Add the prompt as argument to --execute if provided
-        //     if let Some(prompt) = &config.prompt {
-        //         if !prompt.is_empty() {
-        //             cmd.arg(prompt);
-        //         }
-        //     }
-        // }
+        if needs_execute && !use_shell_wrapper {
+            cmd.arg("--execute");
+            if let Some(prompt) = &config.prompt {
+                if !prompt.is_empty() {
+                    cmd.arg(prompt);
+                }
+            }
+        }
 
         // Set HOME directory
         cmd.env("HOME", &config.home_dir);
@@ -563,12 +564,8 @@ impl AgentExecutor for AmpAgent {
             );
         }
 
-        // Note: Amp doesn't have a direct --dangerously-skip-permissions equivalent.
-        // Permissions are handled via the delegate mechanism or hooks.
         if config.unrestricted {
-            debug!(
-                "Amp: unrestricted mode not directly supported; permissions handled via delegate/hooks"
-            );
+            cmd.arg("--dangerously-allow-all");
         }
 
         // Configure MCP servers via --mcp-config if present
@@ -1653,8 +1650,7 @@ mod tests {
         assert_eq!(env_map.get("XDG_CONFIG_HOME"), Some(&expected_config));
     }
 
-    /// Verifies --stream-json flag added for JSON output format.
-    /// Note: When interactive=false and output_format=StreamJson, both --execute and --stream-json are added.
+    /// Verifies --execute and --stream-json flags are added for streaming JSON output.
     #[tokio::test]
     async fn test_prepare_launch_stream_json() {
         let agent = create_test_agent();
@@ -1674,12 +1670,12 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
-        // For StreamJson output format, --stream-json should be present
-        // Note: --execute is only added when needs_execute is false in the output_format match
+        assert!(args.contains(&"--execute".to_string()));
         assert!(args.contains(&"--stream-json".to_string()));
+        assert!(args.contains(&"test prompt".to_string()));
     }
 
-    /// Verifies JSON output format also adds --stream-json.
+    /// Verifies JSON output format also adds --execute and --stream-json.
     #[tokio::test]
     async fn test_prepare_launch_json_output() {
         let agent = create_test_agent();
@@ -1698,7 +1694,51 @@ mod tests {
         let args: Vec<String> =
             cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
 
+        assert!(args.contains(&"--execute".to_string()));
         assert!(args.contains(&"--stream-json".to_string()));
+    }
+
+    /// Verifies non-interactive text launches pass the prompt through --execute.
+    #[tokio::test]
+    async fn test_prepare_launch_non_interactive_text_uses_execute_prompt() {
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("create test.txt".to_string());
+        config.interactive = false;
+        config.output_config = AgentOutputConfig {
+            output_format: OutputFormat::Text,
+            non_interactive: true,
+            ..Default::default()
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(args.contains(&"--execute".to_string()));
+        assert!(args.contains(&"create test.txt".to_string()));
+    }
+
+    /// Verifies unrestricted launches use Amp's documented permission bypass flag.
+    #[tokio::test]
+    async fn test_prepare_launch_unrestricted_uses_dangerously_allow_all() {
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.unrestricted = true;
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert!(args.contains(&"--dangerously-allow-all".to_string()));
     }
 
     /// Verifies MCP config passed via --mcp-config flag.
@@ -1788,6 +1828,37 @@ mod tests {
             Some(&"interactive test prompt".to_string())
         );
         assert!(env_map.contains_key("AMP_BINARY"));
+    }
+
+    /// Verifies interactive prompt piping still forwards later Amp flags.
+    #[tokio::test]
+    async fn test_prepare_launch_interactive_shell_wrapper_forwards_flags() {
+        let agent = create_test_agent();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_work = tempfile::TempDir::new().unwrap();
+
+        let mut config = create_test_config(temp_home.path(), temp_work.path());
+        config.prompt = Some("interactive test prompt".to_string());
+        config.interactive = true;
+        config.unrestricted = true;
+        config.output_config = AgentOutputConfig {
+            output_format: OutputFormat::Text,
+            non_interactive: false,
+            ..Default::default()
+        };
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|s| s.to_string_lossy().to_string()).collect();
+
+        assert_eq!(args.first(), Some(&"-c".to_string()));
+        assert!(
+            args.get(1).is_some_and(|script| script.contains("\"$AMP_BINARY\" \"$@\"")),
+            "shell wrapper must forward appended Amp flags: {args:?}"
+        );
+        assert_eq!(args.get(2), Some(&"amp".to_string()));
+        assert!(args.contains(&"--dangerously-allow-all".to_string()));
     }
 
     /// Verifies API key inheritance from parent environment when not explicitly set.

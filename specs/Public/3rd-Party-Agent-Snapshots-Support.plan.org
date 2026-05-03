@@ -1465,6 +1465,64 @@
      - =just lint-rust= (passed)
      - =prek run= (passed on the staged Cursor milestone files)
 
+**** 2026-05-03 Amp Milestone Assessment
+     Sourcegraph Amp CLI 0.0.1775693160-g23ecff remains blocked for a genuine
+     mock-server snapshot-indicator E2E. The installed CLI supports
+     =amp -x/--execute=, =--stream-json=, =--dangerously-allow-all=, and
+     =AMP_URL=, but =AMP_URL= targets the Amp service protocol rather than an
+     underlying OpenAI/Anthropic-compatible model endpoint.
+
+     Assessment status:
+     - Local probing with a throwaway HTTP server and isolated =HOME= showed
+       Amp's first redirected request is
+       =POST /api/internal?getUserInfo= with a JSON body
+       ={"method":"getUserInfo","params":{}}= and Amp-specific client
+       headers. This happens before any model/tool traffic.
+     - The documented CLI help lists =AMP_API_KEY=, =AMP_URL=,
+       =AMP_LOG_LEVEL=, =AMP_LOG_FILE=, and =AMP_SETTINGS_FILE=, plus the
+       =amp.proxy= setting for the Amp server. It does not expose an
+       OpenAI/Anthropic provider base URL for deterministic local LLM mocking.
+     - The Amp snapshot E2E therefore remains skipped with the precise blocker
+       above. No Amp snapshots were accepted, and no passing E2E is claimed.
+     - =crates/ah-agents/src/amp.rs= now uses Amp's documented non-interactive
+       launch shape: =amp --execute <prompt>=, with =--stream-json= added for
+       JSONL output and =--dangerously-allow-all= for unrestricted mode.
+       Interactive prompt piping preserves later Amp flags.
+     - The existing Amp tool profile is covered by unit tests for canonical
+       =writeFile=, =readFile=, =editFile=, and =runCmd= mappings. That profile
+       remains general scenario support; it is not evidence that the current
+       Amp service protocol can be mocked by =llm-api-proxy=.
+
+     Known limitations:
+     - A real Amp snapshot-indicator E2E requires either a documented way to
+       redirect underlying provider traffic or a supported mock of Amp's own
+       service protocol. Implementing an internal =/api/internal= Amp service
+       clone from observed traffic would be unsupported reverse engineering, so
+       it was not done for this milestone.
+     - Live interactive Amp terminal behavior was not verified.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Amp assessment.
+
+     Verification commands:
+     - =which amp && amp --version && amp --help= (reported
+       =0.0.1775693160-g23ecff= and documented =--execute=,
+       =--stream-json=, =--dangerously-allow-all=, =AMP_URL=, and
+       =AMP_API_KEY=)
+     - Local =AMP_URL=http://127.0.0.1:<port> amp --dangerously-allow-all -x
+       "Create a file named test.txt with content hello"= probe against a
+       throwaway HTTP logger (observed =POST /api/internal?getUserInfo=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-agents amp --no-capture= (68 passed)
+     - =just test-rust-package llm-api-proxy amp --no-capture= (1 passed:
+       =test_tool_profiles_amp_mapping=)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_amp --no-capture=
+       (passed by explicit skip with the Amp service-protocol blocker; no
+       snapshots accepted)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed on the staged Amp assessment files)
+
 *** Implementation Details
     *Challenges*:
     - Agent output patterns may change between versions

@@ -58,6 +58,7 @@ pub struct AgentLaunchConfig {
     /// For Codex: enables --dangerously-bypass-approvals-and-sandbox
     /// For Claude: enables --dangerously-skip-permissions
     /// For Copilot: enables --allow-all-tools
+    /// For Amp: enables --dangerously-allow-all
     pub unrestricted: bool,
 
     /// Whether to enable web search capabilities

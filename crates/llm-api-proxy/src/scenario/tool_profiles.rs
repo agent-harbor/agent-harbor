@@ -1979,6 +1979,68 @@ mod tests {
     }
 
     #[test]
+    fn test_tool_profiles_amp_mapping() {
+        let profiles = ToolProfiles::new();
+
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "write_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "read_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "edit_file"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Amp, "run_command"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Amp, "Write"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Amp, "Bash"));
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello amp"));
+        let write = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Amp,
+                "writeFile",
+                &write_args,
+                Some("amp-write-test"),
+            )
+            .expect("writeFile should map for Amp");
+        assert_eq!(write.id, "amp-write-test");
+        assert_eq!(write.name, "write_file");
+        assert_eq!(write.args.get("path"), Some(&string_arg("test.txt")));
+        assert_eq!(write.args.get("content"), Some(&string_arg("hello amp")));
+        assert!(!write.args.contains_key("text"));
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("test.txt"));
+        let read = profiles
+            .map_tool_call(AgentSoftware::Amp, "readFile", &read_args)
+            .expect("readFile should map for Amp");
+        assert_eq!(read.name, "read_file");
+        assert_eq!(read.args.get("path"), Some(&string_arg("test.txt")));
+        assert!(!read.args.contains_key("file_path"));
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("path".to_string(), string_arg("test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello amp"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Amp, "editFile", &edit_args)
+            .expect("editFile should map for Amp");
+        assert_eq!(edit.name, "edit_file");
+        assert_eq!(edit.args.get("path"), Some(&string_arg("test.txt")));
+        assert_eq!(edit.args.get("old_string"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("new_string"), Some(&string_arg("hello amp")));
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));
+        let shell = profiles
+            .map_tool_call(AgentSoftware::Amp, "runCmd", &shell_args)
+            .expect("runCmd should map for Amp");
+        assert_eq!(shell.name, "run_command");
+        assert_eq!(
+            shell.args.get("command"),
+            Some(&string_arg("printf hi > test.txt"))
+        );
+        assert!(!shell.args.contains_key("cmd"));
+    }
+
+    #[test]
     fn test_tool_profiles_copilot_mapping_uses_advertised_tools() {
         let profiles = ToolProfiles::new();
 
