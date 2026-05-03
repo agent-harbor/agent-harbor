@@ -959,15 +959,46 @@ Sub-milestones, in dependency order:
       `RpcTaskManager::connect(stream)`. The `Arc<dyn TaskManager>`
       passed to the dashboard is transparent — the dashboard sees no
       change.
-- [ ] N3d **TUI task-launch flow.** When the dashboard launches a
-      task, the TUI: (1) calls daemon RPC to allocate a session id
-      and (M13d) prepare the workspace, (2) creates the
-      multiplexer pane locally, (3) spawns the agent in the pane
+- [ ] N3d **TUI task-launch flow.** Pane creation is always local
+      (the multiplexer is the user's local tmux/zellij/screen). What
+      runs in the pane differs by mode:
+
+      **Local mode.** The TUI: (1) calls daemon RPC to allocate a
+      session id and (M13d) prepare the local workspace, (2) creates
+      the multiplexer pane locally, (3) spawns
+      `ah claude/codex/...` directly as a child process in the pane
       with `--task-manager-socket=<daemon's task_manager_sock>
---session-id=<id>`, (4) tells the daemon over the M4 RPC
-      "session X is now spawned, agent PID Z, in pane Y" — the
-      daemon's headless TaskManager records this and waits for the
-      recorder to connect.
+      --session-id=<id>`, inheriting the user's terminal env,
+      (4) tells the daemon over the M4 RPC "session X is now
+      spawned, agent PID Z, in pane Y" — the daemon's headless
+      TaskManager records this and waits for the recorder to
+      connect.
+
+      **Remote mode.** The TUI: (1) calls daemon RPC to create the
+      task on the remote server (which selects an executor, prepares
+      the workspace there via M13d, and spawns the agent under the
+      remote daemon's **passthrough recorder** — the same recorder
+      the ACP path already uses — exposing a per-session UDS that
+      streams PTY output and accepts keystrokes from followers,
+      (2) creates the multiplexer pane locally, (3) spawns
+      `ah show-sandbox-execution --id <execution-id>
+      --session-socket <remote-path>` in the pane. The local daemon
+      tunnels that session-socket connection through the existing
+      QUIC + HTTP CONNECT plumbing
+      ([Multi-OS-Testing](Multi-OS-Testing.md) §_Connectivity
+      Layer_) to the executor's host. No ssh, no mosh, no separate
+      auth — the QUIC mTLS connection IS the auth, and the session-
+      socket protocol (already implemented in
+      `crates/ah-recorder/src/passthrough_recorder.rs`) carries
+      bidirectional PTY bytes, keystrokes, terminal resize, exit
+      code, and a 5-second backlog for late joiners. The user gets
+      a fully interactive view of the agent on the executor; the
+      agent itself reports semantic events to the **remote
+      daemon's** `task_manager_sock` (M7), so AHR aggregation, M10
+      upstream streaming, and the remote host's tray feed all
+      happen there. The local daemon's role in remote mode is
+      byte-tunnel + control-plane proxy.
+
 - [ ] N3e **`RpcTaskManager` covers what the TUI actually calls.**
       Audit the TUI's `Arc<dyn TaskManager>` usage and ensure every
       method the TUI invokes is implemented end-to-end in
@@ -995,31 +1026,161 @@ multiple consumers see consistent branch/snapshot state.
 
 - [ ] N4a New control-plane RPC `PrepareWorkspace { repo_path,
 starting_point, working_copy_mode } -> WorkspacePrepared {
-path, snapshot_ref, cleanup_token }`.
-- [ ] N4b Daemon-side dispatcher reuses `prepare_workspace_with_fallback`.
-- [ ] N4c TUI's task-launch path calls this RPC before pane
-      creation.
-- [ ] N4d Cleanup tokens flow back to the daemon on session
-      teardown so leaked workspaces are GC-able.
-- [ ] N4e Integration test: TUI launches two parallel tasks against
-      the same repo, daemon prepares two distinct CoW snapshots,
-      they don't conflict.
+path, snapshot_ref, cleanup_token, host_handle }` where
+      `host_handle` is `Local` in local mode and a remote-executor
+      reference in remote mode.
+- [ ] N4b **Local mode** dispatcher reuses
+      `prepare_workspace_with_fallback`; `host_handle = Local`,
+      `path` is a local filesystem path.
+- [ ] N4c **Remote mode** dispatcher proxies the request to the
+      remote `ah serve` (over the existing REST contract), which
+      selects an executor and prepares the workspace there;
+      `host_handle = Remote { executor_id, ssh_endpoint }`, `path`
+      is the path inside the executor's filesystem. This is what
+      M13e's `ah connect` consumes to build the byte tunnel.
+- [ ] N4d TUI's task-launch path calls this RPC before pane
+      creation in both modes.
+- [ ] N4e Cleanup tokens flow back to the daemon on session
+      teardown so leaked workspaces are GC-able. In remote mode
+      cleanup is forwarded to the remote server.
+- [ ] N4f Integration test (local): TUI launches two parallel tasks
+      against the same repo, daemon prepares two distinct CoW
+      snapshots, they don't conflict.
+- [ ] N4g Integration test (remote, mock server): TUI launches a
+      task with `remote-server` configured, daemon proxies to the
+      mock, the response carries a remote `host_handle` and path.
 
-##### M13e — Remote-mode follower process
+##### M13e — Remote-mode session-socket tunnel for `show-sandbox-execution`
 
-When `remote-server` is configured, the agent runs on a remote
-executor, not locally. The user's terminal still wants a follower
-view (live output, exit code, events). Wire `ah show-sandbox-execution`
-(or a daemon-mediated equivalent) so the daemon subscribes to the
-remote session's SSE/event stream and fans out to local follower
-processes attached via UDS.
+When `remote-server` is configured, the user's local pane needs
+interactive PTY access to the agent running on a remote executor.
+We already have the right primitive on the agent side: the
+**passthrough recorder** in
+`crates/ah-recorder/src/passthrough_recorder.rs` (used today by the
+ACP terminal/create path) wraps the agent process and exposes a
+per-session UDS that:
 
-- [ ] N5a Daemon's `RpcTaskManager` (when configured for remote
-      mode, i.e. wraps a `GenericRestTaskManager`) subscribes to the
-      remote session's `GET /api/v1/sessions/{id}/events` SSE.
-- [ ] N5b New control-plane RPC `AttachFollower { session_id } ->
-stream<SessionEvent>` that local processes use to follow.
-- [ ] N5c `ah show-sandbox-execution <session-id>` calls
-      `AttachFollower` and renders events to the user's terminal.
-- [ ] N5d Integration test against a mock remote server confirms
-      the chain works end-to-end.
+- streams PTY output,
+- accepts keystrokes from any attached follower (multi-follower),
+- forwards terminal resize and final exit code,
+- preserves a configurable backlog (default 5 s post-completion)
+  for late joiners.
+
+The follower-side primitive is **`ah show-sandbox-execution`**,
+which is already wired up across multiple test suites
+(`acp_recorder_follow.rs`, `acp_terminal_follow.rs`,
+`passthrough_recorder_multi_follower.rs`,
+`acp_session_joining.rs`, `acp_full_relay.rs`). It connects to a
+session socket and bridges its own stdio to the remote PTY.
+
+M13e's job is to make that session socket reachable through the
+local daemon when the agent runs on a remote executor. **No ssh, no
+mosh, no separate auth** — the QUIC mTLS connection (Multi-OS-Testing
+§_Connectivity Layer_) IS the auth, and the session-socket protocol
+is already designed for our use case.
+
+This explicitly **replaces** both the prior "passive event-follower"
+sketch and the brief ssh/mosh detour: the existing recorder +
+follower is the right answer; M13e just makes it work across hosts.
+
+- [ ] N5a New control-plane RPC `OpenSessionSocketTunnel
+{ session_id, execution_id } -> bidirectional byte stream`
+      on the local daemon. Resolves the executor that owns the
+      session, opens an HTTP CONNECT through the existing remote
+      `ah serve` over QUIC, and bridges to the remote-side
+      session-socket UDS path (which the remote daemon advertises
+      when the task was created via M13d).
+- [ ] N5b `ah show-sandbox-execution` gains a
+      `--remote-via-daemon` mode. When set, instead of opening the
+      session-socket UDS directly, it opens the M13e/N5a RPC
+      against the local daemon and bridges that stream as the
+      session socket. Existing local-mode code path is unchanged.
+- [ ] N5c TUI's remote-mode pane runs
+      `ah show-sandbox-execution --remote-via-daemon
+--session-id=<id> --execution-id=<id>` per M13c/N3d. On the
+      executor side, the agent process is already running under the
+      remote daemon's passthrough recorder; the user gets full
+      interactive PTY bytes, can send keystrokes, and sees the
+      backlog if joining late.
+- [ ] N5d Mock-server integration test: spawn the local
+      `ah daemon` with `remote-server` pointing at an in-process
+      mock that itself wraps a real `passthrough_recorder` running
+      a deterministic child (e.g. `cat`). Run
+      `ah show-sandbox-execution --remote-via-daemon ...` against
+      a temp tempdir tunneled via the daemon, write bytes to the
+      follower's stdin, assert they reach the recorded child;
+      assert child output reaches the follower's stdout in order;
+      assert exit code propagates.
+- [ ] N5e Multi-follower over the tunnel: a second
+      `show-sandbox-execution --remote-via-daemon` attaches to the
+      same session, sees the backlog, and both followers receive
+      live output (validates the existing multi-follower contract
+      survives the cross-host tunnel).
+
+##### M13f — `show-sandbox-execution` predictive local echo (mosh-style, optional)
+
+**Optional enhancement to M13e.** Mosh's killer feature is its
+State Synchronization Protocol's **predictive local echo**:
+keystrokes appear locally the moment the user types them, in a
+distinct style (typically dimmed or underlined), and are reconciled
+against the server's echo when it eventually arrives. The user
+perceives a sub-frame round-trip even when the actual link RTT is
+50–200 ms, which is exactly the experience you want when the
+"local pane" is actually tunneled to a remote executor.
+
+We can layer this onto `show-sandbox-execution` without adopting
+mosh's whole UDP/SSP transport, because:
+
+- The follower already mediates between user keystrokes (stdin) and
+  the remote PTY's output (stdout).
+- `ah-recorder` already has a vt100 parser and a `TerminalState`
+  model (see [ah-agent-record.md](ah-agent-record.md) §_Live
+  pipeline_). The follower can run a parallel local copy of that
+  parser to model what the server's terminal state should look like
+  after the user's pending keystrokes.
+- The session-socket protocol already carries the bytes both
+  directions in real time; mosh's other features (state-based
+  diffs, roaming) aren't needed because we're not running over
+  unreliable UDP — QUIC + the recorder give us reliability already.
+
+What's in scope:
+
+- [ ] N6a **Predictive echo (cooked-mode aware).** When the user
+      types a printable character and the local terminal-state
+      model is in cooked-input/echo-on mode (typical shell prompt),
+      render the character immediately at the predicted cursor
+      position in a "predicted" style (dim + underline). Track the
+      prediction in a queue with a timestamp.
+- [ ] N6b **Reconciliation.** When the server echoes the character
+      (matched by position + value within a tolerance window),
+      promote the prediction to "confirmed" and re-render in the
+      normal style. If the server's output diverges (e.g. the agent
+      printed something unexpected, the prompt scrolled, the
+      character was eaten by a paste-bracket), flush all
+      predictions for that line and let the server's actual output
+      win.
+- [ ] N6c **Line-edit predictions.** Backspace removes the last
+      predicted char if any; cursor-arrow predictions are deferred
+      (mosh handles them in some line-edit modes; we punt for v1).
+- [ ] N6d **Latency-gated activation.** Measure tunnel RTT (ping-
+      pong over the M13e session socket). When RTT < a threshold
+      (default 15 ms; configurable), disable predictions — on a LAN
+      they add visual noise without latency benefit. When RTT
+      exceeds the threshold, re-enable.
+- [ ] N6e **Local mode behavior.** In local-mode follower (no
+      tunnel), predictions are off by default — the local UDS round-
+      trip is sub-millisecond and predictions would be pure noise.
+      A flag (`--predict=always|auto|never`) lets users override.
+- [ ] N6f Integration test: simulate a 100 ms round-trip with
+      `tokio::time::pause` or a `tc netem`-style mock; assert that
+      typed characters render locally within one frame and are
+      reconciled when the server's echo arrives ≥ 100 ms later.
+
+**Out of scope (parked for follow-up):**
+
+- Mosh's UDP/SSP transport, IP roaming, and state-based diff
+  algorithm. We get reliability from QUIC and don't need IP
+  roaming for a developer-tools follower; the bandwidth savings
+  of state-based diffs aren't worth the protocol complexity.
+- Tab-completion prediction. Mosh doesn't really do this either;
+  it's left to the remote shell.
