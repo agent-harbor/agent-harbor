@@ -904,35 +904,88 @@ Each site removes its `TODO(M9-followup)` marker. Per-site
 integration test confirms events flow into the daemon's
 `events.ahr`. Existing tests remain green.
 
-##### M13c — TUI local-mode → `RpcTaskManager`
+##### M13c — Move multiplexer ownership to `ah-tui`; TUI uses `RpcTaskManager`
 
-Replace `crates/ah-cli/src/tui.rs:2589`'s direct
-`create_local_task_manager_with_multiplexer` construction with a
-`RpcTaskManager` connected to the daemon. Requires resolving the
-**multiplexer-ownership split**: the TUI continues to own
-multiplexer pane creation (so panes attach to the user's terminal
-and inherit env), while the daemon owns session bookkeeping,
-recording aggregation, and tray feed.
+The multiplexer is fundamentally a TUI concern (it manages user-
+facing terminal panes); it should not live in `ah-core` and must not
+be linked into the daemon binary. M13c **moves multiplexer ownership
+out of `ah-core::LocalTaskManager` into `ah-tui`**, after which:
 
-- [ ] N3a Daemon-side: extend `RpcTaskManager` (the M4 client) to
-      cover any `TaskManager` methods the TUI actually calls that
-      were stubbed in M4 (likely `task_status_watcher` and the
-      arena-mode helpers). Wire format additions live in
+- `ah-tui` owns the multiplexer instance, creates panes, spawns
+  agent processes inheriting terminal env, attaches the recorder's
+  `task_manager_socket` to the daemon's `task_manager_sock` (per the
+  M7/M9 contract).
+- `ah-core::LocalTaskManager` becomes **headless**: pure session
+  book-keeping (SQLite writes, status transitions, event broadcast).
+  Its constructor no longer takes a multiplexer. The
+  `create_local_task_manager_with_multiplexer` helper is removed (or
+  reduced to a deprecated alias).
+- The daemon hosts the headless `LocalTaskManager`. The daemon
+  binary stops linking any multiplexer code at all (no `tmux`,
+  `zellij`, `screen` deps in the daemon's transitive graph).
+- WebUI-launched tasks continue to use the `portable_pty` allocation
+  path (per the spec) — also no multiplexer.
+- `Multiplexer` trait stays in `ah-domain-types` (or wherever it
+  lives today) — moving the IMPL out of `ah-core` doesn't require
+  moving the TRAIT.
+
+This is a strictly cleaner separation of concerns than the prior
+"externally-owned-pane mode" half-measure: there is no mode to
+switch on, because the daemon's TaskManager simply has no
+multiplexer to drive.
+
+Sub-milestones, in dependency order:
+
+- [ ] N3a **Headless `LocalTaskManager`.** Refactor
+      `crates/ah-core/src/local_task_manager.rs` to remove the
+      multiplexer dependency from its constructor. The session-
+      launch code path that currently calls `multiplexer.create_*`
+      becomes a "register existing session" path that takes session
+      metadata (id, agent PID, working dir, multiplexer kind/window/
+      pane refs as plain strings for diagnostics) and persists it.
+      Existing callers that pass a multiplexer compile-fail with a
+      clear deprecation diagnostic; this milestone updates them in
+      lockstep.
+- [ ] N3b **Move multiplexer driver to `ah-tui`.** Code that
+      currently lives in `ah-core` and orchestrates the multiplexer
+      (window/pane creation, agent spawn, env passthrough) moves
+      into a new module under `crates/ah-tui/src/multiplexer/`. The
+      `Multiplexer` trait stays put. Tests that exercised this code
+      from `ah-core::tests` migrate to `ah-tui::tests` unchanged.
+- [ ] N3c **`ah-tui` constructs `RpcTaskManager` for local mode.**
+      `crates/ah-cli/src/tui.rs:2589`'s call to
+      `create_local_task_manager_with_multiplexer` is replaced with
+      `ah_daemon::ensure_daemon_running(...)` followed by
+      `RpcTaskManager::connect(stream)`. The `Arc<dyn TaskManager>`
+      passed to the dashboard is transparent — the dashboard sees no
+      change.
+- [ ] N3d **TUI task-launch flow.** When the dashboard launches a
+      task, the TUI: (1) calls daemon RPC to allocate a session id
+      and (M13d) prepare the workspace, (2) creates the
+      multiplexer pane locally, (3) spawns the agent in the pane
+      with `--task-manager-socket=<daemon's task_manager_sock>
+--session-id=<id>`, (4) tells the daemon over the M4 RPC
+      "session X is now spawned, agent PID Z, in pane Y" — the
+      daemon's headless TaskManager records this and waits for the
+      recorder to connect.
+- [ ] N3e **`RpcTaskManager` covers what the TUI actually calls.**
+      Audit the TUI's `Arc<dyn TaskManager>` usage and ensure every
+      method the TUI invokes is implemented end-to-end in
+      `RpcTaskManager` (M4 stubbed several with `Unimplemented`).
+      `task_status_watcher`, the arena-mode helpers, and any
+      session-event subscription that the dashboard relies on must
+      work over RPC. Wire format additions live in
       `control_plane_wire.rs`.
-- [ ] N3b TUI `tui.rs:2589` constructs `RpcTaskManager` instead of
-      `LocalTaskManager`. The `Arc<dyn TaskManager>` plumbing is
-      transparent.
-- [ ] N3c New "register existing pane" RPC: when the TUI creates a
-      multiplexer pane locally and spawns the agent, it tells the
-      daemon "session X started in pane Y, agent PID Z, expect
-      events at the standard `task_manager_sock`". The daemon's
-      hosted `LocalTaskManager` records this as an externally-owned
-      session rather than spawning panes itself.
-- [ ] N3d `LocalTaskManager` gains an "externally-owned-pane" mode
-      that book-keeps the session without owning the pane lifecycle.
-- [ ] N3e TUI integration tests pass; new test asserts a
-      TUI-launched task appears in the daemon's `GET /api/v1/sessions`
-      response and contributes to the M8 tray feed.
+- [ ] N3f **Daemon binary no longer links multiplexer code.** A
+      build-time check (`cargo tree -p ah-daemon | grep -i tmux`
+      etc., or — more robustly — a `compile_error!`-gated module
+      under `ah-daemon` that fails to build if a forbidden dep is
+      present) confirms the daemon's transitive deps don't include
+      multiplexer code.
+- [ ] N3g **Integration test.** A TUI-launched task appears in the
+      daemon's `GET /api/v1/sessions` response and contributes to
+      the M8 tray feed (`tokensPerSec` / `activeAgents`). Existing
+      TUI tests pass.
 
 ##### M13d — Branch preparation via daemon RPC
 
