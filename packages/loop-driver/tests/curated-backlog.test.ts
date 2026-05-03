@@ -307,3 +307,76 @@ describe('CuratedBacklogStrategy.ensureBacklogFile', () => {
     expect(text).toBe(original);
   });
 });
+
+describe('CuratedBacklogStrategy.buildContextFiles', () => {
+  it('registers backlog, process-observations, instructions, and learned-context by default', () => {
+    const strategy = new CuratedBacklogStrategy();
+    const workspace = '/tmp/ws';
+    const backlogPath = '/tmp/ws/.ah/backlog.md';
+
+    const files = strategy.buildContextFiles({ workspace, learnedContext: true }, backlogPath);
+
+    const byName = Object.fromEntries(files.map(f => [f.name, f]));
+    expect(byName['backlog']).toBeDefined();
+    expect(byName['backlog']?.path).toBe(backlogPath);
+    expect(byName['backlog']?.editable).toBe(true);
+    expect(byName['backlog']?.appendOnly).toBe(false);
+
+    expect(byName['process-observations']).toBeDefined();
+    expect(byName['process-observations']?.path).toBe('/tmp/ws/.ah/process-observations.md');
+    expect(byName['process-observations']?.editable).toBe(false);
+    expect(byName['process-observations']?.appendOnly).toBe(true);
+
+    expect(byName['instructions']).toBeDefined();
+    expect(byName['instructions']?.path).toBe('/tmp/ws/.ah/instructions.md');
+    expect(byName['instructions']?.editable).toBe(true);
+    expect(byName['instructions']?.appendOnly).toBe(true);
+
+    expect(byName['learned-context']).toBeDefined();
+    expect(byName['learned-context']?.editable).toBe(true);
+    expect(byName['learned-context']?.appendOnly).toBe(false);
+
+    // No dispatcher-prompt without an override path.
+    expect(byName['dispatcher-prompt']).toBeUndefined();
+  });
+
+  it('omits learned-context when learnedContext is false and adds dispatcher-prompt when override is set', () => {
+    const strategy = new CuratedBacklogStrategy();
+    const overridePath = '/etc/loop-driver/dispatch.tmpl';
+    const files = strategy.buildContextFiles(
+      {
+        workspace: '/tmp/ws',
+        learnedContext: false,
+        curatedBacklogPromptOverridePath: overridePath,
+      },
+      '/tmp/ws/.ah/backlog.md',
+    );
+
+    const names = files.map(f => f.name);
+    expect(names).not.toContain('learned-context');
+    expect(names).toContain('dispatcher-prompt');
+
+    const dispatcher = files.find(f => f.name === 'dispatcher-prompt');
+    expect(dispatcher?.path).toBe(overridePath);
+    expect(dispatcher?.editable).toBe(true);
+    expect(dispatcher?.appendOnly).toBe(false);
+  });
+
+  it('returns kebab-case names that match the daemon-side validator', () => {
+    const strategy = new CuratedBacklogStrategy();
+    const files = strategy.buildContextFiles(
+      {
+        workspace: '/tmp/ws',
+        learnedContext: true,
+        curatedBacklogPromptOverridePath: '/tmp/dispatch.md',
+      },
+      '/tmp/ws/.ah/backlog.md',
+    );
+
+    // The daemon validates names against ^[a-z0-9][a-z0-9-]{0,62}$
+    const re = /^[a-z0-9][a-z0-9-]{0,62}$/;
+    for (const file of files) {
+      expect(file.name).toMatch(re);
+    }
+  });
+});

@@ -1858,6 +1858,7 @@ dependencies = [
  "dunce",
  "ethereum_ssz",
  "futures",
+ "httpdate",
  "hyper 1.8.1",
  "jsonwebtoken",
  "mime_guess",

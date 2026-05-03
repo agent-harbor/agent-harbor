@@ -1572,6 +1572,89 @@ See [REST-Service/API.md](REST-Service/API.md) for the full API specification. K
 - `GET /api/v1/tasks/{id}/feedback/{fid}/` - Serve feedback HTML content (index.html)
 - `GET /api/v1/tasks/{id}/feedback/{fid}/*` - Serve feedback assets (images, videos, etc.)
 
+### Context Files API
+
+Long-horizon loop drivers accumulate mid-run state in files in (or near) the task workspace's `.ah/` directory: curated backlogs, dispatcher prompt templates, learned-context caches, process-observation logs, and a user-instruction inbox. The **context files API** exposes those files over REST so an external UI (or the user via a CLI / extension) can inspect and edit them while the loop is running — without restarting the campaign.
+
+The API is **deliberately generic and abstract**. It lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
+
+#### `ContextFile` shape
+
+| Field          | Type    | Notes                                                                  |
+| -------------- | ------- | ---------------------------------------------------------------------- |
+| `name`         | string  | Kebab-case, unique per task. MUST match `^[a-z0-9][a-z0-9-]{0,62}$`.   |
+| `path`         | string  | Absolute filesystem path on the daemon host.                           |
+| `purpose`      | string  | One-line human-readable description.                                   |
+| `editable`     | bool    | False for files the loop driver owns exclusively (`PUT` returns 403).  |
+| `appendOnly`   | bool    | True for inboxes / append-only logs. `PUT` returns 403; use `/append`. |
+| `lastModified` | string  | RFC3339 UTC mtime. Filesystem-derived, populated by the daemon.        |
+| `size`         | integer | Filesystem size in bytes; null when the file does not yet exist.       |
+| `etag`         | string  | Strong ETag derived from path+mtime+size. Used for `If-Match`.         |
+| `source`       | string  | `"registered"` (declared at task creation) or `"auto-discovered"`.     |
+
+#### Endpoints
+
+- `GET    /api/v1/tasks/{taskId}/context-files` — list registered + auto-discovered entries with filesystem metadata populated.
+- `GET    /api/v1/tasks/{taskId}/context-files/{name}` — return UTF-8 text content. Sets `ETag` and `Last-Modified` headers. 404 if `name` is not in the listing.
+- `PUT    /api/v1/tasks/{taskId}/context-files/{name}` — replace the file. Honours `If-Match` and `If-Unmodified-Since` for optimistic concurrency (412 on mismatch). Refuses `editable: false` and `appendOnly: true` entries with 403.
+- `POST   /api/v1/tasks/{taskId}/context-files/{name}/append` body `{ "text": "…" }` — append to the file. Used for `appendOnly` inboxes (process observations, user instructions).
+
+#### Auto-discovery
+
+When serving the listing, the daemon also scans `<workspace>/.ah/` (one level deep) and synthesizes an entry for each non-hidden regular file whose name normalizes into a valid `name` (lowercase, kebab-case). Auto-discovered entries default to `editable: true`, `appendOnly: false`, and an empty `purpose`. Registered entries (declared in `CreateTaskRequest.taskContextFiles`) win on `name` collisions.
+
+#### Registration
+
+Task spawners register context files by passing a `taskContextFiles` array on the `CreateTaskRequest`:
+
+```json
+{
+  "prompt": "Drive the panel migration backlog",
+  "repo": { "mode": "none" },
+  "runtime": { "type": "local" },
+  "agents": [{ "type": "claude-code", "version": "latest", "settings": { "model": "sonnet" } }],
+  "output": { "format": "stream-json", "flavor": "ah" },
+  "workspace_path": "/work/migration-campaign",
+  "taskContextFiles": [
+    {
+      "name": "backlog",
+      "path": "/work/migration-campaign/.ah/backlog.md",
+      "purpose": "Curated panel migration backlog",
+      "editable": true,
+      "appendOnly": false
+    },
+    {
+      "name": "process-observations",
+      "path": "/work/migration-campaign/.ah/process-observations.md",
+      "purpose": "Per-iteration objective metrics appended by the meta-reviewer",
+      "editable": false,
+      "appendOnly": true
+    },
+    {
+      "name": "instructions",
+      "path": "/work/migration-campaign/.ah/instructions.md",
+      "purpose": "User-instruction inbox the manager agent reads each iteration",
+      "editable": true,
+      "appendOnly": true
+    }
+  ]
+}
+```
+
+#### Path-traversal safety
+
+- The handlers **never treat the URL `{name}` as a path**. They look up the absolute path through the registered/auto-discovered list, so a name segment can never escape the workspace.
+- `name` is constrained to `^[a-z0-9][a-z0-9-]{0,62}$`. Names with uppercase letters, dots, slashes, or `..` are rejected with HTTP 400 before any filesystem call.
+- `editable: false` entries refuse `PUT`. `appendOnly` entries refuse full `PUT` and only accept the dedicated `POST .../append` endpoint.
+
+#### Design intent
+
+The manager agent (and the user via UI) are responsible for what to do with edits — the API does not interpret file contents. Examples of what callers might use it for:
+
+- The user opens a "task context" panel in the UI showing the curated backlog mid-run, edits Section 5 to reorder open items, and saves; the next dispatcher iteration picks the new top item.
+- The user appends `"Halt the rewrite of the audit checklist; the previous structure was fine."` to the `instructions` inbox; the manager agent reads it on the next iteration and adjusts dispatch.
+- The loop driver atomically appends iteration-N metrics to `process-observations`; the UI shows a tail of the log without the user editing it.
+
 ## Agent Anti-Halting
 
 Anti-halting is a set of localized measures that allow the task implementation agent (and others) to reach completion without halting. The loop driver (not the Manager Agent) applies these measures transparently to all agent sessions. See [Agent Anti-Halting](Agent-Anti-Halting.md).

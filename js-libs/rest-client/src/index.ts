@@ -65,6 +65,11 @@ export type {
   CreateTaskResponse,
   TaskResponse,
   TaskStatus,
+  // Task-associated context files (loop-driver-managed workspace files)
+  ContextFile,
+  ContextFileSource,
+  ListContextFilesResponse,
+  AppendContextFileRequest,
   // Session types
   SessionStatus,
   Session,

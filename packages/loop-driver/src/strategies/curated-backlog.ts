@@ -33,6 +33,7 @@ import * as path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { collectSessionEvents } from '@agent-harbor/sse-client';
+import type { ContextFile } from '@agent-harbor/rest-client';
 import type {
   ExecutionStrategy,
   StrategyExecutionContext,
@@ -110,6 +111,21 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       : path.join(config.workspace, '.ah/backlog.md');
     const backlogRelPath = overridePath ?? '.ah/backlog.md';
     const maxIterations = customConfig?.maxIterations ?? config.maxIterations;
+
+    // Build the task-associated context files list once per dispatcher run.
+    // This advertises the loop-driver-owned files that the user (and the
+    // manager agent) are encouraged to edit while the campaign runs:
+    //   - backlog                 (the curated backlog file, full edits ok)
+    //   - dispatcher-prompt       (override prompt template; if configured)
+    //   - learned-context         (cross-milestone memory; if enabled)
+    //   - process-observations    (loop-driver-owned, append-only inbox)
+    //   - instructions            (user-instruction inbox; append-only)
+    //
+    // The list is generic — the daemon does not interpret what any
+    // individual file means. Each subsequent createTask call passes
+    // this list through to the daemon so the four
+    // /api/v1/tasks/{id}/context-files endpoints can serve it.
+    const contextFiles = this.buildContextFiles(config, backlogPath);
 
     // Make sure the backlog file exists; seed it from the user's prompt if
     // not. Skipped when an override path was supplied — the override is
@@ -213,7 +229,7 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
         });
       }
 
-      const sessionResult = await this.runDispatchedSession(context, dispatchPrompt);
+      const sessionResult = await this.runDispatchedSession(context, dispatchPrompt, contextFiles);
 
       // Compute and persist meta-review metrics for this iteration.
       // Best-effort — failures here do not block iteration progress.
@@ -499,6 +515,7 @@ Leverage: high (unblocks the rest of the campaign).
   private async runDispatchedSession(
     context: StrategyExecutionContext,
     dispatchPrompt: string,
+    contextFiles: ContextFile[],
   ): Promise<{
     success: boolean;
     sessionId?: string;
@@ -512,9 +529,13 @@ Leverage: high (unblocks the rest of the campaign).
     // validation of prompts and loop algorithm — no daemon required.
     // The default daemon path remains for production use.
     if (context.config.directSpawn) {
+      // Direct-spawn does not go through the daemon, so the
+      // taskContextFiles list isn't published to any REST endpoint;
+      // it's still computed for parity with the daemon path so the
+      // strategy's behaviour stays the same shape regardless of mode.
       return this.runDirectClaude(context, dispatchPrompt);
     }
-    return this.runViaDaemon(context, dispatchPrompt);
+    return this.runViaDaemon(context, dispatchPrompt, contextFiles);
   }
 
   /**
@@ -712,6 +733,7 @@ Leverage: high (unblocks the rest of the campaign).
   private async runViaDaemon(
     context: StrategyExecutionContext,
     dispatchPrompt: string,
+    contextFiles: ContextFile[],
   ): Promise<{
     success: boolean;
     sessionId?: string;
@@ -751,6 +773,10 @@ Leverage: high (unblocks the rest of the campaign).
           }
         : {}),
       ...(config.parentSessionId ? { parentSessionId: config.parentSessionId } : {}),
+      // Forward the loop-driver-managed context files so the daemon's
+      // /api/v1/tasks/{id}/context-files endpoints expose them to the
+      // UI and the user.
+      ...(contextFiles.length > 0 ? { taskContextFiles: contextFiles } : {}),
       labels: {
         'loop-driver': 'true',
         'loop-id': context.state.loopId,
@@ -844,6 +870,77 @@ Leverage: high (unblocks the rest of the campaign).
   private async gitHead(workspace: string): Promise<string> {
     const { stdout } = await execFileAsync('git', ['rev-parse', 'HEAD'], { cwd: workspace });
     return stdout.trim();
+  }
+
+  /**
+   * Build the task-associated context files list for this dispatcher run.
+   *
+   * Each entry advertises a file the user is encouraged to inspect /
+   * edit while the campaign runs. The daemon does not interpret the
+   * contents — interpretation is the manager agent's job. The list is
+   * pure metadata; nothing on disk is created by this method.
+   *
+   *   - `backlog`              — curated backlog file (full edits OK)
+   *   - `dispatcher-prompt`    — prompt-template override, when configured
+   *   - `learned-context`      — cross-milestone memory, when enabled
+   *   - `process-observations` — append-only, loop-driver-owned log
+   *   - `instructions`         — append-only user-instruction inbox
+   *
+   * @internal — exported for tests via the public class.
+   */
+  buildContextFiles(
+    config: {
+      workspace: string;
+      learnedContext?: boolean;
+      curatedBacklogPromptOverridePath?: string | undefined;
+    },
+    backlogPath: string,
+  ): ContextFile[] {
+    const files: ContextFile[] = [
+      {
+        name: 'backlog',
+        path: backlogPath,
+        purpose: 'Curated backlog of campaign work items (sections 0..6 + iteration log)',
+        editable: true,
+        appendOnly: false,
+      },
+      {
+        name: 'process-observations',
+        path: path.join(config.workspace, '.ah/process-observations.md'),
+        purpose: 'Per-iteration objective metrics appended by the meta-reviewer',
+        editable: false,
+        appendOnly: true,
+      },
+      {
+        name: 'instructions',
+        path: path.join(config.workspace, '.ah/instructions.md'),
+        purpose: 'User-instruction inbox the manager agent reads each iteration',
+        editable: true,
+        appendOnly: true,
+      },
+    ];
+
+    if (config.learnedContext !== false) {
+      files.push({
+        name: 'learned-context',
+        path: path.join(config.workspace, '.ah/learned-context.md'),
+        purpose: 'Cross-milestone learned context (conventions, worked-example SHAs, pitfalls)',
+        editable: true,
+        appendOnly: false,
+      });
+    }
+
+    if (config.curatedBacklogPromptOverridePath) {
+      files.push({
+        name: 'dispatcher-prompt',
+        path: config.curatedBacklogPromptOverridePath,
+        purpose: 'Per-iteration dispatch prompt template (with ${var} substitutions)',
+        editable: true,
+        appendOnly: false,
+      });
+    }
+
+    return files;
   }
 }
 

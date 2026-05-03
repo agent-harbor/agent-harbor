@@ -208,6 +208,7 @@ async fn create_task(
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
     };
 
     let response = rest_client
@@ -405,6 +406,7 @@ async fn create_task_with_parent(
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
     };
 
     let response = rest_client
@@ -1053,6 +1055,7 @@ async fn create_agent_harbor_task(
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
     };
 
     let response = rest_client

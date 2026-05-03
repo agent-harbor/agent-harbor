@@ -412,6 +412,147 @@ impl LlmProviderConfig {
     }
 }
 
+/// Source of a [`ContextFile`] entry — distinguishes files explicitly
+/// registered by a task spawner (typically the loop driver) from files the
+/// daemon discovered automatically by scanning `<workspace>/.ah/`.
+///
+/// The daemon merges both sources when serving the listing endpoint, with
+/// registered entries winning on `name` collisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ContextFileSource {
+    /// File was explicitly declared in `CreateTaskRequest.taskContextFiles`.
+    #[default]
+    Registered,
+    /// File was discovered by the daemon scanning `<workspace>/.ah/`.
+    AutoDiscovered,
+}
+
+/// A single task-associated context file.
+///
+/// Task-associated context files are files in (or near) a task's workspace
+/// that the user is encouraged to inspect or edit while the task is running
+/// — for example a curated backlog, a dispatcher prompt template, a learned
+/// context cache, an audit checklist, or a user-instruction inbox. The
+/// daemon exposes them via:
+///
+/// - `GET    /api/v1/tasks/{taskId}/context-files`
+/// - `GET    /api/v1/tasks/{taskId}/context-files/{name}`
+/// - `PUT    /api/v1/tasks/{taskId}/context-files/{name}`
+/// - `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`
+///
+/// The list returned by the listing endpoint includes both files explicitly
+/// registered in `CreateTaskRequest.taskContextFiles` and files discovered
+/// by scanning the workspace's `.ah/` directory at request time. The API is
+/// intentionally agnostic about *what* the files mean — interpretation is
+/// the responsibility of the manager agent (and the user).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ContextFile {
+    /// Short stable identifier for this file, unique within the task.
+    /// MUST match `^[a-z0-9][a-z0-9-]{0,62}$` (lowercase kebab-case,
+    /// 1–63 chars). The name is used as the `{name}` URL segment in the
+    /// per-file endpoints.
+    pub name: String,
+
+    /// Absolute path on the daemon host where the file lives.
+    pub path: String,
+
+    /// One-line human-readable description of what the file is for.
+    /// Used by clients (e.g. the UI) to label the file in surfaces such
+    /// as a "task context" panel.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub purpose: String,
+
+    /// True if the user is encouraged to edit this file. False for files
+    /// the loop driver expects to own exclusively (e.g. process
+    /// observation logs the meta-reviewer appends to). Servers reject
+    /// `PUT` requests against entries with `editable: false` (HTTP 403).
+    #[serde(default = "default_editable")]
+    pub editable: bool,
+
+    /// True if writes should be limited to appends. The list/get
+    /// endpoints behave the same regardless of this flag; the daemon
+    /// rejects full-content `PUT` requests against append-only entries
+    /// and exposes a sibling `POST .../{name}/append` endpoint instead.
+    #[serde(rename = "appendOnly", default)]
+    pub append_only: bool,
+
+    /// Last-modified timestamp from the filesystem, RFC3339. Empty if
+    /// the file does not yet exist or stat failed. Populated by the
+    /// listing endpoint at request time.
+    #[serde(
+        rename = "lastModified",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub last_modified: String,
+
+    /// File size in bytes. `None` if the file does not yet exist or
+    /// stat failed. Populated by the listing endpoint at request time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+
+    /// Strong ETag derived from path+mtime+size. Clients pass this
+    /// back in `If-Match` headers on `PUT` to get optimistic
+    /// concurrency control. Populated by the listing endpoint.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub etag: String,
+
+    /// Where this entry came from — explicit registration vs. workspace
+    /// auto-discovery. Populated by the listing endpoint.
+    #[serde(default)]
+    pub source: ContextFileSource,
+}
+
+fn default_editable() -> bool {
+    true
+}
+
+impl ContextFile {
+    /// Validates that `name` matches the public regex
+    /// `^[a-z0-9][a-z0-9-]{0,62}$`. Returns `Ok(())` on success.
+    pub fn validate_name(name: &str) -> Result<(), String> {
+        if name.is_empty() || name.len() > 63 {
+            return Err(format!("context file name '{}' must be 1..=63 chars", name));
+        }
+        let bytes = name.as_bytes();
+        let first = bytes[0];
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return Err(format!(
+                "context file name '{}' must start with [a-z0-9]",
+                name
+            ));
+        }
+        for &b in &bytes[1..] {
+            if !(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return Err(format!(
+                    "context file name '{}' must match ^[a-z0-9][a-z0-9-]{{0,62}}$",
+                    name
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Response body for `GET /api/v1/tasks/{taskId}/context-files`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct ListContextFilesResponse {
+    pub files: Vec<ContextFile>,
+}
+
+/// Body for `POST /api/v1/tasks/{taskId}/context-files/{name}/append`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct AppendContextFileRequest {
+    /// Text to append to the file. The daemon writes the bytes verbatim;
+    /// callers are responsible for any leading/trailing newline they want.
+    pub text: String,
+}
+
 /// Task creation request
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Validate)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -602,6 +743,29 @@ pub struct CreateTaskRequest {
         skip_serializing_if = "Option::is_none"
     )]
     pub context_files: Option<Vec<String>>,
+
+    /// Task-associated context files to register with the daemon for the new
+    /// task. Each entry advertises a file (typically inside the workspace's
+    /// `.ah/` directory) that the user is encouraged to inspect or edit
+    /// while the task runs. The daemon stores the list per task and exposes
+    /// it via:
+    ///
+    /// - `GET    /api/v1/tasks/{taskId}/context-files`
+    /// - `GET    /api/v1/tasks/{taskId}/context-files/{name}`
+    /// - `PUT    /api/v1/tasks/{taskId}/context-files/{name}`
+    /// - `POST   /api/v1/tasks/{taskId}/context-files/{name}/append`
+    ///
+    /// The listing endpoint merges these registered entries with files
+    /// auto-discovered under `<workspace>/.ah/`; registered entries win on
+    /// `name` collisions. The API is intentionally agnostic about the
+    /// meaning of any individual file — interpretation is the manager
+    /// agent's job.
+    #[serde(
+        rename = "taskContextFiles",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub task_context_files: Option<Vec<ContextFile>>,
 
     /// Desktop session allocation: "auto" for auto-allocation, a name/ID for
     /// targeting, or None for no desktop session.

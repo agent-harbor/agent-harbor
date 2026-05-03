@@ -79,6 +79,9 @@ async fn spawn_test_server() -> (String, Arc<dyn SessionStore>, JoinHandle<()>) 
         server_port: None,
         ahr_event_writers: None,
         tray_metrics: None,
+        task_context_files: std::sync::Arc::new(
+            ah_rest_server::state::TaskContextFileRegistry::new(),
+        ),
     };
 
     let server = Server::with_state(config, app_state).await.expect("server");
@@ -154,6 +157,7 @@ fn sample_task_request(prompt: &str) -> CreateTaskRequest {
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
         with_desktop: None,
         allow_desktop_sharing: false,
         parent_session_id: None,

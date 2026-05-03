@@ -129,6 +129,7 @@ async fn create_task_via_rest(rest_client: &RestClient, workspace_path: &Path) -
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");
@@ -354,6 +355,7 @@ async fn test_create_task_response_has_phase_fields() {
         fleet: None,
         from_snapshot: None,
         context_files: None,
+        task_context_files: None,
     };
 
     let response = rest_client.create_task(&request).await.expect("Task creation should succeed");
