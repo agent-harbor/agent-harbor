@@ -269,10 +269,18 @@ export class CuratedBacklogStrategy implements ExecutionStrategy {
       const newEntryAppended = backlogAfter.highestIterationNumber > backlog.highestIterationNumber;
 
       if (!movedHead) {
-        log(
-          `[curated-backlog] Warning: iteration ${nextIterationId} produced no new commit on ` +
-            `${path.basename(config.workspace)}; the agent may have made no meaningful progress.`,
-        );
+        const msg =
+          `[curated-backlog] Iteration ${nextIterationId} produced no new commit on ` +
+          `${path.basename(config.workspace)}; stopping before outer restart to avoid continuing ` +
+          `on an uncommitted dirty workspace.`;
+        log(msg);
+        await transitionTo('failed', msg, 'BLOCKED');
+        return {
+          success: false,
+          decision: 'BLOCKED',
+          summary: msg,
+          completedMilestones: [],
+        };
       }
       if (!newEntryAppended) {
         log(

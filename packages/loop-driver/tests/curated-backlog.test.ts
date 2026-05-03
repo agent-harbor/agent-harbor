@@ -11,10 +11,14 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtemp, writeFile, rm, readFile, access, mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 
 import { CuratedBacklogStrategy } from '../src/strategies/curated-backlog.js';
 import { renderCuratedBacklogPrompt } from '../src/prompts/curated-backlog-prompt.js';
 import { getStrategy, isStrategyImplemented } from '../src/strategies/index.js';
+
+const execFileAsync = promisify(execFile);
 
 describe('CuratedBacklogStrategy.parseBacklog', () => {
   let tmpDir: string;
@@ -454,5 +458,109 @@ Do not pick recorder audits until that is closed.
     expect(prompt).toBe('DISPATCH PROMPT');
     const after = await readFile(instructionsPath, 'utf8');
     expect(after.match(/# Applied/g)).toHaveLength(1);
+  });
+});
+
+describe('CuratedBacklogStrategy missing-commit guard', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'curated-backlog-missing-commit-test-'));
+    await execFileAsync('git', ['init'], { cwd: tmpDir });
+    await execFileAsync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir });
+    await execFileAsync('git', ['config', 'user.name', 'Test User'], { cwd: tmpDir });
+    await writeFile(path.join(tmpDir, 'README.md'), 'initial\n', 'utf8');
+    await execFileAsync('git', ['add', 'README.md'], { cwd: tmpDir });
+    await execFileAsync('git', ['commit', '-m', 'initial'], { cwd: tmpDir });
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('blocks instead of outer-restarting when a successful dispatcher produces no commit', async () => {
+    const backlogPath = path.join(tmpDir, '.ah', 'backlog.md');
+    await mkdir(path.dirname(backlogPath), { recursive: true });
+    await writeFile(
+      backlogPath,
+      `# Section 0 — Mission
+
+Keep iterations reproducible.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    (strategy as any).runDispatchedSession = async () => {
+      await writeFile(
+        backlogPath,
+        `# Section 0 — Mission
+
+Keep iterations reproducible.
+
+# Section 5 — Open Items
+
+## 5.1 First task
+
+Do the thing.
+
+# Iterations
+
+## 1.1 Claimed progress
+
+Backlog changed, but no commit was created.
+`,
+        'utf8',
+      );
+      return {
+        success: true,
+        sessionId: 'sess-no-commit',
+        events: [],
+        finalStatus: 'completed',
+      };
+    };
+
+    const transitions: Array<{ phase: string; reason: string; decision?: string }> = [];
+    const result = await strategy.execute({
+      config: {
+        workspace: tmpDir,
+        prompt: 'test prompt',
+        maxIterations: 1,
+        curatedBacklogPath: backlogPath,
+      },
+      decision: { strategy: 'CUSTOM', customLoopConfig: { maxIterations: 1 } },
+      state: { loopId: 'loop-test', phase: 'startup', iteration: 0, sessions: [] },
+      apiClient: {},
+      recorder: null,
+      transitionTo: async (phase: string, reason: string, decision?: string) => {
+        transitions.push({ phase, reason, decision });
+      },
+      emit: () => undefined,
+      log: () => undefined,
+      incrementIteration: () => undefined,
+      setCurrentMilestone: () => undefined,
+      addSessionId: () => undefined,
+      setActiveSessionId: () => undefined,
+      setError: () => undefined,
+      setStrategy: () => undefined,
+      isCancelled: () => false,
+      pauseCheckpoint: async () => true,
+      checkAndDeliverFeedback: async () => [],
+    } as any);
+
+    expect(result.success).toBe(false);
+    expect(result.decision).toBe('BLOCKED');
+    expect(result.summary).toContain('produced no new commit');
+    expect(transitions).toContainEqual(
+      expect.objectContaining({ phase: 'failed', decision: 'BLOCKED' }),
+    );
   });
 });
