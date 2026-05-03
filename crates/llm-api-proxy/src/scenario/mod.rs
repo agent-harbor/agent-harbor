@@ -1331,6 +1331,7 @@ impl ScenarioSession {
     ) -> Result<ProxyResponse> {
         // Extract tool result content from the last message
         let tool_content = self.extract_last_tool_content(request)?;
+        let tool_call_id = self.extract_last_tool_call_id(request)?;
 
         // Scan timeline to find matching agentToolUse and its following llmResponse
         for (idx, tagged) in scenario.timeline.iter().enumerate() {
@@ -1338,6 +1339,18 @@ impl ScenarioSession {
                 continue;
             }
             if let TimelineEvent::AgentToolUse { agent_tool_use, .. } = &tagged.event {
+                if let Some(actual_call_id) = tool_call_id.as_deref() {
+                    if agent_tool_use.tool_call_id.as_deref() == Some(actual_call_id) {
+                        return self.llm_response_after_index(
+                            scenario,
+                            idx,
+                            client_format,
+                            streaming,
+                        );
+                    }
+                    continue;
+                }
+
                 let agent_yaml = serde_yaml::to_value(agent_tool_use)?;
                 if self.tool_execution_matches(&agent_yaml, &tool_content)? {
                     return self.llm_response_after_index(scenario, idx, client_format, streaming);
@@ -1351,6 +1364,62 @@ impl ScenarioSession {
                 tool_content
             ),
         })
+    }
+
+    /// Extract the tool call ID associated with the last tool result, when the
+    /// client protocol provides one.
+    fn extract_last_tool_call_id(&self, request: &ProxyRequest) -> Result<Option<String>> {
+        let messages = request
+            .payload
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .or_else(|| request.payload.get("input").and_then(|m| m.as_array()))
+            .ok_or_else(|| Error::Scenario {
+                message: "No messages found in request payload".to_string(),
+            })?;
+
+        let last_message = messages.last().ok_or_else(|| Error::Scenario {
+            message: "Empty messages array".to_string(),
+        })?;
+
+        if request.client_format == crate::converters::ApiFormat::OpenAIResponses {
+            let tool_item = messages
+                .iter()
+                .rev()
+                .find(|item| {
+                    let t = item.get("type").and_then(|t| t.as_str());
+                    t == Some("function_call_output") || t == Some("custom_tool_call_output")
+                })
+                .ok_or_else(|| Error::Scenario {
+                    message: "No function_call_output/custom_tool_call_output found in input"
+                        .to_string(),
+                })?;
+
+            return Ok(tool_item
+                .get("call_id")
+                .or_else(|| tool_item.get("id"))
+                .and_then(|value| value.as_str())
+                .map(str::to_string));
+        }
+
+        let role =
+            last_message
+                .get("role")
+                .and_then(|r| r.as_str())
+                .ok_or_else(|| Error::Scenario {
+                    message: "Message missing role field".to_string(),
+                })?;
+
+        if role != "tool" {
+            return Err(Error::Scenario {
+                message: format!("Expected tool message, got: {}", role),
+            });
+        }
+
+        Ok(last_message
+            .get("tool_call_id")
+            .and_then(|value| value.as_str())
+            .map(str::to_string))
     }
 
     /// Extract content from the last user message

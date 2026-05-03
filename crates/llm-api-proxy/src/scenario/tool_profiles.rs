@@ -169,13 +169,6 @@ impl ToolProfiles {
                 }
             }
 
-            // Merge any additional scenario args that weren't templated
-            for (key, value) in &normalized_args {
-                if !mapped_args.contains_key(key) {
-                    mapped_args.insert(key.clone(), value.clone());
-                }
-            }
-
             let id = scenario_call_id
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| format!("call_{}", uuid::Uuid::new_v4()));
@@ -211,14 +204,15 @@ impl ToolProfiles {
 
     /// Initialize Codex tool mappings.
     ///
-    /// Codex v0.118+ uses `apply_patch` (freeform) for file operations and
-    /// `exec_command` for shell commands. The scenario format uses canonical
-    /// names like `writeFile` and `runCmd` which are mapped here.
+    /// Codex v0.125 exposes `exec_command` in Responses requests for shell and
+    /// file operations. The scenario format uses canonical names like
+    /// `writeFile` and `runCmd` which are mapped here.
     fn initialize_codex_tools(&mut self) {
         let mut codex_tools = std::collections::HashSet::new();
         codex_tools.insert("apply_patch".to_string());
         codex_tools.insert("exec_command".to_string());
         codex_tools.insert("write_stdin".to_string());
+        codex_tools.insert("spawn_agent".to_string());
         // Keep legacy names for backward compat with older codex versions
         codex_tools.insert("write_file".to_string());
         codex_tools.insert("read_file".to_string());
@@ -228,14 +222,15 @@ impl ToolProfiles {
 
         let mut codex_mappings = HashMap::new();
 
-        // Canonical tool names from Scenario Format → Codex v0.118+ tools.
-        // `writeFile` maps to `apply_patch` with a freeform patch body.
+        // Canonical tool names from Scenario Format → Codex tools.
+        // `writeFile` uses a shell heredoc through `exec_command`; Codex 0.125
+        // does not advertise `apply_patch` in non-interactive Responses runs.
         // The args_map normalizes common aliases (file_path→path, content→text)
         // so template placeholders {path} and {text} resolve correctly.
         codex_mappings.insert(
             "writeFile".to_string(),
             ToolMapping {
-                name: "apply_patch".to_string(),
+                name: "exec_command".to_string(),
                 direct: false,
                 args_map: [
                     ("file_path".to_string(), "path".to_string()),
@@ -245,9 +240,9 @@ impl ToolProfiles {
                 .collect(),
                 template_args: Some(
                     [(
-                        "patch".to_string(),
+                        "cmd".to_string(),
                         serde_yaml::Value::String(
-                            "*** Begin Patch\n*** Add File: {path}\n+{text}\n*** End Patch\n"
+                            "mkdir -p \"$(dirname \"{path}\")\" && cat > \"{path}\" <<'AH_EOF'\n{text}\nAH_EOF"
                                 .to_string(),
                         ),
                     )]
@@ -265,11 +260,8 @@ impl ToolProfiles {
                 args_map: [("file_path".to_string(), "path".to_string())].into_iter().collect(),
                 template_args: Some(
                     [(
-                        "command".to_string(),
-                        serde_yaml::Value::Sequence(vec![
-                            serde_yaml::Value::String("cat".to_string()),
-                            serde_yaml::Value::String("{path}".to_string()),
-                        ]),
+                        "cmd".to_string(),
+                        serde_yaml::Value::String("cat \"{path}\"".to_string()),
                     )]
                     .into_iter()
                     .collect(),
@@ -294,11 +286,29 @@ impl ToolProfiles {
             },
         );
 
+        codex_mappings.insert(
+            "task".to_string(),
+            ToolMapping {
+                name: "spawn_agent".to_string(),
+                direct: true,
+                args_map: [
+                    ("prompt".to_string(), "message".to_string()),
+                    ("message".to_string(), "message".to_string()),
+                    ("subagent_type".to_string(), "agent_type".to_string()),
+                    ("agent_type".to_string(), "agent_type".to_string()),
+                    ("fork_context".to_string(), "fork_context".to_string()),
+                ]
+                .into_iter()
+                .collect(),
+                template_args: None,
+            },
+        );
+
         // Backward compatibility for old playbook tool names (snake_case)
         codex_mappings.insert(
             "write_file".to_string(),
             ToolMapping {
-                name: "apply_patch".to_string(),
+                name: "exec_command".to_string(),
                 direct: false,
                 args_map: [
                     ("file_path".to_string(), "path".to_string()),
@@ -308,9 +318,9 @@ impl ToolProfiles {
                 .collect(),
                 template_args: Some(
                     [(
-                        "patch".to_string(),
+                        "cmd".to_string(),
                         serde_yaml::Value::String(
-                            "*** Begin Patch\n*** Add File: {path}\n+{text}\n*** End Patch\n"
+                            "mkdir -p \"$(dirname \"{path}\")\" && cat > \"{path}\" <<'AH_EOF'\n{text}\nAH_EOF"
                                 .to_string(),
                         ),
                     )]

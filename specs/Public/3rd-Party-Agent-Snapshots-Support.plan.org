@@ -3,7 +3,7 @@
 * Document
   :PROPERTIES:
   :next_steps: All milestones complete. Consider additional agent integrations or UX improvements.
-  :last_updated: 2026-02-01
+  :last_updated: 2026-05-03
   :current_milestone: M13
   :END:
 
@@ -955,7 +955,7 @@
    :PROPERTIES:
    :status: completed
    :prerequisites: M2
-   :completed: 2026-01-XX (PR #312)
+   :completed: 2026-05-03
    :END:
 
    Integrate snapshot-event associations with the SessionViewer UI to show
@@ -983,30 +983,34 @@
    need version-specific or configuration-specific variations.
 
 *** Deliverables
-    - [ ] Define AgentOutputMatcher trait for agent-specific line detection
-    - [ ] Implement ClaudeCodeOutputMatcher with patterns for tool start/end
-    - [ ] Implement CodexOutputMatcher with patterns for shell output
+    - [X] Generalized snapshot indicator snapping in =TerminalState= using
+          tool marker recognition instead of scenario-specific golden text
+    - [X] Recognize Claude Code, OpenCode, Codex non-interactive, and known
+          regular Codex TUI tool/activity marker families
+    - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
     - [ ] Implement GooseOutputMatcher with patterns for developer__* tools
-    - [ ] Add indicator position finder: prefer empty line, fallback to last output line
-    - [ ] Integrate matchers with SessionViewer for gutter indicator display
+    - [X] Add indicator position finder: prefer the blank separator before the
+          next tool marker, otherwise fall back to the recorded line
+    - [X] Integrate marker-based indicator lines with SessionViewer gutter display
     - [ ] Enable click-to-fork at snapshot indicator positions
     - [ ] Show event metadata on snapshot hover/focus
 
 *** Verification
     - test_name: test_claude_code_output_matcher_tool_start
       description: Unit test that ClaudeCodeOutputMatcher detects tool start lines
-      status: pending
-      location: crates/ah-agents/src/output_matchers/claude_code.rs (module tests)
+      status: completed
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+      note: Current implementation is centralized in TerminalState marker parsing.
 
     - test_name: test_claude_code_output_matcher_indicator_position
       description: Unit test that indicator is placed at empty line or fallback position
-      status: pending
-      location: crates/ah-agents/src/output_matchers/claude_code.rs (module tests)
+      status: completed
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
     - test_name: test_codex_output_matcher_shell_patterns
       description: Unit test that CodexOutputMatcher detects shell command patterns
-      status: pending
-      location: crates/ah-agents/src/output_matchers/codex.rs (module tests)
+      status: completed
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
     - test_name: e2e_session_viewer_snapshot_indicators_claude
       description: >
@@ -1015,13 +1019,52 @@
         2. Load recording in SessionViewer
         3. Verify snapshot indicators appear at correct positions
            (after tool output, preferring empty lines)
-      status: pending
-      location: tests/e2e-tests/ (new test file)
+      status: completed
+      location: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      note: Verified Claude Code interactive and Claude Code --print paths.
 
     - test_name: e2e_session_viewer_click_to_fork
       description: E2E test that clicking snapshot indicator triggers fork workflow
       status: pending
       location: tests/e2e-tests/ (new test file)
+
+**** 2026-05-03 Review Verification
+     Snapshot-indicator review passed with no ignored/skipped milestone tests
+     accepted as proof. Generated request captures under
+     =crates/ah-tui/agent-requests= were restored after the TUI runs.
+
+     Live TUI/session-viewer coverage:
+     - Claude Code interactive: 3 snapshots observed, 3 required.
+     - Claude Code =--print=: 3 snapshots observed, 3 required.
+     - Codex non-interactive Responses path: 7 snapshots observed, 7 required.
+     - OpenCode: 8 snapshots observed, 8 required.
+
+     Parser-level coverage:
+     - OpenCode marker rows: =→=, =←=, =✱=.
+     - Codex non-interactive marker rows: =exec= and =collab: ...=.
+     - Regular Codex TUI marker rows: allowlisted =• <Label>= tool/activity
+       labels, with negative coverage for ordinary assistant bullets.
+
+     Known limitations:
+     - Regular Codex TUI has parser-level coverage only in this milestone; the
+       live Codex snapshot-indicator integration test still exercises the
+       non-interactive Responses path.
+     - Click-to-fork and hover/focus metadata remain pending.
+
+     Verification commands:
+     - =just test-rust-package ah-recorder test_indicator_line --no-capture=
+     - =just test-rust-package ah-recorder test_codex_tui_tool_marker_labels --no-capture=
+     - =just test-rust-package ah-agents test_prepare_launch_sets_openai_base_url_config_override --no-capture=
+     - =just test-rust-package ah-agents test_prepare_launch_translates_inherited_openai_base_url --no-capture=
+     - =just test-rust-package llm-api-proxy test_tool_profiles_codex_mapping --no-capture=
+     - =just test-rust-package llm-api-proxy test_tool_profiles_opencode_mapping --no-capture=
+     - =just test-rust-package llm-api-proxy test_responses_tool_result_matches_by_call_id --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_code --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_print --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_opencode --no-capture=
+     - =just lint-rust=
+     - =prek run=
 
 *** Implementation Details
     *Challenges*:

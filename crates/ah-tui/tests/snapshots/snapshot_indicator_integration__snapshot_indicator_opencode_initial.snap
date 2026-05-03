@@ -2,28 +2,7 @@
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
 expression: normalized
 ---
-  [CMDTRACE_SOCKET]                                                             
-  e                                                                                                                     
-  self-reported)                                                                                                        
-   with hooks (self-reported)                                                                                           
-  [CMDTRACE_SOCKET]                                                             
-  e                                                                                                                     
-  self-reported)                                                                                                        
-   with hooks (self-reported)                                                                                           
-  [CMDTRACE_SOCKET]                                                             
-  e                                                                                                                     
-  self-reported)                                                                                                        
-   with hooks (self-reported)                                                                                           
-  Performing one time database migration, may take a few minutes...                                                     
-  Database migration complete.                                                                                          
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-                                                                                                                        
-  Scroll: [N]/[N] • Snapshots: 0 • NORMAL
+  Performing one time database migration, may take a few minutes...
+  Database migration complete.
+
+  Scroll: [N]/[N] • Snapshots: [N] • NORMAL

@@ -318,6 +318,17 @@ impl TerminalState {
     /// Reference: https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Functions-using-CSI-_-ordered-by-the-character_s_
     pub fn process_data(&mut self, data: &[u8]) {
         let filtered = strip_alternate_screen_sequences(data);
+        if !filtered.is_empty() {
+            // Later PTY output can write a tool marker onto the same line where
+            // a snapshot was just recorded, so indicator positions must be
+            // recomputed after new terminal data arrives. Previously computed
+            // snapped positions are derived from mutable terminal contents, so
+            // clear them before the next render recomputes the full set.
+            self.indicator_lines_computed = false;
+            for snapshot in &mut self.snapshots {
+                snapshot.indicator_line = None;
+            }
+        }
 
         // For cursor-addressed TUI apps: detect full-screen redraws and capture the
         // current screen into our virtual scrollback before the new frame overwrites it.
@@ -730,21 +741,71 @@ impl TerminalState {
     ///
     /// Currently recognises:
     /// - `⏺` (U+23FA) — Claude Code tool blocks
+    /// - `→`, `←`, and `✱` — OpenCode read/write/edit/grep tool rows
+    /// - `exec` and `collab: ...` — Codex non-interactive tool rows
+    /// - known `• <Label>` rows rendered by the regular Codex TUI for
+    ///   command, patch, MCP, plan, image, and multi-agent tool activity
     ///
     /// Extend this function to support additional agent patterns.
     fn is_tool_marker(line: &str) -> bool {
         let trimmed = line.trim_start();
         trimmed.starts_with('\u{23FA}') // ⏺ Claude Code
+            || trimmed.starts_with('\u{2192}') // → OpenCode read
+            || trimmed.starts_with('\u{2190}') // ← OpenCode write/edit
+            || trimmed.starts_with('\u{2731}') // ✱ OpenCode grep
+            || trimmed == "exec" // Codex shell command block
+            || trimmed.starts_with("collab: ") // Codex collaboration/sub-agent block
+            || Self::is_codex_tui_tool_marker(trimmed)
     }
 
-    /// Snap snapshot indicators to the blank line before the nearest tool marker.
+    /// Regular Codex TUI transcript cells all use `•` as the visible row
+    /// marker, including ordinary assistant text. Match only the fixed labels
+    /// Codex uses for tool/activity cells so assistant messages like
+    /// `• I will run tests next` are not treated as tool boundaries.
+    fn is_codex_tui_tool_marker(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("• ") else {
+            return false;
+        };
+
+        const EXACT_LABELS: &[&str] = &[
+            "Explored",
+            "Exploring",
+            "Finished waiting",
+            "Proposed Plan",
+            "Questions",
+            "Updated Plan",
+            "Waited for background terminal",
+        ];
+        const PREFIX_LABELS: &[&str] = &[
+            "Added ",
+            "Called ",
+            "Calling ",
+            "Closed ",
+            "Deleted ",
+            "Edited ",
+            "Generated Image:",
+            "Ran ",
+            "Resumed ",
+            "Resuming ",
+            "Running ",
+            "Sent input to ",
+            "Spawned ",
+            "Viewed Image",
+            "Waiting for ",
+            "You ran ",
+        ];
+
+        EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+    }
+
+    /// Snap snapshot indicators to the blank line before the next tool marker.
     ///
     /// For each snapshot whose `indicator_line` is still `None`, this scans
-    /// nearby lines (forward up to 30, then backward up to 30) for a line
+    /// nearby lines (forward up to 30) for a line
     /// matching `is_tool_marker()`. When found, the indicator is placed on
     /// the blank line immediately before that marker. If no marker is found
-    /// in either direction, `indicator_line` stays `None` and the indicator
-    /// renders at the raw cursor position.
+    /// ahead, `indicator_line` stays `None` and the indicator renders at the
+    /// raw cursor position.
     ///
     /// This method is idempotent — calling it multiple times is harmless.
     /// It should be called once after all PTY data has been processed (or
@@ -770,28 +831,22 @@ impl TerminalState {
                 continue;
             };
 
-            let mut found_marker_mem: Option<usize> = None;
+            let mut found_marker_mem: Option<usize> = {
+                let content = self.line_content(base_mem);
+                if Self::is_tool_marker(&content) {
+                    Some(base_mem.as_usize())
+                } else {
+                    None
+                }
+            };
 
             // Scan forward up to 30 lines
-            for offset in 1..=30 {
-                let mem = base_mem.as_usize() + offset;
-                if mem >= total {
-                    break;
-                }
-                let content = self.line_content(InMemoryLineIndex(mem));
-                if Self::is_tool_marker(&content) {
-                    found_marker_mem = Some(mem);
-                    break;
-                }
-            }
-
-            // If not found forward, scan backward up to 30 lines
             if found_marker_mem.is_none() {
                 for offset in 1..=30 {
-                    if base_mem.as_usize() < offset {
+                    let mem = base_mem.as_usize() + offset;
+                    if mem >= total {
                         break;
                     }
-                    let mem = base_mem.as_usize() - offset;
                     let content = self.line_content(InMemoryLineIndex(mem));
                     if Self::is_tool_marker(&content) {
                         found_marker_mem = Some(mem);
@@ -801,10 +856,17 @@ impl TerminalState {
             }
 
             if let Some(marker_mem) = found_marker_mem {
-                // Place indicator on the blank line *before* the marker.
-                // If the marker is at the very first line, fall back to the marker line itself.
                 let indicator_mem = if marker_mem > 0 {
-                    marker_mem - 1
+                    // Prefer the separator line immediately before the marker
+                    // when it is blank. If there is no blank separator, fall
+                    // back to the marker line so we do not mark unrelated text.
+                    let prev_mem = marker_mem - 1;
+                    let prev_content = self.line_content(InMemoryLineIndex(prev_mem));
+                    if prev_content.trim().is_empty() {
+                        prev_mem
+                    } else {
+                        marker_mem
+                    }
                 } else {
                     marker_mem
                 };
@@ -1491,6 +1553,339 @@ mod tests {
         // But the lines currently in memory should be much fewer
         let in_memory = state.total_output_lines_in_memory();
         assert!(in_memory == 3 + 2); // screen height + scrollback
+    }
+
+    fn find_line_containing(state: &TerminalState, needle: &str) -> LineIndex {
+        for line_idx in 0..state.total_output_lines_in_memory() {
+            if state.line_content(InMemoryLineIndex(line_idx)).contains(needle) {
+                return LineIndex(line_idx);
+            }
+        }
+        panic!("line containing {needle:?} not found");
+    }
+
+    /// Verifies OpenCode-style tool rows place the indicator on the separator
+    /// before the next tool, not on the completed tool row itself.
+    #[test]
+    fn test_indicator_line_snaps_before_next_opencode_tool_marker() {
+        let mut log = TestLog::new("indicator_line_snaps_before_next_opencode_tool_marker");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("→ Read Cargo.toml [offset=1, limit=30]\r\n".as_bytes());
+        state.process_data(b"Read completed successfully.\r\n");
+        let recorded =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("read".to_string()));
+        state.process_data(b"\r\n");
+        state.process_data(b"Assistant text before next tool.\r\n");
+        state.process_data(b"\r\n");
+        state.process_data("✱ Grep \"fn\" in src/ · 2 matches\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let next_tool_line = find_line_containing(&state, "Grep \"fn\"");
+        let expected_indicator_line = LineIndex(next_tool_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(find_line_containing(&state, "Read Cargo.toml")));
+    }
+
+    /// Verifies Codex non-interactive `exec` tool rows are recognized as
+    /// marker lines, so snapshots land on the separator before the next tool.
+    #[test]
+    fn test_indicator_line_snaps_before_next_codex_exec_marker() {
+        let mut log = TestLog::new("indicator_line_snaps_before_next_codex_exec_marker");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data(b"codex\r\n");
+        state.process_data(b"Updated lib.rs to include the validate module.\r\n");
+        state.process_data(b"Let me run clippy to verify everything compiles cleanly.\r\n");
+        state.process_data(b"\r\n");
+        let recorded = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("codex-write".to_string()));
+        state.process_data(b"exec\r\n");
+        state.process_data(b"/bin/zsh -lc 'cargo clippy -- -D warnings'\r\n");
+        state.process_data(b" succeeded in 0ms:\r\n");
+
+        state.compute_indicator_lines();
+
+        let exec_line = find_line_containing(&state, "exec");
+        let expected_indicator_line = LineIndex(exec_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, exec={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            exec_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(exec_line));
+    }
+
+    /// Verifies Codex collaboration tool rows (for example sub-agent dispatch)
+    /// are also treated as tool markers.
+    #[test]
+    fn test_indicator_line_snaps_before_next_codex_collab_marker() {
+        let mut log = TestLog::new("indicator_line_snaps_before_next_codex_collab_marker");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data(b"codex\r\n");
+        state.process_data(b"Clippy passes with no warnings.\r\n");
+        state.process_data(b"\r\n");
+        let recorded = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("codex-verify".to_string()));
+        state.process_data(b"collab: SpawnAgent\r\n");
+        state.process_data(b"codex\r\n");
+        state.process_data(b"The sub-agent created 15 unit tests.\r\n");
+
+        state.compute_indicator_lines();
+
+        let collab_line = find_line_containing(&state, "collab: SpawnAgent");
+        let expected_indicator_line = LineIndex(collab_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, collab={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            collab_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(collab_line));
+    }
+
+    /// Verifies regular Codex TUI history rows rendered through synchronized
+    /// output are treated as tool markers. This covers the non-`codex exec`
+    /// path where the UI uses rows such as `• Running ...` instead of the
+    /// line-oriented `exec` marker.
+    #[test]
+    fn test_indicator_line_snaps_before_next_codex_tui_tool_marker() {
+        let mut log = TestLog::new("indicator_line_snaps_before_next_codex_tui_tool_marker");
+        let mut state = TerminalState::new_with_scrollback(8, 80, 100);
+
+        let mut frame1 = Vec::new();
+        frame1.extend_from_slice(b"\x1b[?2026h");
+        frame1.extend_from_slice("\x1b[1;1H• Ran cat Cargo.toml".as_bytes());
+        frame1.extend_from_slice("\x1b[2;1H  └ [package]".as_bytes());
+        frame1.extend_from_slice(b"\x1b[3;1H");
+        frame1.extend_from_slice(
+            "\x1b[4;1H• I read the config and will update the validation module.".as_bytes(),
+        );
+        frame1.extend_from_slice(b"\x1b[5;1H");
+        frame1.extend_from_slice("\x1b[8;1H› codex".as_bytes());
+        frame1.extend_from_slice(b"\x1b[?2026l");
+        state.process_data(&frame1);
+
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("codex-tui-read".to_string()),
+        );
+
+        let mut frame2 = Vec::new();
+        frame2.extend_from_slice(b"\x1b[?2026h");
+        frame2.extend_from_slice(
+            "\x1b[1;1H• I read the config and will update the validation module.".as_bytes(),
+        );
+        frame2.extend_from_slice(
+            "\x1b[2;1H                                                                                "
+                .as_bytes(),
+        );
+        frame2.extend_from_slice("\x1b[3;1H• Running cargo clippy -- -D warnings".as_bytes());
+        frame2.extend_from_slice(
+            "\x1b[4;1H                                                                                "
+                .as_bytes(),
+        );
+        frame2.extend_from_slice("\x1b[8;1H› codex".as_bytes());
+        frame2.extend_from_slice(b"\x1b[?2026l");
+        state.process_data(&frame2);
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "Running cargo clippy");
+        let expected_indicator_line = LineIndex(marker_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
+    /// Verifies ordinary Codex assistant rows are not mistaken for TUI tool
+    /// markers just because the regular TUI prefixes assistant text with `•`.
+    #[test]
+    fn test_indicator_line_ignores_codex_tui_assistant_bullet() {
+        let mut log = TestLog::new("indicator_line_ignores_codex_tui_assistant_bullet");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("• I read the config and will run clippy next.\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("codex-assistant".to_string()),
+        );
+        state.process_data("• I will report the result after the command finishes.\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+        log.record(&format!(
+            "raw={}, effective={}",
+            recorded.line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, recorded.line);
+    }
+
+    /// Verifies the regular Codex TUI marker allowlist covers the main tool
+    /// cell families while excluding ordinary assistant bullets.
+    #[test]
+    fn test_codex_tui_tool_marker_labels() {
+        for marker in [
+            "• Ran cargo test",
+            "• Running cargo clippy",
+            "• Explored",
+            "• Edited src/lib.rs (+1 -0)",
+            "• Added src/validate.rs (+20 -0)",
+            "• Deleted stale.rs",
+            "• Called search.find_docs({\"query\":\"ratatui\"})",
+            "• Calling search.find_docs({\"query\":\"ratatui\"})",
+            "• Spawned Robie [explorer] (gpt-5 high)",
+            "• Sent input to Robie [explorer]",
+            "• Waiting for Robie [explorer]",
+            "• Finished waiting",
+            "• Updated Plan",
+            "• Viewed Image",
+            "• Generated Image:",
+            "• Waited for background terminal",
+        ] {
+            assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
+        }
+
+        for assistant_line in [
+            "• I read the config and will run clippy next.",
+            "• Ranunculus is not a command marker.",
+        ] {
+            assert!(
+                !TerminalState::is_tool_marker(assistant_line),
+                "{assistant_line:?}"
+            );
+        }
+    }
+
+    /// Verifies the final snapshot is not moved backward to the previous tool
+    /// when no later tool marker exists.
+    #[test]
+    fn test_indicator_line_does_not_snap_to_previous_tool_marker() {
+        let mut log = TestLog::new("indicator_line_does_not_snap_to_previous_tool_marker");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("← Edit src/lib.rs\r\n".as_bytes());
+        state.process_data(b"Edit completed successfully.\r\n");
+        let recorded =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("edit".to_string()));
+
+        state.compute_indicator_lines();
+
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+        log.record(&format!(
+            "raw={}, effective={}",
+            recorded.line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, recorded.line);
+    }
+
+    /// Verifies a snapshot recorded before a tool row is written gets moved
+    /// after the tool marker arrives on that same terminal line.
+    #[test]
+    fn test_indicator_line_recomputes_after_tool_marker_data_arrives() {
+        let mut log = TestLog::new("indicator_line_recomputes_after_tool_marker_data_arrives");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data(b"Assistant text before next tool.\r\n\r\n");
+        let recorded =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("read".to_string()));
+        state.compute_indicator_lines();
+        assert_eq!(
+            state.all_snapshots()[0].effective_indicator_line(),
+            recorded.line
+        );
+
+        state.process_data("→ Read Cargo.toml [offset=1, limit=30]\r\n".as_bytes());
+        state.compute_indicator_lines();
+
+        let tool_line = find_line_containing(&state, "Read Cargo.toml");
+        let expected_indicator_line = LineIndex(tool_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+    }
+
+    /// Verifies a previously snapped indicator is recomputed after later TUI
+    /// output rewrites the visible transcript. This protects Codex redraws from
+    /// leaving stale indicators on header rows after tool markers move.
+    #[test]
+    fn test_indicator_line_clears_stale_snap_after_tui_redraw() {
+        let mut log = TestLog::new("indicator_line_clears_stale_snap_after_tui_redraw");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data(b"codex\r\n");
+        let recorded = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("codex-stale".to_string()));
+        state.process_data(b"Clippy passes with no warnings.\r\n");
+        state.process_data(b"\r\n");
+        state.process_data(b"collab: SpawnAgent\r\n");
+
+        state.snapshots[0].indicator_line = Some(LineIndex(0));
+        state.indicator_lines_computed = true;
+
+        state.process_data(b"codex\r\n");
+        state.compute_indicator_lines();
+
+        let collab_line = find_line_containing(&state, "collab: SpawnAgent");
+        let expected_indicator_line = LineIndex(collab_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, stale=0, expected={}, effective={}",
+            recorded.line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(LineIndex(0)));
     }
 
     /// Verifies snapshot_line_index returns correct line indices for snapshots.

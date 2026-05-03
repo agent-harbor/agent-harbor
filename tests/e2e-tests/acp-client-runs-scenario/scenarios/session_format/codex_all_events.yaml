@@ -10,7 +10,7 @@
 #   - Uses OpenAI API format (not Anthropic)
 #   - Captures thinking blocks (CodexContentBlock::Thinking)
 #   - Uses local_shell_call for shell commands (exec_command)
-#   - Uses apply_patch for file writes (freeform patch format)
+#   - Uses exec_command shell heredocs for file writes
 #   - No dedicated Read/Write/Edit tools — file ops go through shell
 #   - No UUID threading — entries are sequential by timestamp
 #
@@ -18,7 +18,7 @@
 #   1. User sends initial prompt
 #   2. Agent responds with thinking block + planning text
 #   3. Agent reads a file via shell (readFile -> exec_command with cat)
-#   4. Agent writes a new file (writeFile -> apply_patch)
+#   4. Agent writes a new file (writeFile -> exec_command)
 #   5. Agent runs a shell command (runCmd -> exec_command)
 #   6. Agent dispatches sub-agent for test creation
 #   7. Sub-agent reads source, writes tests, runs them
@@ -152,7 +152,7 @@ timeline:
               validation helpers.
 
   # =============================================================
-  # Step 5: Agent writes new module file (writeFile -> apply_patch)
+  # Step 5: Agent writes new module file (writeFile -> exec_command)
   # =============================================================
 
   - role: main_agent
@@ -232,7 +232,7 @@ timeline:
               in lib.rs and run the linter to verify everything compiles.
 
   # =============================================================
-  # Step 6: Agent writes updated lib.rs (writeFile -> apply_patch)
+  # Step 6: Agent writes updated lib.rs (writeFile -> exec_command)
   # =============================================================
 
   - role: main_agent
@@ -311,8 +311,10 @@ timeline:
       toolName: task
       toolCallId: codex-task-tests
       args:
-        description: 'Create unit tests for src/validate.rs'
-        prompt: >
+        fork_context: true
+        message: >
+          You are a sub-agent. Create unit tests for src/validate.rs.
+
           Create comprehensive unit tests for the validation module at
           src/validate.rs. The module has three public functions:
           validate_email, validate_range, and validate_required.

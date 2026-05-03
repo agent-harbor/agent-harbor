@@ -228,6 +228,24 @@ impl CodexAgent {
         value.strip_prefix("${").and_then(|inner| inner.strip_suffix('}'))
     }
 
+    fn toml_string_literal(value: &str) -> String {
+        serde_json::to_string(value).unwrap_or_else(|_| {
+            let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{}\"", escaped)
+        })
+    }
+
+    fn inherited_api_server() -> Option<String> {
+        ["OPENAI_BASE_URL", "OPENAI_API_BASE", "CODEX_API_BASE"]
+            .into_iter()
+            .find_map(|name| {
+                std::env::var(name)
+                    .ok()
+                    .map(|value| value.trim().to_string())
+                    .filter(|value| !value.is_empty())
+            })
+    }
+
     fn configure_mcp_servers(config: &AgentLaunchConfig, cmd: &mut Command) {
         // Create isolated .codex directory in agent home
         let codex_config_dir = config.home_dir.join(".codex");
@@ -658,8 +676,18 @@ impl AgentExecutor for CodexAgent {
             cmd.arg("exec");
         }
 
-        // Add custom API server if specified
-        if let Some(api_server) = &config.api_server {
+        // Add custom API server if specified, including the legacy environment
+        // variables used by older Agent Harbor test harnesses and user shells.
+        let api_server = config.api_server.clone().or_else(Self::inherited_api_server);
+        if let Some(api_server) = &api_server {
+            // Codex 0.125+ no longer honors OPENAI_BASE_URL directly for the
+            // built-in OpenAI provider. Keep the env vars for older releases,
+            // and also pass the current config override that newer Codex uses.
+            cmd.arg("-c");
+            cmd.arg(format!(
+                "openai_base_url={}",
+                Self::toml_string_literal(api_server)
+            ));
             cmd.env("OPENAI_API_BASE", api_server);
             cmd.env("OPENAI_BASE_URL", api_server);
             cmd.env("CODEX_API_BASE", api_server);
@@ -1191,6 +1219,96 @@ mod tests {
         let model_flag_idx =
             args.iter().position(|arg| arg == "--model").expect("--model should be present");
         assert_eq!(args[model_flag_idx + 1], "gpt-5.2-codex");
+    }
+
+    /// Verifies custom API endpoints are passed via both legacy environment
+    /// variables and Codex's current `openai_base_url` config override.
+    #[tokio::test]
+    async fn test_prepare_launch_sets_openai_base_url_config_override() {
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+        let api_server = "http://127.0.0.1:52795/v1";
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server(api_server)
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        let config_flag_idx =
+            args.iter().position(|arg| arg == "-c").expect("-c should be present");
+        assert_eq!(
+            args[config_flag_idx + 1],
+            "openai_base_url=\"http://127.0.0.1:52795/v1\""
+        );
+
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("OPENAI_BASE_URL"),
+            Some(&api_server.to_string())
+        );
+        assert_eq!(
+            env_map.get("OPENAI_API_BASE"),
+            Some(&api_server.to_string())
+        );
+        assert_eq!(env_map.get("CODEX_API_BASE"), Some(&api_server.to_string()));
+    }
+
+    /// Verifies inherited legacy base URL env vars are translated for newer
+    /// Codex versions even when AgentLaunchConfig.api_server is unset.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_translates_inherited_openai_base_url() {
+        use tempfile::TempDir;
+
+        let _openai_base_guard = EnvVarGuard::set("OPENAI_BASE_URL", "http://127.0.0.1:53800/v1");
+        let _openai_api_base_guard = EnvVarGuard::remove("OPENAI_API_BASE");
+        let _codex_api_base_guard = EnvVarGuard::remove("CODEX_API_BASE");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        let config_flag_idx =
+            args.iter().position(|arg| arg == "-c").expect("-c should be present");
+        assert_eq!(
+            args[config_flag_idx + 1],
+            "openai_base_url=\"http://127.0.0.1:53800/v1\""
+        );
     }
 
     /// Verifies MCP server TOML config generated with env vars and features.

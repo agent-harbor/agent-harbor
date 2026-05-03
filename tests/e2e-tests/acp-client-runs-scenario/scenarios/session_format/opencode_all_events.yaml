@@ -292,6 +292,7 @@ timeline:
       toolCallId: opencode-shell-lint
       args:
         cmd: 'cargo clippy -- -D warnings 2>&1 | head -20'
+        description: 'Run clippy verification'
       toolExecution:
         startTimeMs: 100
         events:
@@ -320,6 +321,7 @@ timeline:
       toolCallId: opencode-shell-test
       args:
         cmd: 'cargo test 2>&1'
+        description: 'Run test verification'
       toolExecution:
         startTimeMs: 100
         events:

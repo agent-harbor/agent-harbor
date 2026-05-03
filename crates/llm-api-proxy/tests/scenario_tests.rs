@@ -51,7 +51,8 @@ async fn test_tool_profiles_claude_mapping() {
     );
 }
 
-/// Tests Codex tool profiles map writeFile to apply_patch (v0.118+ format).
+/// Tests Codex tool profiles map canonical scenario tools to Codex 0.125
+/// Responses tools.
 #[tokio::test]
 async fn test_tool_profiles_codex_mapping() {
     let profiles = ToolProfiles::new();
@@ -61,7 +62,7 @@ async fn test_tool_profiles_codex_mapping() {
     assert!(profiles.is_valid_tool(AgentSoftware::Codex, "exec_command"));
     assert!(!profiles.is_valid_tool(AgentSoftware::Codex, "invalid_tool"));
 
-    // Test tool mapping for writeFile -> apply_patch (template-based)
+    // Test tool mapping for writeFile -> exec_command heredoc (template-based)
     let args = vec![("path", "test.txt"), ("text", "hello")]
         .into_iter()
         .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
@@ -70,17 +71,122 @@ async fn test_tool_profiles_codex_mapping() {
     let tool_call = profiles.map_tool_call(AgentSoftware::Codex, "writeFile", &args);
     assert!(tool_call.is_some());
     let call = tool_call.unwrap();
-    assert_eq!(call.name, "apply_patch");
-    // Template-based mapping produces a "patch" arg with substituted values
-    let patch = call.args["patch"].as_str().unwrap();
+    assert_eq!(call.name, "exec_command");
+    // Template-based mapping produces only a "cmd" arg with substituted values.
+    let cmd = call.args["cmd"].as_str().unwrap();
     assert!(
-        patch.contains("test.txt"),
-        "Patch should contain the file path"
+        cmd.contains("test.txt"),
+        "Command should contain the file path"
     );
     assert!(
-        patch.contains("hello"),
-        "Patch should contain the file content"
+        cmd.contains("hello"),
+        "Command should contain the file content"
     );
+    assert!(
+        !call.args.contains_key("path") && !call.args.contains_key("text"),
+        "Template-only Codex calls must not leak scenario-only args"
+    );
+
+    let read_args = vec![("path", "Cargo.toml")]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), serde_yaml::Value::String(v.to_string())))
+        .collect::<HashMap<_, _>>();
+    let read_call = profiles
+        .map_tool_call(AgentSoftware::Codex, "readFile", &read_args)
+        .expect("readFile should map to exec_command");
+    assert_eq!(read_call.name, "exec_command");
+    assert_eq!(
+        read_call.args["cmd"],
+        serde_yaml::Value::String("cat \"Cargo.toml\"".to_string())
+    );
+    assert!(!read_call.args.contains_key("path"));
+
+    let task_args = vec![
+        ("message", "You are a sub-agent. Add validation tests."),
+        ("agent_type", "worker"),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.to_string(),
+            serde_yaml::Value::String(value.to_string()),
+        )
+    })
+    .collect::<HashMap<_, _>>();
+
+    let task_call = profiles.map_tool_call(AgentSoftware::Codex, "task", &task_args);
+    assert!(task_call.is_some());
+    let task_call = task_call.unwrap();
+    assert_eq!(task_call.name, "spawn_agent");
+    assert_eq!(
+        task_call.args["message"],
+        serde_yaml::Value::String("You are a sub-agent. Add validation tests.".to_string())
+    );
+    assert_eq!(
+        task_call.args["agent_type"],
+        serde_yaml::Value::String("worker".to_string())
+    );
+}
+
+/// Tests OpenCode tool profiles map canonical args to its zod schemas.
+#[tokio::test]
+async fn test_tool_profiles_opencode_mapping() {
+    let profiles = ToolProfiles::new();
+
+    assert!(profiles.is_valid_tool(AgentSoftware::Opencode, "bash"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Opencode, "read"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Opencode, "write"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Opencode, "edit"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Opencode, "glob"));
+    assert!(profiles.is_valid_tool(AgentSoftware::Opencode, "grep"));
+
+    let bash_args = vec![
+        ("cmd", "cargo test"),
+        ("description", "Run test verification"),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.to_string(),
+            serde_yaml::Value::String(value.to_string()),
+        )
+    })
+    .collect::<HashMap<_, _>>();
+
+    let bash_call = profiles
+        .map_tool_call(AgentSoftware::Opencode, "runCmd", &bash_args)
+        .expect("runCmd should map to bash");
+    assert_eq!(bash_call.name, "bash");
+    assert_eq!(
+        bash_call.args["command"],
+        serde_yaml::Value::String("cargo test".to_string())
+    );
+    assert_eq!(
+        bash_call.args["description"],
+        serde_yaml::Value::String("Run test verification".to_string())
+    );
+
+    let edit_args = vec![
+        ("path", "src/lib.rs"),
+        ("old_string", "pub mod config;"),
+        ("new_string", "pub mod config;\npub mod strings;"),
+    ]
+    .into_iter()
+    .map(|(key, value)| {
+        (
+            key.to_string(),
+            serde_yaml::Value::String(value.to_string()),
+        )
+    })
+    .collect::<HashMap<_, _>>();
+
+    let edit_call = profiles
+        .map_tool_call(AgentSoftware::Opencode, "editFile", &edit_args)
+        .expect("editFile should map to edit");
+    assert_eq!(edit_call.name, "edit");
+    assert!(edit_call.args.contains_key("filePath"));
+    assert!(edit_call.args.contains_key("oldString"));
+    assert!(edit_call.args.contains_key("newString"));
 }
 
 /// Tests ScenarioPlayer instantiates successfully with default config.
@@ -270,7 +376,7 @@ expect:
     // Create config with scenario file
     let mut config = ProxyConfig::default();
     config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
-    config.scenario.agent_type = Some("codex".to_string()); // Use Codex for apply_patch mapping
+    config.scenario.agent_type = Some("codex".to_string()); // Use Codex exec_command mapping
     config.scenario.agent_version = Some("test".to_string());
     let config = Arc::new(RwLock::new(config));
 
@@ -302,13 +408,16 @@ expect:
     assert_eq!(tool_calls.len(), 1);
 
     let tool_call = &tool_calls[0];
-    assert_eq!(tool_call["function"]["name"], "apply_patch"); // Codex v0.118+ mapping
+    assert_eq!(tool_call["function"]["name"], "exec_command");
 
     let args: serde_json::Value =
         serde_json::from_str(tool_call["function"]["arguments"].as_str().unwrap()).unwrap();
-    // Template-based mapping produces a "patch" arg
-    assert!(args["patch"].as_str().unwrap().contains("output.txt"));
-    assert!(args["patch"].as_str().unwrap().contains("Generated content"));
+    // Template-based mapping produces only a "cmd" arg.
+    let cmd = args["cmd"].as_str().unwrap();
+    assert!(cmd.contains("output.txt"));
+    assert!(cmd.contains("Generated content"));
+    assert!(args.get("path").is_none());
+    assert!(args.get("text").is_none());
 }
 
 /// Tests system messages are extracted and user/assistant messages alternate.
@@ -2464,6 +2573,109 @@ expect:
     assert_eq!(response3.status, 200);
     let content3 = response3.payload["choices"][0]["message"]["content"].as_str().unwrap();
     assert_eq!(content3, "Test completed successfully");
+}
+
+/// Verifies Responses API tool result matching uses call IDs before falling
+/// back to permissive content matching. This prevents resultless later tools
+/// such as sub-agent dispatch from matching unrelated earlier tool outputs.
+#[tokio::test]
+async fn test_responses_tool_result_matches_by_call_id() {
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    let temp_dir = TempDir::new().unwrap();
+    let scenario_path = temp_dir.path().join("responses_call_id_scenario.yaml");
+
+    let scenario_content = r#"
+name: responses_call_id_scenario
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "Run first command"
+  - agentToolUse:
+      toolName: "runCmd"
+      toolCallId: "call_first"
+      args:
+        cmd: "echo first"
+      result: "first"
+      status: "ok"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "First command completed"
+  - agentToolUse:
+      toolName: "task"
+      toolCallId: "call_task"
+      args:
+        description: "delegate"
+        prompt: "do work"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "Task completed"
+"#;
+
+    std::fs::File::create(&scenario_path)
+        .unwrap()
+        .write_all(scenario_content.as_bytes())
+        .unwrap();
+
+    let mut config = llm_api_proxy::config::ProxyConfig::default();
+    config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+    config.scenario.agent_type = Some("codex".to_string());
+    let config = std::sync::Arc::new(tokio::sync::RwLock::new(config));
+
+    let mut player = llm_api_proxy::scenario::ScenarioPlayer::new(config).await.unwrap();
+
+    let request1 = llm_api_proxy::proxy::ProxyRequest {
+        client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
+        mode: llm_api_proxy::proxy::ProxyMode::Scenario,
+        payload: serde_json::json!({
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "run first"}]
+            }]
+        }),
+        headers: std::collections::HashMap::new(),
+        request_id: "test1".to_string(),
+        streaming: false,
+    };
+
+    let response1 = player.play_request(&request1).await.unwrap();
+    assert_eq!(response1.status, 200);
+
+    let request2 = llm_api_proxy::proxy::ProxyRequest {
+        client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
+        mode: llm_api_proxy::proxy::ProxyMode::Scenario,
+        payload: serde_json::json!({
+            "input": [
+                {
+                    "type": "function_call",
+                    "call_id": "call_first",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"echo first\"}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_first",
+                    "output": {"stdout": "first\n", "exit_code": 0}
+                }
+            ]
+        }),
+        headers: std::collections::HashMap::new(),
+        request_id: "test2".to_string(),
+        streaming: false,
+    };
+
+    let response2 = player.play_request(&request2).await.unwrap();
+    assert_eq!(response2.status, 200);
+    let text = response2.payload["output"][0]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "First command completed");
 }
 
 /// Tests out-of-order user inputs still match scenario responses.

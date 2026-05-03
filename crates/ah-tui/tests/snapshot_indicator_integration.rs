@@ -47,7 +47,7 @@
 //! cargo insta review
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -107,15 +107,35 @@ fn normalize_screen(content: &str) -> String {
         .lines()
         .filter(|line| {
             let t = line.trim();
-            !t.starts_with("dyld[")
+            !t.contains("[stackable-hooks]")
+                && !t.starts_with("dyld[")
                 && !t.contains("libah_command_trace_shim")
+                && !t.contains("libah_command_")
+                && !t.contains("trace_shim.dylib")
                 && !t.contains("ah_command_trace_shim::")
                 && !t.contains("could not be loaded")
                 && !t.contains("incompatible architecture")
+                && !t.contains("arm64e")
+                && !t.contains("dyld cache")
+                && !t.contains("target/debug/build")
+                && !t.contains("target/debug/deps")
+                && !t.contains("System/Volumes/Preboot")
+                && !t.contains("cmdtrace.sock")
+                // Wrapped command-trace startup noise can leave a lone fragment.
+                && t != "e"
         })
+        .map(str::trim_end)
         .collect::<Vec<_>>()
         .join("\n");
     s.push('\n'); // Preserve trailing newline
+    // Codex can emit volatile rollout persistence errors when using temporary
+    // test homes. They are unrelated to snapshot rendering.
+    s = regex::Regex::new(
+        r"(?m)^[^\n]*failed to record rollout items: thread [^\n]*\n[^\n]*not found\s*\n[^\n]*tokens used\s*\n[^\n]*[0-9,]+\s*\n",
+    )
+    .unwrap()
+    .replace_all(&s, "")
+    .to_string();
     // ISO timestamps
     s = regex::Regex::new(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[^\s]*")
         .unwrap()
@@ -157,6 +177,23 @@ fn normalize_screen(content: &str) -> String {
         .unwrap()
         .replace_all(&s, "[CMDTRACE_SOCKET]")
         .to_string();
+    // Command-trace bridge startup lines can wrap differently depending on
+    // terminal width and build paths; they are not part of agent output.
+    s = regex::Regex::new(
+        r"(?m)^ *\[CMDTRACE_SOCKET\] *\n(?:^ *e *\n)?(?:^ *self-reported\) *\n)?(?:^ *with hooks \(self-reported\) *\n)?",
+    )
+    .unwrap()
+    .replace_all(&s, "")
+    .to_string();
+    s = regex::Regex::new(r"(?m)^ *self-reported\) *\n|^ *with hooks \(self-reported\) *\n")
+        .unwrap()
+        .replace_all(&s, "")
+        .to_string();
+    // Claude collapsed tool-output counts vary with filtered startup noise.
+    s = regex::Regex::new(r"… \+\d+ lines")
+        .unwrap()
+        .replace_all(&s, "… +[N] lines")
+        .to_string();
     // Wrapped /var/folders fragments (line break inside the path)
     s = regex::Regex::new(r"\b[a-zA-Z0-9]{10,}/T/[^\s]+")
         .unwrap()
@@ -167,10 +204,22 @@ fn normalize_screen(content: &str) -> String {
         .unwrap()
         .replace_all(&s, "dyld[PID]")
         .to_string();
+    // OpenCode renders JSON object fields in tool summaries in whichever
+    // order they arrive from the runtime.
+    s = regex::Regex::new(r"Read Cargo\.toml \[(?:limit=30, offset=1|offset=1, limit=30)\]")
+        .unwrap()
+        .replace_all(&s, "Read Cargo.toml [offset=1, limit=30]")
+        .to_string();
     // Scroll position varies with terminal content
     s = regex::Regex::new(r"Scroll: \d+/\d+")
         .unwrap()
         .replace_all(&s, "Scroll: [N]/[N]")
+        .to_string();
+    // The exact count visible in a golden is timing-sensitive: the test
+    // asserts the numeric maximum separately from the visual snapshot.
+    s = regex::Regex::new(r"Snapshots: \d+")
+        .unwrap()
+        .replace_all(&s, "Snapshots: [N]")
         .to_string();
     // Last snapshot line number varies
     s = regex::Regex::new(r"Last snapshot at line \d+")
@@ -186,6 +235,8 @@ fn normalize_screen(content: &str) -> String {
 struct AgentTestConfig {
     /// Agent subcommand name (e.g., "claude", "codex", "gemini")
     agent_cmd: &'static str,
+    /// Name used for golden snapshot files.
+    snapshot_name: &'static str,
     /// Binary name to check with skip_if_missing (e.g., "claude", "codex")
     agent_binary: &'static str,
     /// Scenario file path relative to workspace root
@@ -206,11 +257,88 @@ struct AgentTestConfig {
     extra_env: Vec<(&'static str, &'static str)>,
     /// Model to pass via --model flag (if the agent requires explicit model selection)
     model: Option<&'static str>,
+    /// Minimum snapshot count the scenario must produce. This keeps active
+    /// milestone tests from passing after only a partial scenario run.
+    expected_min_snapshots: usize,
+    /// Force `ah <agent> --non-interactive`, even for agents whose default
+    /// integration test exercises the interactive TUI.
+    force_non_interactive: bool,
     /// If set, the test is skipped with this message before starting any
     /// infrastructure. Used for agents that fundamentally cannot work with
     /// mock LLM servers (e.g. require real authentication, don't support
     /// custom API base URL).
     skip_reason: Option<&'static str>,
+}
+
+fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
+    if agent_name != "opencode" {
+        return Ok(());
+    }
+
+    let src_dir = workspace.join("src");
+    std::fs::create_dir_all(&src_dir)?;
+
+    std::fs::write(
+        workspace.join("Cargo.toml"),
+        r#"[package]
+name = "text-processor"
+version = "0.3.0"
+edition = "2021"
+
+[dependencies]
+regex = "1.10"
+unicode-segmentation = "1.10"
+thiserror = "1.0"
+"#,
+    )?;
+
+    std::fs::write(
+        src_dir.join("lib.rs"),
+        r#"//! Text processor library.
+
+pub mod config;
+pub mod parser;
+
+pub use config::Config;
+"#,
+    )?;
+
+    std::fs::write(src_dir.join("main.rs"), "fn main() {}\n")?;
+
+    std::fs::write(
+        src_dir.join("config.rs"),
+        r#"#[derive(Debug, Clone)]
+pub struct Config {
+    pub name: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: default_name(),
+        }
+    }
+}
+
+fn default_name() -> String {
+    "text-processor".to_string()
+}
+"#,
+    )?;
+
+    std::fs::write(
+        src_dir.join("parser.rs"),
+        r#"pub fn trim_and_lower(input: &str) -> String {
+    input.trim().to_lowercase()
+}
+
+pub fn extract_first_word(input: &str) -> String {
+    input.split_whitespace().next().unwrap_or_default().to_string()
+}
+"#,
+    )?;
+
+    Ok(())
 }
 
 // ── Test infrastructure ─────────────────────────────────────────────────
@@ -260,8 +388,10 @@ impl TestHarness {
         std::fs::create_dir_all(&workspace)?;
 
         // Agent-specific home directory and workspace setup
-        let agent_name = config.agent_cmd;
-        if agent_name == "codex" {
+        let agent_cmd = config.agent_cmd;
+        let snapshot_name = config.snapshot_name;
+        seed_snapshot_workspace(agent_cmd, &workspace)?;
+        if agent_cmd == "codex" {
             // Codex supports PostToolUse hooks via hooks.json in .codex/ directories.
             // Install a hook in the workspace's .codex/ that triggers snapshots after
             // each tool execution, matching Claude Code's PostToolUse mechanism.
@@ -286,7 +416,7 @@ impl TestHarness {
                 serde_json::to_string_pretty(&hooks_json)?,
             )?;
         }
-        if agent_name == "claude" {
+        if agent_cmd == "claude" {
             // Pre-seed an empty statsig cache to avoid network fetches during test.
             let claude_dir = temp_canonical.join(".claude");
             std::fs::create_dir_all(&claude_dir)?;
@@ -356,14 +486,15 @@ impl TestHarness {
         eprintln!(
             "Mock proxy started on port {} for agent '{}' (notification socket: {})",
             port,
-            agent_name,
+            agent_cmd,
             notification_socket_path.display()
         );
 
         // Spawn `ah <agent>` which internally handles recording + session viewer.
         // Codex and other OpenAI-format agents need --non-interactive to skip
         // TUI onboarding dialogs that cannot be automated.
-        let needs_non_interactive = matches!(agent_name, "codex" | "copilot");
+        let needs_non_interactive =
+            config.force_non_interactive || matches!(agent_cmd, "codex" | "copilot");
         let cwd_str = workspace.to_str().unwrap().to_string();
         let mut args_vec = vec![
             config.agent_cmd.to_string(),
@@ -419,12 +550,12 @@ impl TestHarness {
         }
 
         // OpenCode needs ANTHROPIC_BASE_URL pointing to the mock server too
-        if agent_name == "opencode" {
+        if agent_cmd == "opencode" {
             program = program.env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{}", port));
         }
 
         // Claude Code-specific: disable non-essential traffic
-        if agent_name == "claude" {
+        if agent_cmd == "claude" {
             program = program.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
 
@@ -437,7 +568,7 @@ impl TestHarness {
         Ok(Self {
             recorder,
             proxy,
-            agent_name: agent_name.to_string(),
+            agent_name: snapshot_name.to_string(),
         })
     }
 
@@ -819,6 +950,7 @@ impl TestHarness {
 fn claude_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "claude",
+        snapshot_name: "claude",
         agent_binary: "claude",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/claude_code_all_events.yaml",
@@ -829,6 +961,28 @@ fn claude_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        expected_min_snapshots: 3,
+        force_non_interactive: false,
+        skip_reason: None,
+    }
+}
+
+fn claude_print_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "claude",
+        snapshot_name: "claude_print",
+        agent_binary: "claude",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/claude_code_all_events.yaml",
+        mock_agent_type: "claude-code",
+        api_base_env: "ANTHROPIC_BASE_URL",
+        api_base_path_suffix: "",
+        api_key_env: "ANTHROPIC_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![],
+        model: None,
+        expected_min_snapshots: 3,
+        force_non_interactive: true,
         skip_reason: None,
     }
 }
@@ -836,6 +990,7 @@ fn claude_config() -> AgentTestConfig {
 fn codex_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "codex",
+        snapshot_name: "codex",
         agent_binary: "codex",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/codex_all_events.yaml",
@@ -853,6 +1008,8 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_QUIET_MODE", "1"),
         ],
         model: None,
+        expected_min_snapshots: 7,
+        force_non_interactive: false,
         skip_reason: None,
     }
 }
@@ -860,6 +1017,7 @@ fn codex_config() -> AgentTestConfig {
 fn copilot_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "copilot",
+        snapshot_name: "copilot",
         agent_binary: "copilot",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/copilot_all_events.yaml",
@@ -877,6 +1035,8 @@ fn copilot_config() -> AgentTestConfig {
             ("COPILOT_MODEL", "gpt-4"),
         ],
         model: None,
+        expected_min_snapshots: 0,
+        force_non_interactive: false,
         // BYOK mode connects and the mock server streams valid OpenAI Chat
         // Completions SSE (verified via curl). However, Copilot's Node.js
         // client reports "Response was interrupted due to a server error"
@@ -897,6 +1057,7 @@ fn copilot_config() -> AgentTestConfig {
 fn gemini_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "gemini",
+        snapshot_name: "gemini",
         agent_binary: "gemini",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/gemini_all_events.yaml",
@@ -908,6 +1069,8 @@ fn gemini_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
         model: None,
+        expected_min_snapshots: 0,
+        force_non_interactive: false,
         // Gemini CLI can redirect API traffic via GOOGLE_GEMINI_BASE_URL,
         // but uses the native Gemini API format (v1beta/models/{model}:
         // streamGenerateContent?alt=sse), not OpenAI/Anthropic format.
@@ -927,6 +1090,7 @@ fn gemini_config() -> AgentTestConfig {
 fn cursor_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "cursor",
+        snapshot_name: "cursor",
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
@@ -940,6 +1104,8 @@ fn cursor_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        expected_min_snapshots: 0,
+        force_non_interactive: false,
         // Cursor CLI uses a protobuf/ConnectRPC protocol (aiserver.v1.
         // AiService with methods like StreamChat, StreamGenerate) over
         // HTTP/2, not standard OpenAI/Anthropic REST API. The mock server
@@ -964,6 +1130,7 @@ fn cursor_config() -> AgentTestConfig {
 fn goose_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "goose",
+        snapshot_name: "goose",
         agent_binary: "goose",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/goose_all_events.yaml",
@@ -975,6 +1142,8 @@ fn goose_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        expected_min_snapshots: 0,
+        force_non_interactive: false,
         // Goose supports OpenAI-compatible providers (OPENAI_BASE_URL),
         // but `ah goose` bails with "not yet implemented" because the
         // Goose agent is not yet integrated into the ah-agents framework.
@@ -988,6 +1157,7 @@ fn goose_config() -> AgentTestConfig {
 fn amp_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "amp",
+        snapshot_name: "amp",
         agent_binary: "amp",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/amp_all_events.yaml",
@@ -998,6 +1168,8 @@ fn amp_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        expected_min_snapshots: 0,
+        force_non_interactive: false,
         // Amp uses AMP_URL to connect to the Amp *service* (not the LLM).
         // The Amp service proxies LLM traffic internally; there is no way
         // to redirect the LLM endpoint to our mock server via env vars.
@@ -1015,6 +1187,7 @@ fn amp_config() -> AgentTestConfig {
 fn opencode_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "opencode",
+        snapshot_name: "opencode",
         agent_binary: "opencode",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/opencode_all_events.yaml",
@@ -1035,6 +1208,8 @@ fn opencode_config() -> AgentTestConfig {
         // OpenCode needs explicit model selection to use the OpenAI provider
         // with the mock server. The format is "provider/model".
         model: Some("openai/gpt-4o"),
+        expected_min_snapshots: 8,
+        force_non_interactive: false,
         skip_reason: None,
     }
 }
@@ -1042,6 +1217,7 @@ fn opencode_config() -> AgentTestConfig {
 fn qwen_config() -> AgentTestConfig {
     AgentTestConfig {
         agent_cmd: "qwen",
+        snapshot_name: "qwen",
         agent_binary: "qwen",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/qwen_all_events.yaml",
@@ -1054,6 +1230,8 @@ fn qwen_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![],
         model: None,
+        expected_min_snapshots: 0,
+        force_non_interactive: false,
         // `ah qwen` bails with "not yet implemented" because the Qwen agent
         // is not yet integrated into the ah-agents framework. The test
         // detects this at runtime and skips gracefully.
@@ -1082,7 +1260,8 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         return Ok(());
     }
 
-    let agent_name = config.agent_cmd.to_string();
+    let agent_name = config.snapshot_name.to_string();
+    let expected_min_snapshots = config.expected_min_snapshots;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
     // Wait for TUI to render with status bar visible.
@@ -1101,11 +1280,11 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 !t.is_empty() && !t.starts_with("Scroll:")
             })
             .count();
-        if screen.contains("not yet implemented")
+        let exited_without_agent_output = screen.contains("not yet implemented")
             || screen.contains("not found")
             || screen.contains("AgentNotFound")
-            || meaningful_lines == 0
-        {
+            || meaningful_lines == 0;
+        if exited_without_agent_output && expected_min_snapshots == 0 {
             eprintln!(
                 "SKIP: {} agent exited early (not implemented, binary not found, or no output), skipping",
                 agent_name
@@ -1133,34 +1312,46 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         let _ = h.recorder.drain_output(500).await;
         h.capture_golden(&format!("snapshot_indicator_{}_initial", agent_name));
 
-        if initial_count == 0 {
-            // Poll for snapshot counter changes. This handles the case where
-            // the agent processes the prompt, writes files, and exits quickly.
-            let (max_count, last_screen, pty_closed) =
-                h.poll_for_snapshots(Duration::from_secs(120)).await;
-
+        if initial_count > 0 {
             eprintln!(
-                "Polling complete: max_snapshot_count={}, pty_closed={}, last_screen_len={}",
-                max_count,
-                pty_closed,
-                last_screen.len()
+                "Snapshot counter already at {} on initial screen -- \
+                 {} may have processed the prompt during startup.",
+                initial_count, agent_name
             );
+        }
 
-            // Assert we captured at least one snapshot
-            if max_count == 0 {
-                let has_indicator = TestHarness::has_gutter_indicator_in(&last_screen);
-                eprintln!(
-                    "No snapshots observed in counter. has_gutter_indicator={}\nLast screen:\n{}",
-                    has_indicator,
-                    &last_screen[..last_screen.len().min(2000)]
-                );
-                // If the agent shows API key / auth errors, it couldn't process
-                // the mock scenario. Skip gracefully instead of asserting.
-                if last_screen.contains("API key is invalid")
-                    || last_screen.contains("authentication")
-                    || last_screen.contains("unauthorized")
-                    || last_screen.contains("API key")
-                {
+        // Poll for snapshot counter changes even when the first render already
+        // contains snapshots. Fast agents can complete early tool rounds before
+        // the status bar is first observed, but later multi-round responses may
+        // still be pending.
+        let (max_count, last_screen, pty_closed) =
+            h.poll_for_snapshots(Duration::from_secs(120)).await;
+        let max_count = max_count.max(initial_count);
+
+        eprintln!(
+            "Polling complete: max_snapshot_count={}, pty_closed={}, last_screen_len={}",
+            max_count,
+            pty_closed,
+            last_screen.len()
+        );
+
+        // Assert we captured at least one snapshot.
+        if max_count == 0 {
+            let has_indicator = TestHarness::has_gutter_indicator_in(&last_screen);
+            eprintln!(
+                "No snapshots observed in counter. has_gutter_indicator={}\nLast screen:\n{}",
+                has_indicator,
+                &last_screen[..last_screen.len().min(2000)]
+            );
+            // Optional/unsupported agents may hit auth before they can be
+            // exercised with the mock server. Active milestone scenarios must
+            // fail instead of counting this as verification.
+            if last_screen.contains("API key is invalid")
+                || last_screen.contains("authentication")
+                || last_screen.contains("unauthorized")
+                || last_screen.contains("API key")
+            {
+                if expected_min_snapshots == 0 {
                     eprintln!(
                         "SKIP: {} reported auth/API key errors with mock server, skipping",
                         agent_name
@@ -1168,22 +1359,28 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                     h.shutdown().await;
                     return Ok(());
                 }
-                assert!(
-                    has_indicator,
-                    "Expected at least one snapshot (counter or gutter indicator) for {}. \
-                     This may mean the PostToolUse hook did not fire, or \
-                     `ah agent fs snapshot` failed silently.",
+                anyhow::bail!(
+                    "{} reported auth/API key errors with mock server; active snapshot scenarios must not skip",
                     agent_name
                 );
             }
-        } else {
-            eprintln!(
-                "Snapshot counter already at {} on initial screen -- \
-                 {} may have processed the prompt during dialog dismissal.",
-                initial_count, agent_name
+            assert!(
+                has_indicator,
+                "Expected at least one snapshot (counter or gutter indicator) for {}. \
+                 This may mean the PostToolUse hook did not fire, or \
+                 `ah agent fs snapshot` failed silently.",
+                agent_name
             );
-            h.capture_golden(&format!("snapshot_indicator_{}_after_1", agent_name));
         }
+
+        assert!(
+            max_count >= expected_min_snapshots,
+            "Expected at least {} snapshots for {}, observed {}. \
+             A shorter run means the scenario did not exercise the intended snapshot indicators.",
+            expected_min_snapshots,
+            agent_name,
+            max_count
+        );
     }
 
     h.shutdown().await;
@@ -1200,6 +1397,16 @@ async fn snapshot_indicator_claude_code() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(claude_config()).await
+}
+
+/// Snapshot indicators with Claude Code `--print` via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_claude_print() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _claude = skip_if_missing!("claude");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(claude_print_config()).await
 }
 
 /// Snapshot indicators with Codex via mock LLM.
