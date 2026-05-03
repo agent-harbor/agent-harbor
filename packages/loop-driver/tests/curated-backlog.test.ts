@@ -8,7 +8,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtemp, writeFile, rm, readFile, access } from 'node:fs/promises';
+import { mkdtemp, writeFile, rm, readFile, access, mkdir } from 'node:fs/promises';
 import * as path from 'node:path';
 import * as os from 'node:os';
 
@@ -378,5 +378,81 @@ describe('CuratedBacklogStrategy.buildContextFiles', () => {
     for (const file of files) {
       expect(file.name).toMatch(re);
     }
+  });
+});
+
+describe('CuratedBacklogStrategy instructions inbox', () => {
+  let tmpDir: string;
+
+  beforeEach(async () => {
+    tmpDir = await mkdtemp(path.join(os.tmpdir(), 'curated-backlog-instructions-test-'));
+  });
+
+  afterEach(async () => {
+    await rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it('prepends unapplied user instructions and marks them applied for one dispatcher round', async () => {
+    const ahDir = path.join(tmpDir, '.ah');
+    const instructionsPath = path.join(ahDir, 'instructions.md');
+    await mkdir(ahDir, { recursive: true });
+    await writeFile(
+      instructionsPath,
+      `Prior note.
+
+# Applied 2026-05-03T07:00:00.000Z by iteration 1.4
+
+Focus the next dispatcher on the smallest UI migration.
+Do not pick recorder audits until that is closed.
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const prompt = await (strategy as any).applyInstructionInbox(
+      {
+        config: { workspace: tmpDir },
+        log: () => undefined,
+      },
+      'DISPATCH PROMPT',
+      '1.5',
+    );
+
+    expect(prompt).toContain('# USER INSTRUCTIONS');
+    expect(prompt).toContain('Focus the next dispatcher on the smallest UI migration.');
+    expect(prompt).toContain('Do not pick recorder audits until that is closed.');
+    expect(prompt).not.toContain('Prior note.');
+    expect(prompt).toContain('DISPATCH PROMPT');
+
+    const after = await readFile(instructionsPath, 'utf8');
+    expect(after).toContain('# Applied 2026-05-03T07:00:00.000Z by iteration 1.4');
+    expect(after).toMatch(/# Applied .+ by iteration 1\.5/);
+  });
+
+  it('leaves the prompt unchanged when all instructions are already applied', async () => {
+    const instructionsPath = path.join(tmpDir, '.ah', 'instructions.md');
+    await mkdir(path.dirname(instructionsPath), { recursive: true });
+    await writeFile(
+      instructionsPath,
+      `Already done.
+
+# Applied 2026-05-03T07:00:00.000Z by iteration 1.4
+`,
+      'utf8',
+    );
+
+    const strategy = new CuratedBacklogStrategy();
+    const prompt = await (strategy as any).applyInstructionInbox(
+      {
+        config: { workspace: tmpDir },
+        log: () => undefined,
+      },
+      'DISPATCH PROMPT',
+      '1.5',
+    );
+
+    expect(prompt).toBe('DISPATCH PROMPT');
+    const after = await readFile(instructionsPath, 'utf8');
+    expect(after.match(/# Applied/g)).toHaveLength(1);
   });
 });
