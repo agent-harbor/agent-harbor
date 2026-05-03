@@ -708,10 +708,7 @@ impl AgentStartArgs {
             }
             AgentSoftware::Opencode => Box::new(ah_agents::opencode()),
             AgentSoftware::Qwen => Box::new(ah_agents::qwen()),
-            // For agents not yet implemented in ah-agents, fall back to old logic
-            AgentSoftware::Goose => {
-                return self.run_legacy_agent(agent_software).await;
-            }
+            AgentSoftware::Goose => Box::new(ah_agents::goose()),
         };
 
         // Check if we need to run an ACP agent with task manager socket forwarding.

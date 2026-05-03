@@ -745,6 +745,8 @@ impl TerminalState {
     /// - `exec` and `collab: ...` — Codex non-interactive tool rows
     /// - known `• <Label>` rows rendered by the regular Codex TUI for
     ///   command, patch, MCP, plan, image, and multi-agent tool activity
+    /// - `developer__*:` and `─── <tool> | developer ...` — Goose developer
+    ///   tool rows
     ///
     /// Extend this function to support additional agent patterns.
     fn is_tool_marker(line: &str) -> bool {
@@ -756,6 +758,8 @@ impl TerminalState {
             || trimmed == "exec" // Codex shell command block
             || trimmed.starts_with("collab: ") // Codex collaboration/sub-agent block
             || Self::is_codex_tui_tool_marker(trimmed)
+            || Self::is_goose_developer_tool_marker(trimmed)
+            || Self::is_goose_text_tool_header_marker(trimmed)
     }
 
     /// Regular Codex TUI transcript cells all use `•` as the visible row
@@ -796,6 +800,33 @@ impl TerminalState {
         ];
 
         EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+    }
+
+    fn is_goose_developer_tool_marker(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("developer__") else {
+            return false;
+        };
+        let Some((tool_name, _args)) = rest.split_once(':') else {
+            return false;
+        };
+
+        !tool_name.is_empty() && tool_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    }
+
+    fn is_goose_text_tool_header_marker(trimmed: &str) -> bool {
+        let Some(rest) = trimmed.strip_prefix("─── ") else {
+            return false;
+        };
+        let Some((tool_name, extension_and_rest)) = rest.split_once(" | ") else {
+            return false;
+        };
+
+        let tool_name = tool_name.trim();
+        let extension = extension_and_rest.split_whitespace().next().unwrap_or("");
+
+        extension == "developer"
+            && !tool_name.is_empty()
+            && tool_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '-')
     }
 
     /// Snap snapshot indicators to the blank line before the next tool marker.
@@ -1732,6 +1763,40 @@ mod tests {
         assert!(!state.has_snapshot_at_line(marker_line));
     }
 
+    /// Verifies Goose developer tool rows are recognized as marker lines by the
+    /// SessionViewer placement path, including Goose's text output headers.
+    #[test]
+    fn test_indicator_line_snaps_before_next_goose_developer_tool_marker() {
+        let mut log = TestLog::new("indicator_line_snaps_before_next_goose_developer_tool_marker");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data(b"I created the first file.\r\n");
+        state.process_data(b"\r\n");
+        let recorded = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("goose-write".to_string()));
+        state.process_data("─── shell | developer ──────────────────────────\r\n".as_bytes());
+        state.process_data(b"command: printf '%s\\n' goose >> test.txt\r\n");
+        state.process_data(b"Updated test.txt\r\n");
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "shell | developer");
+        let expected_indicator_line = LineIndex(marker_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
     /// Verifies ordinary Codex assistant rows are not mistaken for TUI tool
     /// markers just because the regular TUI prefixes assistant text with `•`.
     #[test]
@@ -1791,6 +1856,33 @@ mod tests {
                 !TerminalState::is_tool_marker(assistant_line),
                 "{assistant_line:?}"
             );
+        }
+    }
+
+    /// Verifies Goose marker recognition covers generalized developer tool
+    /// names without matching ordinary output that happens to mention the
+    /// prefix.
+    #[test]
+    fn test_goose_developer_tool_marker_patterns() {
+        for marker in [
+            "developer__shell: ls -la",
+            "developer__text_editor: {\"command\":\"write\"}",
+            "  developer__custom_tool_2: args",
+            "─── shell | developer ──────────────────────────",
+            "─── text_editor | developer ───────────────────",
+        ] {
+            assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
+        }
+
+        for non_marker in [
+            "developer__",
+            "developer__: missing suffix",
+            "developer__shell",
+            "Output mentions developer__shell: but is not a marker",
+            "─── shell | browser ──────────────────────────",
+            "prefix ─── shell | developer ───────────────",
+        ] {
+            assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");
         }
     }
 

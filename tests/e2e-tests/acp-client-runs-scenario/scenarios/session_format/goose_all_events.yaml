@@ -3,21 +3,24 @@
 
 # Scenario: goose_all_events
 #
-# Purpose: Minimal scenario exercising Goose file write for snapshot testing.
+# Purpose: Scenario exercising Goose shell-backed filesystem changes for snapshot testing.
 #
 # Goose-specific notes:
-#   - Uses Anthropic API format
+#   - Uses OpenAI API format through Goose's OpenAI-compatible provider
 #   - Tools: developer__shell (commands), developer__text_editor (file ops)
+#   - Goose has no stable native snapshot hook, so this E2E uses shell
+#     filesystem changes that the recorder's command-trace shim can observe.
+#     tool_profiles.rs separately covers text_editor read/write/edit mapping.
 #   - No sub-agent dispatch in this minimal scenario
 #   - Canonical tool names used here are mapped by tool_profiles.rs
 
 name: goose_all_events
-description: 'Minimal scenario exercising file write for snapshot testing'
+description: 'Goose scenario exercising shell-backed file write, edit, and copy operations for snapshot testing'
 tags: [e2e, goose, snapshot-test]
 
 server:
   mode: mock
-  llmApiStyle: anthropic
+  llmApiStyle: openai
 
 timeline:
   # Step 1: User sends initial prompt
@@ -31,25 +34,44 @@ timeline:
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: "I'll create the file for you."
+            content: "I'll create the file, update it, and copy the result."
 
-  # Step 3: Agent writes a file (writeFile -> developer__text_editor)
+  # Step 3: Agent writes a file through Goose's shell tool
 
   - agentToolUse:
-      toolName: writeFile
-      toolCallId: goose-write-test
+      toolName: runCmd
+      toolCallId: goose-shell-write-test
       args:
-        path: 'test.txt'
-        text: 'hello'
+        cmd: 'printf "%s\n" "hello" > test.txt'
       result: 'Created test.txt'
       status: ok
 
-  # Step 4: Agent responds with summary
+  # Step 4: Agent edits the file through Goose's shell tool
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: goose-shell-edit-test
+      args:
+        cmd: 'printf "%s\n" "goose" >> test.txt'
+      result: 'Updated test.txt'
+      status: ok
+
+  # Step 5: Agent copies the final file through Goose's shell tool
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: goose-shell-copy-test
+      args:
+        cmd: 'mkdir -p goose-output && cp test.txt goose-output/final.txt && :'
+      result: 'Copied test.txt to goose-output/final.txt'
+      status: ok
+
+  # Step 6: Agent responds with summary
 
   - llmResponse:
       - assistant:
           - relativeTime: 50
-            content: 'Done. Created test.txt with content hello.'
+            content: 'Done. Created test.txt, appended the Goose line, and copied the final file.'
 
   - complete: true
 

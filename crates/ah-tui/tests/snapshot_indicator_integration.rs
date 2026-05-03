@@ -49,7 +49,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::Context;
 
 /// Locate a binary by checking the workspace `target/debug` directory first,
 /// then falling back to `$PATH`.
@@ -260,6 +262,8 @@ struct AgentTestConfig {
     /// Minimum snapshot count the scenario must produce. This keeps active
     /// milestone tests from passing after only a partial scenario run.
     expected_min_snapshots: usize,
+    /// Validate command-trace/expected-event ordering for shim snapshots.
+    validate_shim_trace: bool,
     /// Force `ah <agent> --non-interactive`, even for agents whose default
     /// integration test exercises the interactive TUI.
     force_non_interactive: bool,
@@ -354,6 +358,8 @@ struct TestHarness {
     proxy: tokio::process::Child,
     /// Agent name for golden snapshot naming
     agent_name: String,
+    /// Unique per-run snapshot trace log used by structural shim assertions.
+    trace_log_path: Option<PathBuf>,
 }
 
 impl TestHarness {
@@ -464,6 +470,23 @@ impl TestHarness {
         let notification_socket_dir = tempfile::tempdir()?;
         let notification_socket_path =
             notification_socket_dir.path().canonicalize()?.join("events.sock");
+        let trace_log_path = if config.validate_shim_trace {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = temp_canonical.join(format!(
+                "ah-snapshot-trace-{}-{}-{}.log",
+                snapshot_name,
+                std::process::id(),
+                unique
+            ));
+            std::fs::File::create(&path)
+                .with_context(|| format!("create snapshot trace log {}", path.display()))?;
+            Some(path)
+        } else {
+            std::env::var("AH_SNAPSHOT_TRACE_LOG").ok().map(PathBuf::from)
+        };
 
         // Start mock LLM proxy
         let port = allocate_free_port()?;
@@ -538,10 +561,11 @@ impl TestHarness {
                 notification_socket_path.to_str().unwrap(),
             );
 
-        // Forward snapshot trace log path if set (for debugging)
-        if let Ok(trace_log) = std::env::var("AH_SNAPSHOT_TRACE_LOG") {
-            program = program.env("AH_SNAPSHOT_TRACE_LOG", &trace_log);
-            eprintln!("Snapshot trace log: {}", trace_log);
+        // Forward snapshot trace log path if set (for debugging) or if this
+        // scenario validates shim/expected-event ordering structurally.
+        if let Some(trace_log) = &trace_log_path {
+            program = program.env("AH_SNAPSHOT_TRACE_LOG", trace_log.to_str().unwrap());
+            eprintln!("Snapshot trace log: {}", trace_log.display());
         }
 
         // Add agent-specific extra env vars
@@ -569,6 +593,7 @@ impl TestHarness {
             recorder,
             proxy,
             agent_name: snapshot_name.to_string(),
+            trace_log_path,
         })
     }
 
@@ -962,6 +987,7 @@ fn claude_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
+        validate_shim_trace: false,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -982,6 +1008,7 @@ fn claude_print_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
+        validate_shim_trace: false,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1009,6 +1036,7 @@ fn codex_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 7,
+        validate_shim_trace: false,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1036,6 +1064,7 @@ fn copilot_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 0,
+        validate_shim_trace: false,
         force_non_interactive: false,
         // BYOK mode connects and the mock server streams valid OpenAI Chat
         // Completions SSE (verified via curl). However, Copilot's Node.js
@@ -1070,6 +1099,7 @@ fn gemini_config() -> AgentTestConfig {
         extra_env: vec![("GOOGLE_API_KEY", "test-key-main_agent")],
         model: None,
         expected_min_snapshots: 0,
+        validate_shim_trace: false,
         force_non_interactive: false,
         // Gemini CLI can redirect API traffic via GOOGLE_GEMINI_BASE_URL,
         // but uses the native Gemini API format (v1beta/models/{model}:
@@ -1105,6 +1135,7 @@ fn cursor_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 0,
+        validate_shim_trace: false,
         force_non_interactive: false,
         // Cursor CLI uses a protobuf/ConnectRPC protocol (aiserver.v1.
         // AiService with methods like StreamChat, StreamGenerate) over
@@ -1135,21 +1166,16 @@ fn goose_config() -> AgentTestConfig {
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/goose_all_events.yaml",
         mock_agent_type: "goose",
-        // Goose uses Anthropic/OpenAI env vars depending on provider config
-        api_base_env: "OPENAI_BASE_URL",
+        // Goose 1.23.x OpenAI provider uses OPENAI_HOST plus OPENAI_BASE_PATH.
+        api_base_env: "OPENAI_HOST",
         api_base_path_suffix: "",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
-        extra_env: vec![],
-        model: None,
-        expected_min_snapshots: 0,
-        force_non_interactive: false,
-        // Goose supports OpenAI-compatible providers (OPENAI_BASE_URL),
-        // but `ah goose` bails with "not yet implemented" because the
-        // Goose agent is not yet integrated into the ah-agents framework.
-        // The test detects this at runtime and skips gracefully.
-        // To enable: implement GooseAgent in ah-agents and wire it up
-        // in ah-cli/src/agent/start.rs (currently uses run_legacy_agent).
+        extra_env: vec![("OPENAI_BASE_PATH", "v1/chat/completions")],
+        model: Some("gpt-4o"),
+        expected_min_snapshots: 3,
+        validate_shim_trace: true,
+        force_non_interactive: true,
         skip_reason: None,
     }
 }
@@ -1169,6 +1195,7 @@ fn amp_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 0,
+        validate_shim_trace: false,
         force_non_interactive: false,
         // Amp uses AMP_URL to connect to the Amp *service* (not the LLM).
         // The Amp service proxies LLM traffic internally; there is no way
@@ -1209,6 +1236,7 @@ fn opencode_config() -> AgentTestConfig {
         // with the mock server. The format is "provider/model".
         model: Some("openai/gpt-4o"),
         expected_min_snapshots: 8,
+        validate_shim_trace: false,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1231,9 +1259,290 @@ fn qwen_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
+        validate_shim_trace: false,
         force_non_interactive: true,
         skip_reason: None,
     }
+}
+
+struct AcceptedShimSnapshot {
+    execution_id: String,
+    key: String,
+    pid: u32,
+}
+
+fn trace_log_size(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn validate_shim_trace_log(
+    path: &Path,
+    expected_min_snapshots: usize,
+    observed_snapshot_count: usize,
+) -> anyhow::Result<()> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("read snapshot trace log {}", path.display()))?;
+    let expected_re = regex::Regex::new(
+        r"^\[expected #\d+\] EXPECTED tool=\S+ id=\S+ may_modify_fs=true pending=(\d+)$",
+    )?;
+    let direct_start_re = regex::Regex::new(r"^\[cmdtrace\] START .* pid=(\d+) .* direct=true$")?;
+    let accepted_end_re = regex::Regex::new(
+        r"^\[cmdtrace\] END (\S+) key=(\S+) exit=.* ACCEPTED\(pending_remaining=(\d+)\)$",
+    )?;
+
+    let mut expected_modify_count = 0usize;
+    let mut accepted = Vec::<AcceptedShimSnapshot>::new();
+    let mut direct_start_pids = std::collections::HashSet::<u32>::new();
+    let mut accepted_file_write_count = 0usize;
+    let mut pending_expected_events = 0usize;
+    let mut accepted_by_pid = std::collections::HashSet::<u32>::new();
+
+    for line in content.lines() {
+        if let Some(caps) = expected_re.captures(line) {
+            expected_modify_count += 1;
+            let logged_pending: usize = caps[1].parse()?;
+            anyhow::ensure!(
+                logged_pending >= 1,
+                "expected-event pending counter must be positive in {line:?}"
+            );
+            pending_expected_events += 1;
+            anyhow::ensure!(
+                logged_pending == pending_expected_events,
+                "expected-event pending counter mismatch in {line:?}; test-side pending={pending_expected_events}"
+            );
+            continue;
+        }
+
+        if let Some(caps) = direct_start_re.captures(line) {
+            let pid: u32 = caps[1].parse()?;
+            anyhow::ensure!(
+                !accepted_by_pid.contains(&pid),
+                "accepted snapshot for pid {pid} was followed by another direct child START; snapshot may have been taken before command completion: {line:?}"
+            );
+            direct_start_pids.insert(pid);
+            continue;
+        }
+
+        if line.contains("[cmdtrace] FILE_WRITE ") && line.contains(" ACCEPTED(") {
+            accepted_file_write_count += 1;
+            continue;
+        }
+
+        if let Some(caps) = accepted_end_re.captures(line) {
+            let execution_id = caps[1].to_string();
+            let key = caps[2].to_string();
+            let pending_remaining: usize = caps[3].parse()?;
+            anyhow::ensure!(
+                pending_expected_events > 0,
+                "accepted snapshot consumed without a pending expected event: {line:?}"
+            );
+            pending_expected_events -= 1;
+            anyhow::ensure!(
+                pending_remaining == pending_expected_events,
+                "accepted snapshot pending_remaining mismatch in {line:?}; test-side pending={pending_expected_events}"
+            );
+            let Some((key_execution_id, pid_str)) = key.split_once(":pid:") else {
+                anyhow::bail!("accepted direct-child snapshot key lacks PID disambiguator: {line}");
+            };
+            let pid: u32 = pid_str.parse()?;
+            anyhow::ensure!(
+                key_execution_id == execution_id,
+                "accepted snapshot key {key:?} does not preserve execution id {execution_id:?}"
+            );
+            anyhow::ensure!(
+                direct_start_pids.contains(&pid),
+                "accepted snapshot for pid {pid} has no earlier direct child START line"
+            );
+            accepted_by_pid.insert(pid);
+            accepted.push(AcceptedShimSnapshot {
+                execution_id,
+                key,
+                pid,
+            });
+        }
+    }
+
+    let diagnostic = || {
+        format!(
+            "trace log: {} ({} bytes)\n{}",
+            path.display(),
+            trace_log_size(path),
+            content
+        )
+    };
+
+    anyhow::ensure!(
+        expected_modify_count >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} modifying expected events, observed {expected_modify_count}\n{}",
+        diagnostic()
+    );
+    anyhow::ensure!(
+        accepted.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} accepted direct-child shim snapshots, observed {}\n{}",
+        accepted.len(),
+        diagnostic()
+    );
+    anyhow::ensure!(
+        accepted_file_write_count == 0,
+        "Goose milestone expects snapshots after direct child command completion, not FILE_WRITE acceptance\n{}",
+        diagnostic()
+    );
+    anyhow::ensure!(
+        observed_snapshot_count >= accepted.len(),
+        "status-bar snapshot count {observed_snapshot_count} is lower than accepted shim snapshots {}\n{}",
+        accepted.len(),
+        diagnostic()
+    );
+
+    let mut keys = std::collections::HashSet::<String>::new();
+    for snapshot in &accepted {
+        anyhow::ensure!(
+            keys.insert(snapshot.key.clone()),
+            "duplicate accepted shim snapshot key {:?}\n{}",
+            snapshot.key,
+            diagnostic()
+        );
+    }
+
+    let reused_zero_snapshots: Vec<_> =
+        accepted.iter().filter(|snapshot| snapshot.execution_id == "0").collect();
+    anyhow::ensure!(
+        reused_zero_snapshots.len() >= expected_min_snapshots,
+        "expected reused command-trace execution_id=0 to be accepted with PID-disambiguated keys, observed {}\n{}",
+        reused_zero_snapshots.len(),
+        diagnostic()
+    );
+    let reused_zero_pids: std::collections::HashSet<u32> =
+        reused_zero_snapshots.iter().map(|snapshot| snapshot.pid).collect();
+    anyhow::ensure!(
+        reused_zero_pids.len() == reused_zero_snapshots.len(),
+        "reused execution_id=0 snapshots must be disambiguated by distinct direct-child PIDs\n{}",
+        diagnostic()
+    );
+
+    anyhow::ensure!(
+        pending_expected_events == 0,
+        "accepted snapshots did not consume all modifying expected events; remaining={pending_expected_events}\n{}",
+        diagnostic()
+    );
+
+    eprintln!(
+        "Validated shim trace: modifying_expected={}, accepted_direct_child={}, reused_zero={}, log={}",
+        expected_modify_count,
+        accepted.len(),
+        reused_zero_snapshots.len(),
+        path.display()
+    );
+    Ok(())
+}
+
+#[test]
+fn validates_goose_shim_trace_log_direct_child_ordering() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = trace_log_size(&self.path);
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("validates_goose_shim_trace_log_direct_child_ordering")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[cmdtrace] task started, agent_pid=Some(1000), has_notification_socket=true
+[expected #001] EXPECTED tool=developer__shell id=write may_modify_fs=true pending=1
+[cmdtrace] START exe=/bin/sh pid=2001 ppid=Some(1000) direct=true
+[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[expected #002] EXPECTED tool=developer__shell id=append may_modify_fs=true pending=1
+[cmdtrace] START exe=/bin/sh pid=2002 ppid=Some(1000) direct=true
+[cmdtrace] END 0 key=0:pid:2002 exit=Some(0) ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=developer__shell id=copy may_modify_fs=true pending=1
+[cmdtrace] START exe=/bin/sh pid=2003 ppid=Some(1000) direct=true
+[cmdtrace] END 0 key=0:pid:2003 exit=Some(0) ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    validate_shim_trace_log(&fixture.path, 3, 3)
+}
+
+#[test]
+fn rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture =
+        TraceFixture::new("rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=developer__shell id=copy may_modify_fs=true pending=1
+[cmdtrace] START exe=/bin/zsh pid=2001 ppid=Some(1000) direct=true
+[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[cmdtrace] START exe=/bin/cp pid=2001 ppid=Some(1000) direct=true
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 1).unwrap_err();
+    assert!(
+        err.to_string().contains("followed by another direct child START"),
+        "{err:#}"
+    );
+    Ok(())
 }
 
 // ── Shared test runner ─────────────────────────────────────────────────
@@ -1253,6 +1562,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
     let agent_name = config.snapshot_name.to_string();
     let expected_min_snapshots = config.expected_min_snapshots;
+    let validate_shim_trace = config.validate_shim_trace;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
     // Wait for TUI to render with status bar visible.
@@ -1377,6 +1687,13 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             agent_name,
             max_count
         );
+
+        if validate_shim_trace {
+            let trace_log_path = h.trace_log_path.as_ref().with_context(|| {
+                format!("{agent_name} requested shim trace validation without a trace log path")
+            })?;
+            validate_shim_trace_log(trace_log_path, expected_min_snapshots, max_count)?;
+        }
     }
 
     h.shutdown().await;

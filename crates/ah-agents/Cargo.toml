@@ -20,6 +20,7 @@ default = [
   "acp",
   "opencode",
   "qwen",
+  "goose",
   "amp",
 ]
 # Feature gates for each agent backend

@@ -34,7 +34,7 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use crossterm::event::{Event, MouseButton, MouseEventKind};
 use ratatui;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
@@ -172,6 +172,46 @@ impl ShimSnapshotGate {
         let pending_remaining = pending_expected_events.fetch_sub(1, Ordering::SeqCst) - 1;
         self.mark_snapshotted(execution_id);
         ShimSnapshotGateDecision::Accepted { pending_remaining }
+    }
+}
+
+#[derive(Default)]
+struct DirectChildTracker {
+    by_execution_id: HashMap<String, VecDeque<DirectChildKey>>,
+    seen_starts: HashSet<(String, u32)>,
+}
+
+struct DirectChildKey {
+    execution_id: String,
+    pid: u32,
+    snapshot_key: String,
+}
+
+impl DirectChildTracker {
+    fn track_start(&mut self, execution_id: String, pid: u32) -> Option<String> {
+        if !self.seen_starts.insert((execution_id.clone(), pid)) {
+            return None;
+        }
+
+        let snapshot_key = format!("{execution_id}:pid:{pid}");
+        self.by_execution_id
+            .entry(execution_id.clone())
+            .or_default()
+            .push_back(DirectChildKey {
+                execution_id,
+                pid,
+                snapshot_key: snapshot_key.clone(),
+            });
+        Some(snapshot_key)
+    }
+
+    fn pop_end(&mut self, execution_id: &str) -> Option<String> {
+        let key = self.by_execution_id.get_mut(execution_id)?.pop_front()?;
+        if self.by_execution_id.get(execution_id).is_some_and(VecDeque::is_empty) {
+            self.by_execution_id.remove(execution_id);
+        }
+        self.seen_starts.remove(&(key.execution_id.clone(), key.pid));
+        Some(key.snapshot_key)
     }
 }
 
@@ -444,7 +484,7 @@ async fn setup_recorder_ipc_socket(
 /// Request from the command trace bridge forwarding task to trigger a snapshot
 /// in the main event loop when a traced command completes.
 struct CmdTraceSnapshotRequest {
-    /// The shim's execution_id (command_id as string) for logging/correlation.
+    /// Stable key for logging/correlation of a shim-triggered snapshot.
     execution_id: String,
 }
 
@@ -1689,7 +1729,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // clean. AgentFS can track dirty state internally (cheapest). Git needs
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
     tokio::spawn(async move {
-        let mut direct_children = std::collections::HashSet::<String>::new();
+        let mut direct_children = DirectChildTracker::default();
         let mut snapshot_gate = ShimSnapshotGate::default();
         // Trace log for debugging snapshot acceptance/rejection
         let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
@@ -1724,6 +1764,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     ));
 
                     if is_direct {
+                        let snapshot_key = direct_children.track_start(execution_id.clone(), pid);
                         debug!(
                             execution_id = %execution_id,
                             pid = pid,
@@ -1731,7 +1772,12 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             executable = %executable,
                             "Tracking direct child of agent process"
                         );
-                        direct_children.insert(execution_id);
+                        if snapshot_key.is_none() {
+                            write_trace(&format!(
+                                "START exe={} pid={} id={} SKIPPED(duplicate_start)",
+                                executable, pid, execution_id
+                            ));
+                        }
                     } else {
                         trace!(
                             execution_id = %execution_id,
@@ -1747,11 +1793,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     exit_code,
                     ..
                 }) => {
-                    if direct_children.remove(&execution_id) {
-                        if snapshot_gate.has_snapshotted(&execution_id) {
+                    if let Some(snapshot_key) = direct_children.pop_end(&execution_id) {
+                        if snapshot_gate.has_snapshotted(&snapshot_key) {
                             write_trace(&format!(
-                                "END {} exit={:?} REJECTED(already_snapshotted)",
-                                execution_id, exit_code
+                                "END {} key={} exit={:?} REJECTED(already_snapshotted)",
+                                execution_id, snapshot_key, exit_code
                             ));
                             continue;
                         }
@@ -1759,8 +1805,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         // Suppress shim snapshots when hooks are active.
                         if hooks_active_for_shim.load(std::sync::atomic::Ordering::Relaxed) {
                             write_trace(&format!(
-                                "END {} exit={:?} REJECTED(hooks_active)",
-                                execution_id, exit_code
+                                "END {} key={} exit={:?} REJECTED(hooks_active)",
+                                execution_id, snapshot_key, exit_code
                             ));
                             continue;
                         }
@@ -1768,38 +1814,40 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         // Gate on expected events counter for determinism.
                         if has_notification_socket {
                             match snapshot_gate
-                                .try_accept_expected(&execution_id, &pending_expected_for_shim)
+                                .try_accept_expected(&snapshot_key, &pending_expected_for_shim)
                             {
                                 ShimSnapshotGateDecision::Accepted { pending_remaining } => {
                                     write_trace(&format!(
-                                        "END {} exit={:?} ACCEPTED(pending_remaining={})",
-                                        execution_id, exit_code, pending_remaining
+                                        "END {} key={} exit={:?} ACCEPTED(pending_remaining={})",
+                                        execution_id, snapshot_key, exit_code, pending_remaining
                                     ));
                                 }
                                 ShimSnapshotGateDecision::RejectedNoPending => {
                                     write_trace(&format!(
-                                        "END {} exit={:?} REJECTED(no_pending_expected)",
-                                        execution_id, exit_code
+                                        "END {} key={} exit={:?} REJECTED(no_pending_expected)",
+                                        execution_id, snapshot_key, exit_code
                                     ));
                                     continue;
                                 }
                                 ShimSnapshotGateDecision::RejectedAlreadySnapshotted => {
                                     write_trace(&format!(
-                                        "END {} exit={:?} REJECTED(already_snapshotted)",
-                                        execution_id, exit_code
+                                        "END {} key={} exit={:?} REJECTED(already_snapshotted)",
+                                        execution_id, snapshot_key, exit_code
                                     ));
                                     continue;
                                 }
                             }
                         } else {
-                            snapshot_gate.mark_snapshotted(&execution_id);
+                            snapshot_gate.mark_snapshotted(&snapshot_key);
                             write_trace(&format!(
-                                "END {} exit={:?} ACCEPTED(no_gating)",
-                                execution_id, exit_code
+                                "END {} key={} exit={:?} ACCEPTED(no_gating)",
+                                execution_id, snapshot_key, exit_code
                             ));
                         }
 
-                        let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
+                        let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest {
+                            execution_id: snapshot_key,
+                        });
                     } else {
                         // Not a direct child — don't log (too noisy)
                     }
@@ -3559,7 +3607,7 @@ mod esc_action_tests {
 
 #[cfg(test)]
 mod shim_snapshot_gate_tests {
-    use super::{ShimSnapshotGate, ShimSnapshotGateDecision};
+    use super::{DirectChildTracker, ShimSnapshotGate, ShimSnapshotGateDecision};
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
     use std::time::SystemTime;
@@ -3664,6 +3712,66 @@ mod shim_snapshot_gate_tests {
             ShimSnapshotGateDecision::RejectedAlreadySnapshotted
         );
         assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn direct_child_tracker_disambiguates_reused_zero_execution_id() {
+        let mut log = TestLog::new("direct_child_tracker_disambiguates_reused_zero_execution_id");
+        let mut tracker = DirectChildTracker::default();
+
+        let first = tracker.track_start("0".to_string(), 1001);
+        let duplicate = tracker.track_start("0".to_string(), 1001);
+        let second = tracker.track_start("0".to_string(), 1002);
+        let first_end = tracker.pop_end("0");
+        let second_end = tracker.pop_end("0");
+        let empty = tracker.pop_end("0");
+
+        let _ = writeln!(
+            log.file,
+            "first={first:?} duplicate={duplicate:?} second={second:?} \
+             first_end={first_end:?} second_end={second_end:?} empty={empty:?}"
+        );
+        assert_eq!(first.as_deref(), Some("0:pid:1001"));
+        assert!(duplicate.is_none());
+        assert_eq!(second.as_deref(), Some("0:pid:1002"));
+        assert_eq!(first_end.as_deref(), Some("0:pid:1001"));
+        assert_eq!(second_end.as_deref(), Some("0:pid:1002"));
+        assert!(empty.is_none());
+    }
+
+    #[test]
+    fn gate_accepts_reused_protocol_ids_when_tracker_provides_process_keys() {
+        let mut log =
+            TestLog::new("gate_accepts_reused_protocol_ids_when_tracker_provides_process_keys");
+        let pending = AtomicUsize::new(2);
+        let mut tracker = DirectChildTracker::default();
+        let mut gate = ShimSnapshotGate::default();
+
+        tracker.track_start("0".to_string(), 2001);
+        tracker.track_start("0".to_string(), 2002);
+        let first_key = tracker.pop_end("0").expect("first direct child key");
+        let second_key = tracker.pop_end("0").expect("second direct child key");
+        let first = gate.try_accept_expected(&first_key, &pending);
+        let second = gate.try_accept_expected(&second_key, &pending);
+
+        let _ = writeln!(
+            log.file,
+            "first_key={first_key} second_key={second_key} first={first:?} second={second:?} pending={}",
+            pending.load(std::sync::atomic::Ordering::SeqCst)
+        );
+        assert_eq!(
+            first,
+            ShimSnapshotGateDecision::Accepted {
+                pending_remaining: 1
+            }
+        );
+        assert_eq!(
+            second,
+            ShimSnapshotGateDecision::Accepted {
+                pending_remaining: 0
+            }
+        );
+        assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 }
 

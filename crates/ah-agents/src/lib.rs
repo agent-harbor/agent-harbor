@@ -304,6 +304,11 @@ pub fn qwen() -> qwen::QwenAgent {
     qwen::QwenAgent::new()
 }
 
+#[cfg(feature = "goose")]
+pub fn goose() -> goose::GooseAgent {
+    goose::GooseAgent::new()
+}
+
 #[cfg(feature = "amp")]
 pub fn amp() -> amp::AmpAgent {
     amp::AmpAgent::new()
@@ -347,6 +352,9 @@ pub fn agent_by_name(name: &str) -> Option<Box<dyn AgentExecutor>> {
 
         #[cfg(feature = "qwen")]
         "qwen" => Some(Box::new(qwen::QwenAgent::new())),
+
+        #[cfg(feature = "goose")]
+        "goose" => Some(Box::new(goose::GooseAgent::new())),
 
         #[cfg(feature = "amp")]
         "amp" => Some(Box::new(amp::AmpAgent::new())),
@@ -425,6 +433,9 @@ mod tests {
 
         #[cfg(feature = "copilot-cli")]
         assert!(agents.contains(&"copilot-cli"));
+
+        #[cfg(feature = "goose")]
+        assert!(agents.contains(&"goose"));
     }
 
     /// Verifies claude() returns agent with correct name.
@@ -542,6 +553,23 @@ mod tests {
         let agent = agent_by_name("opencode");
         assert!(agent.is_some());
         assert_eq!(agent.unwrap().name(), "opencode");
+    }
+
+    /// Verifies goose() returns agent with correct name.
+    #[cfg(feature = "goose")]
+    #[test]
+    fn test_goose_constructor() {
+        let agent = goose();
+        assert_eq!(agent.name(), "goose");
+    }
+
+    /// Verifies agent_by_name("goose") returns Goose agent.
+    #[cfg(feature = "goose")]
+    #[test]
+    fn test_agent_by_name_goose() {
+        let agent = agent_by_name("goose");
+        assert!(agent.is_some());
+        assert_eq!(agent.unwrap().name(), "goose");
     }
 
     /// Verifies amp() returns agent with correct name.

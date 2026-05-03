@@ -825,7 +825,8 @@ impl ToolProfiles {
 
     /// Initialize Goose tool mappings.
     ///
-    /// Goose uses Anthropic API format with `developer__` prefixed tool names:
+    /// Goose uses OpenAI or Anthropic provider APIs with `developer__` prefixed
+    /// tool names from the built-in developer extension:
     /// - `developer__shell` for shell commands
     /// - `developer__text_editor` for all file operations (read, write, edit)
     fn initialize_goose_tools(&mut self) {
@@ -841,16 +842,33 @@ impl ToolProfiles {
             "writeFile".to_string(),
             ToolMapping {
                 name: "developer__text_editor".to_string(),
-                direct: true,
+                direct: false,
                 args_map: [
-                    ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
-                    ("text".to_string(), "content".to_string()),
-                    ("content".to_string(), "content".to_string()),
+                    ("content".to_string(), "text".to_string()),
+                    ("path".to_string(), "path".to_string()),
+                    ("text".to_string(), "text".to_string()),
                 ]
                 .into_iter()
                 .collect(),
-                template_args: None,
+                template_args: Some(
+                    [
+                        (
+                            "command".to_string(),
+                            serde_yaml::Value::String("write".to_string()),
+                        ),
+                        (
+                            "path".to_string(),
+                            serde_yaml::Value::String("{path}".to_string()),
+                        ),
+                        (
+                            "file_text".to_string(),
+                            serde_yaml::Value::String("{text}".to_string()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         );
 
@@ -858,14 +876,27 @@ impl ToolProfiles {
             "readFile".to_string(),
             ToolMapping {
                 name: "developer__text_editor".to_string(),
-                direct: true,
+                direct: false,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
                 ]
                 .into_iter()
                 .collect(),
-                template_args: None,
+                template_args: Some(
+                    [
+                        (
+                            "command".to_string(),
+                            serde_yaml::Value::String("view".to_string()),
+                        ),
+                        (
+                            "path".to_string(),
+                            serde_yaml::Value::String("{path}".to_string()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         );
 
@@ -873,7 +904,7 @@ impl ToolProfiles {
             "editFile".to_string(),
             ToolMapping {
                 name: "developer__text_editor".to_string(),
-                direct: true,
+                direct: false,
                 args_map: [
                     ("path".to_string(), "path".to_string()),
                     ("file_path".to_string(), "path".to_string()),
@@ -882,7 +913,28 @@ impl ToolProfiles {
                 ]
                 .into_iter()
                 .collect(),
-                template_args: None,
+                template_args: Some(
+                    [
+                        (
+                            "command".to_string(),
+                            serde_yaml::Value::String("str_replace".to_string()),
+                        ),
+                        (
+                            "path".to_string(),
+                            serde_yaml::Value::String("{path}".to_string()),
+                        ),
+                        (
+                            "old_str".to_string(),
+                            serde_yaml::Value::String("{old_string}".to_string()),
+                        ),
+                        (
+                            "new_str".to_string(),
+                            serde_yaml::Value::String("{new_string}".to_string()),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
             },
         );
 
@@ -1488,5 +1540,68 @@ mod tests {
             .expect("grep should map for Qwen");
         assert_eq!(grep.name, "grep_search");
         assert_eq!(grep.args.get("include"), Some(&string_arg("*.rs")));
+    }
+
+    #[test]
+    fn test_tool_profiles_goose_mapping() {
+        let profiles = ToolProfiles::new();
+
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__shell"));
+        assert!(profiles.is_valid_tool(AgentSoftware::Goose, "developer__text_editor"));
+        assert!(!profiles.is_valid_tool(AgentSoftware::Goose, "write_file"));
+
+        let mut write_args = HashMap::new();
+        write_args.insert("file_path".to_string(), string_arg("/workspace/test.txt"));
+        write_args.insert("content".to_string(), string_arg("hello goose"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Goose, "writeFile", &write_args)
+            .expect("writeFile should map for Goose");
+        assert_eq!(write.name, "developer__text_editor");
+        assert_eq!(write.args.get("command"), Some(&string_arg("write")));
+        assert_eq!(
+            write.args.get("path"),
+            Some(&string_arg("/workspace/test.txt"))
+        );
+        assert_eq!(
+            write.args.get("file_text"),
+            Some(&string_arg("hello goose"))
+        );
+        assert!(!write.args.contains_key("content"));
+
+        let mut read_args = HashMap::new();
+        read_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
+        let read = profiles
+            .map_tool_call(AgentSoftware::Goose, "readFile", &read_args)
+            .expect("readFile should map for Goose");
+        assert_eq!(read.name, "developer__text_editor");
+        assert_eq!(read.args.get("command"), Some(&string_arg("view")));
+        assert_eq!(
+            read.args.get("path"),
+            Some(&string_arg("/workspace/test.txt"))
+        );
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("path".to_string(), string_arg("/workspace/test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello goose"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Goose, "editFile", &edit_args)
+            .expect("editFile should map for Goose");
+        assert_eq!(edit.name, "developer__text_editor");
+        assert_eq!(edit.args.get("command"), Some(&string_arg("str_replace")));
+        assert_eq!(edit.args.get("old_str"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("new_str"), Some(&string_arg("hello goose")));
+        assert!(!edit.args.contains_key("old_string"));
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("cmd".to_string(), string_arg("printf hi > test.txt"));
+        let shell = profiles
+            .map_tool_call(AgentSoftware::Goose, "runCmd", &shell_args)
+            .expect("runCmd should map for Goose");
+        assert_eq!(shell.name, "developer__shell");
+        assert_eq!(
+            shell.args.get("command"),
+            Some(&string_arg("printf hi > test.txt"))
+        );
     }
 }

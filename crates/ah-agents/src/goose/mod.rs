@@ -4,6 +4,7 @@
 //! Goose session file format support.
 //!
 //! This module provides:
+//! - [`GooseAgent`] for launching Goose through the unified agent executor
 //! - [`GooseSessionWriter`] for generating, trimming, and modifying session files
 //!
 //! # Goose Session Format
@@ -76,6 +77,623 @@
 //! - Goose project: https://github.com/block/goose
 //! - Session format based on reverse engineering of Goose session files
 
+use crate::session::{export_directory, import_directory};
+use crate::traits::{
+    AgentError, AgentEvent, AgentExecutor, AgentLaunchConfig, AgentResult, AgentVersion,
+};
+use ah_domain_types::OutputFormat;
+use async_trait::async_trait;
+use regex::Regex;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::process::{Child, Command};
+use tracing::{debug, info};
+
 mod session_writer;
 
 pub use session_writer::{GooseContentBlock, GooseHeader, GooseMessage, GooseSessionWriter};
+
+const DEFAULT_OPENAI_BASE_PATH: &str = "v1/chat/completions";
+const DEFAULT_OPENAI_MODEL: &str = "gpt-4o";
+
+/// Unified executor for Block's Goose CLI.
+pub struct GooseAgent {
+    binary_path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenAiEndpoint {
+    host: String,
+    base_path: String,
+    base_url: String,
+}
+
+impl GooseAgent {
+    pub fn new() -> Self {
+        let binary_path = which::which("goose")
+            .ok()
+            .and_then(|p| p.to_str().map(ToOwned::to_owned))
+            .unwrap_or_else(|| "goose".to_string());
+
+        Self { binary_path }
+    }
+
+    fn parse_version(output: &str) -> AgentResult<AgentVersion> {
+        let version_regex = Regex::new(r"v?(\d+\.\d+\.\d+)").map_err(|e| {
+            AgentError::VersionDetectionFailed(format!("Regex compilation failed: {e}"))
+        })?;
+
+        if let Some(caps) = version_regex.captures(output) {
+            Ok(AgentVersion {
+                version: caps[1].to_string(),
+                commit: None,
+                release_date: None,
+            })
+        } else {
+            Err(AgentError::VersionDetectionFailed(format!(
+                "Could not parse version from output: {output}"
+            )))
+        }
+    }
+
+    async fn prepare_session_home(&self, config: &AgentLaunchConfig) -> AgentResult<()> {
+        for dir in [
+            self.config_dir(&config.home_dir),
+            self.state_dir(&config.home_dir).join("sessions"),
+            config.home_dir.join(".local/state/goose/logs"),
+        ] {
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| {
+                AgentError::ConfigCreationFailed(format!(
+                    "Failed to create Goose directory {:?}: {e}",
+                    dir
+                ))
+            })?;
+        }
+
+        if config.copy_credentials {
+            if let Some(system_home) = ah_core::resolve_real_user_home() {
+                if system_home != config.home_dir {
+                    if let Err(e) = crate::credentials::copy_files(
+                        &self.credential_paths(),
+                        &system_home,
+                        &config.home_dir,
+                    )
+                    .await
+                    {
+                        debug!("Failed to copy Goose credentials/config: {e}");
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn config_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        config
+            .env_vars
+            .iter()
+            .rev()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.trim().is_empty())
+    }
+
+    fn process_env(key: &str) -> Option<String> {
+        std::env::var(key).ok().filter(|value| !value.trim().is_empty())
+    }
+
+    fn config_or_process_env(config: &AgentLaunchConfig, key: &str) -> Option<String> {
+        Self::config_env(config, key).or_else(|| Self::process_env(key))
+    }
+
+    fn api_key(config: &AgentLaunchConfig) -> Option<String> {
+        config
+            .api_key
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_env(config, "OPENAI_API_KEY"))
+            .or_else(|| Self::process_env("OPENAI_API_KEY"))
+    }
+
+    fn provider(config: &AgentLaunchConfig, has_openai_config: bool) -> Option<String> {
+        Self::config_env(config, "GOOSE_PROVIDER")
+            .or_else(|| has_openai_config.then(|| "openai".to_string()))
+            .or_else(|| Self::process_env("GOOSE_PROVIDER"))
+    }
+
+    fn model(config: &AgentLaunchConfig, provider: Option<&str>) -> Option<String> {
+        config
+            .model
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| Self::config_env(config, "GOOSE_MODEL"))
+            .or_else(|| Self::process_env("GOOSE_MODEL"))
+            .or_else(|| {
+                provider
+                    .is_some_and(|name| name == "openai")
+                    .then(|| DEFAULT_OPENAI_MODEL.to_string())
+            })
+    }
+
+    fn has_config_openai_env(config: &AgentLaunchConfig) -> bool {
+        config.api_server.is_some()
+            || config.api_key.is_some()
+            || [
+                "OPENAI_HOST",
+                "OPENAI_BASE_PATH",
+                "OPENAI_BASE_URL",
+                "OPENAI_API_BASE",
+            ]
+            .iter()
+            .any(|key| Self::config_env(config, key).is_some())
+    }
+
+    fn openai_endpoint(config: &AgentLaunchConfig) -> AgentResult<Option<OpenAiEndpoint>> {
+        if let Some(api_server) =
+            config.api_server.as_ref().filter(|value| !value.trim().is_empty())
+        {
+            return Self::split_openai_endpoint(api_server).map(Some);
+        }
+
+        if let Some(host) = Self::config_or_process_env(config, "OPENAI_HOST") {
+            return Self::endpoint_from_host_and_path(
+                &host,
+                Self::config_or_process_env(config, "OPENAI_BASE_PATH"),
+            )
+            .map(Some);
+        }
+
+        if let Some(base_url) = Self::config_or_process_env(config, "OPENAI_BASE_URL")
+            .or_else(|| Self::config_or_process_env(config, "OPENAI_API_BASE"))
+        {
+            return Self::split_openai_endpoint(&base_url).map(Some);
+        }
+
+        Ok(None)
+    }
+
+    fn endpoint_from_host_and_path(
+        host: &str,
+        base_path: Option<String>,
+    ) -> AgentResult<OpenAiEndpoint> {
+        let parsed = Self::split_openai_endpoint(host)?;
+        let base_path =
+            base_path.as_deref().map(Self::normalize_base_path).unwrap_or(parsed.base_path);
+        let base_url = format!("{}/{}", parsed.host.trim_end_matches('/'), base_path);
+
+        Ok(OpenAiEndpoint {
+            host: parsed.host,
+            base_path,
+            base_url,
+        })
+    }
+
+    fn split_openai_endpoint(raw: &str) -> AgentResult<OpenAiEndpoint> {
+        let url = reqwest::Url::parse(raw.trim()).map_err(|e| {
+            AgentError::ConfigurationError(format!("Invalid OpenAI endpoint URL {raw:?}: {e}"))
+        })?;
+        let host_name = url.host_str().ok_or_else(|| {
+            AgentError::ConfigurationError(format!("OpenAI endpoint URL has no host: {raw:?}"))
+        })?;
+
+        let mut host = format!("{}://{}", url.scheme(), host_name);
+        if let Some(port) = url.port() {
+            host.push(':');
+            host.push_str(&port.to_string());
+        }
+
+        let base_path = Self::normalize_base_path(url.path());
+        let base_url = format!("{}/{}", host.trim_end_matches('/'), base_path);
+
+        Ok(OpenAiEndpoint {
+            host,
+            base_path,
+            base_url,
+        })
+    }
+
+    fn normalize_base_path(path: &str) -> String {
+        let trimmed = path.trim().trim_start_matches('/').trim_end_matches('/');
+
+        if trimmed.is_empty() {
+            DEFAULT_OPENAI_BASE_PATH.to_string()
+        } else if trimmed == "v1" || trimmed.ends_with("/v1") {
+            format!("{trimmed}/chat/completions")
+        } else {
+            trimmed.to_string()
+        }
+    }
+}
+
+impl Default for GooseAgent {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl AgentExecutor for GooseAgent {
+    fn name(&self) -> &'static str {
+        "goose"
+    }
+
+    async fn detect_version(&self) -> AgentResult<AgentVersion> {
+        let output =
+            Command::new(&self.binary_path).arg("--version").output().await.map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    AgentError::AgentNotFound(self.binary_path.clone())
+                } else {
+                    AgentError::VersionDetectionFailed(format!(
+                        "Failed to execute version command: {e}"
+                    ))
+                }
+            })?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let version_output = if !stdout.trim().is_empty() {
+            stdout
+        } else {
+            stderr
+        };
+        Self::parse_version(&version_output)
+    }
+
+    async fn prepare_launch(&self, config: AgentLaunchConfig) -> AgentResult<Command> {
+        info!(
+            "Preparing Goose launch with prompt: {:?}",
+            config.prompt.as_ref().map(|p| p.chars().take(50).collect::<String>())
+        );
+
+        self.prepare_session_home(&config).await?;
+
+        let non_interactive = config.output_config.non_interactive || !config.interactive;
+        let prompt = config.prompt.clone().unwrap_or_default();
+        if non_interactive && prompt.trim().is_empty() {
+            return Err(AgentError::ConfigurationError(
+                "Goose non-interactive launch requires a prompt".to_string(),
+            ));
+        }
+
+        let openai_endpoint = Self::openai_endpoint(&config)?;
+        let api_key = Self::api_key(&config);
+        let has_openai_config =
+            Self::has_config_openai_env(&config) || openai_endpoint.is_some() || api_key.is_some();
+        let provider = Self::provider(&config, has_openai_config);
+        let model = Self::model(&config, provider.as_deref());
+
+        let mut cmd = Command::new(&self.binary_path);
+        cmd.env("HOME", &config.home_dir);
+        cmd.env("USERPROFILE", &config.home_dir);
+        cmd.env("XDG_CONFIG_HOME", config.home_dir.join(".config"));
+        cmd.env("XDG_DATA_HOME", config.home_dir.join(".local/share"));
+        cmd.env("XDG_STATE_HOME", config.home_dir.join(".local/state"));
+        cmd.env("AH_AGENT_WORKING_DIR", &config.working_dir);
+        cmd.env("GOOSE_WORKING_DIR", &config.working_dir);
+        cmd.env(
+            "GOOSE_MODE",
+            if config.unrestricted {
+                "auto"
+            } else {
+                "approve"
+            },
+        );
+        cmd.current_dir(&config.working_dir);
+
+        if let Some(endpoint) = &openai_endpoint {
+            cmd.env("OPENAI_HOST", &endpoint.host);
+            cmd.env("OPENAI_BASE_PATH", &endpoint.base_path);
+            cmd.env("OPENAI_BASE_URL", &endpoint.base_url);
+            cmd.env("OPENAI_API_BASE", &endpoint.base_url);
+        }
+
+        if let Some(api_key) = &api_key {
+            cmd.env("OPENAI_API_KEY", api_key);
+        }
+
+        if let Some(provider) = &provider {
+            cmd.env("GOOSE_PROVIDER", provider);
+        }
+        if let Some(model) = &model {
+            cmd.env("GOOSE_MODEL", model);
+        }
+
+        for (key, value) in &config.env_vars {
+            cmd.env(key, value);
+        }
+
+        if non_interactive || !prompt.trim().is_empty() {
+            cmd.arg("run");
+            cmd.arg("--no-profile");
+            cmd.arg("--with-builtin").arg("developer");
+
+            if non_interactive {
+                cmd.arg("--no-session");
+            } else {
+                cmd.arg("--interactive");
+            }
+
+            if let Some(provider) = &provider {
+                cmd.arg("--provider").arg(provider);
+            }
+            if let Some(model) = &model {
+                cmd.arg("--model").arg(model);
+            }
+
+            match config.output_config.output_format {
+                OutputFormat::Json => {
+                    cmd.arg("--output-format").arg("json");
+                }
+                OutputFormat::StreamJson => {
+                    cmd.arg("--output-format").arg("stream-json");
+                }
+                OutputFormat::Text | OutputFormat::BasicText => {
+                    cmd.arg("--output-format").arg("text");
+                }
+            }
+
+            cmd.arg("--text").arg(prompt);
+        } else {
+            cmd.arg("session");
+        }
+
+        if non_interactive {
+            cmd.stdin(Stdio::null());
+            cmd.stdout(Stdio::piped());
+            cmd.stderr(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::inherit());
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        }
+
+        debug!("Goose command prepared successfully");
+        Ok(cmd)
+    }
+
+    async fn launch(&self, config: AgentLaunchConfig) -> AgentResult<Child> {
+        let mut cmd = self.prepare_launch(config).await?;
+        let child = cmd.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                AgentError::AgentNotFound(self.binary_path.clone())
+            } else {
+                AgentError::ProcessSpawnFailed(e)
+            }
+        })?;
+        Ok(child)
+    }
+
+    fn credential_paths(&self) -> Vec<PathBuf> {
+        vec![
+            PathBuf::from(".config/goose/config.yaml"),
+            PathBuf::from(".config/goose/secrets.yaml"),
+            PathBuf::from(".config/goose/profiles.yaml"),
+        ]
+    }
+
+    async fn get_user_api_key(&self) -> AgentResult<Option<String>> {
+        for key in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY"] {
+            if let Some(value) = Self::process_env(key) {
+                return Ok(Some(value));
+            }
+        }
+
+        Ok(None)
+    }
+
+    async fn export_session(&self, home_dir: &Path) -> AgentResult<PathBuf> {
+        let data_dir = self.state_dir(home_dir);
+        let archive_path = home_dir.join("goose-session.tar.gz");
+        export_directory(&data_dir, &archive_path).await?;
+        Ok(archive_path)
+    }
+
+    async fn import_session(&self, session_archive: &Path, home_dir: &Path) -> AgentResult<()> {
+        import_directory(session_archive, &self.state_dir(home_dir)).await
+    }
+
+    fn parse_output(&self, raw_output: &[u8]) -> AgentResult<Vec<AgentEvent>> {
+        let output = String::from_utf8_lossy(raw_output);
+        let mut events = Vec::new();
+
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+
+            if trimmed.contains("developer__") || trimmed.contains("tool") {
+                events.push(AgentEvent::ToolUse {
+                    tool_name: "unknown".to_string(),
+                    arguments: serde_json::json!({}),
+                });
+            } else if trimmed.contains("error") || trimmed.contains("Error") {
+                events.push(AgentEvent::Error {
+                    message: trimmed.to_string(),
+                });
+            } else {
+                events.push(AgentEvent::Output {
+                    content: trimmed.to_string(),
+                });
+            }
+        }
+
+        Ok(events)
+    }
+
+    fn config_dir(&self, home: &Path) -> PathBuf {
+        home.join(".config/goose")
+    }
+
+    fn state_dir(&self, home: &Path) -> PathBuf {
+        home.join(".local/share/goose")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::{AgentOutputConfig, AgentUiStyle};
+    use std::collections::HashMap;
+    use tempfile::TempDir;
+
+    fn test_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            prompt: Some("write a file".to_string()),
+            home_dir: home.to_path_buf(),
+            interactive: false,
+            api_server: Some("http://127.0.0.1:12345/v1".to_string()),
+            api_key: Some("test-key".to_string()),
+            mcp_servers: Vec::new(),
+            env_vars: Vec::new(),
+            working_dir: work.to_path_buf(),
+            copy_credentials: false,
+            unrestricted: true,
+            web_search: false,
+            snapshot_cmd: None,
+            model: Some("gpt-4o".to_string()),
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Native,
+                non_interactive: true,
+            },
+            task_manager_socket: None,
+            skill_files: Vec::new(),
+        }
+    }
+
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
+
+    fn command_envs(cmd: &Command) -> HashMap<String, String> {
+        cmd.as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.to_string_lossy().into_owned(),
+                    value?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_goose_parse_version() {
+        let version = GooseAgent::parse_version("goose 1.23.2").unwrap();
+        assert_eq!(version.version, "1.23.2");
+    }
+
+    #[test]
+    fn test_goose_splits_openai_base_url_for_goose_env() {
+        let endpoint = GooseAgent::split_openai_endpoint("http://127.0.0.1:12345/v1").unwrap();
+        assert_eq!(endpoint.host, "http://127.0.0.1:12345");
+        assert_eq!(endpoint.base_path, "v1/chat/completions");
+        assert_eq!(
+            endpoint.base_url,
+            "http://127.0.0.1:12345/v1/chat/completions"
+        );
+
+        let endpoint =
+            GooseAgent::split_openai_endpoint("https://proxy.example.test/api/openai/v1").unwrap();
+        assert_eq!(endpoint.host, "https://proxy.example.test");
+        assert_eq!(endpoint.base_path, "api/openai/v1/chat/completions");
+    }
+
+    #[tokio::test]
+    async fn test_goose_prepare_launch_openai_noninteractive_flags_and_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+
+        let cmd = agent.prepare_launch(test_config(home.path(), work.path())).await.unwrap();
+        let args = command_args(&cmd);
+        let envs = command_envs(&cmd);
+
+        assert_eq!(args.first().map(String::as_str), Some("run"));
+        assert!(args.windows(2).any(|w| w == ["--text", "write a file"]));
+        assert!(args.contains(&"--no-session".to_string()));
+        assert!(args.contains(&"--no-profile".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--with-builtin", "developer"]));
+        assert!(args.windows(2).any(|w| w == ["--provider", "openai"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "gpt-4o"]));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "text"]));
+
+        assert_eq!(
+            envs.get("OPENAI_HOST").map(String::as_str),
+            Some("http://127.0.0.1:12345")
+        );
+        assert_eq!(
+            envs.get("OPENAI_BASE_PATH").map(String::as_str),
+            Some("v1/chat/completions")
+        );
+        assert_eq!(
+            envs.get("OPENAI_API_KEY").map(String::as_str),
+            Some("test-key")
+        );
+        assert_eq!(
+            envs.get("GOOSE_PROVIDER").map(String::as_str),
+            Some("openai")
+        );
+        assert_eq!(envs.get("GOOSE_MODEL").map(String::as_str), Some("gpt-4o"));
+        assert_eq!(envs.get("GOOSE_MODE").map(String::as_str), Some("auto"));
+        assert_eq!(
+            envs.get("AH_AGENT_WORKING_DIR").map(String::as_str),
+            Some(work.path().to_str().unwrap())
+        );
+
+        assert!(home.path().join(".config/goose").is_dir());
+        assert!(home.path().join(".local/share/goose/sessions").is_dir());
+        assert!(home.path().join(".local/state/goose/logs").is_dir());
+    }
+
+    #[tokio::test]
+    async fn test_goose_prepare_launch_accepts_openai_host_and_base_path_env() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.api_server = None;
+        config.env_vars = vec![
+            (
+                "OPENAI_HOST".to_string(),
+                "http://127.0.0.1:23456".to_string(),
+            ),
+            (
+                "OPENAI_BASE_PATH".to_string(),
+                "custom/v1/chat/completions".to_string(),
+            ),
+        ];
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let envs = command_envs(&cmd);
+
+        assert_eq!(
+            envs.get("OPENAI_HOST").map(String::as_str),
+            Some("http://127.0.0.1:23456")
+        );
+        assert_eq!(
+            envs.get("OPENAI_BASE_PATH").map(String::as_str),
+            Some("custom/v1/chat/completions")
+        );
+        assert_eq!(
+            envs.get("GOOSE_PROVIDER").map(String::as_str),
+            Some("openai")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_goose_prepare_launch_rejects_noninteractive_without_prompt() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.prompt = None;
+
+        let err = agent.prepare_launch(config).await.unwrap_err();
+        assert!(matches!(err, AgentError::ConfigurationError(_)));
+    }
+}

@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Qwen non-interactive snapshot-indicator milestone complete; review live interactive Qwen TUI behavior before claiming interactive support.
+  :next_steps: Goose non-interactive snapshot-indicator milestone complete; review live interactive Goose TUI behavior before claiming interactive support.
   :last_updated: 2026-05-03
   :current_milestone: M13
   :END:
@@ -986,10 +986,13 @@
     - [X] Generalized snapshot indicator snapping in =TerminalState= using
           tool marker recognition instead of scenario-specific golden text
     - [X] Recognize Claude Code, OpenCode, Codex non-interactive, Qwen
-          non-interactive, and known
+          non-interactive, Goose =developer__*:= / text headers, and known
           regular Codex TUI tool/activity marker families
     - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
-    - [ ] Implement GooseOutputMatcher with patterns for developer__* tools
+    - [X] Implement Goose =developer__*:= and text-header marker support
+          (=ah-agents= already has =GooseOutputMatcher= for message detection;
+          =TerminalState= now recognizes Goose developer tool rows for
+          SessionViewer snapshot-indicator placement.)
     - [X] Add indicator position finder: prefer the blank separator before the
           next tool marker, otherwise fall back to the recorded line
     - [X] Integrate marker-based indicator lines with SessionViewer gutter display
@@ -1010,6 +1013,16 @@
 
     - test_name: test_codex_output_matcher_shell_patterns
       description: Unit test that CodexOutputMatcher detects shell command patterns
+      status: completed
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+
+    - test_name: test_indicator_line_snaps_before_next_goose_developer_tool_marker
+      description: Unit test that Goose developer text header marker rows move snapshot indicators to the separator before the next tool row
+      status: completed
+      location: crates/ah-recorder/src/terminal_state.rs (module tests)
+
+    - test_name: test_goose_developer_tool_marker_patterns
+      description: Unit test that generalized Goose developer tool markers and text headers are accepted while malformed/prefixed output is rejected
       status: completed
       location: crates/ah-recorder/src/terminal_state.rs (module tests)
 
@@ -1134,6 +1147,107 @@
      - =just test-rust= (blocked as described above)
      - =just lint-rust=
      - =prek run=
+
+**** 2026-05-03 Goose Milestone Verification
+     Goose 1.23.2 is now wired through the =ah-agents= executor path and
+     =ah goose= no longer falls back to the legacy "not implemented" branch.
+     The verified path is deterministic non-interactive OpenAI-compatible E2E
+     against the mock proxy; this does not claim live interactive Goose TUI
+     support.
+
+     Implementation status:
+     - =crates/ah-agents/src/goose/mod.rs= preserves the existing
+       =GooseSessionWriter= exports and adds =GooseAgent= for unified launches.
+       Non-interactive launches use =goose run --no-profile --with-builtin
+       developer --no-session --provider openai --model <model>
+       --output-format text --text <prompt>=.
+     - Goose OpenAI configuration uses =OPENAI_HOST=, =OPENAI_BASE_PATH=,
+       =OPENAI_API_KEY=, =GOOSE_PROVIDER=, and =GOOSE_MODEL=. Compatibility
+       inputs from =OPENAI_BASE_URL=, =OPENAI_API_BASE=, or =api_server= are
+       split into Goose's host/base-path form.
+     - =ah_agents::goose()=, =agent_by_name("goose")=, and default
+       =ah-agents= features include Goose. =AgentSoftware::Goose= in
+       =ah-cli= now constructs =ah_agents::goose()= instead of calling the
+       legacy bailout path.
+     - Goose tool profiles map canonical scenario tools to Goose 1.23.x
+       built-in developer tools: =developer__shell= and
+       =developer__text_editor= with =write=, =view=, and =str_replace=
+       commands.
+     - Goose snapshots do not claim native hook support. The passing E2E uses
+       expected-event gated command-trace shim snapshots. The recorder now
+       disambiguates reused command-trace protocol IDs with direct child PIDs,
+       which fixes Goose's repeated =execution_id=0= command stream without
+       adding Goose-specific scenario assumptions.
+     - =TerminalState= recognizes Goose =developer__*:= rows and the text
+       output headers Goose 1.23.2 actually renders
+       (=─── shell | developer ...=) as generalized tool markers for
+       snapshot-indicator placement. This is covered by
+       =test_indicator_line_snaps_before_next_goose_developer_tool_marker=
+       and =test_goose_developer_tool_marker_patterns=; it is distinct from
+       =ah-agents= =GooseOutputMatcher= message-boundary tests.
+     - The Goose E2E creates a unique per-run trace log and validates that
+       three modifying expected events are consumed by three accepted direct
+       child command-completion shim snapshots. The validation also proves
+       reused protocol =execution_id=0= is disambiguated by PID/key and that
+       accepted snapshots do not come from =FILE_WRITE= fallback events.
+     - Second review tightened the trace validator after observing a weak case
+       where a snapshot could be accepted for a direct-child shell PID and then
+       the same PID could later report another direct-child start. The validator
+       now rejects any accepted PID followed by another direct-child start, and
+       =rejects_goose_shim_trace_log_when_pid_restarts_after_acceptance= covers
+       that failure mode. The Goose copy command keeps the shell process as the
+       direct child until the copy has completed.
+     - Existing OpenAI Chat Completions expected-event extraction produced the
+       three expected Goose filesystem-modifying tool events; no proxy SSE
+       extractor changes were needed for this milestone.
+
+     Known limitations:
+     - The active coverage is non-interactive Goose with the mock
+       OpenAI-compatible server. Interactive Goose terminal behavior remains to
+       be reviewed separately.
+     - The E2E scenario uses Goose's shell-backed developer tool for dynamic
+       workspace-relative file write/append/copy operations because shim
+       command snapshots reliably observe subprocess tool boundaries. Unit
+       coverage verifies the native =developer__text_editor= request mappings.
+     - The snapshot E2E harness prefers =target/debug/ah= when it exists. A
+       stale binary initially hit the dead legacy bailout; explicit
+       =cargo build -p ah-cli= is required after changing =ah-cli= or
+       =ah-tui= code before rerunning this E2E locally.
+     - Local disk pressure affected verification during review. Earlier focused
+       runs hit low free space; later, the interrupted broad-suite attempt ran
+       with limited disk headroom until =target/debug/incremental= was removed
+       outside this review to restore about 14GiB free.
+     - =just test-rust= was attempted during second review but was interrupted
+       before a fresh complete result was available. The existing
+       =target/nextest/default/junit.xml= report predates that attempt and
+       shows older broad-suite/environment failures, so it is not cited as a
+       fresh Goose verification result.
+
+     Verification commands:
+     - =goose --version= (reported =1.23.2=)
+     - =goose run --help= (confirmed =--text=, =--no-session=, =--no-profile=,
+       =--with-builtin=, =--provider=, =--model=, and =--output-format=)
+     - =cargo fmt --check= (passed after second-review formatting fix)
+     - =just test-rust-package ah-agents goose::tests --no-capture= (28 passed)
+     - =just test-rust-package llm-api-proxy test_tool_profiles_goose_mapping --no-capture= (passed)
+     - =just test-rust-package ah-recorder test_indicator_line_snaps_before_next_goose_developer_tool_marker --no-capture= (passed)
+     - =just test-rust-package ah-recorder test_goose_developer_tool_marker_patterns --no-capture= (passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration goose_shim_trace_log --no-capture= (2 passed: positive and negative trace-validator fixtures)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration validates_goose_shim_trace_log_direct_child_ordering --no-capture= (passed before the combined rerun)
+     - =just test-rust-package ah-tui --lib shim_snapshot_gate_tests --no-capture= (4 passed)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_goose --no-capture= (passed with trace validation)
+     - Active snapshot regressions passed:
+       =snapshot_indicator_claude_code=, =snapshot_indicator_claude_print=,
+       =snapshot_indicator_codex=, =snapshot_indicator_opencode=, and
+       =snapshot_indicator_qwen=.
+     - =just test-rust-package ah-recorder test_correlated_without_expected_event --no-capture= (passed; verifies the old broad-report failure is not present in current code)
+     - =just lint-rust= (passed)
+     - =prek run= was attempted before staging and exited 0 with all hooks
+       skipped because there were no staged files; it must be rerun after
+       staging for final verification.
+     - =just test-rust= was attempted but interrupted; no fresh complete
+       broad-suite result is claimed.
 
 *** Implementation Details
     *Challenges*:
