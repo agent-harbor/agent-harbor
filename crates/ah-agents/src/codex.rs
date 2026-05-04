@@ -688,6 +688,20 @@ impl AgentExecutor for CodexAgent {
                 "openai_base_url={}",
                 Self::toml_string_literal(api_server)
             ));
+            if !needs_exec {
+                // The interactive TUI still shows onboarding for built-in
+                // OpenAI-auth providers. A custom provider pointed at the same
+                // endpoint skips onboarding because user-defined providers do
+                // not require OpenAI account auth by default, while still using
+                // the Responses wire protocol that Codex speaks.
+                cmd.arg("-c");
+                cmd.arg(format!(
+                    "model_providers.agent_harbor={{ name = \"agent_harbor\", base_url = {}, env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }}",
+                    Self::toml_string_literal(api_server)
+                ));
+                cmd.arg("-c");
+                cmd.arg("model_provider=\"agent_harbor\"");
+            }
             cmd.env("OPENAI_API_BASE", api_server);
             cmd.env("OPENAI_BASE_URL", api_server);
             cmd.env("CODEX_API_BASE", api_server);
@@ -744,6 +758,12 @@ impl AgentExecutor for CodexAgent {
         // by the command trace shim detecting tool process completion.
         // The --rollout-hook flag exists but we intentionally don't use it
         // to keep the snapshot mechanism unified across agents via the shim.
+        if !needs_exec {
+            // Agent Harbor provides its own session viewer and scrollback. Keeping
+            // Codex in inline TUI mode preserves tool output as normal PTY lines
+            // so snapshot indicators can anchor next to completed operations.
+            cmd.arg("--no-alt-screen");
+        }
 
         // Add model specification
         let mut model = config.model.as_deref().unwrap_or("gpt-5.2-codex");
@@ -1274,6 +1294,45 @@ mod tests {
             Some(&api_server.to_string())
         );
         assert_eq!(env_map.get("CODEX_API_BASE"), Some(&api_server.to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_uses_inline_tui_for_interactive_recording() {
+        use tempfile::TempDir;
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .api_server("http://127.0.0.1:52795/v1")
+            .api_key("test-key")
+            .copy_credentials(false)
+            .interactive(true);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(
+            args.iter().any(|arg| arg == "--no-alt-screen"),
+            "interactive Codex TUI should run inline under the Agent Harbor recorder: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_providers.agent_harbor={ name = \"agent_harbor\", base_url = \"http://127.0.0.1:52795/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }"),
+            "custom Agent Harbor model provider override missing for interactive TUI: {args:?}"
+        );
+        assert!(
+            args.iter().any(|arg| arg == "model_provider=\"agent_harbor\""),
+            "custom Agent Harbor model provider selection missing for interactive TUI: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "exec"),
+            "interactive Codex launch must not use codex exec: {args:?}"
+        );
     }
 
     /// Verifies inherited legacy base URL env vars are translated for newer

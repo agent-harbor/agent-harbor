@@ -1068,9 +1068,8 @@
        labels, with negative coverage for ordinary assistant bullets.
 
      Known limitations:
-     - Regular Codex TUI has parser-level coverage only in this milestone; the
-       live Codex snapshot-indicator integration test still exercises the
-       non-interactive Responses path.
+     - This review section predates the 2026-05-04 live regular Codex TUI
+       milestone below.
      - Click-to-fork and hover/focus metadata remain pending.
 
      Verification commands:
@@ -1085,6 +1084,83 @@
      - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_claude_print --no-capture=
      - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
      - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_opencode --no-capture=
+     - =just lint-rust=
+     - =prek run=
+
+**** 2026-05-04 Regular Codex TUI Milestone Verification
+     The regular interactive Codex TUI is now exercised through =ah codex=
+     without =codex exec=. The milestone uses Codex's native Responses API
+     against the mock proxy, injects Enter into the recorded child PTY to submit
+     the prefilled prompt, and validates snapshot placement by replaying the
+     recorded AHR stream.
+
+     Implementation status:
+     - Interactive Codex launches use an inline TUI (=--no-alt-screen=) so the
+       Agent Harbor session viewer can retain completed tool rows in scrollback.
+     - Interactive mock runs use a custom =agent_harbor= Codex model provider
+       with =wire_api = "responses"=, avoiding OpenAI onboarding while keeping
+       the same Responses protocol.
+     - The mock proxy now marks streamed assistant text that precedes tool calls
+       as =phase = "commentary"=, so =codex exec= and the regular TUI do not
+       treat that text as a final answer before processing the tool call.
+     - OpenAI Responses =function_call_output= and =custom_tool_call_output=
+       requests now emit ToolResult notifications after successful completed
+       tool results, with failed/incomplete outputs rejected.
+     - Recorder ToolResult snapshots remain enabled by default for native silent
+       tool-result paths. The non-interactive Codex regression now asserts the
+       same protocol ToolResult path with a seven-snapshot scenario; workspace
+       PostToolUse hooks remain installed only as compatibility for Codex
+       versions that still honor them.
+     - Codex TUI ToolResult indicators are anchored after nearby completed
+       =• Ran ...= / =• Edited ...= style Codex tool blocks, not at transient
+       cursor/chrome positions.
+
+     Verification status:
+     - =snapshot_indicator_codex_tui= passed with two modifying expected events,
+       two accepted ToolResult snapshots, and replay validation that both
+       indicators land after completed Codex TUI tool blocks.
+     - Review tightened replay validation to require completed Codex TUI tool
+       markers specifically; active =• Running ...= rows cannot satisfy the
+       position assertion.
+     - =snapshot_indicator_codex= still passes with seven ToolResult snapshots
+       on the existing non-interactive Responses path. The timing-dependent
+       live after-screen golden capture is disabled for that legacy path; the
+       behavioral seven-snapshot assertion and trace validation remain active.
+     - Gemini and Cursor ToolResult E2Es were rerun and passed, confirming the
+       shared ToolResult path still defaults to enabled and immediate snapshots.
+     - Generated Codex request captures under
+       =crates/ah-tui/agent-requests/codex/0.125.0= were removed before
+       handoff.
+
+     Known limitations:
+     - The live Codex TUI test covers deterministic mock Responses traffic, not
+       a real remote model session.
+     - The seeded prompt is submitted through the recorder's hidden
+       =AH_RECORD_INITIAL_INPUT= test hook because the outer Agent Harbor
+       session viewer owns keyboard focus.
+     - The non-interactive Codex compatibility hook is no longer the asserted
+       E2E snapshot source because Codex 0.125.0 did not fire the workspace
+       PostToolUse hook in this deterministic run; protocol ToolResult
+       notifications cover both =codex exec= and regular TUI sessions.
+     - The non-interactive Codex golden after-screen is intentionally not
+       asserted because live cargo output ordering and progress lines are
+       timing-dependent on this macOS/Nix environment.
+
+     Verification commands:
+     - =cargo build -p ah-cli -p llm-api-proxy=
+     - =just test-rust-package ah-agents test_prepare_launch_ --no-capture=
+     - =just test-rust-package ah-recorder test_codex_tui --no-capture=
+     - =just test-rust-package ah-recorder indicator_line_snaps_before_next_codex_tui_tool_marker --no-capture=
+     - =just test-rust-package ah-recorder tool_result_indicator --no-capture=
+     - =just test-rust-package llm-api-proxy openai_responses_tool_result --no-capture=
+     - =just test-rust-package llm-api-proxy openai_responses_streaming_text_before_tool_call_is_commentary --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration gemini_tool_result_trace_log --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex_tui --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_codex --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini --no-capture=
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor --no-capture=
+     - =cargo fmt --check=
+     - =git diff --check=
      - =just lint-rust=
      - =prek run=
 

@@ -2967,6 +2967,7 @@ impl ScenarioSession {
                 //   response.content_part.done
                 //   response.output_item.done
                 let message_item_id = format!("msg_{}", uuid::Uuid::new_v4().simple());
+                let message_phase = (!tool_calls.is_empty()).then_some("commentary");
                 if !assistant_text.is_empty() {
                     // 2a. output_item.added
                     let item_added = serde_json::json!({
@@ -2977,7 +2978,8 @@ impl ScenarioSession {
                             "type": "message",
                             "role": "assistant",
                             "status": "in_progress",
-                            "content": []
+                            "content": [],
+                            "phase": message_phase
                         }
                     });
                     sse_events.push(format!(
@@ -3059,7 +3061,8 @@ impl ScenarioSession {
                             "content": [{
                                 "type": "output_text",
                                 "text": assistant_text
-                            }]
+                            }],
+                            "phase": message_phase
                         }
                     });
                     sse_events.push(format!(
@@ -3868,6 +3871,68 @@ timeline:
         assert!(
             checked_choices > 1,
             "test should inspect streaming delta chunks"
+        );
+    }
+
+    #[test]
+    fn openai_responses_streaming_text_before_tool_call_is_commentary() {
+        let session = make_session(None);
+        let response = session
+            .generate_streaming_response(
+                AggregatedResponse {
+                    assistant_text: "I will run a command.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_exec".to_string(),
+                        name: "exec_command".to_string(),
+                        args: HashMap::from([(
+                            "cmd".to_string(),
+                            serde_yaml::Value::String("printf hello > test.txt".to_string()),
+                        )]),
+                    }],
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::OpenAIResponses,
+            )
+            .expect("OpenAI Responses stream should be generated");
+
+        let sse_data = response.sse_data.expect("streaming response should include SSE data");
+        let mut saw_commentary_message = false;
+        let mut saw_tool_call = false;
+        for line in sse_data.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            if event.get("type").and_then(|value| value.as_str())
+                != Some("response.output_item.done")
+            {
+                continue;
+            }
+            let item = &event["item"];
+            match item.get("type").and_then(|value| value.as_str()) {
+                Some("message") => {
+                    saw_commentary_message = true;
+                    assert_eq!(
+                        item.get("phase").and_then(|value| value.as_str()),
+                        Some("commentary")
+                    );
+                }
+                Some("function_call") => {
+                    saw_tool_call = true;
+                    assert_eq!(
+                        item.get("name").and_then(|value| value.as_str()),
+                        Some("exec_command")
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        assert!(
+            saw_commentary_message,
+            "stream should include assistant commentary before the tool call"
+        );
+        assert!(
+            saw_tool_call,
+            "stream should include the tool call after commentary"
         );
     }
 

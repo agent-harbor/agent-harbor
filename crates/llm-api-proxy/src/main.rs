@@ -2492,6 +2492,7 @@ async fn handle_openai_responses(
     // OpenAI Responses API always uses streaming
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(true);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
+    let request_payload_for_events = body.clone();
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
         mode,
@@ -2504,9 +2505,17 @@ async fn handle_openai_responses(
     // Process through the proxy and return the response (including SSE data)
     match proxy_guard.proxy_request(proxy_request).await {
         Ok(response) => {
-            // Extract and broadcast expected events from SSE data or JSON payload.
-            // For Responses API, we need to handle both streaming SSE and non-streaming JSON.
             if let Some(tx) = &event_tx {
+                // Tool-result notifications must be broadcast before returning the
+                // next model response so snapshots anchor after the completed tool
+                // and before the agent renders the next assistant/tool segment.
+                extract_and_broadcast_openai_responses_tool_results(
+                    &request_payload_for_events,
+                    &request_id,
+                    tx,
+                );
+                // Extract and broadcast expected events from SSE data or JSON payload.
+                // For Responses API, we need to handle both streaming SSE and non-streaming JSON.
                 if let Some(sse_data) = &response.sse_data {
                     extract_and_broadcast_openai_responses_sse_events(sse_data, &request_id, tx);
                 } else {
@@ -2664,19 +2673,47 @@ async fn handle_openai_responses_websocket(
                 llm_api_proxy::proxy::ProxyMode::Live
             };
             let request_id = format!("req-{}", uuid::Uuid::new_v4());
+            let request_payload_for_events = payload.clone();
             let proxy_request = llm_api_proxy::proxy::ProxyRequest {
                 client_format: llm_api_proxy::converters::ApiFormat::OpenAIResponses,
                 mode,
                 payload,
                 headers: upgrade_headers.clone(),
-                request_id,
+                request_id: request_id.clone(),
                 streaming: true,
             };
-            proxy_guard.proxy_request(proxy_request).await
+            (
+                request_id,
+                request_payload_for_events,
+                proxy_guard.proxy_request(proxy_request).await,
+            )
         };
+
+        let (request_id, request_payload_for_events, result) = result;
 
         match result {
             Ok(response) => {
+                if let Some(ref tx) = event_tx {
+                    extract_and_broadcast_openai_responses_tool_results(
+                        &request_payload_for_events,
+                        &request_id,
+                        tx,
+                    );
+                    if let Some(sse_data) = &response.sse_data {
+                        extract_and_broadcast_openai_responses_sse_events(
+                            sse_data,
+                            &request_id,
+                            tx,
+                        );
+                    } else {
+                        extract_and_broadcast_openai_responses_events(
+                            &response.payload,
+                            &request_id,
+                            tx,
+                        );
+                    }
+                }
+
                 // Send SSE events as WebSocket text messages.
                 if let Some(sse_data) = &response.sse_data {
                     for chunk in sse_data.split("\n\n") {
@@ -2695,25 +2732,9 @@ async fn handle_openai_responses_websocket(
                             return;
                         }
                     }
-                    // Extract and broadcast expected events from the SSE data
-                    if let Some(ref tx) = event_tx {
-                        extract_and_broadcast_openai_responses_sse_events(
-                            sse_data,
-                            &format!("ws-{}", uuid::Uuid::new_v4()),
-                            tx,
-                        );
-                    }
                 } else {
                     let json = serde_json::to_string(&response.payload).unwrap_or_default();
                     let _ = socket.send(Message::Text(json.into())).await;
-                    // Extract from non-streaming response
-                    if let Some(ref tx) = event_tx {
-                        extract_and_broadcast_openai_responses_events(
-                            &response.payload,
-                            &format!("ws-{}", uuid::Uuid::new_v4()),
-                            tx,
-                        );
-                    }
                 }
             }
             Err(e) => {
@@ -2950,6 +2971,139 @@ fn extract_and_broadcast_openai_chat_sse_events(
                 event.tool_name,
                 event.id,
                 session_id
+            );
+        }
+    }
+}
+
+fn openai_responses_tool_result_text(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(text) => text.clone(),
+        other => serde_json::to_string(other).unwrap_or_default(),
+    }
+}
+
+fn openai_responses_tool_result_indicates_incomplete(value: &serde_json::Value) -> bool {
+    let text = openai_responses_tool_result_text(value).to_ascii_lowercase();
+    text.contains("still running after")
+        || text.contains("command is still running")
+        || text.contains("in_progress")
+}
+
+fn openai_responses_tool_result_indicates_failure(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(object) => {
+            if object.get("success").and_then(|success| success.as_bool()) == Some(false) {
+                return true;
+            }
+            if object.get("status").and_then(|status| status.as_str()).is_some_and(|status| {
+                matches!(
+                    status.to_ascii_lowercase().as_str(),
+                    "failed" | "failure" | "error"
+                )
+            }) {
+                return true;
+            }
+            if object
+                .get("exit_code")
+                .and_then(|exit_code| exit_code.as_i64())
+                .is_some_and(|exit_code| exit_code != 0)
+            {
+                return true;
+            }
+            if object
+                .get("error")
+                .is_some_and(|error| !error.is_null() && error.as_str() != Some(""))
+            {
+                return true;
+            }
+            object.values().any(openai_responses_tool_result_indicates_failure)
+        }
+        serde_json::Value::Array(values) => {
+            values.iter().any(openai_responses_tool_result_indicates_failure)
+        }
+        serde_json::Value::String(text) => {
+            let lower = text.to_ascii_lowercase();
+            if let Some(rest) = lower.split("process exited with code ").nth(1) {
+                let code = rest.split_whitespace().next().and_then(|code| code.parse::<i64>().ok());
+                return code.is_some_and(|code| code != 0);
+            }
+            lower.contains("tool execution failed")
+                || lower.contains("tool failed")
+                || lower.contains("command failed")
+        }
+        _ => false,
+    }
+}
+
+fn extract_openai_responses_tool_result_events(
+    payload: &serde_json::Value,
+    session_id: &str,
+    starting_index: usize,
+) -> Vec<ExpectedEventData> {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(input) = payload.get("input").and_then(|input| input.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut events = Vec::new();
+    for item in input {
+        let item_type = item.get("type").and_then(|value| value.as_str());
+        if !matches!(
+            item_type,
+            Some("function_call_output" | "custom_tool_call_output")
+        ) {
+            continue;
+        }
+
+        let Some(call_id) =
+            item.get("call_id").or_else(|| item.get("id")).and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        let Some(output) = item.get("output") else {
+            continue;
+        };
+        if item.get("status").and_then(|status| status.as_str()).is_some_and(|status| {
+            !matches!(
+                status.to_ascii_lowercase().as_str(),
+                "completed" | "complete" | "ok" | "success" | "succeeded"
+            )
+        }) {
+            continue;
+        }
+        if openai_responses_tool_result_indicates_incomplete(output)
+            || openai_responses_tool_result_indicates_failure(output)
+        {
+            continue;
+        }
+
+        let event = ExpectedEvent::new(
+            call_id.to_string(),
+            starting_index + events.len(),
+            item_type.unwrap_or("function_call_output").to_string(),
+            serde_json::json!({ "output": output }),
+            ApiFormat::OpenAi,
+        );
+        events.push(ExpectedEventData::from_expected_event(&event, session_id));
+    }
+
+    events
+}
+
+fn extract_and_broadcast_openai_responses_tool_results(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+) {
+    for event_data in extract_openai_responses_tool_result_events(payload, session_id, 0) {
+        if let Err(error) =
+            llm_api_proxy::notification_socket::send_tool_result_event(tx, event_data)
+        {
+            tracing::warn!(
+                "Failed to broadcast OpenAI Responses tool result: {:?}",
+                error
             );
         }
     }
@@ -3439,6 +3593,116 @@ data: [DONE]
             "run_shell_command"
         );
         assert_eq!(String::from_utf8_lossy(&event.session_id), "stream-session");
+        assert!(event.may_modify_fs);
+        assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[test]
+    fn openai_responses_tool_result_events_extract_successful_outputs() {
+        let body = serde_json::json!({
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-write-test",
+                    "output": "Chunk ID: abc\nWall time: 0.0000 seconds\nProcess exited with code 0\nOutput:\n"
+                },
+                {
+                    "type": "custom_tool_call_output",
+                    "call_id": "codex-patch-test",
+                    "output": { "status": "ok", "summary": "patch applied" }
+                }
+            ]
+        });
+
+        let events = extract_openai_responses_tool_result_events(&body, "codex-session", 3);
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_use_id),
+            "codex-write-test"
+        );
+        assert_eq!(events[0].event_index, 3);
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_name),
+            "function_call_output"
+        );
+        assert!(events[0].may_modify_fs);
+        assert_eq!(
+            events[0].source_format,
+            llm_api_proxy::notification_socket::source_formats::OPENAI
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&events[1].tool_use_id),
+            "codex-patch-test"
+        );
+        assert_eq!(events[1].event_index, 4);
+        assert!(events[1].may_modify_fs);
+    }
+
+    #[test]
+    fn openai_responses_tool_result_events_skip_failed_and_incomplete_outputs() {
+        let body = serde_json::json!({
+            "input": [
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-failed-test",
+                    "output": "Chunk ID: abc\nProcess exited with code 1\nOutput:\nfailed\n"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-running-test",
+                    "output": "command is still running after 30 seconds"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-status-failed-test",
+                    "status": "failed",
+                    "output": "not used"
+                },
+                {
+                    "type": "message",
+                    "content": "ordinary input"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "codex-ok-test",
+                    "output": "Process exited with code 0\nOutput:\nok\n"
+                }
+            ]
+        });
+
+        let events = extract_openai_responses_tool_result_events(&body, "codex-session", 0);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_use_id),
+            "codex-ok-test"
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_responses_tool_results_broadcast_tool_result_requests() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let tx = Arc::new(tx);
+        let body = serde_json::json!({
+            "input": [{
+                "type": "function_call_output",
+                "call_id": "codex-write-test",
+                "output": "Process exited with code 0\n"
+            }]
+        });
+
+        extract_and_broadcast_openai_responses_tool_results(&body, "codex-session", &tx);
+
+        let event = match rx.try_recv().expect("expected tool-result event") {
+            ExpectedEventRequest::ToolResult(data) => data,
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "codex-write-test"
+        );
+        assert_eq!(String::from_utf8_lossy(&event.session_id), "codex-session");
         assert!(event.may_modify_fs);
         assert!(rx.try_recv().is_err(), "expected exactly one event");
     }

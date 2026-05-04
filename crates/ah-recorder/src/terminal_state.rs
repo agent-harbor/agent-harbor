@@ -751,7 +751,7 @@ impl TerminalState {
     ///   tool rows
     ///
     /// Extend this function to support additional agent patterns.
-    fn is_tool_marker(line: &str) -> bool {
+    pub fn is_tool_marker(line: &str) -> bool {
         let trimmed = line.trim_start();
         trimmed.starts_with('\u{23FA}') // ⏺ Claude Code
             || trimmed.starts_with('\u{2192}') // → OpenCode read
@@ -770,13 +770,20 @@ impl TerminalState {
     /// Codex uses for tool/activity cells so assistant messages like
     /// `• I will run tests next` are not treated as tool boundaries.
     fn is_codex_tui_tool_marker(trimmed: &str) -> bool {
-        let Some(rest) = trimmed.strip_prefix("• ") else {
+        Self::is_completed_codex_tui_tool_marker(trimmed)
+            || Self::is_active_codex_tui_tool_marker(trimmed)
+    }
+
+    fn codex_tui_marker_label(trimmed: &str) -> Option<&str> {
+        trimmed.strip_prefix("• ")
+    }
+
+    pub fn is_completed_codex_tui_tool_marker(line: &str) -> bool {
+        let Some(rest) = Self::codex_tui_marker_label(line.trim_start()) else {
             return false;
         };
-
         const EXACT_LABELS: &[&str] = &[
             "Explored",
-            "Exploring",
             "Finished waiting",
             "Proposed Plan",
             "Questions",
@@ -786,23 +793,82 @@ impl TerminalState {
         const PREFIX_LABELS: &[&str] = &[
             "Added ",
             "Called ",
-            "Calling ",
             "Closed ",
             "Deleted ",
             "Edited ",
             "Generated Image:",
             "Ran ",
             "Resumed ",
-            "Resuming ",
-            "Running ",
             "Sent input to ",
             "Spawned ",
             "Viewed Image",
-            "Waiting for ",
             "You ran ",
         ];
 
         EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+    }
+
+    fn is_active_codex_tui_tool_marker(line: &str) -> bool {
+        let Some(rest) = Self::codex_tui_marker_label(line.trim_start()) else {
+            return false;
+        };
+        const EXACT_LABELS: &[&str] = &["Exploring"];
+        const PREFIX_LABELS: &[&str] = &["Calling ", "Resuming ", "Running ", "Waiting for "];
+
+        EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+    }
+
+    fn is_tool_result_snapshot_label(label: Option<&str>) -> bool {
+        label.is_some_and(|label| label.starts_with("shim-tool-result-"))
+    }
+
+    fn is_completed_codex_tui_tool_marker_line(&self, mem: usize) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        Self::is_completed_codex_tui_tool_marker(content.trim_start())
+    }
+
+    fn find_completed_codex_tui_tool_marker_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        for offset in 0..=limit {
+            let mem = base_mem + offset;
+            if mem >= total {
+                break;
+            }
+            if self.is_completed_codex_tui_tool_marker_line(mem) {
+                return Some(mem);
+            }
+        }
+        None
+    }
+
+    fn find_completed_codex_tui_tool_marker_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem)
+            .rev()
+            .find(|mem| self.is_completed_codex_tui_tool_marker_line(*mem))
+    }
+
+    fn indicator_after_tool_block(&self, marker_mem: usize, total: usize) -> usize {
+        let mut indicator_mem = marker_mem;
+        for mem in marker_mem.saturating_add(1)..total.min(marker_mem.saturating_add(20)) {
+            let content = self.line_content(InMemoryLineIndex(mem));
+            if Self::is_tool_marker(&content) {
+                break;
+            }
+            indicator_mem = mem;
+            if content.trim().is_empty() {
+                break;
+            }
+        }
+        indicator_mem
     }
 
     /// Copilot CLI text output uses `●` for both assistant rows and tool
@@ -908,6 +974,25 @@ impl TerminalState {
             let Some(base_mem) = self.line_index_to_in_memory(raw_line) else {
                 continue;
             };
+
+            if Self::is_tool_result_snapshot_label(self.snapshots[snap_idx].label.as_deref()) {
+                // Codex's regular TUI redraws history with cursor addressing, and
+                // the cursor commonly rests on static chrome while the completed
+                // `• Ran ...`/`• Edited ...` row is elsewhere in the frame. For
+                // protocol-level ToolResult snapshots, anchor after the nearest
+                // completed Codex tool block rather than trusting the raw cursor.
+                let marker_mem = self
+                    .find_completed_codex_tui_tool_marker_forward(base_mem.as_usize(), total, 100)
+                    .or_else(|| {
+                        self.find_completed_codex_tui_tool_marker_backward(base_mem.as_usize(), 100)
+                    });
+                if let Some(marker_mem) = marker_mem {
+                    let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+            }
 
             let mut found_marker_mem: Option<usize> = {
                 let content = self.line_content(base_mem);
@@ -1810,6 +1895,123 @@ mod tests {
         assert!(!state.has_snapshot_at_line(marker_line));
     }
 
+    /// Verifies protocol ToolResult snapshots for the regular Codex TUI land
+    /// after the completed tool block when the TUI cursor is still on static
+    /// chrome before the `• Ran ...` history row.
+    #[test]
+    fn test_tool_result_indicator_snaps_after_codex_tui_tool_block() {
+        let mut log = TestLog::new("tool_result_indicator_snaps_after_codex_tui_tool_block");
+        let mut state = TerminalState::new_with_scrollback(12, 80, 100);
+
+        state.process_data(b"  Tip: keep changes small.\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-codex-write-test".to_string()),
+        );
+        state.process_data("• Ran cat > test.txt <<'EOF'\r\n".as_bytes());
+        state.process_data("  │ hello\r\n".as_bytes());
+        state.process_data("  └ (no output)\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data("• Working (0s • esc to interrupt)\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "Ran cat > test.txt");
+        let expected_indicator_line = LineIndex(marker_line.as_usize() + 3);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
+    /// Verifies a Codex ToolResult snapshot recorded after a redraw still
+    /// anchors after the nearest visible Codex tool block instead of snapping
+    /// to the separator before a duplicated history row.
+    #[test]
+    fn test_tool_result_indicator_uses_codex_tui_redraw_marker_block() {
+        let mut log = TestLog::new("tool_result_indicator_uses_codex_tui_redraw_marker_block");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("• Ran cat > test.txt <<'EOF'\r\n".as_bytes());
+        state.process_data("  │ hello\r\n".as_bytes());
+        state.process_data("  └ (no output)\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data(b"  Tip: keep changes small.\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-codex-verify-file".to_string()),
+        );
+        state.process_data("• Ran cat > test.txt <<'EOF'\r\n".as_bytes());
+        state.process_data("  │ hello\r\n".as_bytes());
+        state.process_data("  └ (no output)\r\n".as_bytes());
+        state.process_data(b"\r\n");
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "Ran cat > test.txt");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, first_marker={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert!(
+            effective_indicator_line.as_usize() > marker_line.as_usize(),
+            "tool-result indicator should be after a visible Codex TUI tool block"
+        );
+        assert!(
+            state
+                .line_content_by_line_index(effective_indicator_line)
+                .is_some_and(|content| content.trim().is_empty())
+        );
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
+    /// Verifies ToolResult-specific Codex anchoring does not treat active TUI
+    /// rows as completed tool results. Active rows should still act as the next
+    /// operation boundary through the generic marker placement path.
+    #[test]
+    fn test_tool_result_indicator_does_not_anchor_after_active_codex_tui_marker() {
+        let mut log =
+            TestLog::new("tool_result_indicator_does_not_anchor_after_active_codex_tui_marker");
+        let mut state = TerminalState::new_with_scrollback(10, 80, 100);
+
+        state.process_data(b"  Tip: keep changes small.\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-codex-running-test".to_string()),
+        );
+        state.process_data(b"\r\n");
+        state.process_data("• Running cargo test\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let active_marker_line = find_line_containing(&state, "Running cargo test");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, active_marker={}, effective={}",
+            recorded.line.as_usize(),
+            active_marker_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, recorded.line);
+        assert!(!state.has_snapshot_at_line(active_marker_line));
+    }
+
     /// Verifies Goose developer tool rows are recognized as marker lines by the
     /// SessionViewer placement path, including Goose's text output headers.
     #[test]
@@ -1951,16 +2153,13 @@ mod tests {
     fn test_codex_tui_tool_marker_labels() {
         for marker in [
             "• Ran cargo test",
-            "• Running cargo clippy",
             "• Explored",
             "• Edited src/lib.rs (+1 -0)",
             "• Added src/validate.rs (+20 -0)",
             "• Deleted stale.rs",
             "• Called search.find_docs({\"query\":\"ratatui\"})",
-            "• Calling search.find_docs({\"query\":\"ratatui\"})",
             "• Spawned Robie [explorer] (gpt-5 high)",
             "• Sent input to Robie [explorer]",
-            "• Waiting for Robie [explorer]",
             "• Finished waiting",
             "• Updated Plan",
             "• Viewed Image",
@@ -1968,6 +2167,25 @@ mod tests {
             "• Waited for background terminal",
         ] {
             assert!(TerminalState::is_tool_marker(marker), "{marker:?}");
+            assert!(
+                TerminalState::is_completed_codex_tui_tool_marker(marker),
+                "{marker:?}"
+            );
+        }
+
+        for active_marker in [
+            "• Running cargo clippy",
+            "• Calling search.find_docs({\"query\":\"ratatui\"})",
+            "• Waiting for Robie [explorer]",
+        ] {
+            assert!(
+                TerminalState::is_tool_marker(active_marker),
+                "{active_marker:?}"
+            );
+            assert!(
+                !TerminalState::is_completed_codex_tui_tool_marker(active_marker),
+                "{active_marker:?}"
+            );
         }
 
         for assistant_line in [
@@ -1976,6 +2194,10 @@ mod tests {
         ] {
             assert!(
                 !TerminalState::is_tool_marker(assistant_line),
+                "{assistant_line:?}"
+            );
+            assert!(
+                !TerminalState::is_completed_codex_tui_tool_marker(assistant_line),
                 "{assistant_line:?}"
             );
         }

@@ -51,7 +51,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ah_recorder::TerminalState;
+use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
 use anyhow::Context;
 
 /// Locate a binary by checking the workspace `target/debug` directory first,
@@ -237,6 +237,20 @@ fn normalize_screen(content: &str) -> String {
     s
 }
 
+fn screen_prefix(screen: &str, max_bytes: usize) -> &str {
+    if screen.len() <= max_bytes {
+        return screen;
+    }
+
+    let end = screen
+        .char_indices()
+        .map(|(idx, _)| idx)
+        .take_while(|idx| *idx <= max_bytes)
+        .last()
+        .unwrap_or(0);
+    &screen[..end]
+}
+
 // ── Agent test configuration ───────────────────────────────────────────
 
 /// Configuration for running the snapshot indicator test with a specific agent.
@@ -268,8 +282,33 @@ struct AgentTestConfig {
     /// Minimum snapshot count the scenario must produce. This keeps active
     /// milestone tests from passing after only a partial scenario run.
     expected_min_snapshots: usize,
+    /// Capture a golden before any snapshots are observed. Some live TUIs
+    /// render only a splash frame before the seeded prompt starts executing,
+    /// so their milestone value is in the after-tool snapshots.
+    capture_initial_screen: bool,
+    /// Capture golden screenshots every time the live counter increments.
+    /// Some live TUIs keep the current viewport on transient chrome while the
+    /// durable AHR stream contains the meaningful operation boundary.
+    capture_after_screens: bool,
+    /// Optional allowlist of snapshot counts whose after-screens are stable
+    /// enough for golden comparison. When omitted, every observed count is
+    /// captured.
+    capture_after_screen_counts: Option<&'static [usize]>,
+    /// Stop polling after the expected snapshot count has been observed and
+    /// the screen has had a short settle period. This is for live interactive
+    /// TUIs that return to an input prompt instead of exiting.
+    stop_after_expected_snapshots: bool,
+    /// Milliseconds to keep polling after stop_after_expected_snapshots reaches
+    /// the expected count. This allows live TUIs to render the final transcript
+    /// rows before replay-based assertions inspect the recording.
+    settle_after_expected_snapshots_ms: u64,
+    /// Optional recorder-level input injected directly into the agent PTY after
+    /// startup. Values use the recorder's escaped byte notation, e.g. "\\r".
+    initial_recorder_input: Option<&'static str>,
     /// Validate command-trace/expected-event ordering for shim snapshots.
     shim_trace_validation: Option<ShimTraceValidation>,
+    /// Validate indicator placement by replaying the recorded AHR stream.
+    recording_position_validation: Option<RecordingPositionValidation>,
     /// Force `ah <agent> --non-interactive`, even for agents whose default
     /// integration test exercises the interactive TUI.
     force_non_interactive: bool,
@@ -287,7 +326,56 @@ enum ShimTraceValidation {
     ToolResult,
 }
 
+#[derive(Clone, Copy)]
+enum RecordingPositionValidation {
+    CodexTuiToolBoundaries,
+}
+
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
+    if agent_name == "codex" {
+        let src_dir = workspace.join("src");
+        std::fs::create_dir_all(&src_dir)?;
+
+        std::fs::write(
+            workspace.join("Cargo.toml"),
+            r#"[package]
+name = "data-pipeline"
+version = "0.2.0"
+edition = "2021"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "1.0"
+regex = "1.10"
+"#,
+        )?;
+
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            r#"//! Data pipeline library.
+
+pub mod config;
+pub mod transform;
+
+pub use config::Config;
+"#,
+        )?;
+        std::fs::write(
+            src_dir.join("config.rs"),
+            r#"#[derive(Debug, Clone)]
+pub struct Config {
+    pub name: String,
+}
+"#,
+        )?;
+        std::fs::write(
+            src_dir.join("transform.rs"),
+            "pub fn identity(input: &str) -> &str { input }\n",
+        )?;
+        return Ok(());
+    }
+
     if agent_name != "opencode" {
         return Ok(());
     }
@@ -373,6 +461,8 @@ struct TestHarness {
     agent_name: String,
     /// Unique per-run snapshot trace log used by structural shim assertions.
     trace_log_path: Option<PathBuf>,
+    /// Opt-in AHR path used by replay-based placement assertions.
+    recording_path: Option<PathBuf>,
 }
 
 impl TestHarness {
@@ -410,10 +500,12 @@ impl TestHarness {
         let agent_cmd = config.agent_cmd;
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
-        if agent_cmd == "codex" {
-            // Codex supports PostToolUse hooks via hooks.json in .codex/ directories.
-            // Install a hook in the workspace's .codex/ that triggers snapshots after
-            // each tool execution, matching Claude Code's PostToolUse mechanism.
+        if snapshot_name == "codex" {
+            // Keep the workspace hook installed for Codex versions that still
+            // honor PostToolUse hooks, but do not make the regression depend on
+            // that optional path. The active assertion below validates
+            // protocol ToolResult snapshots, which are available to both
+            // `codex exec` and the regular TUI path.
             let codex_dir = workspace.join(".codex");
             std::fs::create_dir_all(&codex_dir)?;
             let hooks_json = serde_json::json!({
@@ -500,6 +592,20 @@ impl TestHarness {
         } else {
             std::env::var("AH_SNAPSHOT_TRACE_LOG").ok().map(PathBuf::from)
         };
+        let recording_path = if config.recording_position_validation.is_some() {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            Some(temp_canonical.join(format!(
+                "ah-recording-{}-{}-{}.ahr",
+                snapshot_name,
+                std::process::id(),
+                unique
+            )))
+        } else {
+            None
+        };
 
         // Start mock LLM proxy
         let port = allocate_free_port()?;
@@ -529,10 +635,10 @@ impl TestHarness {
         );
 
         // Spawn `ah <agent>` which internally handles recording + session viewer.
-        // Codex and other OpenAI-format agents need --non-interactive to skip
-        // TUI onboarding dialogs that cannot be automated.
-        let needs_non_interactive =
-            config.force_non_interactive || matches!(agent_cmd, "codex" | "copilot");
+        // Tests choose non-interactive mode explicitly per config so the
+        // regular interactive TUI path can be exercised separately from
+        // deterministic print/exec paths.
+        let needs_non_interactive = config.force_non_interactive || matches!(agent_cmd, "copilot");
         let cwd_str = workspace.to_str().unwrap().to_string();
         let mut args_vec = vec![
             config.agent_cmd.to_string(),
@@ -583,9 +689,20 @@ impl TestHarness {
             eprintln!("Snapshot trace log: {}", trace_log.display());
         }
 
+        if let Some(recording_path) = &recording_path {
+            program = program.env("AH_RECORD_OUT_FILE", recording_path.to_str().unwrap());
+            eprintln!("AHR recording path: {}", recording_path.display());
+        }
+
         // Add agent-specific extra env vars
         for (key, value) in &config.extra_env {
             program = program.env(*key, *value);
+        }
+
+        if let Some(initial_input) = config.initial_recorder_input {
+            program = program
+                .env("AH_RECORD_INITIAL_INPUT", initial_input)
+                .env("AH_RECORD_INITIAL_INPUT_DELAY_MS", "1000");
         }
 
         // OpenCode needs ANTHROPIC_BASE_URL pointing to the mock server too
@@ -609,6 +726,7 @@ impl TestHarness {
             proxy,
             agent_name: snapshot_name.to_string(),
             trace_log_path,
+            recording_path,
         })
     }
 
@@ -637,7 +755,7 @@ impl TestHarness {
                 if !screen.trim().is_empty() {
                     eprintln!(
                         "Screen has content despite error:\n{}",
-                        &screen[..screen.len().min(500)]
+                        screen_prefix(&screen, 500)
                     );
                     // Continue -- we have some content
                 } else {
@@ -651,10 +769,21 @@ impl TestHarness {
         // seconds to start.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut dialog_dismissed = false;
-        let mut prompt_submitted = false;
         let mut pty_closed = false;
         loop {
-            let bytes = self.recorder.drain_output(1000).await.unwrap_or(0);
+            let bytes = match tokio::time::timeout(
+                Duration::from_millis(200),
+                self.recorder.read_and_parse(),
+            )
+            .await
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) => {
+                    pty_closed = true;
+                    0
+                }
+                Err(_) => 0,
+            };
             if bytes == 0 {
                 // Check if PTY is actually closed (EOF/error on direct read)
                 match tokio::time::timeout(
@@ -786,24 +915,6 @@ impl TestHarness {
                 || screen.contains("Choose the text style")
                 || screen.contains("Let's get started");
 
-            // Some agents in interactive mode show the prompt in the input
-            // field but wait for Enter to submit. Detect the prompt echoed
-            // on screen and send Enter to submit it.
-            if !pty_closed
-                && !prompt_submitted
-                && screen.contains("Create a file")
-                && screen.contains("bypass permissions")
-            {
-                eprintln!("Prompt visible, submitting with Enter...");
-                if self.recorder.send("\r").await.is_err() {
-                    pty_closed = true;
-                } else {
-                    prompt_submitted = true;
-                    tokio::time::sleep(Duration::from_millis(2000)).await;
-                    continue;
-                }
-            }
-
             if !has_dialog && screen.contains("Snapshots:") {
                 // Check if agent content is visible (not just blank + status bar)
                 let non_blank_lines = screen
@@ -819,7 +930,7 @@ impl TestHarness {
                 eprintln!(
                     "PTY closed before status bar appeared. dialog_dismissed={}\nLast screen:\n{}",
                     dialog_dismissed,
-                    &screen[..screen.len().min(1000)]
+                    screen_prefix(&screen, 1000)
                 );
                 return Ok(false);
             }
@@ -829,7 +940,7 @@ impl TestHarness {
                     "{} content not found within 60s. dialog_dismissed={}\nScreen:\n{}",
                     self.agent_name,
                     dialog_dismissed,
-                    &screen[..screen.len().min(1000)]
+                    screen_prefix(&screen, 1000)
                 );
             }
 
@@ -849,6 +960,16 @@ impl TestHarness {
     /// Extract the current snapshot count from the live screen.
     fn snapshot_count_from_screen(&self) -> Option<usize> {
         Self::parse_snapshot_count(&self.recorder.screen_text())
+    }
+
+    async fn pump_output_for(&mut self, duration: Duration) {
+        let deadline = Instant::now() + duration;
+        while Instant::now() < deadline {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(100), self.recorder.read_and_parse())
+                    .await;
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
     }
 
     /// Check whether the gutter column contains at least one `▶` indicator.
@@ -874,11 +995,19 @@ impl TestHarness {
     /// last known screen state.
     ///
     /// Returns `(max_snapshot_count, last_screen, pty_closed)`.
-    async fn poll_for_snapshots(&mut self, timeout: Duration) -> (usize, String, bool) {
+    async fn poll_for_snapshots(
+        &mut self,
+        timeout: Duration,
+        stop_after_count: Option<usize>,
+        settle_after_stop: Duration,
+        capture_after_screens: bool,
+        capture_after_screen_counts: Option<&'static [usize]>,
+    ) -> (usize, String, bool) {
         let deadline = Instant::now() + timeout;
         let mut max_snapshot_count: usize = 0;
         let mut last_screen = self.recorder.screen_text();
         let mut pty_closed = false;
+        let mut reached_stop_count_at: Option<Instant> = None;
         // Track consecutive zero-byte drains to detect PTY closure.
         let mut consecutive_empty_drains: usize = 0;
         const MAX_EMPTY_DRAINS_BEFORE_CLOSED: usize = 20; // ~10s at 500ms drain
@@ -886,7 +1015,19 @@ impl TestHarness {
         let agent_name = self.agent_name.clone();
 
         loop {
-            let bytes = self.recorder.drain_output(500).await.unwrap_or(0);
+            let bytes = match tokio::time::timeout(
+                Duration::from_millis(200),
+                self.recorder.read_and_parse(),
+            )
+            .await
+            {
+                Ok(Ok(n)) => n,
+                Ok(Err(_)) => {
+                    pty_closed = true;
+                    0
+                }
+                Err(_) => 0,
+            };
 
             if bytes == 0 {
                 consecutive_empty_drains += 1;
@@ -937,13 +1078,28 @@ impl TestHarness {
             if let Some(count) = Self::parse_snapshot_count(&screen) {
                 if count > max_snapshot_count {
                     max_snapshot_count = count;
-                    // Capture golden screenshot at this moment
-                    let normalized = normalize_screen(&screen);
-                    insta::assert_snapshot!(
-                        format!("snapshot_indicator_{}_after_{}", agent_name, count),
-                        normalized
-                    );
-                    eprintln!("Captured golden screenshot at snapshot count {}", count);
+                    if capture_after_screens
+                        && capture_after_screen_counts.is_none_or(|counts| counts.contains(&count))
+                    {
+                        // Capture golden screenshot at this moment.
+                        let normalized = normalize_screen(&screen);
+                        insta::assert_snapshot!(
+                            format!("snapshot_indicator_{}_after_{}", agent_name, count),
+                            normalized
+                        );
+                        eprintln!("Captured golden screenshot at snapshot count {}", count);
+                    }
+
+                    if stop_after_count.is_some_and(|target| count >= target) {
+                        reached_stop_count_at = Some(Instant::now());
+                    }
+                }
+            }
+
+            if let Some(reached_at) = reached_stop_count_at {
+                if reached_at.elapsed() >= settle_after_stop {
+                    eprintln!("Expected snapshot count reached and screen settled; stopping poll");
+                    break;
                 }
             }
 
@@ -960,15 +1116,19 @@ impl TestHarness {
         if let Some(count) = Self::parse_snapshot_count(&last_screen) {
             if count > max_snapshot_count {
                 max_snapshot_count = count;
-                let normalized = normalize_screen(&last_screen);
-                insta::assert_snapshot!(
-                    format!("snapshot_indicator_{}_after_{}", agent_name, count),
-                    normalized
-                );
-                eprintln!(
-                    "Captured golden screenshot from final screen at count {}",
-                    count
-                );
+                if capture_after_screens
+                    && capture_after_screen_counts.is_none_or(|counts| counts.contains(&count))
+                {
+                    let normalized = normalize_screen(&last_screen);
+                    insta::assert_snapshot!(
+                        format!("snapshot_indicator_{}_after_{}", agent_name, count),
+                        normalized
+                    );
+                    eprintln!(
+                        "Captured golden screenshot from final screen at count {}",
+                        count
+                    );
+                }
             }
         }
 
@@ -983,6 +1143,185 @@ impl TestHarness {
         tokio::time::sleep(Duration::from_millis(500)).await;
         let _ = self.proxy.kill().await;
     }
+}
+
+fn replay_terminal_state_from_recording(recording_path: &Path) -> anyhow::Result<TerminalState> {
+    let replay = replay_ahr_file(recording_path)
+        .with_context(|| format!("replay AHR recording {}", recording_path.display()))?;
+    let mut state =
+        TerminalState::new_with_scrollback(replay.initial_rows, replay.initial_cols, 1_000_000);
+
+    for event in replay.events {
+        match event {
+            AhrEvent::Data { data, .. } => state.process_data(&data),
+            AhrEvent::Resize { cols, rows, .. } => state.resize(cols, rows),
+            AhrEvent::Snapshot(snapshot) => {
+                state.record_snapshot(snapshot);
+            }
+            AhrEvent::AgentEvent { .. } => {}
+        }
+    }
+    state.compute_indicator_lines();
+    Ok(state)
+}
+
+fn find_following_line_matching(
+    state: &TerminalState,
+    start: LineIndex,
+    max_distance: usize,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<LineIndex> {
+    let start = start.as_usize();
+    for line in start..=start.saturating_add(max_distance) {
+        let line = LineIndex(line);
+        let Some(content) = state.line_content_by_line_index(line) else {
+            continue;
+        };
+        if predicate(&content) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn find_preceding_line_matching(
+    state: &TerminalState,
+    start: LineIndex,
+    max_distance: usize,
+    predicate: impl Fn(&str) -> bool,
+) -> Option<LineIndex> {
+    let start = start.as_usize();
+    let first = start.saturating_sub(max_distance);
+    for line in (first..=start).rev() {
+        let line = LineIndex(line);
+        let Some(content) = state.line_content_by_line_index(line) else {
+            continue;
+        };
+        if predicate(&content) {
+            return Some(line);
+        }
+    }
+    None
+}
+
+fn is_codex_tui_segment_boundary(line: &str) -> bool {
+    line.trim_start().starts_with("• ")
+}
+
+fn line_content_for_failure(state: &TerminalState, line: LineIndex) -> String {
+    state
+        .line_content_by_line_index(line)
+        .unwrap_or_else(|| "<line not retained in recording>".to_string())
+}
+
+fn validate_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+    validation: RecordingPositionValidation,
+) -> anyhow::Result<()> {
+    match validation {
+        RecordingPositionValidation::CodexTuiToolBoundaries => {
+            validate_codex_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+    }
+}
+
+fn validate_codex_tui_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let all_snapshots = state.all_snapshots();
+    let tool_result_snapshots = all_snapshots
+        .iter()
+        .filter(|snapshot| {
+            snapshot
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("shim-tool-result-"))
+        })
+        .collect::<Vec<_>>();
+    let snapshots = if tool_result_snapshots.is_empty() {
+        all_snapshots.iter().collect::<Vec<_>>()
+    } else {
+        tool_result_snapshots
+    };
+
+    anyhow::ensure!(
+        snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Codex TUI snapshots in {}, found {}",
+        recording_path.display(),
+        snapshots.len()
+    );
+
+    let mut completed_tool_boundary_count = 0usize;
+    for snapshot in snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let previous_tool_line = find_preceding_line_matching(
+            &state,
+            effective_line,
+            100,
+            TerminalState::is_completed_codex_tui_tool_marker,
+        );
+        let next_segment_line = find_following_line_matching(
+            &state,
+            effective_line + 1,
+            100,
+            is_codex_tui_segment_boundary,
+        );
+
+        let previous_tool_line = previous_tool_line.with_context(|| {
+            format!(
+                "Codex TUI snapshot {:?} did not render after a nearby completed tool marker; raw line {}, effective line {} ({:?})",
+                snapshot.label, snapshot.line, effective_line, effective_content
+            )
+        })?;
+        anyhow::ensure!(
+            effective_line > previous_tool_line,
+            "Codex TUI snapshot {:?} should render after completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            next_segment_line.is_some(),
+            "Codex TUI snapshot {:?} is not followed by a Codex TUI segment boundary near line {}; completed marker line {} ({:?}), effective line content {:?}",
+            snapshot.label,
+            effective_line,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_content
+        );
+        anyhow::ensure!(
+            effective_content.trim().is_empty(),
+            "Codex TUI snapshot {:?} should render on the separator after a completed tool block; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_tool_boundary_count += 1;
+    }
+
+    anyhow::ensure!(
+        completed_tool_boundary_count >= expected_min_snapshots,
+        "Codex TUI recording {} validated only {} of {} required completed-tool snapshot boundaries",
+        recording_path.display(),
+        completed_tool_boundary_count,
+        expected_min_snapshots
+    );
+
+    eprintln!(
+        "Validated Codex TUI recording positions in {} (completed tool boundaries: {})",
+        recording_path.display(),
+        completed_tool_boundary_count
+    );
+    Ok(())
 }
 
 // ── Agent configurations ───────────────────────────────────────────────
@@ -1002,7 +1341,14 @@ fn claude_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: None,
+        recording_position_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1023,7 +1369,14 @@ fn claude_print_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: None,
+        recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1051,7 +1404,47 @@ fn codex_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 7,
-        shim_trace_validation: None,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: None,
+        force_non_interactive: true,
+        skip_reason: None,
+    }
+}
+
+fn codex_tui_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "codex",
+        snapshot_name: "codex_tui",
+        agent_binary: "codex",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/codex_simple_file_write.yaml",
+        mock_agent_type: "codex",
+        // Regular Codex TUI uses the same Responses API path as `codex exec`.
+        api_base_env: "OPENAI_BASE_URL",
+        api_base_path_suffix: "/v1",
+        api_key_env: "OPENAI_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![
+            ("CODEX_API_KEY", "test-key-main_agent"),
+            ("CODEX_QUIET_MODE", "1"),
+            ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "3500"),
+        ],
+        model: Some("gpt-4o"),
+        expected_min_snapshots: 2,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: true,
+        settle_after_expected_snapshots_ms: 5_000,
+        initial_recorder_input: Some("\\r"),
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: Some(RecordingPositionValidation::CodexTuiToolBoundaries),
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1079,7 +1472,14 @@ fn copilot_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
+        recording_position_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1101,7 +1501,14 @@ fn gemini_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gemini-2.5-flash"),
         expected_min_snapshots: 1,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1128,7 +1535,14 @@ fn cursor_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1150,7 +1564,14 @@ fn goose_config() -> AgentTestConfig {
         extra_env: vec![("OPENAI_BASE_PATH", "v1/chat/completions")],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
+        recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1171,7 +1592,14 @@ fn amp_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 0,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: None,
+        recording_position_validation: None,
         force_non_interactive: false,
         // Amp uses AMP_URL to connect to the Amp *service* (not an LLM API).
         // Local CLI probing with Amp 0.0.1775693160-g23ecff showed the first
@@ -1214,7 +1642,14 @@ fn opencode_config() -> AgentTestConfig {
         // with the mock server. The format is "provider/model".
         model: Some("openai/gpt-4o"),
         expected_min_snapshots: 8,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: None,
+        recording_position_validation: None,
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -1237,7 +1672,14 @@ fn qwen_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
+        capture_initial_screen: true,
+        capture_after_screens: true,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 2_000,
+        initial_recorder_input: None,
         shim_trace_validation: None,
+        recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -1978,7 +2420,14 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
     let agent_name = config.snapshot_name.to_string();
     let expected_min_snapshots = config.expected_min_snapshots;
+    let capture_initial_screen = config.capture_initial_screen;
+    let capture_after_screens = config.capture_after_screens;
+    let capture_after_screen_counts = config.capture_after_screen_counts;
+    let stop_after_expected_snapshots = config.stop_after_expected_snapshots;
+    let settle_after_expected_snapshots =
+        Duration::from_millis(config.settle_after_expected_snapshots_ms);
     let shim_trace_validation = config.shim_trace_validation;
+    let recording_position_validation = config.recording_position_validation;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
     // Wait for TUI to render with status bar visible.
@@ -2035,7 +2484,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         }
         eprintln!(
             "PTY closed before status bar appeared. Screen:\n{}",
-            &screen[..screen.len().min(2000)]
+            screen_prefix(&screen, 2000)
         );
         anyhow::bail!(
             "{} exited before the status bar appeared. \
@@ -2054,7 +2503,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         // is first observed, and those intermediate gutter positions are
         // timing-dependent; the numeric max-count assertion below still
         // enforces the active scenario.
-        let _ = h.recorder.drain_output(500).await;
+        h.pump_output_for(Duration::from_millis(750)).await;
 
         if initial_count > 0 {
             eprintln!(
@@ -2062,7 +2511,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                  {} may have processed the prompt during startup.",
                 initial_count, agent_name
             );
-        } else {
+        } else if capture_initial_screen {
             h.capture_golden(&format!("snapshot_indicator_{}_initial", agent_name));
         }
 
@@ -2070,8 +2519,16 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         // contains snapshots. Fast agents can complete early tool rounds before
         // the status bar is first observed, but later multi-round responses may
         // still be pending.
-        let (max_count, last_screen, pty_closed) =
-            h.poll_for_snapshots(Duration::from_secs(120)).await;
+        let stop_after_count = stop_after_expected_snapshots.then_some(expected_min_snapshots);
+        let (max_count, last_screen, pty_closed) = h
+            .poll_for_snapshots(
+                Duration::from_secs(120),
+                stop_after_count,
+                settle_after_expected_snapshots,
+                capture_after_screens,
+                capture_after_screen_counts,
+            )
+            .await;
         let max_count = max_count.max(initial_count);
 
         eprintln!(
@@ -2087,7 +2544,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
             eprintln!(
                 "No snapshots observed in counter. has_gutter_indicator={}\nLast screen:\n{}",
                 has_indicator,
-                &last_screen[..last_screen.len().min(2000)]
+                screen_prefix(&last_screen, 2000)
             );
             // Optional/unsupported agents may hit auth before they can be
             // exercised with the mock server. Active milestone scenarios must
@@ -2139,6 +2596,19 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
                 validation,
             )?;
         }
+
+        if let Some(validation) = recording_position_validation {
+            let recording_path = h.recording_path.clone().with_context(|| {
+                format!("{agent_name} requested recording position validation without an AHR path")
+            })?;
+            h.shutdown().await;
+            validate_recording_snapshot_positions(
+                &recording_path,
+                expected_min_snapshots,
+                validation,
+            )?;
+            return Ok(());
+        }
     }
 
     h.shutdown().await;
@@ -2175,6 +2645,16 @@ async fn snapshot_indicator_codex() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(codex_config()).await
+}
+
+/// Snapshot indicators with the regular interactive Codex TUI via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_codex_tui() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _codex = skip_if_missing!("codex");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(codex_tui_config()).await
 }
 
 /// Snapshot indicators with Copilot via mock LLM.
@@ -2273,13 +2753,21 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
 
     // Poll for at least one snapshot. Use the resilient polling approach
     // that handles PTY closure gracefully.
-    let (max_count, last_screen, _pty_closed) = h.poll_for_snapshots(Duration::from_secs(90)).await;
+    let (max_count, last_screen, _pty_closed) = h
+        .poll_for_snapshots(
+            Duration::from_secs(90),
+            None,
+            Duration::from_secs(2),
+            true,
+            None,
+        )
+        .await;
 
     if max_count == 0 {
         eprintln!(
             "SKIP: No snapshots were recorded during the session. \
              Cannot test gutter line correspondence.\nLast screen:\n{}",
-            &last_screen[..last_screen.len().min(2000)]
+            screen_prefix(&last_screen, 2000)
         );
         h.shutdown().await;
         return Ok(());
@@ -2313,7 +2801,7 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         "Gutter should contain at least one triangle indicator when snapshot count \
          is {}. Screen:\n{}",
         max_count,
-        &screen[..screen.len().min(2000)]
+        screen_prefix(&screen, 2000)
     );
 
     h.shutdown().await;

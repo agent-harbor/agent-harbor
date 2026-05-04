@@ -162,7 +162,9 @@ macro_rules! define_agent_launcher {
             async fn run_with_recording(self, headless: bool) -> anyhow::Result<()> {
                 let (command, args) = build_no_record_command();
                 let session_id = uuid::Uuid::new_v4().to_string();
-                let out_file = compute_ahr_path(Some(&session_id));
+                let out_file = std::env::var_os("AH_RECORD_OUT_FILE")
+                    .map(PathBuf::from)
+                    .or_else(|| compute_ahr_path(Some(&session_id)));
                 let repo = self
                     .common
                     .cwd
@@ -196,6 +198,11 @@ macro_rules! define_agent_launcher {
                     session_socket: None,
                     parent_recorder_socket: None,
                     notification_socket: None,
+                    initial_input: std::env::var("AH_RECORD_INITIAL_INPUT").ok(),
+                    initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")
+                        .ok()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or(750),
                 };
 
                 if headless {

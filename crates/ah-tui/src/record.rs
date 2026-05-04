@@ -357,6 +357,27 @@ pub struct RecordArgs {
     /// process exits).
     #[arg(long = "notification-socket", value_name = "PATH")]
     pub notification_socket: Option<String>,
+
+    /// Optional bytes to inject directly into the recorded child PTY after
+    /// startup. This is a general test harness escape hatch for interactive
+    /// TUIs that prefill an initial prompt but wait for explicit submission.
+    #[arg(
+        long = "initial-input",
+        value_name = "TEXT",
+        hide = true,
+        env = "AH_RECORD_INITIAL_INPUT"
+    )]
+    pub initial_input: Option<String>,
+
+    /// Delay before injecting --initial-input.
+    #[arg(
+        long = "initial-input-delay-ms",
+        value_name = "MS",
+        default_value_t = 750,
+        hide = true,
+        env = "AH_RECORD_INITIAL_INPUT_DELAY_MS"
+    )]
+    pub initial_input_delay_ms: u64,
 }
 
 /// Extract branch points from a recorded session
@@ -408,6 +429,56 @@ fn build_paste_payload(text: &str, bracketed: bool) -> Vec<u8> {
         payload.extend_from_slice(b"\x1b[201~");
     }
     payload
+}
+
+fn decode_initial_input(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+
+        match bytes[i + 1] {
+            b'r' => {
+                out.push(b'\r');
+                i += 2;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 2;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 2;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 2;
+            }
+            b'x' if i + 3 < bytes.len() => {
+                let hi = (bytes[i + 2] as char).to_digit(16);
+                let lo = (bytes[i + 3] as char).to_digit(16);
+                if let (Some(hi), Some(lo)) = (hi, lo) {
+                    out.push(((hi << 4) | lo) as u8);
+                    i += 4;
+                } else {
+                    out.extend_from_slice(&bytes[i..=i + 1]);
+                    i += 2;
+                }
+            }
+            _ => {
+                out.extend_from_slice(&bytes[i..=i + 1]);
+                i += 2;
+            }
+        }
+    }
+
+    out
 }
 
 /// Attempt to resize the terminal window using Crossterm
@@ -1302,6 +1373,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         info!("Session ID: {}", session_id);
     }
 
+    let initial_input = args
+        .initial_input
+        .as_deref()
+        .map(decode_initial_input)
+        .filter(|bytes| !bytes.is_empty());
+    let initial_input_delay_ms = args.initial_input_delay_ms;
+
     // Detect tmux environment early for terminal configuration decisions
     let in_multiplexer = ah_mux::detection::is_in_multiplexer();
     debug!(in_multiplexer, "Environment detection");
@@ -1687,6 +1765,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     info!("Command spawned, starting capture");
 
+    if let Some(bytes) = initial_input {
+        let inject_tx = tm_inject_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(initial_input_delay_ms)).await;
+            let _ = inject_tx.send(bytes);
+        });
+    }
+
     // Get the agent's PID so the command trace forwarding task can filter
     // events to only direct children of the agent process.
     let agent_pid = recorder.child_pid();
@@ -1726,10 +1812,27 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         .notification_socket
         .clone()
         .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok());
+    // Protocol-level ToolResult notifications can arrive before cursor-addressed
+    // TUIs have redrawn the completed tool row. A short delay lets the terminal
+    // stream catch up while preserving an env override for fast non-TUI harnesses.
+    let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let tool_result_snapshots_enabled = env::var("AH_TOOL_RESULT_SNAPSHOTS")
+        .ok()
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
+        let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             let mut client = None;
@@ -1837,7 +1940,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             let tool_use_id = data.tool_use_id_str().unwrap_or("?").to_string();
 
                             trace_idx += 1;
-                            if seen_tool_result_ids.contains(&tool_use_id) {
+                            if !tool_result_snapshots_enabled {
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "TOOL_RESULT tool={} id={} SKIPPED(disabled)",
+                                        tool_name, tool_use_id
+                                    ),
+                                );
+                            } else if seen_tool_result_ids.contains(&tool_use_id) {
                                 write_trace(
                                     trace_idx,
                                     &format!(
@@ -1873,13 +1984,21 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 tool_name, tool_use_id, pending_remaining
                                             ),
                                         );
-                                        let _ = tool_result_snapshot_tx.send(
-                                            CmdTraceSnapshotRequest {
-                                                execution_id: format!(
-                                                    "tool-result-{tool_use_id}"
-                                                ),
-                                            },
-                                        );
+                                        let req = CmdTraceSnapshotRequest {
+                                            execution_id: format!("tool-result-{tool_use_id}"),
+                                        };
+                                        if tool_result_snapshot_delay.is_zero() {
+                                            let _ = tool_result_snapshot_tx.send(req);
+                                        } else {
+                                            let tx = tool_result_snapshot_tx.clone();
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(
+                                                    tool_result_snapshot_delay,
+                                                )
+                                                .await;
+                                                let _ = tx.send(req);
+                                            });
+                                        }
                                     }
                                     None => {
                                         write_trace(
@@ -2922,6 +3041,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             injected = tm_inject_rx.recv() => {
                 if let Some(bytes) = injected {
                     debug!("Received injected input from task manager ({} bytes)", bytes.len());
+                    if let Some((view_model, viewer_config, _)) = &mut viewer_setup {
+                        view_model.refocus_on_agent_input();
+                        update_row_metadata_with_autofollow(view_model, viewer_config);
+                        needs_redraw = true;
+                    }
                     let _ = session.write_input(&bytes);
                 } else {
                     debug!("Task manager inject channel closed");
@@ -4349,7 +4473,7 @@ mod session_socket_tests {
 
 #[cfg(test)]
 mod paste_payload_tests {
-    use super::build_paste_payload;
+    use super::{build_paste_payload, decode_initial_input};
     use std::io::Write;
 
     /// Create a per-user test log file to avoid PermissionDenied errors when
@@ -4407,6 +4531,16 @@ mod paste_payload_tests {
         );
 
         writeln!(log, "PASS: no-bracket sends raw text").unwrap();
+    }
+
+    #[test]
+    fn initial_input_decodes_control_byte_escapes() {
+        let mut log = create_test_log("initial_input_decoding");
+
+        let payload = decode_initial_input("\\r\\n\\t\\\\\\x1b");
+        writeln!(log, "Decoded payload: {:?}", payload).unwrap();
+
+        assert_eq!(payload, b"\r\n\t\\\x1b");
     }
 
     /// DS-142: Empty paste text must not crash. With bracketed mode, the
