@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock; live interactive behavior remains separate for non-interactive-only agents.
+  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Codex regular TUI is complete; Copilot regular TUI is blocked on deterministic prompt submission in Copilot CLI 1.0.21; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock.
   :last_updated: 2026-05-04
   :current_milestone: M13
   :END:
@@ -1393,6 +1393,72 @@
      - =just test-rust-package llm-api-proxy openai_chat --no-capture= (10 passed)
      - =just lint-rust= (passed)
      - =prek run= (passed on staged Copilot milestone files)
+
+**** 2026-05-04 Copilot Interactive TUI Investigation
+     GitHub Copilot CLI 1.0.21 was rechecked for regular interactive-TUI
+     snapshot-indicator coverage. The non-interactive BYOK E2E remains
+     supported and passing; a genuine regular TUI E2E is currently blocked
+     because the installed Copilot CLI/harness combination could not
+     deterministically submit the initial prompt to the interactive composer.
+
+     Implementation status:
+     - =crates/ah-tui/tests/snapshot_indicator_integration.rs= no longer
+       forces every Copilot launch through =--non-interactive= globally. The
+       existing =snapshot_indicator_copilot= config keeps its explicit
+       non-interactive path, preserving the already verified mode while leaving
+       room for a future separate TUI config.
+     - =crates/ah-agents/src/copilot.rs= now treats any custom-provider/BYOK
+       launch as requiring =--stream off=, including interactive launches. This
+       covers =config.api_server=, launch-env =COPILOT_PROVIDER_BASE_URL=, and
+       inherited process-env =COPILOT_PROVIDER_BASE_URL=.
+     - =crates/ah-cli/src/agent_launchers.rs= forwards Copilot BYOK provider
+       environment into recorded launcher sessions so regular recorded launches
+       can reach the mock provider when the TUI prompt-submission blocker is
+       resolved.
+     - =crates/ah-recorder/src/terminal_state.rs= now anchors Copilot
+       terminal-marker snapshots after their own completed native file-tool row
+       (=● Create/Edit/Delete <path> +N [-M]=), instead of allowing a later
+       terminal marker to pull an earlier snapshot forward.
+     - The accepted Copilot E2E snapshots now show indicators immediately after
+       the completed =Create= and =Edit= rows, before the next assistant segment.
+
+     Verified blocker:
+     - =copilot --version= reports =GitHub Copilot CLI 1.0.21=.
+     - =copilot --help= documents =-i, --interactive <prompt>= as starting
+       interactive mode and automatically executing the prompt; =copilot help
+       providers= confirms BYOK activation through =COPILOT_PROVIDER_BASE_URL=
+       plus =COPILOT_MODEL= / provider model environment.
+     - Direct probe command:
+       =target/debug/ah copilot --no-record --no-sandbox --working-copy in-place --cwd /tmp/ah-copilot-tui-probe/workspace --model gpt-4 "Create a file named test.txt with content hello"=
+       with =COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:62348/v1=,
+       =COPILOT_PROVIDER_TYPE=openai=, =COPILOT_PROVIDER_API_KEY=test-key-main_agent=,
+       =COPILOT_MODEL=gpt-4=, temporary =HOME=, and the mock proxy produced a
+       regular Copilot TUI child process with
+       =--interactive ... --stream off --allow-all-paths --allow-all-tools --model gpt-4=,
+       but no API request or tool marker reached the mock server after waiting.
+     - Blank TUI probes with PTY-injected prompt text and submit attempts using
+       Enter, raw Ctrl-S, Ctrl-X+/ and CSI-u Ctrl-S did not submit the composer
+       to the mock provider. The TUI remained idle, so no live TUI E2E was added
+       or claimed.
+
+     Known limitations:
+     - Regular Copilot TUI snapshot-indicator coverage is blocked until the
+       harness can deterministically submit the Copilot composer, or Copilot CLI
+       exposes a working prompt-seeding path for this environment.
+     - The passing live E2E coverage remains the existing non-interactive BYOK
+       path. No skipped, ignored, or weakened interactive TUI test is present.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Copilot-only investigation.
+
+     Verification commands:
+     - =copilot --version= (passed; GitHub Copilot CLI 1.0.21)
+     - =copilot --help= (passed; confirmed =--interactive=, =--prompt=, =--stream=, and permission flags)
+     - =copilot help providers= (passed; confirmed BYOK provider environment)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed; existing macOS SDK warning)
+     - =just test-rust-package ah-agents copilot --no-capture= (34 passed)
+     - =just test-rust-package ah-cli copilot_recording --no-capture= (1 passed)
+     - =just test-rust-package ah-recorder copilot --no-capture= (4 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_copilot --no-capture= (passed with 2 terminal-marker snapshots and Copilot recording-position validation)
 
 **** 2026-05-03 Gemini Milestone Verification
      Gemini CLI 0.33.0 is now verified for deterministic non-interactive

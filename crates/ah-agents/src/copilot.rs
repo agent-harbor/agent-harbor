@@ -79,6 +79,15 @@ impl CopilotAgent {
             .filter(|s| !s.is_empty())
     }
 
+    fn custom_provider_configured(config: &AgentLaunchConfig) -> bool {
+        config.api_server.is_some()
+            || config
+                .env_vars
+                .iter()
+                .any(|(key, value)| key == "COPILOT_PROVIDER_BASE_URL" && !value.is_empty())
+            || std::env::var_os("COPILOT_PROVIDER_BASE_URL").is_some_and(|value| !value.is_empty())
+    }
+
     async fn setup_onboarding_skip(&self, home_dir: &Path, working_dir: &Path) -> AgentResult<()> {
         debug!("Setting up Copilot CLI configuration to skip onboarding");
 
@@ -444,10 +453,15 @@ impl AgentExecutor for CopilotAgent {
             cmd.env("COPILOT_ALLOW_ALL", "true");
             cmd.arg("--add-dir");
             cmd.arg(config.working_dir.as_os_str());
+        }
+
+        if !config.interactive || Self::custom_provider_configured(&config) {
             // Copilot CLI 1.0.21's custom-provider Chat adapter validates
             // streamed chunks as complete chat completions and rejects normal
-            // OpenAI streaming chunks with `finish_reason: null`. Prompt mode
-            // remains deterministic with non-streaming responses.
+            // OpenAI streaming chunks with `finish_reason: null`. The
+            // `--stream` flag is global, so apply the same BYOK safeguard to
+            // interactive TUI sessions while keeping ordinary Copilot sessions
+            // on the CLI default.
             cmd.arg("--stream");
             cmd.arg("off");
         }
@@ -755,6 +769,33 @@ mod tests {
 
     use super::*;
     use std::fs;
+
+    fn interactive_copilot_launch_config(home_dir: &Path, working_dir: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            home_dir: home_dir.to_path_buf(),
+            working_dir: working_dir.to_path_buf(),
+            interactive: true,
+            prompt: Some("Test prompt".to_string()),
+            model: Some("gpt-4".to_string()),
+            api_server: None,
+            api_key: Some("test-key".to_string()),
+            copy_credentials: false,
+            env_vars: vec![],
+            unrestricted: false,
+            web_search: false,
+            snapshot_cmd: None,
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig::default(),
+            mcp_servers: vec![],
+            task_manager_socket: None,
+            skill_files: vec![],
+        }
+    }
+
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect()
+    }
 
     /// Verifies version parsing from "copilot version X.Y.Z" format.
     #[test]
@@ -1711,6 +1752,122 @@ mod tests {
         assert!(
             !args.contains(&"--additional-mcp-config".to_string()),
             "Command should not contain --additional-mcp-config flag when no MCP servers configured"
+        );
+    }
+
+    /// Verifies interactive prompt launches use Copilot's TUI prompt flag and
+    /// disable BYOK streaming without forcing prompt-mode automation flags.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_interactive_custom_provider_disables_streaming() {
+        use crate::test_support::EnvVarGuard;
+
+        let _provider_env = EnvVarGuard::remove("COPILOT_PROVIDER_BASE_URL");
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        let mut config = interactive_copilot_launch_config(temp_home.path(), temp_working.path());
+        config.api_server = Some("http://127.0.0.1:12345/v1".to_string());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(
+            args.windows(2)
+                .any(|window| window[0] == "--interactive" && window[1] == "Test prompt"),
+            "Interactive Copilot launches should seed the regular TUI with --interactive <prompt>, got {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|window| window[0] == "--stream" && window[1] == "off"),
+            "Interactive custom-provider Copilot launches should disable streaming for BYOK compatibility, got {args:?}"
+        );
+        assert!(
+            !args.contains(&"--prompt".to_string()),
+            "Interactive Copilot launches must not use prompt-mode -p/--prompt, got {args:?}"
+        );
+        assert!(
+            !args.contains(&"--add-dir".to_string()),
+            "Interactive Copilot launches should not add prompt-mode directory flags unless unrestricted/non-interactive requires them, got {args:?}"
+        );
+    }
+
+    /// Verifies BYOK provider environment forwarded through the launch config
+    /// disables streaming for interactive TUI sessions.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_interactive_custom_provider_launch_env_disables_streaming() {
+        use crate::test_support::EnvVarGuard;
+
+        let _provider_env = EnvVarGuard::remove("COPILOT_PROVIDER_BASE_URL");
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        let mut config = interactive_copilot_launch_config(temp_home.path(), temp_working.path());
+        config.env_vars.push((
+            "COPILOT_PROVIDER_BASE_URL".to_string(),
+            "http://127.0.0.1:12345/v1".to_string(),
+        ));
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(
+            args.windows(2).any(|window| window[0] == "--stream" && window[1] == "off"),
+            "Interactive Copilot launches with provider env should disable streaming for BYOK compatibility, got {args:?}"
+        );
+    }
+
+    /// Verifies inherited BYOK provider environment disables streaming for
+    /// interactive TUI sessions.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_interactive_custom_provider_process_env_disables_streaming() {
+        use crate::test_support::EnvVarGuard;
+
+        let _provider_env =
+            EnvVarGuard::set("COPILOT_PROVIDER_BASE_URL", "http://127.0.0.1:12345/v1");
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        let config = interactive_copilot_launch_config(temp_home.path(), temp_working.path());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(
+            args.windows(2).any(|window| window[0] == "--stream" && window[1] == "off"),
+            "Interactive Copilot launches with inherited provider env should disable streaming for BYOK compatibility, got {args:?}"
+        );
+    }
+
+    /// Verifies ordinary interactive Copilot sessions keep the CLI streaming
+    /// default when no custom provider is configured.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_interactive_default_provider_keeps_streaming_default() {
+        use crate::test_support::EnvVarGuard;
+
+        let _provider_env = EnvVarGuard::remove("COPILOT_PROVIDER_BASE_URL");
+        let agent = CopilotAgent::new();
+        let temp_home = tempfile::TempDir::new().unwrap();
+        let temp_working = tempfile::TempDir::new().unwrap();
+
+        let config = interactive_copilot_launch_config(temp_home.path(), temp_working.path());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(
+            args.windows(2)
+                .any(|window| window[0] == "--interactive" && window[1] == "Test prompt"),
+            "Interactive Copilot launches should seed the regular TUI with --interactive <prompt>, got {args:?}"
+        );
+        assert!(
+            !args.windows(2).any(|window| window[0] == "--stream" && window[1] == "off"),
+            "Default-provider interactive Copilot launches should keep the CLI streaming default, got {args:?}"
         );
     }
 }

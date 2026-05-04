@@ -1,6 +1,6 @@
 ---
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
-assertion_line: 963
+assertion_line: 1129
 expression: normalized
 ---
   (node:[PID]) ExperimentalWarning: SQLite is an experimental feature and might change at any time
@@ -8,9 +8,9 @@ expression: normalized
   ● I'll create the file first.
 
   ● Create test.txt +1
-
-  ● Created test.txt. I will update it now.
 ▶
+  ● Created test.txt. I will update it now.
+
   ● Edit test.txt +1 -1
 ▶
   ● Done. Created and updated test.txt with content hello copilot.

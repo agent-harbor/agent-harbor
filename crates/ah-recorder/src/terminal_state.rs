@@ -822,9 +822,18 @@ impl TerminalState {
         label.is_some_and(|label| label.starts_with("shim-tool-result-"))
     }
 
+    fn is_copilot_terminal_marker_snapshot_label(label: Option<&str>) -> bool {
+        label.is_some_and(|label| label.starts_with("copilot-terminal-marker-"))
+    }
+
     fn is_completed_codex_tui_tool_marker_line(&self, mem: usize) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::is_completed_codex_tui_tool_marker(content.trim_start())
+    }
+
+    fn is_copilot_native_file_tool_marker_line(&self, mem: usize) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        Self::is_copilot_native_file_tool_marker(content.trim_start())
     }
 
     fn find_completed_codex_tui_tool_marker_forward(
@@ -854,6 +863,35 @@ impl TerminalState {
         (first..=base_mem)
             .rev()
             .find(|mem| self.is_completed_codex_tui_tool_marker_line(*mem))
+    }
+
+    fn find_copilot_native_file_tool_marker_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        for offset in 0..=limit {
+            let mem = base_mem + offset;
+            if mem >= total {
+                break;
+            }
+            if self.is_copilot_native_file_tool_marker_line(mem) {
+                return Some(mem);
+            }
+        }
+        None
+    }
+
+    fn find_copilot_native_file_tool_marker_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem)
+            .rev()
+            .find(|mem| self.is_copilot_native_file_tool_marker_line(*mem))
     }
 
     fn indicator_after_tool_block(&self, marker_mem: usize, total: usize) -> usize {
@@ -985,6 +1023,31 @@ impl TerminalState {
                     .find_completed_codex_tui_tool_marker_forward(base_mem.as_usize(), total, 100)
                     .or_else(|| {
                         self.find_completed_codex_tui_tool_marker_backward(base_mem.as_usize(), 100)
+                    });
+                if let Some(marker_mem) = marker_mem {
+                    let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+            }
+
+            if Self::is_copilot_terminal_marker_snapshot_label(
+                self.snapshots[snap_idx].label.as_deref(),
+            ) {
+                // Copilot native file tools are detected from completed terminal
+                // rows (`● Create/Edit/Delete ... +N`). These snapshots are
+                // emitted immediately after that completed row is processed, so
+                // anchor them to that row instead of letting the generic
+                // forward scan drift across assistant text toward a later tool.
+                let marker_mem = self
+                    .find_copilot_native_file_tool_marker_backward(base_mem.as_usize(), 30)
+                    .or_else(|| {
+                        self.find_copilot_native_file_tool_marker_forward(
+                            base_mem.as_usize(),
+                            total,
+                            5,
+                        )
                     });
                 if let Some(marker_mem) = marker_mem {
                     let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
@@ -2119,6 +2182,50 @@ mod tests {
         );
         assert!(state.has_snapshot_at_line(recorded.line));
         assert!(!state.has_snapshot_at_line(assistant_line));
+    }
+
+    /// Verifies Copilot terminal-marker snapshots stay anchored to the
+    /// completed native file-tool row that triggered them, instead of drifting
+    /// forward to a later tool marker across assistant narration.
+    #[test]
+    fn test_copilot_terminal_marker_snapshot_stays_after_completed_tool() {
+        let mut log = TestLog::new("copilot_terminal_marker_snapshot_stays_after_completed_tool");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data("● Create test.txt +1\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("copilot-terminal-marker-0".to_string()),
+        );
+        state.process_data(b"\r\n");
+        state.process_data("● Created test.txt. I will update it now.\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data("● Edit test.txt +1 -1\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let assistant_line = find_line_containing(&state, "I will update it now");
+        let next_tool_line = find_line_containing(&state, "Edit test.txt");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, assistant={}, next_tool={}, effective={}",
+            recorded.line.as_usize(),
+            assistant_line.as_usize(),
+            next_tool_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, recorded.line);
+        assert!(
+            state
+                .line_content_by_line_index(effective_indicator_line)
+                .is_some_and(|content| content.trim().is_empty())
+        );
+        assert!(effective_indicator_line < assistant_line);
+        assert!(effective_indicator_line < next_tool_line);
+        assert!(state.has_snapshot_at_line(effective_indicator_line));
+        assert!(!state.has_snapshot_at_line(assistant_line));
+        assert!(!state.has_snapshot_at_line(next_tool_line));
     }
 
     /// Verifies ordinary Codex assistant rows are not mistaken for TUI tool

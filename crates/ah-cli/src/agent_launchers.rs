@@ -99,6 +99,19 @@ fn build_no_record_command() -> (String, Vec<String>) {
 
 fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
     let keys: &[&str] = match agent {
+        AgentSoftware::Copilot => &[
+            "COPILOT_PROVIDER_BASE_URL",
+            "COPILOT_PROVIDER_TYPE",
+            "COPILOT_PROVIDER_API_KEY",
+            "COPILOT_PROVIDER_BEARER_TOKEN",
+            "COPILOT_PROVIDER_WIRE_API",
+            "COPILOT_MODEL",
+            "COPILOT_PROVIDER_MODEL_ID",
+            "COPILOT_PROVIDER_WIRE_MODEL",
+            "COPILOT_PROVIDER_MAX_PROMPT_TOKENS",
+            "COPILOT_PROVIDER_MAX_OUTPUT_TOKENS",
+            "COPILOT_ALLOW_ALL",
+        ],
         AgentSoftware::CursorCli => &[
             "CURSOR_API_ENDPOINT",
             "CURSOR_AUTH_TOKEN",
@@ -343,5 +356,25 @@ mod tests {
         let env_vars = recording_env_vars_for_agent(AgentSoftware::Codex);
 
         assert!(env_vars.is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn copilot_recording_forwards_custom_provider_environment() {
+        let _base = EnvGuard::set("COPILOT_PROVIDER_BASE_URL", "http://127.0.0.1:12345/v1");
+        let _kind = EnvGuard::set("COPILOT_PROVIDER_TYPE", "openai");
+        let _key = EnvGuard::set("COPILOT_PROVIDER_API_KEY", "test-key");
+        let _model = EnvGuard::set("COPILOT_MODEL", "gpt-4");
+        let _wire = EnvGuard::set("COPILOT_PROVIDER_WIRE_API", "completions");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::Copilot);
+
+        assert!(
+            env_vars.contains(&"COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:12345/v1".to_string())
+        );
+        assert!(env_vars.contains(&"COPILOT_PROVIDER_TYPE=openai".to_string()));
+        assert!(env_vars.contains(&"COPILOT_PROVIDER_API_KEY=test-key".to_string()));
+        assert!(env_vars.contains(&"COPILOT_MODEL=gpt-4".to_string()));
+        assert!(env_vars.contains(&"COPILOT_PROVIDER_WIRE_API=completions".to_string()));
     }
 }

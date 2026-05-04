@@ -1,5 +1,6 @@
 ---
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
+assertion_line: 993
 expression: normalized
 ---
   (node:[PID]) ExperimentalWarning: SQLite is an experimental feature and might change at any time
@@ -7,11 +8,11 @@ expression: normalized
   ● I'll create the file first.
 
   ● Create test.txt +1
-
+▶
   ● Created test.txt. I will update it now.
 
   ● Edit test.txt +1 -1
-
+▶
   ● Done. Created and updated test.txt with content hello copilot.
 
 
@@ -21,4 +22,24 @@ expression: normalized
   Breakdown by AI model:
    claude-sonnet-4.5        300 in, 150 out, 0 cached
 
-  Scroll: [N]/[N] • Snapshots: [N] • NORMAL
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  Scroll: [N]/[N] • Snapshots: [N] • Last snapshot at line [N] • NORMAL

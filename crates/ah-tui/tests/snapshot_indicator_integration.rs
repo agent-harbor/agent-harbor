@@ -329,6 +329,7 @@ enum ShimTraceValidation {
 #[derive(Clone, Copy)]
 enum RecordingPositionValidation {
     CodexTuiToolBoundaries,
+    CopilotTerminalMarkers,
 }
 
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
@@ -638,7 +639,7 @@ impl TestHarness {
         // Tests choose non-interactive mode explicitly per config so the
         // regular interactive TUI path can be exercised separately from
         // deterministic print/exec paths.
-        let needs_non_interactive = config.force_non_interactive || matches!(agent_cmd, "copilot");
+        let needs_non_interactive = config.force_non_interactive;
         let cwd_str = workspace.to_str().unwrap().to_string();
         let mut args_vec = vec![
             config.agent_cmd.to_string(),
@@ -700,9 +701,14 @@ impl TestHarness {
         }
 
         if let Some(initial_input) = config.initial_recorder_input {
-            program = program
-                .env("AH_RECORD_INITIAL_INPUT", initial_input)
-                .env("AH_RECORD_INITIAL_INPUT_DELAY_MS", "1000");
+            let has_initial_input_delay_override = config
+                .extra_env
+                .iter()
+                .any(|(key, _)| *key == "AH_RECORD_INITIAL_INPUT_DELAY_MS");
+            program = program.env("AH_RECORD_INITIAL_INPUT", initial_input);
+            if !has_initial_input_delay_override {
+                program = program.env("AH_RECORD_INITIAL_INPUT_DELAY_MS", "1000");
+            }
         }
 
         // OpenCode needs ANTHROPIC_BASE_URL pointing to the mock server too
@@ -1208,6 +1214,10 @@ fn is_codex_tui_segment_boundary(line: &str) -> bool {
     line.trim_start().starts_with("• ")
 }
 
+fn is_copilot_tui_segment_boundary(line: &str) -> bool {
+    line.trim_start().starts_with("● ")
+}
+
 fn line_content_for_failure(state: &TerminalState, line: LineIndex) -> String {
     state
         .line_content_by_line_index(line)
@@ -1222,6 +1232,9 @@ fn validate_recording_snapshot_positions(
     match validation {
         RecordingPositionValidation::CodexTuiToolBoundaries => {
             validate_codex_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+        RecordingPositionValidation::CopilotTerminalMarkers => {
+            validate_copilot_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
     }
 }
@@ -1320,6 +1333,99 @@ fn validate_codex_tui_recording_snapshot_positions(
         "Validated Codex TUI recording positions in {} (completed tool boundaries: {})",
         recording_path.display(),
         completed_tool_boundary_count
+    );
+    Ok(())
+}
+
+fn validate_copilot_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let terminal_marker_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| {
+            snapshot
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("copilot-terminal-marker-"))
+        })
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        terminal_marker_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Copilot terminal-marker snapshots in {}, found {}",
+        recording_path.display(),
+        terminal_marker_snapshots.len()
+    );
+
+    let mut completed_marker_count = 0usize;
+    for snapshot in terminal_marker_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let previous_tool_line = find_preceding_line_matching(
+            &state,
+            effective_line,
+            30,
+            TerminalState::is_copilot_native_file_tool_marker,
+        );
+        let next_segment_line = find_following_line_matching(
+            &state,
+            effective_line + 1,
+            30,
+            is_copilot_tui_segment_boundary,
+        );
+
+        let previous_tool_line = previous_tool_line.with_context(|| {
+            format!(
+                "Copilot snapshot {:?} did not render after a nearby completed native file-tool marker; raw line {}, effective line {} ({:?})",
+                snapshot.label, snapshot.line, effective_line, effective_content
+            )
+        })?;
+        anyhow::ensure!(
+            effective_line > previous_tool_line,
+            "Copilot snapshot {:?} should render after native file-tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            next_segment_line.is_some(),
+            "Copilot snapshot {:?} is not followed by a Copilot segment boundary near line {}; completed marker line {} ({:?}), effective line content {:?}",
+            snapshot.label,
+            effective_line,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_content
+        );
+        anyhow::ensure!(
+            effective_content.trim().is_empty(),
+            "Copilot snapshot {:?} should render on the separator after a completed file-tool row; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_marker_count += 1;
+    }
+
+    anyhow::ensure!(
+        completed_marker_count >= expected_min_snapshots,
+        "Copilot recording {} validated only {} of {} required completed-tool snapshot boundaries",
+        recording_path.display(),
+        completed_marker_count,
+        expected_min_snapshots
+    );
+
+    eprintln!(
+        "Validated Copilot recording positions in {} (completed native file-tool boundaries: {})",
+        recording_path.display(),
+        completed_marker_count
     );
     Ok(())
 }
@@ -1479,8 +1585,8 @@ fn copilot_config() -> AgentTestConfig {
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
-        recording_position_validation: None,
-        force_non_interactive: false,
+        recording_position_validation: Some(RecordingPositionValidation::CopilotTerminalMarkers),
+        force_non_interactive: true,
         skip_reason: None,
     }
 }
