@@ -747,6 +747,7 @@ impl TerminalState {
     ///   command, patch, MCP, plan, image, and multi-agent tool activity
     /// - `● Create/Edit <path> +N [-M]` and `● <command> (shell)` —
     ///   GitHub Copilot CLI tool rows
+    /// - `✓ WriteFile ...` / `✓ Edit ...` and related Gemini CLI tool rows
     /// - `developer__*:` and `─── <tool> | developer ...` — Goose developer
     ///   tool rows
     ///
@@ -761,6 +762,7 @@ impl TerminalState {
             || trimmed.starts_with("collab: ") // Codex collaboration/sub-agent block
             || Self::is_codex_tui_tool_marker(trimmed)
             || Self::is_copilot_tool_marker(trimmed)
+            || Self::is_gemini_tui_tool_marker(trimmed)
             || Self::is_goose_developer_tool_marker(trimmed)
             || Self::is_goose_text_tool_header_marker(trimmed)
     }
@@ -808,6 +810,50 @@ impl TerminalState {
         EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
     }
 
+    pub fn is_completed_gemini_tui_tool_marker(line: &str) -> bool {
+        let trimmed = Self::trim_gemini_tui_tool_cell_prefix(line);
+        let Some(rest) = trimmed.strip_prefix('\u{2713}') else {
+            return false;
+        };
+        Self::is_gemini_tui_tool_name(rest.trim_start())
+    }
+
+    fn is_active_gemini_tui_tool_marker(line: &str) -> bool {
+        let trimmed = Self::trim_gemini_tui_tool_cell_prefix(line);
+        let Some(rest) = trimmed
+            .strip_prefix('\u{22B7}')
+            .or_else(|| trimmed.strip_prefix('o'))
+            .or_else(|| trimmed.strip_prefix('?'))
+        else {
+            return false;
+        };
+        Self::is_gemini_tui_tool_name(rest.trim_start())
+    }
+
+    fn is_gemini_tui_tool_marker(line: &str) -> bool {
+        Self::is_completed_gemini_tui_tool_marker(line)
+            || Self::is_active_gemini_tui_tool_marker(line)
+    }
+
+    fn trim_gemini_tui_tool_cell_prefix(line: &str) -> &str {
+        line.trim_start()
+            .trim_start_matches(['\u{2502}', '\u{2503}', '\u{2551}'])
+            .trim_start()
+    }
+
+    fn is_gemini_tui_tool_name(rest: &str) -> bool {
+        const EXACT_LABELS: &[&str] = &["Shell"];
+        const PREFIX_LABELS: &[&str] = &[
+            "Edit ",
+            "FindFiles ",
+            "ReadFile ",
+            "Shell Command ",
+            "WriteFile ",
+        ];
+
+        EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+    }
+
     fn is_active_codex_tui_tool_marker(line: &str) -> bool {
         let Some(rest) = Self::codex_tui_marker_label(line.trim_start()) else {
             return false;
@@ -834,6 +880,11 @@ impl TerminalState {
     fn is_copilot_native_file_tool_marker_line(&self, mem: usize) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::is_copilot_native_file_tool_marker(content.trim_start())
+    }
+
+    fn is_completed_gemini_tui_tool_marker_line(&self, mem: usize) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        Self::is_completed_gemini_tui_tool_marker(content.trim_start())
     }
 
     fn find_completed_codex_tui_tool_marker_forward(
@@ -863,6 +914,35 @@ impl TerminalState {
         (first..=base_mem)
             .rev()
             .find(|mem| self.is_completed_codex_tui_tool_marker_line(*mem))
+    }
+
+    fn find_completed_gemini_tui_tool_marker_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        for offset in 0..=limit {
+            let mem = base_mem + offset;
+            if mem >= total {
+                break;
+            }
+            if self.is_completed_gemini_tui_tool_marker_line(mem) {
+                return Some(mem);
+            }
+        }
+        None
+    }
+
+    fn find_completed_gemini_tui_tool_marker_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem)
+            .rev()
+            .find(|mem| self.is_completed_gemini_tui_tool_marker_line(*mem))
     }
 
     fn find_copilot_native_file_tool_marker_forward(
@@ -1023,6 +1103,26 @@ impl TerminalState {
                     .find_completed_codex_tui_tool_marker_forward(base_mem.as_usize(), total, 100)
                     .or_else(|| {
                         self.find_completed_codex_tui_tool_marker_backward(base_mem.as_usize(), 100)
+                    });
+                if let Some(marker_mem) = marker_mem {
+                    let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+
+                // Gemini's regular TUI also redraws completed tool rows in a
+                // stable transcript (`✓ WriteFile ...`, `✓ Edit ...`). Native
+                // GenerateContent ToolResult notifications can arrive while
+                // the cursor is still near the composer/status chrome, so
+                // anchor to the completed visible tool row when it is present.
+                let marker_mem = self
+                    .find_completed_gemini_tui_tool_marker_forward(base_mem.as_usize(), total, 100)
+                    .or_else(|| {
+                        self.find_completed_gemini_tui_tool_marker_backward(
+                            base_mem.as_usize(),
+                            100,
+                        )
                     });
                 if let Some(marker_mem) = marker_mem {
                     let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
@@ -2072,6 +2172,78 @@ mod tests {
         ));
 
         assert_eq!(effective_indicator_line, recorded.line);
+        assert!(!state.has_snapshot_at_line(active_marker_line));
+    }
+
+    /// Verifies Gemini ToolResult snapshots anchor after completed Gemini TUI
+    /// file-tool rows instead of staying on composer/status chrome.
+    #[test]
+    fn test_tool_result_indicator_snaps_after_gemini_tui_tool_block() {
+        let mut log = TestLog::new("tool_result_indicator_snaps_after_gemini_tui_tool_block");
+        let mut state = TerminalState::new_with_scrollback(16, 100, 100);
+
+        state.process_data(b"  Authenticated with gemini-api-key /auth\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-gemini-write-test".to_string()),
+        );
+        state.process_data("\u{2713} WriteFile Writing to test.txt\r\n".as_bytes());
+        state.process_data("  \u{2502} + hello\r\n".as_bytes());
+        state.process_data("  \u{2570} Created test.txt\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data(b"Done. Created test.txt with content hello.\r\n");
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
+        let expected_indicator_line = LineIndex(marker_line.as_usize() + 3);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
+    /// Verifies Gemini ToolResult anchoring rejects active tool rows; an
+    /// executing row can mark the next boundary but is not a completed block
+    /// for the protocol result that just arrived.
+    #[test]
+    fn test_tool_result_indicator_does_not_anchor_after_active_gemini_tui_marker() {
+        let mut log =
+            TestLog::new("tool_result_indicator_does_not_anchor_after_active_gemini_tui_marker");
+        let mut state = TerminalState::new_with_scrollback(10, 100, 100);
+
+        state.process_data(b"  Authenticated with gemini-api-key /auth\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-gemini-running-test".to_string()),
+        );
+        state.process_data(b"\r\n");
+        state.process_data("\u{22B7} WriteFile Writing to test.txt\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let active_marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
+        let expected_indicator_line = LineIndex(active_marker_line.as_usize() - 1);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, active_marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            active_marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
         assert!(!state.has_snapshot_at_line(active_marker_line));
     }
 

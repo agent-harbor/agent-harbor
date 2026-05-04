@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Codex regular TUI is complete; Copilot regular TUI is blocked on deterministic prompt submission in Copilot CLI 1.0.21; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock.
+  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Codex and Gemini regular TUIs are complete; Copilot regular TUI is blocked on deterministic prompt submission in Copilot CLI 1.0.21; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock.
   :last_updated: 2026-05-04
   :current_milestone: M13
   :END:
@@ -988,7 +988,7 @@
     - [X] Recognize Claude Code, OpenCode, Codex non-interactive, Qwen
           non-interactive, Gemini native tool-result completions,
           Copilot native file-tool rows, Goose
-          =developer__*:= / text headers, and known regular Codex TUI
+          =developer__*:= / text headers, and known regular Codex/Gemini TUI
           tool/activity marker families
     - [X] Keep ordinary Codex assistant bullet rows from matching tool markers
     - [X] Implement Goose =developer__*:= and text-header marker support
@@ -1044,6 +1044,12 @@
       status: completed
       location: crates/ah-tui/tests/snapshot_indicator_integration.rs
       note: Verified Gemini CLI 0.33.0 non-interactive =--prompt= path against the mock Gemini GenerateContent API.
+
+    - test_name: e2e_session_viewer_snapshot_indicators_gemini_tui
+      description: E2E test that the regular interactive Gemini TUI creates snapshot indicators after native file-tool completions
+      status: completed
+      location: crates/ah-tui/tests/snapshot_indicator_integration.rs
+      note: Verified Gemini CLI 0.33.0 interactive =--prompt-interactive= path against the mock Gemini GenerateContent API with AHR replay placement validation.
 
     - test_name: e2e_session_viewer_click_to_fork
       description: E2E test that clicking snapshot indicator triggers fork workflow
@@ -1537,6 +1543,64 @@
        =webui/app/src/viewmodel/sub-agent-card-vm.ts= on existing union
        mismatches for =thought=, =tool_use=, and =tool_result=. Hook-generated
        unrelated edits were restored.)
+
+**** 2026-05-04 Gemini Interactive TUI Milestone Verification
+     Gemini CLI 0.33.0 is now verified for both the existing
+     non-interactive =gemini --prompt= path and the regular interactive
+     =gemini --prompt-interactive= TUI path against the mock native Gemini
+     GenerateContent API. This milestone preserves the non-interactive
+     =snapshot_indicator_gemini= coverage and adds the separate
+     =snapshot_indicator_gemini_tui= E2E.
+
+     Implementation status:
+     - =gemini_config()= remains explicitly non-interactive and still uses
+       tool-result trace validation for the native =functionResponse=
+       completion boundary.
+     - =gemini_tui_config()= launches the regular Gemini TUI with
+       =--prompt-interactive=, stops after the expected ToolResult snapshot,
+       and records an AHR file for replay-based placement assertions.
+     - The test harness pre-seeds a temporary Gemini =trustedFolders.json= and
+       forwards =GEMINI_CLI_TRUSTED_FOLDERS_PATH= so the live TUI exercises
+       the prompted agent session rather than a first-run workspace trust
+       dialog.
+     - =crates/ah-agents/src/gemini.rs= now writes
+       =security.auth.selectedType= for API-key session homes when an API key
+       is configured or inherited, while preserving an existing configured
+       auth selection. This lets the interactive TUI authenticate without a
+       manual auth-method picker.
+     - =TerminalState= recognizes completed Gemini TUI tool rows such as
+       bordered =✓ WriteFile ...= / =✓ Edit ...= cells and active Gemini tool
+       rows as marker families. Protocol ToolResult snapshots anchor after
+       nearby completed Gemini tool blocks, not on composer/status chrome or
+       active rows.
+     - =snapshot_indicator_gemini_tui= validates exactly the same
+       ToolResult expected-event path as non-interactive Gemini, then replays
+       the AHR recording to prove the visible gutter indicator lands after a
+       completed Gemini file-tool block.
+
+     Known limitations:
+     - The live TUI E2E uses deterministic mock Gemini GenerateContent traffic,
+       not a real remote model session.
+     - The current Gemini TUI scenario exercises one native =write_file=
+       operation. Marker parsing is generalized for =WriteFile=, =Edit=,
+       =ReadFile=, =FindFiles=, and shell rows, but this milestone's live TUI
+       E2E proves one modifying file-tool boundary.
+     - Full =just test-rust= was not run for this milestone.
+
+     Verification commands:
+     - =gemini --version && gemini --help= (passed; Gemini CLI =0.33.0=,
+       confirmed =--prompt= and =--prompt-interactive=)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed; existing macOS SDK warning)
+     - =just test-rust-package ah-recorder gemini_tui --no-capture= (2 passed)
+     - =just test-rust-package ah-agents gemini --no-capture= (42 passed)
+     - =just test-rust-package llm-api-proxy gemini --no-capture= (9 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration gemini_tool_result_trace_log --no-capture= (4 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini --no-capture= (passed; also ran and passed =snapshot_indicator_gemini_tui= due substring filtering)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_gemini_tui --no-capture= (passed with 1 ToolResult snapshot and Gemini TUI AHR recording-position validation)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed; existing macOS SDK/sqlx warnings only)
+     - =prek run --files crates/ah-agents/src/gemini.rs crates/ah-recorder/src/terminal_state.rs crates/ah-tui/tests/snapshot_indicator_integration.rs specs/Public/3rd-Party-Agent-Snapshots-Support.plan.org= (passed after temporarily staging those files because the SPDX hook compares the worktree to the index; files were unstaged again afterward)
 
 **** 2026-05-03 Cursor Milestone Verification
      Cursor Agent CLI 2026.02.27-e7d2ef6 is now verified for deterministic

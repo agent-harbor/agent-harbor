@@ -170,7 +170,12 @@ impl GeminiAgent {
     /// - UI tips
     ///
     /// This is useful for automated/unattended agent execution.
-    async fn setup_onboarding_skip(&self, home_dir: &Path, _working_dir: &Path) -> AgentResult<()> {
+    async fn setup_onboarding_skip(
+        &self,
+        home_dir: &Path,
+        _working_dir: &Path,
+        default_auth_type: Option<&str>,
+    ) -> AgentResult<()> {
         let config_dir = self.config_dir(home_dir);
 
         // Create config directory if it doesn't exist
@@ -225,6 +230,27 @@ impl GeminiAgent {
                     } else {
                         // Insert new top-level key
                         map.insert(key, value);
+                    }
+                }
+            }
+
+            if let Some(auth_type) = default_auth_type {
+                let security =
+                    map.entry("security".to_string()).or_insert_with(|| serde_json::json!({}));
+                if !security.is_object() {
+                    *security = serde_json::json!({});
+                }
+                if let Some(security_obj) = security.as_object_mut() {
+                    let auth = security_obj
+                        .entry("auth".to_string())
+                        .or_insert_with(|| serde_json::json!({}));
+                    if !auth.is_object() {
+                        *auth = serde_json::json!({});
+                    }
+                    if let Some(auth_obj) = auth.as_object_mut() {
+                        auth_obj
+                            .entry("selectedType".to_string())
+                            .or_insert_with(|| serde_json::Value::String(auth_type.to_string()));
                     }
                 }
             }
@@ -518,7 +544,15 @@ impl AgentExecutor for GeminiAgent {
                 "Creating Gemini configuration to skip onboarding in {:?}",
                 config.home_dir
             );
-            self.setup_onboarding_skip(&config.home_dir, &config.working_dir).await?;
+            let default_auth_type = if config.api_key.is_some() || env_gemini_key.is_some() {
+                Some("gemini-api-key")
+            } else if env_google_key.is_some() {
+                Some("vertex-ai")
+            } else {
+                None
+            };
+            self.setup_onboarding_skip(&config.home_dir, &config.working_dir, default_auth_type)
+                .await?;
         }
 
         // Configure MCP servers if specified
@@ -1935,6 +1969,66 @@ mod tests {
             args_vec.get(prompt_flag + 1).map(String::as_str),
             Some("test prompt")
         );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_selects_gemini_api_key_auth_when_api_key_is_configured() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .api_key("test-key")
+            .copy_credentials(false);
+
+        let _cmd = agent.prepare_launch(config).await.unwrap();
+
+        let settings_path = home_dir.join(".gemini").join("settings.json");
+        let settings: serde_json::Value =
+            serde_json::from_str(&tokio::fs::read_to_string(&settings_path).await.unwrap())
+                .unwrap();
+
+        assert_eq!(
+            settings["security"]["auth"]["selectedType"],
+            "gemini-api-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_prepare_launch_preserves_existing_gemini_auth_selection() {
+        let agent = GeminiAgent::new();
+        let temp_dir = tempfile::tempdir().unwrap();
+        let home_dir = temp_dir.path();
+        let gemini_dir = home_dir.join(".gemini");
+        tokio::fs::create_dir_all(&gemini_dir).await.unwrap();
+        tokio::fs::write(
+            gemini_dir.join("settings.json"),
+            serde_json::to_string_pretty(&serde_json::json!({
+                "security": {
+                    "auth": {
+                        "selectedType": "vertex-ai"
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let config = AgentLaunchConfig::new(home_dir)
+            .working_dir(temp_dir.path())
+            .api_key("test-key")
+            .copy_credentials(false);
+
+        let _cmd = agent.prepare_launch(config).await.unwrap();
+
+        let settings: serde_json::Value = serde_json::from_str(
+            &tokio::fs::read_to_string(gemini_dir.join("settings.json")).await.unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(settings["security"]["auth"]["selectedType"], "vertex-ai");
     }
 
     /// Verifies prepare_launch includes --allowed-mcp-server-names flag.

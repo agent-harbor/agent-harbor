@@ -330,6 +330,7 @@ enum ShimTraceValidation {
 enum RecordingPositionValidation {
     CodexTuiToolBoundaries,
     CopilotTerminalMarkers,
+    GeminiTuiToolBoundaries,
 }
 
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
@@ -501,6 +502,27 @@ impl TestHarness {
         let agent_cmd = config.agent_cmd;
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
+        let gemini_trusted_folders_path = if agent_cmd == "gemini" {
+            // Gemini's interactive TUI asks for workspace trust before it will
+            // execute `--prompt-interactive`. Seed the same trust file the CLI
+            // writes after accepting the prompt so the test exercises the agent
+            // session instead of a first-run safety dialog.
+            let gemini_dir = temp_canonical.join(".gemini");
+            std::fs::create_dir_all(&gemini_dir)?;
+            let trusted_folders_path = gemini_dir.join("trustedFolders.json");
+            let mut trusted_folders = serde_json::Map::new();
+            trusted_folders.insert(
+                workspace.to_string_lossy().into_owned(),
+                serde_json::Value::String("TRUST_FOLDER".to_string()),
+            );
+            std::fs::write(
+                &trusted_folders_path,
+                serde_json::to_string_pretty(&serde_json::Value::Object(trusted_folders))?,
+            )?;
+            Some(trusted_folders_path)
+        } else {
+            None
+        };
         if snapshot_name == "codex" {
             // Keep the workspace hook installed for Codex versions that still
             // honor PostToolUse hooks, but do not make the regression depend on
@@ -693,6 +715,10 @@ impl TestHarness {
         if let Some(recording_path) = &recording_path {
             program = program.env("AH_RECORD_OUT_FILE", recording_path.to_str().unwrap());
             eprintln!("AHR recording path: {}", recording_path.display());
+        }
+
+        if let Some(path) = &gemini_trusted_folders_path {
+            program = program.env("GEMINI_CLI_TRUSTED_FOLDERS_PATH", path.to_str().unwrap());
         }
 
         // Add agent-specific extra env vars
@@ -1224,6 +1250,21 @@ fn line_content_for_failure(state: &TerminalState, line: LineIndex) -> String {
         .unwrap_or_else(|| "<line not retained in recording>".to_string())
 }
 
+fn terminal_lines_for_failure(state: &TerminalState, center: LineIndex, radius: usize) -> String {
+    let start = center.as_usize().saturating_sub(radius);
+    let end = center
+        .as_usize()
+        .saturating_add(radius)
+        .min(state.total_output_lines().saturating_sub(1));
+    let mut lines = Vec::new();
+    for idx in start..=end {
+        let line = LineIndex(idx);
+        let content = line_content_for_failure(state, line);
+        lines.push(format!("{idx:>5}: {content:?}"));
+    }
+    lines.join("\n")
+}
+
 fn validate_recording_snapshot_positions(
     recording_path: &Path,
     expected_min_snapshots: usize,
@@ -1235,6 +1276,9 @@ fn validate_recording_snapshot_positions(
         }
         RecordingPositionValidation::CopilotTerminalMarkers => {
             validate_copilot_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+        RecordingPositionValidation::GeminiTuiToolBoundaries => {
+            validate_gemini_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
     }
 }
@@ -1430,6 +1474,98 @@ fn validate_copilot_recording_snapshot_positions(
     Ok(())
 }
 
+fn validate_gemini_tui_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let tool_result_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| {
+            snapshot
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("shim-tool-result-"))
+        })
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        tool_result_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Gemini TUI ToolResult snapshots in {}, found {}",
+        recording_path.display(),
+        tool_result_snapshots.len()
+    );
+
+    let mut completed_tool_boundary_count = 0usize;
+    for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let previous_tool_line = find_preceding_line_matching(
+            &state,
+            effective_line,
+            100,
+            TerminalState::is_completed_gemini_tui_tool_marker,
+        );
+
+        let previous_tool_line = previous_tool_line.with_context(|| {
+            format!(
+                "Gemini TUI snapshot {:?} did not render after a nearby completed tool marker; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                snapshot.label,
+                snapshot.line,
+                effective_line,
+                effective_content,
+                terminal_lines_for_failure(&state, effective_line, 30)
+            )
+        })?;
+        anyhow::ensure!(
+            effective_line > previous_tool_line,
+            "Gemini TUI snapshot {:?} should render after completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            effective_line.as_usize().saturating_sub(previous_tool_line.as_usize()) <= 20,
+            "Gemini TUI snapshot {:?} drifted too far from completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            effective_content.trim().is_empty(),
+            "Gemini TUI snapshot {:?} should render on the separator after a completed tool block; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_tool_boundary_count += 1;
+    }
+
+    anyhow::ensure!(
+        completed_tool_boundary_count >= expected_min_snapshots,
+        "Gemini TUI recording {} validated only {} of {} required completed-tool snapshot boundaries",
+        recording_path.display(),
+        completed_tool_boundary_count,
+        expected_min_snapshots
+    );
+
+    eprintln!(
+        "Validated Gemini TUI recording positions in {} (completed tool boundaries: {})",
+        recording_path.display(),
+        completed_tool_boundary_count
+    );
+    Ok(())
+}
+
 // ── Agent configurations ───────────────────────────────────────────────
 
 fn claude_config() -> AgentTestConfig {
@@ -1616,6 +1752,41 @@ fn gemini_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: None,
         force_non_interactive: true,
+        skip_reason: None,
+    }
+}
+
+fn gemini_tui_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "gemini",
+        snapshot_name: "gemini_tui",
+        agent_binary: "gemini",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/gemini_all_events.yaml",
+        mock_agent_type: "gemini",
+        // Regular Gemini TUI uses the same native GenerateContent API as
+        // headless `gemini --prompt`; `--prompt-interactive` executes the
+        // provided prompt and keeps the TUI open.
+        api_base_env: "GOOGLE_GEMINI_BASE_URL",
+        api_base_path_suffix: "",
+        api_key_env: "GEMINI_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![
+            // Give the TUI a short window to redraw the completed tool block
+            // before the protocol ToolResult snapshot is recorded.
+            ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "6000"),
+        ],
+        model: Some("gemini-2.5-flash"),
+        expected_min_snapshots: 1,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: true,
+        settle_after_expected_snapshots_ms: 3_000,
+        initial_recorder_input: None,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: Some(RecordingPositionValidation::GeminiTuiToolBoundaries),
+        force_non_interactive: false,
         skip_reason: None,
     }
 }
@@ -2781,6 +2952,16 @@ async fn snapshot_indicator_gemini() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(gemini_config()).await
+}
+
+/// Snapshot indicators with the regular interactive Gemini TUI via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_gemini_tui() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _gemini = skip_if_missing!("gemini");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(gemini_tui_config()).await
 }
 
 /// Snapshot indicators with Cursor CLI via mock LLM.
