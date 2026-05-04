@@ -2606,17 +2606,23 @@ fn amp_config() -> AgentTestConfig {
         recording_position_validation: None,
         force_non_interactive: false,
         // Amp uses AMP_URL to connect to the Amp *service* (not an LLM API).
-        // Local CLI probing with Amp 0.0.1775693160-g23ecff showed the first
-        // redirected request is `POST /api/internal?getUserInfo` with
+        // Local CLI probing with Amp 0.0.1775693160-g23ecff (released
+        // 2026-04-09T00:09:38.630Z) still shows execute mode and stdin-seeded
+        // interactive mode first call `POST /api/internal?getUserInfo` with
         // `{"method":"getUserInfo","params":{}}`, before any model/tool
-        // traffic. That service protocol is not OpenAI/Anthropic-compatible,
-        // and the documented CLI/env surface does not expose an underlying
-        // provider base URL for the mock LLM server.
+        // traffic. Setting OPENAI_BASE_URL and ANTHROPIC_BASE_URL does not
+        // change that first request. The documented CLI/env surface exposes
+        // AMP_URL, AMP_API_KEY, AMP_LOG_LEVEL, AMP_LOG_FILE, and
+        // AMP_SETTINGS_FILE, but no underlying provider base URL for the mock
+        // LLM server.
         skip_reason: Some(
             "Amp 0.0.1775693160-g23ecff uses AMP_URL for its own service protocol \
-             (observed POST /api/internal?getUserInfo), not for an OpenAI or \
-             Anthropic-compatible LLM endpoint. No documented env var redirects \
-             underlying model traffic to the mock server.",
+             (execute and stdin-seeded interactive modes both start with \
+             POST /api/internal?getUserInfo), not for an OpenAI or \
+             Anthropic-compatible LLM endpoint. OPENAI_BASE_URL and \
+             ANTHROPIC_BASE_URL do not redirect this startup flow, and no \
+             documented env var redirects underlying model traffic to the mock \
+             server.",
         ),
     }
 }
