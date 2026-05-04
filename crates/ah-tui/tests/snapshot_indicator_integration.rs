@@ -332,6 +332,7 @@ enum RecordingPositionValidation {
     CopilotTerminalMarkers,
     GeminiTuiToolBoundaries,
     GooseTuiToolBoundaries,
+    OpenCodeToolBoundaries,
     QwenTuiToolBoundaries,
 }
 
@@ -1419,6 +1420,32 @@ fn is_goose_tui_operation_start(line: &str) -> bool {
     TerminalState::is_goose_text_tool_header_marker(line)
 }
 
+fn is_unstructured_hook_snapshot_label(label: Option<&str>) -> bool {
+    let Some(label) = label else {
+        return false;
+    };
+    let bytes = label.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+
+    for (idx, byte) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if *byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_opencode_hook_snapshot_label(label: Option<&str>) -> bool {
+    is_unstructured_hook_snapshot_label(label)
+        || label.is_some_and(|label| label.starts_with("shim-tool-result-"))
+}
+
 fn goose_terminal_marker_label_ordinal(label: Option<&str>) -> Option<usize> {
     let rest = label?.strip_prefix("goose-terminal-marker-")?;
     let (ordinal, snapshot_id) = rest.split_once('-')?;
@@ -1507,6 +1534,9 @@ fn validate_recording_snapshot_positions(
         }
         RecordingPositionValidation::GooseTuiToolBoundaries => {
             validate_goose_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+        RecordingPositionValidation::OpenCodeToolBoundaries => {
+            validate_opencode_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
         RecordingPositionValidation::QwenTuiToolBoundaries => {
             validate_qwen_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
@@ -1926,6 +1956,105 @@ fn validate_goose_tui_recording_snapshot_positions(
 
     eprintln!(
         "Validated Goose TUI recording positions in {} (completed tool boundaries: {})",
+        recording_path.display(),
+        completed_tool_boundary_count
+    );
+    Ok(())
+}
+
+fn validate_opencode_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let hook_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| is_opencode_hook_snapshot_label(snapshot.label.as_deref()))
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        hook_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed OpenCode hook snapshots in {}, found {}",
+        recording_path.display(),
+        hook_snapshots.len()
+    );
+
+    let mut completed_tool_boundary_count = 0usize;
+    for snapshot in hook_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let previous_tool_line = find_preceding_line_matching(
+            &state,
+            effective_line,
+            state.total_output_lines(),
+            TerminalState::is_opencode_tool_marker,
+        );
+
+        let previous_tool_line = previous_tool_line.with_context(|| {
+            format!(
+                "OpenCode snapshot {:?} did not render after a completed tool row; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                snapshot.label,
+                snapshot.line,
+                effective_line,
+                effective_content,
+                terminal_lines_for_failure(&state, effective_line, 30)
+            )
+        })?;
+
+        let next_operation_line = find_following_line_matching(
+            &state,
+            previous_tool_line + 1,
+            state.total_output_lines(),
+            TerminalState::is_opencode_tool_marker,
+        );
+
+        anyhow::ensure!(
+            effective_line > previous_tool_line,
+            "OpenCode snapshot {:?} should render after tool row at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        if let Some(next_operation_line) = next_operation_line {
+            anyhow::ensure!(
+                effective_line < next_operation_line,
+                "OpenCode snapshot {:?} should render before the next tool operation starts at line {} ({:?}); completed tool line {} ({:?}), effective line {} ({:?}), raw line {}",
+                snapshot.label,
+                next_operation_line,
+                line_content_for_failure(&state, next_operation_line),
+                previous_tool_line,
+                line_content_for_failure(&state, previous_tool_line),
+                effective_line,
+                effective_content,
+                snapshot.line
+            );
+        }
+        anyhow::ensure!(
+            TerminalState::is_tui_empty_decorated_separator(&effective_content),
+            "OpenCode snapshot {:?} should render on the separator after a tool block; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_tool_boundary_count += 1;
+    }
+
+    anyhow::ensure!(
+        completed_tool_boundary_count >= expected_min_snapshots,
+        "OpenCode recording {} validated only {} of {} required completed-tool snapshot boundaries",
+        recording_path.display(),
+        completed_tool_boundary_count,
+        expected_min_snapshots
+    );
+
+    eprintln!(
+        "Validated OpenCode recording positions in {} (completed tool boundaries: {})",
         recording_path.display(),
         completed_tool_boundary_count
     );
@@ -2471,19 +2600,63 @@ fn opencode_config() -> AgentTestConfig {
             // ANTHROPIC_BASE_URL is set dynamically in start_agent
             ("OPENCODE_API_KEY", "test-key-main_agent"),
             ("ANTHROPIC_API_KEY", "test-key-main_agent"),
+            ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true"),
+            (
+                "OPENCODE_PERMISSION",
+                r#"{"read":"allow","edit":"allow","bash":"allow","grep":"allow","glob":"allow","list":"allow","task":"allow","todowrite":"allow","todoread":"allow"}"#,
+            ),
         ],
         // OpenCode needs explicit model selection to use the OpenAI provider
         // with the mock server. The format is "provider/model".
         model: Some("openai/gpt-4o"),
         expected_min_snapshots: 8,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
-        stop_after_expected_snapshots: false,
-        settle_after_expected_snapshots_ms: 2_000,
+        stop_after_expected_snapshots: true,
+        settle_after_expected_snapshots_ms: 4_000,
         initial_recorder_input: None,
         shim_trace_validation: None,
-        recording_position_validation: None,
+        recording_position_validation: Some(RecordingPositionValidation::OpenCodeToolBoundaries),
+        force_non_interactive: true,
+        skip_reason: None,
+    }
+}
+
+fn opencode_tui_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "opencode",
+        snapshot_name: "opencode_tui",
+        agent_binary: "opencode",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/opencode_all_events.yaml",
+        mock_agent_type: "opencode",
+        // Regular OpenCode TUI uses the same OpenAI Responses endpoint as
+        // `opencode run`; the launcher switches away from the `run`
+        // subcommand when non-interactive mode is not forced.
+        api_base_env: "OPENAI_BASE_URL",
+        api_base_path_suffix: "/v1",
+        api_key_env: "OPENAI_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![
+            ("OPENCODE_API_KEY", "test-key-main_agent"),
+            ("ANTHROPIC_API_KEY", "test-key-main_agent"),
+            ("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true"),
+            (
+                "OPENCODE_PERMISSION",
+                r#"{"read":"allow","edit":"allow","bash":"allow","grep":"allow","glob":"allow","list":"allow","task":"allow","todowrite":"allow","todoread":"allow"}"#,
+            ),
+        ],
+        model: Some("openai/gpt-4o"),
+        expected_min_snapshots: 8,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: true,
+        settle_after_expected_snapshots_ms: 4_000,
+        initial_recorder_input: None,
+        shim_trace_validation: None,
+        recording_position_validation: Some(RecordingPositionValidation::OpenCodeToolBoundaries),
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -3682,6 +3855,16 @@ async fn snapshot_indicator_opencode() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(opencode_config()).await
+}
+
+/// Snapshot indicators with the regular interactive OpenCode TUI via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_opencode_tui() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _opencode = skip_if_missing!("opencode");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(opencode_tui_config()).await
 }
 
 /// Snapshot indicators with Qwen via mock LLM.

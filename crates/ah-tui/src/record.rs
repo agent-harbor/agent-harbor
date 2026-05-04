@@ -1696,32 +1696,43 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
         };
 
-    // Propagate AH_CMDTRACE_SOCKET and AH_CMDTRACE_ENABLED to child
-    // processes so the shim knows where to send events.
-    pty_config.env_vars.push((
-        "AH_CMDTRACE_SOCKET".into(),
-        cmdtrace_socket_path.to_string_lossy().into_owned(),
-    ));
-    pty_config.env_vars.push(("AH_CMDTRACE_ENABLED".into(), "1".into()));
+    let inject_command_trace_shim = !args.hooks_available || args.agent_activity_ui;
+    if inject_command_trace_shim {
+        // Propagate AH_CMDTRACE_SOCKET and AH_CMDTRACE_ENABLED to child
+        // processes so the shim knows where to send events.
+        pty_config.env_vars.push((
+            "AH_CMDTRACE_SOCKET".into(),
+            cmdtrace_socket_path.to_string_lossy().into_owned(),
+        ));
+        pty_config.env_vars.push(("AH_CMDTRACE_ENABLED".into(), "1".into()));
+        if env::var_os("AH_CMDTRACE_LOG").is_none() {
+            pty_config.env_vars.push(("AH_CMDTRACE_LOG".into(), "0".into()));
+        }
+        if env::var_os("STACKABLE_HOOKS_LOG").is_none() {
+            pty_config.env_vars.push(("STACKABLE_HOOKS_LOG".into(), "0".into()));
+        }
 
-    // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
-    // shim is loaded into agent child processes. This is a no-op if the
-    // shim binary is not found (e.g. not built).
-    if let Some(shim_lib) = find_command_trace_shim_lib() {
-        let preload_var = if cfg!(target_os = "macos") {
-            "DYLD_INSERT_LIBRARIES"
+        // Inject the shim library (LD_PRELOAD / DYLD_INSERT_LIBRARIES) so the
+        // shim is loaded into agent child processes. This is a no-op if the
+        // shim binary is not found (e.g. not built).
+        if let Some(shim_lib) = find_command_trace_shim_lib() {
+            let preload_var = if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
+            } else {
+                "LD_PRELOAD"
+            };
+            let merged = prepend_preload_path(preload_var, &shim_lib);
+            pty_config.env_vars.push((preload_var.into(), merged));
+            debug!(
+                shim = %shim_lib.display(),
+                preload_var,
+                "Injecting command trace shim for child processes"
+            );
         } else {
-            "LD_PRELOAD"
-        };
-        let merged = prepend_preload_path(preload_var, &shim_lib);
-        pty_config.env_vars.push((preload_var.into(), merged));
-        debug!(
-            shim = %shim_lib.display(),
-            preload_var,
-            "Injecting command trace shim for child processes"
-        );
+            debug!("Command trace shim library not found; shim injection skipped");
+        }
     } else {
-        debug!("Command trace shim library not found; shim injection skipped");
+        debug!("Native snapshot hooks available; command trace shim injection skipped");
     }
 
     // Forward CommandEnd events from the bridge to the main event loop via

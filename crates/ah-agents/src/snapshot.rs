@@ -6,9 +6,20 @@
 /// Build a snapshot command string with recorder socket parameter if available
 pub fn build_snapshot_command(base_command: &str) -> String {
     if let Ok(recorder_socket) = std::env::var("AH_RECORDER_IPC_SOCKET") {
-        format!("{} --recorder-socket {}", base_command, recorder_socket)
+        append_arg_before_stderr_redirection(
+            base_command,
+            &format!("--recorder-socket {}", recorder_socket),
+        )
     } else {
         base_command.to_string()
+    }
+}
+
+pub fn append_arg_before_stderr_redirection(command: &str, arg: &str) -> String {
+    if let Some(idx) = command.find(" 2>") {
+        format!("{} {}{}", &command[..idx], arg, &command[idx..])
+    } else {
+        format!("{} {}", command, arg)
     }
 }
 
@@ -41,6 +52,20 @@ mod tests {
         assert_eq!(
             result,
             "ah agent fs snapshot --recorder-socket /tmp/test.sock"
+        );
+    }
+
+    /// Verifies recorder socket is inserted before stderr redirection so later
+    /// options do not become trailing hook payload.
+    #[test]
+    fn test_build_snapshot_command_inserts_socket_before_stderr_redirection() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::set_var("AH_RECORDER_IPC_SOCKET", "/tmp/test.sock");
+        let result = build_snapshot_command("ah agent fs snapshot 2>/dev/null");
+        std::env::remove_var("AH_RECORDER_IPC_SOCKET");
+        assert_eq!(
+            result,
+            "ah agent fs snapshot --recorder-socket /tmp/test.sock 2>/dev/null"
         );
     }
 }

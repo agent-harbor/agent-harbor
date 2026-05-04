@@ -122,6 +122,10 @@ pub struct SnapshotOptions {
     #[arg(long)]
     recorder_socket: Option<String>,
 
+    /// Optional user-visible snapshot label.
+    #[arg(long)]
+    label: Option<String>,
+
     /// Rollout hook payload appended by Codex/Claude hooks (ignored).
     #[arg(value_name = "ROLLOUT_PAYLOAD", trailing_var_arg = true)]
     rollout_payload: Vec<String>,
@@ -400,7 +404,7 @@ impl AgentFsCommands {
                 return Ok(());
             }
         };
-        let label = uuid::Uuid::new_v4().to_string();
+        let label = opts.label.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
 
         let mut request = ah_snapshot_service::SnapshotRequest::from_workspace(&repo_path);
         request.label = Some(label.clone());

@@ -68,6 +68,37 @@ pub fn config_paths() -> Vec<PathBuf> {
     ]
 }
 
+fn snapshot_command_argv(snapshot_cmd: &str) -> AgentResult<(String, Vec<String>)> {
+    let mut parts = shell_words::split(snapshot_cmd).map_err(|e| {
+        AgentError::ConfigCreationFailed(format!(
+            "Failed to parse OpenCode snapshot command {:?}: {}",
+            snapshot_cmd, e
+        ))
+    })?;
+
+    let mut idx = 0;
+    while idx < parts.len() {
+        if parts[idx] == "2>" {
+            parts.drain(idx..parts.len().min(idx + 2));
+            break;
+        }
+        if parts[idx].starts_with("2>") {
+            parts.remove(idx);
+            break;
+        }
+        idx += 1;
+    }
+
+    if parts.is_empty() {
+        return Err(AgentError::ConfigCreationFailed(
+            "OpenCode snapshot command is empty".to_string(),
+        ));
+    }
+
+    let command = parts.remove(0);
+    Ok((command, parts))
+}
+
 /// Prepare the session's OpenCode data directory.
 ///
 /// This function:
@@ -221,16 +252,47 @@ impl OpenCode {
             ))
         })?;
 
-        // The plugin runs the snapshot command asynchronously after each tool
-        // execution. Errors are suppressed to avoid breaking the agent flow.
-        let plugin_content = format!(
-            r#"import type {{ Plugin }} from "@opencode-ai/plugin"
+        let (snapshot_bin, snapshot_args) = snapshot_command_argv(snapshot_cmd)?;
+        let snapshot_bin_json = serde_json::to_string(&snapshot_bin).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to encode OpenCode snapshot command: {}",
+                e
+            ))
+        })?;
+        let snapshot_args_json = serde_json::to_string(&snapshot_args).map_err(|e| {
+            AgentError::ConfigCreationFailed(format!(
+                "Failed to encode OpenCode snapshot arguments: {}",
+                e
+            ))
+        })?;
 
-const plugin: Plugin = async (input) => {{
+        // The plugin runs the snapshot command after each tool execution.
+        // Invoke it with structured argv and ignored stdio instead of a shell
+        // template so labels are not subject to shell parsing and hook output
+        // never leaks into OpenCode's TUI.
+        let plugin_content = format!(
+            r#"import {{ spawn }} from "node:child_process"
+import type {{ Plugin }} from "@opencode-ai/plugin"
+
+const snapshotCommand = {snapshot_bin_json}
+const snapshotArgs = {snapshot_args_json}
+
+function runSnapshot(label: string): Promise<void> {{
+  return new Promise((resolve) => {{
+    const child = spawn(snapshotCommand, [...snapshotArgs, "--label", label], {{
+      stdio: "ignore",
+    }})
+    child.once("error", () => resolve())
+    child.once("close", () => resolve())
+  }})
+}}
+
+const plugin: Plugin = async () => {{
   return {{
-    "tool.execute.after": async (_input, _output) => {{
+    "tool.execute.after": async (toolInput, _output) => {{
       try {{
-        await Bun.$`{} 2>/dev/null || true`.quiet()
+        const label = `shim-tool-result-${{toolInput.tool}}:${{toolInput.callID}}`
+        await runSnapshot(label)
       }} catch {{
         // Suppress errors — snapshot is best-effort
       }}
@@ -239,8 +301,7 @@ const plugin: Plugin = async (input) => {{
 }}
 
 export default plugin
-"#,
-            snapshot_cmd
+"#
         );
 
         let plugin_path = plugin_dir.join("ah-snapshot.ts");
@@ -363,12 +424,14 @@ impl AgentExecutor for OpenCode {
 
         let mut cmd = tokio::process::Command::new(&self.binary_path);
 
-        // Use `opencode run` subcommand for CLI execution with terminal output.
-        // This produces human-readable output compatible with PTY recording and
-        // the session viewer overlay. ACP mode (JSON-RPC over stdio) is only used
-        // when explicitly requested via `ah opencode --acp`, which routes through
-        // the ACP agent code path rather than this executor.
-        cmd.arg("run");
+        let non_interactive = config.output_config.non_interactive || !config.interactive;
+
+        // Use `opencode run` only for non-interactive CLI execution. Regular
+        // interactive sessions must launch the top-level OpenCode TUI so the
+        // recorder observes the same terminal UI a user would see.
+        if non_interactive {
+            cmd.arg("run");
+        }
 
         // Set custom HOME directory
         cmd.env("HOME", &config.home_dir);
@@ -376,9 +439,12 @@ impl AgentExecutor for OpenCode {
         // Set current directory
         cmd.current_dir(&config.working_dir);
 
-        // Pass working directory explicitly
-        cmd.arg("--dir");
-        cmd.arg(&config.working_dir);
+        if non_interactive {
+            // `--dir` is a `opencode run` flag. The top-level TUI takes the
+            // project path as its positional argument instead.
+            cmd.arg("--dir");
+            cmd.arg(&config.working_dir);
+        }
 
         // Add custom API server if specified
         // OpenCode uses base URL configuration through provider settings
@@ -422,12 +488,22 @@ impl AgentExecutor for OpenCode {
             cmd.stderr(Stdio::piped());
         }
 
-        // Add the prompt as argument if provided
+        // Add the prompt if provided. Non-interactive `opencode run` takes it
+        // as the message after `--`; the top-level TUI uses `--prompt`.
         if let Some(prompt) = &config.prompt {
             if !prompt.is_empty() {
-                cmd.arg("--");
-                cmd.arg(prompt);
+                if non_interactive {
+                    cmd.arg("--");
+                    cmd.arg(prompt);
+                } else {
+                    cmd.arg("--prompt");
+                    cmd.arg(prompt);
+                }
             }
+        }
+
+        if !non_interactive {
+            cmd.arg(&config.working_dir);
         }
 
         debug!("OpenCode command prepared successfully");
@@ -548,7 +624,39 @@ impl AgentExecutor for OpenCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_domain_types::{AgentOutputConfig, AgentUiStyle, OutputFormat};
     use tempfile::TempDir;
+
+    fn test_config(home: &Path, work: &Path) -> AgentLaunchConfig {
+        AgentLaunchConfig {
+            prompt: Some("write a file".to_string()),
+            home_dir: home.to_path_buf(),
+            interactive: false,
+            api_server: Some("http://127.0.0.1:12345/v1".to_string()),
+            api_key: Some("test-key".to_string()),
+            mcp_servers: Vec::new(),
+            env_vars: Vec::new(),
+            working_dir: work.to_path_buf(),
+            copy_credentials: false,
+            unrestricted: true,
+            web_search: false,
+            snapshot_cmd: None,
+            model: Some("openai/gpt-4o".to_string()),
+            acp_binary: None,
+            acp_stdio_command: None,
+            output_config: AgentOutputConfig {
+                output_format: OutputFormat::Text,
+                agent_ui_style: AgentUiStyle::Native,
+                non_interactive: true,
+            },
+            task_manager_socket: None,
+            skill_files: Vec::new(),
+        }
+    }
+
+    fn command_args(cmd: &Command) -> Vec<String> {
+        cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect()
+    }
 
     /// Verifies credential_paths includes opencode auth.json.
     #[test]
@@ -585,6 +693,102 @@ mod tests {
     fn test_opencode_name() {
         let agent = OpenCode::new();
         assert_eq!(agent.name(), "opencode");
+    }
+
+    #[tokio::test]
+    async fn test_opencode_prepare_launch_noninteractive_uses_run_subcommand() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let config = test_config(home.path(), work.path());
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert_eq!(args.first().map(String::as_str), Some("run"));
+        assert!(args.windows(2).any(|w| w == ["--dir", work.path().to_str().unwrap()]));
+        assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
+        assert!(args.windows(2).any(|w| w == ["--", "write a file"]));
+        assert!(!args.contains(&"--prompt".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_opencode_prepare_launch_interactive_uses_regular_tui_prompt() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+        let mut config = test_config(home.path(), work.path());
+        config.interactive = true;
+        config.output_config.non_interactive = false;
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert!(!args.iter().any(|arg| arg == "run"));
+        assert!(!args.contains(&"--dir".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
+        assert!(args.windows(2).any(|w| w == ["--prompt", "write a file"]));
+        assert_eq!(args.last().map(String::as_str), work.path().to_str());
+    }
+
+    #[tokio::test]
+    async fn test_opencode_snapshot_plugin_uses_structured_spawn_with_label() {
+        let work = TempDir::new().unwrap();
+        let agent = OpenCode {
+            binary_path: "opencode".to_string(),
+        };
+
+        agent
+            .install_snapshot_plugin(
+                work.path(),
+                "ah agent fs snapshot --recorder-socket /tmp/recorder.sock 2>/dev/null",
+            )
+            .await
+            .unwrap();
+
+        let plugin =
+            std::fs::read_to_string(work.path().join(".opencode/plugin/ah-snapshot.ts")).unwrap();
+
+        assert!(
+            plugin
+                .contains("const label = `shim-tool-result-${toolInput.tool}:${toolInput.callID}`")
+        );
+        assert!(plugin.contains("import { spawn } from \"node:child_process\""));
+        assert!(plugin.contains("const snapshotCommand = \"ah\""));
+        assert!(plugin.contains(
+            "const snapshotArgs = [\"agent\",\"fs\",\"snapshot\",\"--recorder-socket\",\"/tmp/recorder.sock\"]"
+        ));
+        assert!(plugin.contains("spawn(snapshotCommand, [...snapshotArgs, \"--label\", label]"));
+        assert!(plugin.contains("stdio: \"ignore\""));
+        assert!(plugin.contains("await runSnapshot(label)"));
+        assert!(!plugin.contains("2>/dev/null"));
+        assert!(!plugin.contains("input.$"));
+        assert!(!plugin.contains("Bun.$"));
+        assert!(!plugin.contains("|| true"));
+    }
+
+    #[test]
+    fn test_opencode_snapshot_command_argv_removes_stderr_redirection() {
+        let (command, args) = snapshot_command_argv(
+            "ah agent fs snapshot --recorder-socket /tmp/recorder.sock 2>/dev/null",
+        )
+        .unwrap();
+
+        assert_eq!(command, "ah");
+        assert_eq!(
+            args,
+            vec![
+                "agent",
+                "fs",
+                "snapshot",
+                "--recorder-socket",
+                "/tmp/recorder.sock"
+            ]
+        );
     }
 
     /// Verifies config directory is ~/.config/opencode under home.

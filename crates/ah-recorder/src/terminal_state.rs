@@ -537,87 +537,98 @@ impl TerminalState {
                     .iter()
                     .zip(new_plain.iter())
                     .take(min_len)
-                    .filter(|(a, b)| *a == *b)
+                    .filter(|(a, b)| Self::frame_lines_equivalent_for_compaction(a, b))
                     .count();
                 let same_pos_ratio = if min_len == 0 {
                     0.0
                 } else {
                     same_pos_matches as f64 / min_len as f64
                 };
+                let tool_markers_changed =
+                    Self::frame_tool_markers(prev_plain) != Self::frame_tool_markers(&new_plain);
 
-                // 1) Scroll/extension compaction (suffix(prev) == prefix(curr)).
-                //
-                // This is the common case for chat-style TUIs where a new line arrives,
-                // the visible window shifts up, and a small set of new lines appear at
-                // the bottom.
-                let overlap = shift_overlap_len(prev_plain, &new_plain);
-                if overlap > 0 && overlap >= (min_len * 2) / 3 && curr_len > overlap {
-                    self.frame_scrollback_plain.extend(new_plain.iter().skip(overlap).cloned());
-                    self.frame_scrollback_formatted
-                        .extend(new_formatted.iter().skip(overlap).cloned());
+                if tool_markers_changed {
+                    // Preserve changed tool rows as semantic history even when
+                    // the surrounding TUI frame looks like an in-place update.
+                    self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                    self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
                 } else {
-                    // 1b) Chrome-aware fallback: Codex (and similar TUI apps) end every
-                    // frame with fixed "chrome" rows (separator, prompt, shortcuts, status
-                    // bar). The shift-overlap check above fails because suffix(prev) is
-                    // chrome while prefix(curr) is content — they never match. Strip the
-                    // identical trailing chrome and retry shift-overlap on the content
-                    // portion only.
-                    let trailing = common_trailing_lines(prev_plain, &new_plain);
-                    let chrome_compacted = if trailing > 0 && trailing < min_len {
-                        let prev_content = &prev_plain[..prev_len - trailing];
-                        let curr_content = &new_plain[..curr_len - trailing];
-                        let content_overlap = shift_overlap_len(prev_content, curr_content);
-                        let content_min = prev_content.len().min(curr_content.len());
-                        if content_overlap > 0
-                            && content_overlap >= (content_min * 2) / 3
-                            && curr_content.len() > content_overlap
-                        {
-                            // Append only the new content lines (skip chrome entirely
-                            // — it will be present on the current screen anyway).
-                            self.frame_scrollback_plain
-                                .extend(curr_content.iter().skip(content_overlap).cloned());
-                            self.frame_scrollback_formatted.extend(
-                                new_formatted[..curr_len - trailing]
-                                    .iter()
-                                    .skip(content_overlap)
-                                    .cloned(),
-                            );
-                            true
+                    // 1) Scroll/extension compaction (suffix(prev) == prefix(curr)).
+                    //
+                    // This is the common case for chat-style TUIs where a new line arrives,
+                    // the visible window shifts up, and a small set of new lines appear at
+                    // the bottom.
+                    let overlap = shift_overlap_len(prev_plain, &new_plain);
+                    if overlap > 0 && overlap >= (min_len * 2) / 3 && curr_len > overlap {
+                        self.frame_scrollback_plain.extend(new_plain.iter().skip(overlap).cloned());
+                        self.frame_scrollback_formatted
+                            .extend(new_formatted.iter().skip(overlap).cloned());
+                    } else {
+                        // 1b) Chrome-aware fallback: Codex (and similar TUI apps) end every
+                        // frame with fixed "chrome" rows (separator, prompt, shortcuts, status
+                        // bar). The shift-overlap check above fails because suffix(prev) is
+                        // chrome while prefix(curr) is content — they never match. Strip the
+                        // identical trailing chrome and retry shift-overlap on the content
+                        // portion only.
+                        let trailing = common_trailing_lines(prev_plain, &new_plain);
+                        let chrome_compacted = if trailing > 0 && trailing < min_len {
+                            let prev_content = &prev_plain[..prev_len - trailing];
+                            let curr_content = &new_plain[..curr_len - trailing];
+                            let content_overlap = shift_overlap_len(prev_content, curr_content);
+                            let content_min = prev_content.len().min(curr_content.len());
+                            if content_overlap > 0
+                                && content_overlap >= (content_min * 2) / 3
+                                && curr_content.len() > content_overlap
+                            {
+                                // Append only the new content lines (skip chrome entirely
+                                // — it will be present on the current screen anyway).
+                                self.frame_scrollback_plain
+                                    .extend(curr_content.iter().skip(content_overlap).cloned());
+                                self.frame_scrollback_formatted.extend(
+                                    new_formatted[..curr_len - trailing]
+                                        .iter()
+                                        .skip(content_overlap)
+                                        .cloned(),
+                                );
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             false
-                        }
-                    } else {
-                        false
-                    };
+                        };
 
-                    if !chrome_compacted {
-                        if same_pos_ratio >= 0.85 {
-                            // 2) In-place update (spinner, context counters, streaming text).
-                            //
-                            // Avoid appending duplicates. Instead, update the trailing lines
-                            // of the scrollback so that the captured history reflects the
-                            // latest state for the last captured frame.
-                            let doc_len = self.frame_scrollback_plain.len();
-                            if doc_len >= curr_len {
-                                let start = doc_len - curr_len;
-                                for (idx, line) in new_plain.iter().enumerate() {
-                                    self.frame_scrollback_plain[start + idx] = line.clone();
-                                }
-                                for (idx, bytes) in new_formatted.iter().enumerate() {
-                                    self.frame_scrollback_formatted[start + idx] = bytes.clone();
+                        if !chrome_compacted {
+                            if same_pos_ratio >= 0.85 {
+                                // 2) In-place update (spinner, context counters, streaming text).
+                                //
+                                // Avoid appending duplicates. Instead, update the trailing lines
+                                // of the scrollback so that the captured history reflects the
+                                // latest state for the last captured frame.
+                                let doc_len = self.frame_scrollback_plain.len();
+                                if doc_len >= curr_len {
+                                    let start = doc_len - curr_len;
+                                    for (idx, line) in new_plain.iter().enumerate() {
+                                        self.frame_scrollback_plain[start + idx] = line.clone();
+                                    }
+                                    for (idx, bytes) in new_formatted.iter().enumerate() {
+                                        self.frame_scrollback_formatted[start + idx] =
+                                            bytes.clone();
+                                    }
+                                } else {
+                                    // Defensive fallback: if the doc is shorter than the frame,
+                                    // we can't update in-place safely; append the full frame.
+                                    self.frame_scrollback_plain.extend(new_plain.iter().cloned());
+                                    self.frame_scrollback_formatted
+                                        .extend(new_formatted.iter().cloned());
                                 }
                             } else {
-                                // Defensive fallback: if the doc is shorter than the frame,
-                                // we can't update in-place safely; append the full frame.
+                                // 3) Major redraw / screen change: preserve history by appending
+                                // the full frame (might contain content that won't reappear).
                                 self.frame_scrollback_plain.extend(new_plain.iter().cloned());
                                 self.frame_scrollback_formatted
                                     .extend(new_formatted.iter().cloned());
                             }
-                        } else {
-                            // 3) Major redraw / screen change: preserve history by appending
-                            // the full frame (might contain content that won't reappear).
-                            self.frame_scrollback_plain.extend(new_plain.iter().cloned());
-                            self.frame_scrollback_formatted.extend(new_formatted.iter().cloned());
                         }
                     }
                 }
@@ -635,6 +646,39 @@ impl TerminalState {
 
         self.last_captured_frame_plain = Some(new_plain);
         self.last_captured_frame_formatted = Some(new_formatted);
+    }
+
+    fn frame_tool_markers(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .map(|line| line.trim())
+            .filter_map(Self::frame_tool_marker_key)
+            .collect()
+    }
+
+    fn frame_tool_marker_key(trimmed: &str) -> Option<String> {
+        if Self::is_active_opencode_tui_tool_marker(trimmed) {
+            let text = Self::active_opencode_tui_tool_marker_text(trimmed)?;
+            return Some(format!("opencode-active:{text}"));
+        }
+        if Self::is_tool_marker(trimmed) || Self::is_opencode_tool_marker(trimmed) {
+            return Some(trimmed.to_string());
+        }
+        None
+    }
+
+    fn frame_lines_equivalent_for_compaction(previous: &str, current: &str) -> bool {
+        if previous == current {
+            return true;
+        }
+
+        match (
+            Self::frame_tool_marker_key(previous.trim()),
+            Self::frame_tool_marker_key(current.trim()),
+        ) {
+            (Some(previous_key), Some(current_key)) => previous_key == current_key,
+            _ => false,
+        }
     }
 
     /// Resize the terminal
@@ -755,9 +799,7 @@ impl TerminalState {
     pub fn is_tool_marker(line: &str) -> bool {
         let trimmed = line.trim_start();
         trimmed.starts_with('\u{23FA}') // ⏺ Claude Code
-            || trimmed.starts_with('\u{2192}') // → OpenCode read
-            || trimmed.starts_with('\u{2190}') // ← OpenCode write/edit
-            || trimmed.starts_with('\u{2731}') // ✱ OpenCode grep
+            || Self::is_opencode_file_tool_marker(trimmed)
             || trimmed == "exec" // Codex shell command block
             || trimmed.starts_with("collab: ") // Codex collaboration/sub-agent block
             || Self::is_codex_tui_tool_marker(trimmed)
@@ -765,6 +807,209 @@ impl TerminalState {
             || Self::is_gemini_tui_tool_marker(trimmed)
             || Self::is_goose_developer_tool_marker(trimmed)
             || Self::is_goose_text_tool_header_marker(trimmed)
+    }
+
+    fn is_opencode_file_tool_marker(trimmed: &str) -> bool {
+        trimmed.starts_with('\u{2192}') // → OpenCode read
+            || trimmed.starts_with('\u{2190}') // ← OpenCode write/edit
+            || trimmed.starts_with('\u{2731}') // ✱ OpenCode grep
+    }
+
+    /// Return true for OpenCode terminal rows that introduce a tool operation.
+    /// `opencode run` and the regular TUI render completed read/write/grep rows
+    /// with symbolic prefixes; the regular TUI can also still show an active
+    /// spinner row when the after-tool hook arrives. Shell commands render as
+    /// `$ <command>`.
+    pub fn is_opencode_tool_marker(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        Self::is_opencode_file_tool_marker(trimmed)
+            || Self::is_active_opencode_tui_tool_marker(trimmed)
+            || trimmed.strip_prefix("$ ").is_some_and(|command| !command.trim().is_empty())
+    }
+
+    fn active_opencode_tui_tool_marker_text(trimmed: &str) -> Option<&str> {
+        let mut chars = trimmed.chars();
+        let first = chars.next()?;
+        if !matches!(
+            first,
+            '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏'
+        ) {
+            return None;
+        }
+        let rest = chars.as_str().trim_start();
+        if rest.is_empty() {
+            return None;
+        }
+        Some(rest)
+    }
+
+    fn is_active_opencode_tui_tool_marker(trimmed: &str) -> bool {
+        let Some(rest) = Self::active_opencode_tui_tool_marker_text(trimmed) else {
+            return false;
+        };
+
+        rest.strip_prefix("$ ").is_some_and(|command| !command.trim().is_empty())
+            || Self::opencode_active_tool_label(rest).is_some()
+    }
+
+    fn opencode_active_tool_label(rest: &str) -> Option<&'static str> {
+        const TOOL_LABELS: &[&str] = &[
+            "Read",
+            "Write",
+            "Edit",
+            "MultiEdit",
+            "Grep",
+            "Glob",
+            "List",
+            "Ls",
+            "Find",
+            "Task",
+            "TodoWrite",
+            "TodoRead",
+            "WebFetch",
+            "WebSearch",
+            "CodeSearch",
+            "LSP",
+            "Lsp",
+            "Skill",
+            "Question",
+            "ApplyPatch",
+            "apply_patch",
+            "PlanEnter",
+            "plan_enter",
+            "PlanExit",
+            "plan_exit",
+            "Batch",
+        ];
+
+        TOOL_LABELS
+            .iter()
+            .copied()
+            .find(|label| Self::opencode_active_tool_label_matches(rest, label))
+    }
+
+    fn opencode_active_tool_label_matches(rest: &str, label: &str) -> bool {
+        let Some(tail) = rest.strip_prefix(label) else {
+            return false;
+        };
+
+        tail.chars().next().is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+    }
+
+    fn normalize_opencode_tool_name(tool_name: &str) -> String {
+        tool_name
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect()
+    }
+
+    fn canonical_opencode_tool_name(tool_name: &str) -> Option<&'static str> {
+        match Self::normalize_opencode_tool_name(tool_name).as_str() {
+            "read" | "readfile" => Some("read"),
+            "write" | "writefile" => Some("write"),
+            "edit" | "editfile" => Some("edit"),
+            "multiedit" => Some("multiedit"),
+            "grep" => Some("grep"),
+            "bash" | "shell" | "runcmd" => Some("shell"),
+            "glob" => Some("glob"),
+            "list" | "listdir" | "ls" => Some("list"),
+            "find" => Some("find"),
+            "task" => Some("task"),
+            "todowrite" => Some("todowrite"),
+            "todoread" => Some("todoread"),
+            "webfetch" => Some("webfetch"),
+            "websearch" => Some("websearch"),
+            "codesearch" => Some("codesearch"),
+            "lsp" => Some("lsp"),
+            "skill" => Some("skill"),
+            "question" => Some("question"),
+            "applypatch" => Some("applypatch"),
+            "planenter" => Some("planenter"),
+            "planexit" => Some("planexit"),
+            "batch" => Some("batch"),
+            _ => None,
+        }
+    }
+
+    fn opencode_prefixed_tool_label_canonical_tool_name(
+        rest: &str,
+        labels: &[&str],
+    ) -> Option<&'static str> {
+        labels.iter().find_map(|label| {
+            if Self::opencode_active_tool_label_matches(rest, label) {
+                Self::canonical_opencode_tool_name(label)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn opencode_tool_marker_canonical_tool_name(trimmed: &str) -> Option<&'static str> {
+        if let Some(text) = Self::active_opencode_tui_tool_marker_text(trimmed) {
+            if text.strip_prefix("$ ").is_some_and(|command| !command.trim().is_empty()) {
+                return Some("shell");
+            }
+
+            let label = Self::opencode_active_tool_label(text)?;
+            return Self::canonical_opencode_tool_name(label);
+        }
+
+        if trimmed.strip_prefix("$ ").is_some_and(|command| !command.trim().is_empty()) {
+            return Some("shell");
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('\u{2192}') {
+            return Self::opencode_prefixed_tool_label_canonical_tool_name(
+                rest.trim_start(),
+                &["Read", "Glob", "List", "Ls", "Find"],
+            );
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('\u{2190}') {
+            return Self::opencode_prefixed_tool_label_canonical_tool_name(
+                rest.trim_start(),
+                &["Write", "Edit", "MultiEdit"],
+            );
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('\u{2731}') {
+            return Self::opencode_prefixed_tool_label_canonical_tool_name(
+                rest.trim_start(),
+                &["Grep", "Glob"],
+            );
+        }
+
+        None
+    }
+
+    fn opencode_tool_marker_matches_tool_name(line: &str, tool_name: &str) -> bool {
+        let trimmed = line.trim_start();
+        let Some(expected_tool) = Self::canonical_opencode_tool_name(tool_name) else {
+            return false;
+        };
+
+        Self::opencode_tool_marker_canonical_tool_name(trimmed)
+            .is_some_and(|marker_tool| marker_tool == expected_tool)
+    }
+
+    fn is_command_trace_instrumentation_line(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("[stackable-hooks]")
+            || trimmed.starts_with("[sta")
+            || trimmed.contains(" ah_command_trace_shim::")
+            || trimmed.contains("[ah-command-trace-shim]")
+            || trimmed.contains("cmdtrace.sock")
+            || trimmed.contains("Command trace client initialized")
+            || trimmed.contains("Shim logging configuration resolved")
+            || trimmed.contains("Shim Ready state established")
+    }
+
+    fn is_command_trace_instrumentation_continuation_line(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed == "se"
+            || trimmed.starts_with("with hooks (self-reported)")
+            || trimmed.starts_with("self-reported)")
     }
 
     /// Regular Codex TUI transcript cells all use `•` as the visible row
@@ -1046,6 +1291,75 @@ impl TerminalState {
         }
     }
 
+    fn is_unstructured_hook_snapshot_label(label: Option<&str>) -> bool {
+        let Some(label) = label else {
+            return false;
+        };
+        let bytes = label.as_bytes();
+        if bytes.len() != 36 {
+            return false;
+        }
+
+        for (idx, byte) in bytes.iter().enumerate() {
+            if matches!(idx, 8 | 13 | 18 | 23) {
+                if *byte != b'-' {
+                    return false;
+                }
+            } else if !byte.is_ascii_hexdigit() {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn find_opencode_tool_marker_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let last = total.min(base_mem.saturating_add(limit).saturating_add(1));
+        (base_mem..last).find(|mem| {
+            let content = self.line_content(InMemoryLineIndex(*mem));
+            Self::is_opencode_tool_marker(&content)
+        })
+    }
+
+    fn find_opencode_tool_marker_backward(&self, base_mem: usize, limit: usize) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem).rev().find(|mem| {
+            let content = self.line_content(InMemoryLineIndex(*mem));
+            Self::is_opencode_tool_marker(&content)
+        })
+    }
+
+    fn find_opencode_tool_marker_matching_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+        tool_name: &str,
+    ) -> Option<usize> {
+        let last = total.min(base_mem.saturating_add(limit).saturating_add(1));
+        (base_mem..last).find(|mem| {
+            let content = self.line_content(InMemoryLineIndex(*mem));
+            Self::opencode_tool_marker_matches_tool_name(&content, tool_name)
+        })
+    }
+
+    fn find_opencode_tool_marker_matching_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+        tool_name: &str,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem).rev().find(|mem| {
+            let content = self.line_content(InMemoryLineIndex(*mem));
+            Self::opencode_tool_marker_matches_tool_name(&content, tool_name)
+        })
+    }
+
     fn find_copilot_native_file_tool_marker_forward(
         &self,
         base_mem: usize,
@@ -1122,6 +1436,42 @@ impl TerminalState {
         indicator_mem
     }
 
+    fn indicator_after_opencode_tool_block(&self, marker_mem: usize, total: usize) -> usize {
+        let mut fallback_mem = marker_mem;
+        let mut skipping_instrumentation_continuation = false;
+        for mem in marker_mem.saturating_add(1)..total.min(marker_mem.saturating_add(200)) {
+            let content = self.line_content(InMemoryLineIndex(mem));
+            if Self::is_opencode_tool_marker(&content) {
+                break;
+            }
+            if Self::is_command_trace_instrumentation_line(&content) {
+                skipping_instrumentation_continuation = true;
+                continue;
+            }
+            if skipping_instrumentation_continuation
+                && Self::is_command_trace_instrumentation_continuation_line(&content)
+            {
+                continue;
+            }
+            skipping_instrumentation_continuation = false;
+            if Self::is_tui_tool_block_bottom_border(&content) {
+                let next_mem = mem.saturating_add(1);
+                if next_mem < total {
+                    let next_content = self.line_content(InMemoryLineIndex(next_mem));
+                    if next_content.trim().is_empty() {
+                        return next_mem;
+                    }
+                }
+                return mem;
+            }
+            if Self::is_tui_empty_decorated_separator(&content) {
+                return mem;
+            }
+            fallback_mem = mem;
+        }
+        fallback_mem
+    }
+
     /// True for a full-width Unicode bottom border that closes boxed TUI tool
     /// output. Qwen Code renders adjacent tool blocks without a blank separator,
     /// so this border is the stable line after the completed tool details and
@@ -1129,6 +1479,16 @@ impl TerminalState {
     pub fn is_tui_tool_block_bottom_border(line: &str) -> bool {
         let trimmed = line.trim();
         trimmed.starts_with('\u{2570}') && trimmed.ends_with('\u{256F}')
+    }
+
+    /// True for a visually empty TUI row that still contains frame or scrollbar
+    /// glyphs. Some full-screen agents render blank separator rows inside a
+    /// bordered panel (`┃`) or beside a scrollbar (`█`), so `trim().is_empty()`
+    /// is not enough to identify the visual gap between tool operations.
+    pub fn is_tui_empty_decorated_separator(line: &str) -> bool {
+        line.chars().all(|ch| {
+            ch.is_whitespace() || matches!(ch, '\u{2502}' | '\u{2503}' | '\u{2551}' | '\u{2588}')
+        })
     }
 
     /// Copilot CLI text output uses `●` for both assistant rows and tool
@@ -1296,6 +1656,54 @@ impl TerminalState {
                         Some(LineIndex(fallen + indicator_mem));
                     continue;
                 }
+
+                let marker_mem = if let Some(tool_name) =
+                    Self::tool_result_snapshot_tool_name(self.snapshots[snap_idx].label.as_deref())
+                {
+                    // Interactive OpenCode can emit the ToolResult hook while
+                    // startup/status frames are still being captured into
+                    // virtual scrollback. Keep this wider than the generic
+                    // marker fallback, but still bounded by nearby replay
+                    // context and the label's tool-name match.
+                    let matching_limit = 300;
+                    let matching_marker = Self::nearest_marker_to_base(
+                        base_mem.as_usize(),
+                        self.find_opencode_tool_marker_matching_backward(
+                            base_mem.as_usize(),
+                            matching_limit,
+                            tool_name,
+                        ),
+                        self.find_opencode_tool_marker_matching_forward(
+                            base_mem.as_usize(),
+                            total,
+                            matching_limit,
+                            tool_name,
+                        ),
+                    );
+                    matching_marker
+                        .or_else(|| {
+                            self.find_opencode_tool_marker_backward(base_mem.as_usize(), 100)
+                        })
+                        .or_else(|| {
+                            self.find_opencode_tool_marker_forward(
+                                base_mem.as_usize(),
+                                total,
+                                matching_limit,
+                            )
+                        })
+                } else {
+                    Self::nearest_marker_to_base(
+                        base_mem.as_usize(),
+                        self.find_opencode_tool_marker_backward(base_mem.as_usize(), 100),
+                        self.find_opencode_tool_marker_forward(base_mem.as_usize(), total, 100),
+                    )
+                };
+                if let Some(marker_mem) = marker_mem {
+                    let indicator_mem = self.indicator_after_opencode_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
             }
 
             if Self::is_copilot_terminal_marker_snapshot_label(
@@ -1334,6 +1742,27 @@ impl TerminalState {
                     self.find_goose_text_tool_header_marker_by_ordinal(ordinal, total)
                 {
                     let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+            }
+
+            if Self::is_unstructured_hook_snapshot_label(self.snapshots[snap_idx].label.as_deref())
+            {
+                // OpenCode plugin snapshots currently arrive with the generated
+                // filesystem snapshot id as their label instead of a tool-use
+                // label. Depending on renderer timing, the raw cursor can be on
+                // the tool row itself or on the separator immediately after the
+                // previous completed row. Anchor these snapshots to the nearest
+                // OpenCode tool row and render after that row's completed block.
+                let marker_mem = Self::nearest_marker_to_base(
+                    base_mem.as_usize(),
+                    self.find_opencode_tool_marker_backward(base_mem.as_usize(), 30),
+                    self.find_opencode_tool_marker_forward(base_mem.as_usize(), total, 30),
+                );
+                if let Some(marker_mem) = marker_mem {
+                    let indicator_mem = self.indicator_after_opencode_tool_block(marker_mem, total);
                     self.snapshots[snap_idx].indicator_line =
                         Some(LineIndex(fallen + indicator_mem));
                     continue;
@@ -2105,6 +2534,268 @@ mod tests {
         assert_eq!(effective_indicator_line, expected_indicator_line);
         assert!(state.has_snapshot_at_line(expected_indicator_line));
         assert!(!state.has_snapshot_at_line(find_line_containing(&state, "Read Cargo.toml")));
+    }
+
+    /// Verifies OpenCode hook snapshots with generated UUID labels anchor to
+    /// the completed current tool row, not the next operation's marker.
+    #[test]
+    fn test_indicator_line_anchors_opencode_hook_snapshot_after_current_tool_row() {
+        let mut log =
+            TestLog::new("indicator_line_anchors_opencode_hook_snapshot_after_current_tool_row");
+        let mut state = TerminalState::new_with_scrollback(20, 80, 100);
+
+        state.process_data(b"The project has source files.\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("4687c2c9-66b3-4845-90ca-3f21a9028b1e".to_string()),
+        );
+        state.process_data("→ Read Cargo.toml [offset=1, limit=30]\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data(b"I will search for string helpers.\r\n");
+        state.process_data("✱ Grep \"fn\" in src/ · 2 matches\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let read_line = find_line_containing(&state, "Read Cargo.toml");
+        let grep_line = find_line_containing(&state, "Grep \"fn\"");
+        let expected_indicator_line = read_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, read={}, grep={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            read_line.as_usize(),
+            grep_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(effective_indicator_line < grep_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+    }
+
+    /// Verifies OpenCode shell snapshots skip command-trace instrumentation and
+    /// land on the separator after the command output.
+    #[test]
+    fn test_opencode_shell_indicator_skips_command_trace_noise() {
+        let mut log = TestLog::new("opencode_shell_indicator_skips_command_trace_noise");
+        let mut state = TerminalState::new_with_scrollback(30, 120, 100);
+
+        state.process_data("$ cargo clippy -- -D warnings\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-bash:opencode-shell-lint".to_string()),
+        );
+        state.process_data("[stackable-hooks] resolved close -> 0x182eed8d4\r\n".as_bytes());
+        state.process_data(
+            "2026-05-04T11:44:58.186985Z  INFO ah_command_trace_shim::core: Socket path configured socket_path=/tmp/cmdtrace.sock\r\n"
+                .as_bytes(),
+        );
+        state.process_data("se\r\n".as_bytes());
+        state.process_data(" with hooks (self-reported)\r\n".as_bytes());
+        state.process_data("[sta\r\n".as_bytes());
+        state.process_data("Checking text-processor v0.3.0\r\n".as_bytes());
+        state.process_data("\r\n".as_bytes());
+        state.process_data("→ Read src/lib.rs\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let command_line = find_line_containing(&state, "$ cargo clippy");
+        let output_line = find_line_containing(&state, "Checking text-processor");
+        let expected_indicator_line = output_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, command={}, output={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            command_line.as_usize(),
+            output_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(effective_indicator_line > command_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+    }
+
+    /// Verifies OpenCode TUI hook snapshots can anchor to the active spinner
+    /// row when the after-tool hook fires before OpenCode redraws it as a
+    /// completed row.
+    #[test]
+    fn test_opencode_labeled_snapshot_anchors_after_active_spinner_row() {
+        let mut log = TestLog::new("opencode_labeled_snapshot_anchors_after_active_spinner_row");
+        let mut state = TerminalState::new_with_scrollback(30, 120, 100);
+
+        state.process_data(b"The project has source files.\r\n");
+        state.process_data("⠏ Read Cargo.toml [offset=1, limit=30]\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-read:opencode-read-config".to_string()),
+        );
+        state.process_data("\r\n".as_bytes());
+        state.process_data(b"The project has four source files.\r\n");
+        state.process_data("← Edit src/strings.rs\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let read_line = find_line_containing(&state, "Read Cargo.toml");
+        let edit_line = find_line_containing(&state, "Edit src/strings.rs");
+        let expected_indicator_line = read_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, read={}, edit={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            read_line.as_usize(),
+            edit_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(effective_indicator_line < edit_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+    }
+
+    /// Verifies OpenCode TUI ToolResult snapshots recorded during startup can
+    /// still anchor to the later matching active tool row after startup/status
+    /// chrome has been captured ahead of the tool frame.
+    #[test]
+    fn test_opencode_labeled_snapshot_searches_past_startup_status_for_active_row() {
+        let mut log =
+            TestLog::new("opencode_labeled_snapshot_searches_past_startup_status_for_active_row");
+        let mut state = TerminalState::new_with_scrollback(160, 120, 200);
+
+        state.process_data(b"OpenCode startup logo\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-read:opencode-read-config".to_string()),
+        );
+
+        for row in 0..110 {
+            state.process_data(format!("startup/status row {row}\r\n").as_bytes());
+        }
+        state.process_data("⠦ Read Cargo.toml [limit=30, offset=1]\r\n".as_bytes());
+        state.process_data(
+            "  ┃                                                                                                               \r\n"
+                .as_bytes(),
+        );
+        state.process_data("  ┃  Build  GPT-4o OpenAI\r\n".as_bytes());
+        state.process_data("✱ Grep \"fn\" in src/\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let read_line = find_line_containing(&state, "Read Cargo.toml");
+        let separator_line = read_line + 1;
+        let build_line = find_line_containing(&state, "Build  GPT-4o");
+        let grep_line = find_line_containing(&state, "Grep \"fn\"");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, read={}, separator={}, build={}, grep={}, effective={}",
+            recorded.line.as_usize(),
+            read_line.as_usize(),
+            separator_line.as_usize(),
+            build_line.as_usize(),
+            grep_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, separator_line);
+        assert!(effective_indicator_line > recorded.line);
+        assert!(effective_indicator_line < build_line);
+        assert!(effective_indicator_line < grep_line);
+        assert!(state.has_snapshot_at_line(separator_line));
+    }
+
+    /// OpenCode's regular TUI renders visual separators as blank rows inside a
+    /// bordered panel. Treat those decorated empty rows as valid indicator
+    /// targets instead of drifting to later chrome or status rows.
+    #[test]
+    fn test_opencode_labeled_snapshot_anchors_on_decorated_tui_separator() {
+        let mut log = TestLog::new("opencode_labeled_snapshot_anchors_on_decorated_tui_separator");
+        let mut state = TerminalState::new_with_scrollback(30, 120, 100);
+
+        state.process_data("⠏ Read Cargo.toml [offset=1, limit=30]\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-read:opencode-read-config".to_string()),
+        );
+        state.process_data(
+            "  ┃                                                                                                               \r\n"
+                .as_bytes(),
+        );
+        state.process_data("  ┃  Build  GPT-4o OpenAI\r\n".as_bytes());
+        state.process_data("✱ Grep \"fn\" in src/\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let read_line = find_line_containing(&state, "Read Cargo.toml");
+        let separator_line = read_line + 1;
+        let grep_line = find_line_containing(&state, "Grep \"fn\"");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, read={}, separator={}, grep={}, effective={}",
+            recorded.line.as_usize(),
+            read_line.as_usize(),
+            separator_line.as_usize(),
+            grep_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, separator_line);
+        assert!(effective_indicator_line < grep_line);
+        assert!(state.has_snapshot_at_line(separator_line));
+    }
+
+    /// If OpenCode's TUI does not render a visible row for a fast tool, the
+    /// hook label still identifies the completed operation. Anchor to the
+    /// preceding OpenCode operation block instead of drifting forward to the
+    /// next visible operation or status chrome.
+    #[test]
+    fn test_opencode_hidden_labeled_tool_prefers_preceding_marker() {
+        let mut log = TestLog::new("opencode_hidden_labeled_tool_prefers_preceding_marker");
+        let mut state = TerminalState::new_with_scrollback(30, 120, 100);
+
+        state.process_data("⠏ Read Cargo.toml [offset=1, limit=30]\r\n".as_bytes());
+        state.process_data(
+            "  ┃                                                                                                               \r\n"
+                .as_bytes(),
+        );
+        state.process_data("  ┃  Build  GPT-4o OpenAI\r\n".as_bytes());
+        state.process_data(
+            "   ⬝⬝⬝⬝■■■■  esc interrupt                                                           tab agents  ctrl+p commands"
+                .as_bytes(),
+        );
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-grep:opencode-grep-strings".to_string()),
+        );
+        state.process_data("\r\n".as_bytes());
+        state.process_data("⠇ Read src/lib.rs [offset=1, limit=30]\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let first_read_line = find_line_containing(&state, "Read Cargo.toml");
+        let separator_line = first_read_line + 1;
+        let second_read_line = find_line_containing(&state, "Read src/lib.rs");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, first_read={}, separator={}, second_read={}, effective={}",
+            recorded.line.as_usize(),
+            first_read_line.as_usize(),
+            separator_line.as_usize(),
+            second_read_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, separator_line);
+        assert!(effective_indicator_line < second_read_line);
+        assert!(state.has_snapshot_at_line(separator_line));
     }
 
     /// Verifies Codex non-interactive `exec` tool rows are recognized as
@@ -2908,6 +3599,195 @@ mod tests {
         ] {
             assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");
         }
+    }
+
+    /// Verifies OpenCode marker recognition covers file, grep, and shell rows.
+    #[test]
+    fn test_opencode_tool_marker_patterns() {
+        for marker in [
+            "→ Read Cargo.toml [offset=1, limit=30]",
+            "→ List src/",
+            "→ Find src/",
+            "← Write src/strings.rs",
+            "← MultiEdit src/strings.rs",
+            "✱ Grep \"fn\" in src/ · 2 matches",
+            "✱ Glob \"*.rs\"",
+            "⠏ Read Cargo.toml [offset=1, limit=30]",
+            "⠼ Edit src/strings.rs",
+            "⠴ Grep \"fn\" in src/",
+            "⠦ Glob \"*.rs\"",
+            "⠋ Task Explore failing terminal-state tests",
+            "⠙ TodoWrite",
+            "⠹ TodoRead",
+            "⠸ WebFetch https://example.com/docs",
+            "⠼ WebSearch terminal vt100 scrollback",
+            "⠦ CodeSearch frame compaction",
+            "⠧ LSP diagnostics",
+            "⠇ Question confirm the next step",
+            "$ cargo clippy -- -D warnings",
+            "  $ npm test",
+        ] {
+            assert!(TerminalState::is_opencode_tool_marker(marker), "{marker:?}");
+        }
+
+        for non_marker in [
+            "⠏ Thinking about the next step",
+            "⠋ Tasked with reviewing frame compaction",
+            "⠙ Today I will update the todo list",
+            "⠹ Todo list needs cleanup",
+            "⠸ Web fetching is useful here",
+            "⠼ Search the web for docs",
+            "⠼ ",
+            "The total cost is $ 10.",
+            "$ ",
+            "prefix $ cargo test",
+            "I will run $ cargo test next.",
+        ] {
+            assert!(
+                !TerminalState::is_opencode_tool_marker(non_marker),
+                "{non_marker:?}"
+            );
+        }
+    }
+
+    /// Verifies label-aware OpenCode matching does not let future unknown hook
+    /// tool names bind to any nearby known OpenCode marker.
+    #[test]
+    fn test_opencode_tool_marker_matching_rejects_unknown_tool_names() {
+        let mut log = TestLog::new("opencode_tool_marker_matching_rejects_unknown_tool_names");
+
+        for marker in [
+            "→ Read Cargo.toml [offset=1, limit=30]",
+            "← Write src/strings.rs",
+            "✱ Grep \"fn\" in src/ · 2 matches",
+            "$ cargo test",
+            "⠋ Task Explore failing terminal-state tests",
+            "⠙ TodoWrite",
+            "⠸ WebFetch https://example.com/docs",
+        ] {
+            log.record(&format!("checking marker={marker:?}"));
+            assert!(
+                !TerminalState::opencode_tool_marker_matches_tool_name(marker, "futuretool"),
+                "{marker:?}"
+            );
+        }
+    }
+
+    /// Verifies known OpenCode tool labels only match their own marker family,
+    /// not another known label that happens to share a prefix/icon shape.
+    #[test]
+    fn test_opencode_tool_marker_matching_rejects_mismatched_known_labels() {
+        let mut log = TestLog::new("opencode_tool_marker_matching_rejects_mismatched_known_labels");
+
+        for (marker, tool_name) in [
+            ("→ Read Cargo.toml [offset=1, limit=30]", "find"),
+            ("→ Find src/", "glob"),
+            ("⠏ Glob \"*.rs\"", "list"),
+            ("⠼ Edit src/strings.rs", "multiedit"),
+            ("⠹ TodoRead", "todowrite"),
+        ] {
+            log.record(&format!("checking marker={marker:?} tool={tool_name:?}"));
+            assert!(
+                !TerminalState::opencode_tool_marker_matches_tool_name(marker, tool_name),
+                "marker {marker:?} unexpectedly matched tool {tool_name:?}"
+            );
+        }
+    }
+
+    /// Verifies label-aware OpenCode matching still covers the known labels
+    /// rendered by the TUI and the aliases used by ToolResult hook labels.
+    #[test]
+    fn test_opencode_tool_marker_matching_supports_known_labels() {
+        let mut log = TestLog::new("opencode_tool_marker_matching_supports_known_labels");
+
+        for (marker, tool_name) in [
+            ("→ Read Cargo.toml [offset=1, limit=30]", "read"),
+            ("→ Read Cargo.toml [offset=1, limit=30]", "read_file"),
+            ("← Write src/strings.rs", "write"),
+            ("← Edit src/strings.rs", "edit"),
+            ("← MultiEdit src/strings.rs", "multiedit"),
+            ("✱ Grep \"fn\" in src/ · 2 matches", "grep"),
+            ("✱ Glob \"*.rs\"", "glob"),
+            ("→ List src/", "listdir"),
+            ("→ Ls src/", "ls"),
+            ("→ Find src/", "find"),
+            ("$ cargo test", "bash"),
+            ("⠏ $ cargo test", "shell"),
+            ("⠋ Task Explore failing terminal-state tests", "task"),
+            ("⠙ TodoWrite", "todowrite"),
+            ("⠹ TodoRead", "todoread"),
+            ("⠸ WebFetch https://example.com/docs", "webfetch"),
+            ("⠼ WebSearch terminal vt100 scrollback", "websearch"),
+            ("⠦ CodeSearch frame compaction", "codesearch"),
+            ("⠧ LSP diagnostics", "lsp"),
+            ("⠇ Skill rust", "skill"),
+            ("⠇ Question confirm the next step", "question"),
+            ("⠼ ApplyPatch src/lib.rs", "apply_patch"),
+            ("⠼ apply_patch src/lib.rs", "applypatch"),
+            ("⠼ PlanEnter", "plan_enter"),
+            ("⠼ plan_exit", "planexit"),
+            ("⠼ Batch", "batch"),
+        ] {
+            log.record(&format!("checking marker={marker:?} tool={tool_name:?}"));
+            assert!(
+                TerminalState::opencode_tool_marker_matches_tool_name(marker, tool_name),
+                "marker {marker:?} did not match tool {tool_name:?}"
+            );
+        }
+    }
+
+    /// Verifies cursor-addressed frame compaction preserves changed tool rows
+    /// instead of overwriting them as ordinary spinner/status churn.
+    #[test]
+    fn test_frame_tool_marker_detection_includes_opencode_shell_rows() {
+        let previous = vec![
+            "→ Read Cargo.toml [offset=1, limit=30]".to_string(),
+            "status".to_string(),
+        ];
+        let current = vec![
+            "→ Read Cargo.toml [offset=1, limit=30]".to_string(),
+            "$ cargo test".to_string(),
+        ];
+
+        assert_ne!(
+            TerminalState::frame_tool_markers(&previous),
+            TerminalState::frame_tool_markers(&current)
+        );
+        assert_eq!(
+            TerminalState::frame_tool_markers(&current),
+            vec![
+                "→ Read Cargo.toml [offset=1, limit=30]".to_string(),
+                "$ cargo test".to_string()
+            ]
+        );
+
+        let assistant_spinner = vec!["⠏ Thinking about the next step".to_string()];
+        assert!(
+            TerminalState::frame_tool_markers(&assistant_spinner).is_empty(),
+            "assistant spinner prose must not become a frame tool marker"
+        );
+    }
+
+    /// Verifies frame compaction only treats marker keys as equivalent when
+    /// both lines are recognized markers.
+    #[test]
+    fn test_frame_line_equivalence_requires_marker_keys_on_both_lines() {
+        assert!(TerminalState::frame_lines_equivalent_for_compaction(
+            "Frame 1 line 1",
+            "Frame 1 line 1"
+        ));
+        assert!(!TerminalState::frame_lines_equivalent_for_compaction(
+            "Frame 1 line 1",
+            "Frame 2 line 1"
+        ));
+        assert!(TerminalState::frame_lines_equivalent_for_compaction(
+            "⠙ Read Cargo.toml [limit=30]",
+            "⠏ Read Cargo.toml [limit=30]"
+        ));
+        assert!(!TerminalState::frame_lines_equivalent_for_compaction(
+            "⠙ Read Cargo.toml [limit=30]",
+            "status"
+        ));
     }
 
     /// Verifies Goose marker recognition covers generalized developer tool
@@ -3922,6 +4802,52 @@ mod tests {
         let last = state.frame_scrollback_plain[9].clone();
         log.record(&format!("captured_last_line={:?}", last));
         assert_eq!(last, "L10 v2 ..........");
+    }
+
+    /// Tool row changes inside cursor-addressed TUI frames should be preserved
+    /// as history, while spinner glyph changes for the same OpenCode tool row
+    /// remain ordinary in-place updates.
+    #[test]
+    fn test_frame_scrollback_preserves_changed_opencode_active_tool_rows() {
+        let mut log = TestLog::new("frame_scrollback_preserves_changed_opencode_active_tool_rows");
+
+        let rows = 6;
+        let cols = 80;
+        let mut state = TerminalState::new_with_scrollback(rows, cols, 0);
+
+        let frame = |tool_line: &str| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.extend_from_slice(b"\x1b[?2026h");
+            out.extend_from_slice(b"\x1b[1;1HOpenCode session");
+            out.extend_from_slice(b"\x1b[2;1HAssistant text");
+            out.extend_from_slice(format!("\x1b[3;1H{}", tool_line).as_bytes());
+            out.extend_from_slice(b"\x1b[4;1H");
+            out.extend_from_slice(b"\x1b[5;1H  Build  GPT-4o OpenAI");
+            out.extend_from_slice(b"\x1b[6;1Hstatus");
+            out.extend_from_slice(b"\x1b[?2026l");
+            out
+        };
+
+        let f1 = frame("⠙ Read Cargo.toml [limit=30]");
+        let f2 = frame("⠏ Read Cargo.toml [limit=30]");
+        let f3 = frame("⠙ Grep \"fn\" in src/");
+        let f4 = frame("⠏ Grep \"fn\" in src/");
+
+        state.process_data(&f1);
+        state.process_data(&f2); // captures f1
+        assert_eq!(state.frame_scrollback_plain.len(), 6);
+
+        state.process_data(&f3); // captures f2; same semantic marker, so compact in place
+        let len_after_spinner_tick = state.frame_scrollback_plain.len();
+        log.record(&format!("len_after_spinner_tick={len_after_spinner_tick}"));
+        assert_eq!(len_after_spinner_tick, 6);
+
+        state.process_data(&f4); // captures f3; semantic marker changed Read -> Grep
+        let len_after_tool_change = state.frame_scrollback_plain.len();
+        log.record(&format!("len_after_tool_change={len_after_tool_change}"));
+        assert_eq!(len_after_tool_change, 12);
+        assert!(state.frame_scrollback_plain.iter().any(|line| line.contains("Read Cargo.toml")));
+        assert!(state.frame_scrollback_plain.iter().any(|line| line.contains("Grep \"fn\"")));
     }
 
     /// Blank screens should not be captured into scrollback.
