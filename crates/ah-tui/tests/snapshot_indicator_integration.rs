@@ -2465,6 +2465,9 @@ fn cursor_config() -> AgentTestConfig {
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        // Cursor `--print` currently reports successful file edits through
+        // protocol ToolResult events, but it does not render durable completed
+        // file-operation rows in the terminal transcript for placement checks.
         recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
@@ -2499,6 +2502,10 @@ fn cursor_tui_config() -> AgentTestConfig {
         settle_after_expected_snapshots_ms: 3_000,
         initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        // Cursor Agent 2026.02.27's regular TUI renders final assistant/status
+        // text, but not durable completed write/edit rows. Keep validation at
+        // the protocol ToolResult boundary until the native TUI exposes rows
+        // that can support honest placement assertions.
         recording_position_validation: None,
         force_non_interactive: false,
         skip_reason: None,
@@ -3274,6 +3281,106 @@ fn validates_gemini_tool_result_trace_log() -> anyhow::Result<()> {
     )?;
 
     validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::ToolResult)
+}
+
+#[test]
+fn validates_cursor_tool_result_trace_log() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("validates_cursor_tool_result_trace_log")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=write_file id=cursor-write-test may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=write_file id=cursor-write-test ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=write_file id=cursor-edit-test may_modify_fs=true pending=1
+[expected #004] TOOL_RESULT tool=write_file id=cursor-edit-test ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::ToolResult)
+}
+
+#[test]
+fn rejects_cursor_tool_result_trace_log_with_mismatched_id() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("rejects_cursor_tool_result_trace_log_with_mismatched_id")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=write_file id=cursor-write-test may_modify_fs=true pending=1
+[expected #002] TOOL_RESULT tool=write_file id=cursor-other-test ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::ToolResult)
+        .expect_err("mismatched Cursor tool-result id must be rejected");
+    assert!(
+        err.to_string().contains("did not match a pending expected event"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
 }
 
 #[test]
