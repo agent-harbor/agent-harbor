@@ -1930,6 +1930,7 @@ impl AgentStartArgs {
             AgentSoftware::CursorCli => "cursor-cli",
             AgentSoftware::Copilot => "copilot",
             AgentSoftware::Gemini => "gemini",
+            AgentSoftware::Goose => "goose",
             AgentSoftware::Acp => "acp",
             AgentSoftware::Opencode => "opencode",
             _ => "unknown",

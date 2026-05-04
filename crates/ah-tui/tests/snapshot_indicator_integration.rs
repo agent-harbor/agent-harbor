@@ -331,6 +331,7 @@ enum RecordingPositionValidation {
     CodexTuiToolBoundaries,
     CopilotTerminalMarkers,
     GeminiTuiToolBoundaries,
+    GooseTuiToolBoundaries,
     QwenTuiToolBoundaries,
 }
 
@@ -503,6 +504,20 @@ fn seed_cursor_workspace_trust(agent_home: &Path, workspace: &Path) -> anyhow::R
     Ok(trust_path)
 }
 
+fn seed_goose_telemetry_opt_out(agent_home: &Path) -> anyhow::Result<PathBuf> {
+    // Goose prompts for anonymous telemetry on a fresh interactive TUI home.
+    // The same YAML key is written by `goose configure` after choosing "No".
+    let config_dir = agent_home.join(".config").join("goose");
+    std::fs::create_dir_all(&config_dir)
+        .with_context(|| format!("create Goose config directory {}", config_dir.display()))?;
+
+    let config_path = config_dir.join("config.yaml");
+    std::fs::write(&config_path, "GOOSE_TELEMETRY_ENABLED: false\n")
+        .with_context(|| format!("write Goose telemetry config {}", config_path.display()))?;
+
+    Ok(config_path)
+}
+
 #[test]
 fn cursor_workspace_project_slug_matches_cli_path_shape() {
     assert_eq!(
@@ -533,6 +548,20 @@ fn seed_cursor_workspace_trust_writes_expected_marker() {
         value["workspacePath"],
         workspace.to_string_lossy().to_string()
     );
+}
+
+#[test]
+fn seed_goose_telemetry_opt_out_writes_config() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let agent_home = temp_dir.path().join(".agent-harbor/agents/goose");
+
+    let config_path =
+        seed_goose_telemetry_opt_out(&agent_home).expect("seed Goose telemetry config");
+    assert!(config_path.ends_with(".config/goose/config.yaml"));
+    assert!(config_path.exists());
+
+    let content = std::fs::read_to_string(&config_path).expect("Goose config");
+    assert!(content.contains("GOOSE_TELEMETRY_ENABLED: false"));
 }
 
 // ── Test infrastructure ─────────────────────────────────────────────────
@@ -593,6 +622,11 @@ impl TestHarness {
             let agent_home = temp_canonical.join(".agent-harbor/agents/cursor-cli");
             let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
             eprintln!("Seeded Cursor workspace trust: {}", trust_path.display());
+        }
+        if agent_cmd == "goose" {
+            let agent_home = temp_canonical.join(".agent-harbor/agents/goose");
+            let config_path = seed_goose_telemetry_opt_out(&agent_home)?;
+            eprintln!("Seeded Goose telemetry opt-out: {}", config_path.display());
         }
         let gemini_trusted_folders_path = if agent_cmd == "gemini" {
             // Gemini's interactive TUI asks for workspace trust before it will
@@ -1381,6 +1415,60 @@ fn is_qwen_tui_operation_start(line: &str) -> bool {
         || is_active_qwen_tui_tool_marker(line)
 }
 
+fn is_goose_tui_operation_start(line: &str) -> bool {
+    TerminalState::is_goose_text_tool_header_marker(line)
+}
+
+fn goose_terminal_marker_label_ordinal(label: Option<&str>) -> Option<usize> {
+    let rest = label?.strip_prefix("goose-terminal-marker-")?;
+    let (ordinal, snapshot_id) = rest.split_once('-')?;
+    if snapshot_id.is_empty() {
+        return None;
+    }
+    ordinal.parse::<usize>().ok().filter(|ordinal| *ordinal > 0)
+}
+
+fn find_goose_tui_header_by_ordinal(state: &TerminalState, ordinal: usize) -> Option<LineIndex> {
+    if ordinal == 0 {
+        return None;
+    }
+
+    let mut seen = 0usize;
+    for idx in 0..state.total_output_lines() {
+        let line = LineIndex(idx);
+        let Some(content) = state.line_content_by_line_index(line) else {
+            continue;
+        };
+        if TerminalState::is_goose_text_tool_header_marker(&content) {
+            seen += 1;
+            if seen == ordinal {
+                return Some(line);
+            }
+        }
+    }
+    None
+}
+
+fn goose_tui_block_has_detail_line(
+    state: &TerminalState,
+    header_line: LineIndex,
+    indicator_line: LineIndex,
+) -> bool {
+    let start = header_line.as_usize().saturating_add(1);
+    let end = indicator_line.as_usize();
+    if start >= end {
+        return false;
+    }
+
+    (start..end).any(|idx| {
+        let line = LineIndex(idx);
+        state.line_content_by_line_index(line).is_some_and(|content| {
+            let trimmed = content.trim();
+            !trimmed.is_empty() && !TerminalState::is_tool_marker(trimmed)
+        })
+    })
+}
+
 fn line_content_for_failure(state: &TerminalState, line: LineIndex) -> String {
     state
         .line_content_by_line_index(line)
@@ -1416,6 +1504,9 @@ fn validate_recording_snapshot_positions(
         }
         RecordingPositionValidation::GeminiTuiToolBoundaries => {
             validate_gemini_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+        RecordingPositionValidation::GooseTuiToolBoundaries => {
+            validate_goose_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
         RecordingPositionValidation::QwenTuiToolBoundaries => {
             validate_qwen_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
@@ -1700,6 +1791,141 @@ fn validate_gemini_tui_recording_snapshot_positions(
 
     eprintln!(
         "Validated Gemini TUI recording positions in {} (completed tool boundaries: {})",
+        recording_path.display(),
+        completed_tool_boundary_count
+    );
+    Ok(())
+}
+
+fn validate_goose_tui_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let terminal_marker_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| {
+            snapshot
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("goose-terminal-marker-"))
+        })
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        terminal_marker_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Goose TUI terminal-marker snapshots in {}, found {}",
+        recording_path.display(),
+        terminal_marker_snapshots.len()
+    );
+
+    let mut completed_tool_boundary_count = 0usize;
+    for snapshot in terminal_marker_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let ordinal =
+            goose_terminal_marker_label_ordinal(snapshot.label.as_deref()).with_context(|| {
+                format!(
+                    "Goose TUI snapshot label lacks a block ordinal: {:?}",
+                    snapshot.label
+                )
+            })?;
+        anyhow::ensure!(
+            ordinal == completed_tool_boundary_count + 1,
+            "Goose TUI snapshot {:?} should use sequential completed block ordinal {}, found {}",
+            snapshot.label,
+            completed_tool_boundary_count + 1,
+            ordinal
+        );
+
+        let expected_tool_line = find_goose_tui_header_by_ordinal(&state, ordinal);
+
+        let expected_tool_line = expected_tool_line.with_context(|| {
+            format!(
+                "Goose TUI snapshot {:?} did not have matching developer tool header ordinal {ordinal}; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                snapshot.label,
+                snapshot.line,
+                effective_line,
+                effective_content,
+                terminal_lines_for_failure(&state, effective_line, 30)
+            )
+        })?;
+
+        let next_operation_line = find_following_line_matching(
+            &state,
+            expected_tool_line + 1,
+            100,
+            is_goose_tui_operation_start,
+        );
+
+        anyhow::ensure!(
+            effective_line > expected_tool_line,
+            "Goose TUI snapshot {:?} should render after developer tool header at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 20,
+            "Goose TUI snapshot {:?} drifted too far from developer tool header at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            goose_tui_block_has_detail_line(&state, expected_tool_line, effective_line),
+            "Goose TUI snapshot {:?} did not render after a completed tool block detail line; header line {} ({:?}), effective line {} ({:?}), raw line {}\nNearby lines:\n{}",
+            snapshot.label,
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line,
+            terminal_lines_for_failure(&state, effective_line, 30)
+        );
+        if let Some(next_operation_line) = next_operation_line {
+            anyhow::ensure!(
+                effective_line < next_operation_line,
+                "Goose TUI snapshot {:?} should render before the next developer tool operation starts at line {} ({:?}); completed header line {} ({:?}), effective line {} ({:?}), raw line {}",
+                snapshot.label,
+                next_operation_line,
+                line_content_for_failure(&state, next_operation_line),
+                expected_tool_line,
+                line_content_for_failure(&state, expected_tool_line),
+                effective_line,
+                effective_content,
+                snapshot.line
+            );
+        }
+        anyhow::ensure!(
+            effective_content.trim().is_empty(),
+            "Goose TUI snapshot {:?} should render on the separator after a completed developer tool block; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_tool_boundary_count += 1;
+    }
+
+    anyhow::ensure!(
+        completed_tool_boundary_count >= expected_min_snapshots,
+        "Goose TUI recording {} validated only {} of {} required completed-tool snapshot boundaries",
+        recording_path.display(),
+        completed_tool_boundary_count,
+        expected_min_snapshots
+    );
+
+    eprintln!(
+        "Validated Goose TUI recording positions in {} (completed tool boundaries: {})",
         recording_path.display(),
         completed_tool_boundary_count
     );
@@ -2129,11 +2355,14 @@ fn goose_config() -> AgentTestConfig {
         api_base_path_suffix: "",
         api_key_env: "OPENAI_API_KEY",
         api_key: "test-key-main_agent",
-        extra_env: vec![("OPENAI_BASE_PATH", "v1/chat/completions")],
+        extra_env: vec![
+            ("OPENAI_BASE_PATH", "v1/chat/completions"),
+            ("AH_TOOL_RESULT_SNAPSHOTS", "false"),
+        ],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
@@ -2141,6 +2370,43 @@ fn goose_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
         recording_position_validation: None,
         force_non_interactive: true,
+        skip_reason: None,
+    }
+}
+
+fn goose_tui_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "goose",
+        snapshot_name: "goose_tui",
+        agent_binary: "goose",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/goose_all_events.yaml",
+        mock_agent_type: "goose",
+        // Regular Goose TUI uses the same OpenAI-compatible Chat Completions
+        // endpoint as `goose run --no-session`; the launcher switches to
+        // `goose run --interactive --text <prompt>` when non-interactive is
+        // not forced.
+        api_base_env: "OPENAI_HOST",
+        api_base_path_suffix: "",
+        api_key_env: "OPENAI_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![
+            ("OPENAI_BASE_PATH", "v1/chat/completions"),
+            ("GOOSE_TELEMETRY_ENABLED", "false"),
+            ("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS", "1"),
+            ("AH_TOOL_RESULT_SNAPSHOTS", "false"),
+        ],
+        model: Some("gpt-4o"),
+        expected_min_snapshots: 3,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: true,
+        settle_after_expected_snapshots_ms: 4_000,
+        initial_recorder_input: None,
+        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
+        recording_position_validation: Some(RecordingPositionValidation::GooseTuiToolBoundaries),
+        force_non_interactive: false,
         skip_reason: None,
     }
 }
@@ -2313,7 +2579,7 @@ fn validate_shim_trace_log(
         r"^\[cmdtrace\] FILE_WRITE path=.* bytes=\d+ ACCEPTED\(pending_remaining=(\d+)\)$",
     )?;
     let accepted_terminal_marker_re = regex::Regex::new(
-        r#"^\[terminal-marker\] COPILOT_NATIVE_FILE_TOOL line=("(?:[^"\\]|\\.)*") ACCEPTED\(pending_remaining=(\d+)\)$"#,
+        r#"^\[terminal-marker\] (COPILOT_NATIVE_FILE_TOOL|GOOSE_DEVELOPER_TOOL_BLOCK) line=("(?:[^"\\]|\\.)*") ACCEPTED\(pending_remaining=(\d+)\)$"#,
     )?;
     let accepted_tool_result_re = regex::Regex::new(
         r"^\[expected #\d+\] TOOL_RESULT tool=\S+ id=(\S+) ACCEPTED\(pending_remaining=(\d+)\)$",
@@ -2374,13 +2640,25 @@ fn validate_shim_trace_log(
 
         if let Some(caps) = accepted_terminal_marker_re.captures(line) {
             accepted_terminal_marker_count += 1;
-            let marker_line: String = serde_json::from_str(&caps[1])
+            let marker_kind = &caps[1];
+            let marker_line: String = serde_json::from_str(&caps[2])
                 .with_context(|| format!("parse terminal marker line in {line:?}"))?;
-            anyhow::ensure!(
-                TerminalState::is_copilot_native_file_tool_marker(&marker_line),
-                "accepted terminal-marker snapshot line is not a Copilot native file-tool row: {line:?}"
-            );
-            let pending_remaining: usize = caps[2].parse()?;
+            match marker_kind {
+                "COPILOT_NATIVE_FILE_TOOL" => {
+                    anyhow::ensure!(
+                        TerminalState::is_copilot_native_file_tool_marker(&marker_line),
+                        "accepted terminal-marker snapshot line is not a Copilot native file-tool row: {line:?}"
+                    );
+                }
+                "GOOSE_DEVELOPER_TOOL_BLOCK" => {
+                    anyhow::ensure!(
+                        TerminalState::is_goose_text_tool_header_marker(&marker_line),
+                        "accepted terminal-marker snapshot line is not a Goose developer tool header: {line:?}"
+                    );
+                }
+                _ => unreachable!("terminal marker regex restricts marker kind"),
+            }
+            let pending_remaining: usize = caps[3].parse()?;
             anyhow::ensure!(
                 pending_expected_events > 0,
                 "accepted terminal-marker snapshot consumed without a pending expected event: {line:?}"
@@ -2494,13 +2772,18 @@ fn validate_shim_trace_log(
             );
             anyhow::ensure!(
                 accepted.is_empty(),
-                "Copilot terminal-marker validation expects no accepted direct-child command snapshots, observed {}\n{}",
+                "terminal-marker validation expects no accepted direct-child command snapshots, observed {}\n{}",
                 accepted.len(),
                 diagnostic()
             );
             anyhow::ensure!(
                 accepted_file_write_count == 0,
-                "Copilot terminal-marker validation expects no accepted FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                "terminal-marker validation expects no accepted FILE_WRITE snapshots, observed {accepted_file_write_count}\n{}",
+                diagnostic()
+            );
+            anyhow::ensure!(
+                accepted_tool_result_count == 0,
+                "terminal-marker validation expects no accepted tool-result snapshots, observed {accepted_tool_result_count}\n{}",
                 diagnostic()
             );
             anyhow::ensure!(
@@ -2687,6 +2970,57 @@ fn validates_copilot_terminal_marker_trace_log() -> anyhow::Result<()> {
     )?;
 
     validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::TerminalMarker)
+}
+
+#[test]
+fn validates_goose_terminal_marker_trace_log() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                let size = trace_log_size(&self.path);
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    size
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture = TraceFixture::new("validates_goose_terminal_marker_trace_log")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=developer__shell id=goose-shell-write-test may_modify_fs=true pending=1
+[terminal-marker] GOOSE_DEVELOPER_TOOL_BLOCK line=\"─── shell | developer ──────────────────────────\" ACCEPTED(pending_remaining=0)
+[expected #002] EXPECTED tool=developer__shell id=goose-shell-edit-test may_modify_fs=true pending=1
+[terminal-marker] GOOSE_DEVELOPER_TOOL_BLOCK line=\"─── shell | developer ──────────────────────────\" ACCEPTED(pending_remaining=0)
+[expected #003] EXPECTED tool=developer__shell id=goose-shell-copy-test may_modify_fs=true pending=1
+[terminal-marker] GOOSE_DEVELOPER_TOOL_BLOCK line=\"─── shell | developer ──────────────────────────\" ACCEPTED(pending_remaining=0)
+",
+    )?;
+
+    validate_shim_trace_log(&fixture.path, 3, 3, ShimTraceValidation::TerminalMarker)
 }
 
 #[test]
@@ -3095,7 +3429,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
     // status_bar_found == true from here
     {
-        let initial_count = h.snapshot_count_from_screen().unwrap_or(0);
+        let initial_count_before_pump = h.snapshot_count_from_screen().unwrap_or(0);
 
         // Capture the initial screen only when no snapshots have already
         // landed. Fast agents can record tool snapshots before the status bar
@@ -3103,6 +3437,10 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         // timing-dependent; the numeric max-count assertion below still
         // enforces the active scenario.
         h.pump_output_for(Duration::from_millis(750)).await;
+        let initial_count = h
+            .snapshot_count_from_screen()
+            .unwrap_or(initial_count_before_pump)
+            .max(initial_count_before_pump);
 
         if initial_count > 0 {
             eprintln!(
@@ -3314,6 +3652,16 @@ async fn snapshot_indicator_goose() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(goose_config()).await
+}
+
+/// Snapshot indicators with the regular interactive Goose TUI via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_goose_tui() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _goose = skip_if_missing!("goose");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(goose_tui_config()).await
 }
 
 /// Snapshot indicators with Amp via mock LLM.

@@ -883,6 +883,15 @@ impl TerminalState {
         label.is_some_and(|label| label.starts_with("copilot-terminal-marker-"))
     }
 
+    fn goose_terminal_marker_snapshot_ordinal(label: Option<&str>) -> Option<usize> {
+        let rest = label?.strip_prefix("goose-terminal-marker-")?;
+        let (ordinal, snapshot_id) = rest.split_once('-')?;
+        if snapshot_id.is_empty() {
+            return None;
+        }
+        ordinal.parse::<usize>().ok().filter(|ordinal| *ordinal > 0)
+    }
+
     fn is_completed_codex_tui_tool_marker_line(&self, mem: usize) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::is_completed_codex_tui_tool_marker(content.trim_start())
@@ -1066,6 +1075,28 @@ impl TerminalState {
             .find(|mem| self.is_copilot_native_file_tool_marker_line(*mem))
     }
 
+    fn find_goose_text_tool_header_marker_by_ordinal(
+        &self,
+        ordinal: usize,
+        total: usize,
+    ) -> Option<usize> {
+        if ordinal == 0 {
+            return None;
+        }
+
+        let mut seen = 0usize;
+        for mem in 0..total {
+            let content = self.line_content(InMemoryLineIndex(mem));
+            if Self::is_goose_text_tool_header_marker(&content) {
+                seen += 1;
+                if seen == ordinal {
+                    return Some(mem);
+                }
+            }
+        }
+        None
+    }
+
     fn indicator_after_tool_block(&self, marker_mem: usize, total: usize) -> usize {
         let mut indicator_mem = marker_mem;
         for mem in marker_mem.saturating_add(1)..total.min(marker_mem.saturating_add(20)) {
@@ -1155,7 +1186,8 @@ impl TerminalState {
         !tool_name.is_empty() && tool_name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
     }
 
-    fn is_goose_text_tool_header_marker(trimmed: &str) -> bool {
+    pub fn is_goose_text_tool_header_marker(line: &str) -> bool {
+        let trimmed = line.trim_start();
         let Some(rest) = trimmed.strip_prefix("─── ") else {
             return false;
         };
@@ -1284,6 +1316,23 @@ impl TerminalState {
                         )
                     });
                 if let Some(marker_mem) = marker_mem {
+                    let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+            }
+
+            if let Some(ordinal) = Self::goose_terminal_marker_snapshot_ordinal(
+                self.snapshots[snap_idx].label.as_deref(),
+            ) {
+                // Regular Goose TUI terminal-marker snapshots are emitted from
+                // parsed rendered state. The raw cursor can be on composer or
+                // status chrome, so the label carries the 1-based completed
+                // block ordinal and replay anchors to the matching header row.
+                if let Some(marker_mem) =
+                    self.find_goose_text_tool_header_marker_by_ordinal(ordinal, total)
+                {
                     let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
                     self.snapshots[snap_idx].indicator_line =
                         Some(LineIndex(fallen + indicator_mem));
@@ -2886,6 +2935,84 @@ mod tests {
         ] {
             assert!(!TerminalState::is_tool_marker(non_marker), "{non_marker:?}");
         }
+    }
+
+    /// Verifies Goose snapshots recorded after a shell block settle on the
+    /// operation separator before the next developer tool begins.
+    #[test]
+    fn test_indicator_line_keeps_goose_completed_block_before_next_tool() {
+        let mut log = TestLog::new("indicator_line_keeps_goose_completed_block_before_next_tool");
+        let mut state = TerminalState::new_with_scrollback(20, 100, 100);
+
+        state.process_data("─── shell | developer ──────────────────────────\r\n".as_bytes());
+        state.process_data(b"command: printf '%s\\n' hello > test.txt\r\n");
+        let recorded = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("goose-write".to_string()));
+        state.process_data(b"\r\n");
+        state.process_data("─── shell | developer ──────────────────────────\r\n".as_bytes());
+        state.process_data(b"command: printf '%s\\n' goose >> test.txt\r\n");
+
+        state.compute_indicator_lines();
+
+        let first_marker_line = find_line_containing(&state, "hello > test.txt");
+        let separator_line = LineIndex(first_marker_line.as_usize() + 1);
+        let next_marker_line = find_line_containing(&state, "goose >> test.txt");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, separator={}, next_marker={}, effective={}",
+            recorded.line.as_usize(),
+            separator_line.as_usize(),
+            next_marker_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, separator_line);
+        assert!(state.has_snapshot_at_line(separator_line));
+        assert!(!state.has_snapshot_at_line(next_marker_line));
+    }
+
+    /// Verifies regular Goose TUI terminal-marker labels anchor by completed
+    /// block ordinal, even when the raw snapshot cursor later drifts onto a
+    /// following block.
+    #[test]
+    fn test_goose_terminal_marker_snapshot_anchors_to_block_ordinal() {
+        let mut log = TestLog::new("goose_terminal_marker_snapshot_anchors_to_block_ordinal");
+        let mut state = TerminalState::new_with_scrollback(20, 100, 100);
+
+        state.process_data("─── shell | developer ──────────────────────────\r\n".as_bytes());
+        state.process_data(b"command: printf '%s\\n' hello > test.txt\r\n");
+        state.process_data(b"\r\n");
+        state.process_data(b"Assistant narration should not receive the indicator.\r\n");
+        state.process_data(b"\r\n");
+        state.process_data("─── shell | developer ──────────────────────────\r\n".as_bytes());
+        state.process_data(b"command: printf '%s\\n' goose >> test.txt\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000).with_label("goose-terminal-marker-1-2000000".to_string()),
+        );
+        state.process_data(b"\r\n");
+
+        state.compute_indicator_lines();
+
+        let first_detail_line = find_line_containing(&state, "hello > test.txt");
+        let first_separator_line = LineIndex(first_detail_line.as_usize() + 1);
+        let assistant_line = find_line_containing(&state, "Assistant narration");
+        let second_detail_line = find_line_containing(&state, "goose >> test.txt");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, first_separator={}, assistant={}, second_detail={}, effective={}",
+            recorded.line.as_usize(),
+            first_separator_line.as_usize(),
+            assistant_line.as_usize(),
+            second_detail_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, first_separator_line);
+        assert!(state.has_snapshot_at_line(first_separator_line));
+        assert!(!state.has_snapshot_at_line(assistant_line));
+        assert!(!state.has_snapshot_at_line(second_detail_line));
     }
 
     /// Verifies the final snapshot is not moved backward to the previous tool

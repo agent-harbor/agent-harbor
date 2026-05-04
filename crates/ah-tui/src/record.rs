@@ -26,8 +26,8 @@ use ah_core::task_manager::SessionEvent as CoreSessionEvent;
 use ah_core::task_manager_ipc::{BoxedIpcStream, IpcListener, connect as ipc_connect};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::{
-    AhrWriter, InMemoryLineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession,
-    TerminalState, WriterConfig,
+    AhrWriter, InMemoryLineIndex, LineIndex, PtyEvent, PtyRecorder, PtyRecorderConfig,
+    RecordingSession, TerminalState, WriterConfig,
 };
 use ah_rest_api_contract::types::SessionEvent;
 use anyhow::{Context, Result};
@@ -585,10 +585,39 @@ fn try_consume_pending_expected_event(pending_expected_events: &AtomicUsize) -> 
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TerminalToolMarkerKind {
+    CopilotNativeFileTool,
+    GooseDeveloperToolBlock,
+}
+
+impl TerminalToolMarkerKind {
+    fn trace_name(self) -> &'static str {
+        match self {
+            Self::CopilotNativeFileTool => "COPILOT_NATIVE_FILE_TOOL",
+            Self::GooseDeveloperToolBlock => "GOOSE_DEVELOPER_TOOL_BLOCK",
+        }
+    }
+
+    fn snapshot_label_prefix(self) -> &'static str {
+        match self {
+            Self::CopilotNativeFileTool => "copilot-terminal-marker",
+            Self::GooseDeveloperToolBlock => "goose-terminal-marker",
+        }
+    }
+}
+
 #[derive(Debug)]
-struct CopilotNativeFileToolMarker {
+struct TerminalToolMarker {
+    kind: TerminalToolMarkerKind,
     end: usize,
     line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GooseRenderedToolBlock {
+    ordinal: usize,
+    header_line: String,
 }
 
 #[derive(Debug, Default)]
@@ -598,7 +627,7 @@ struct CopilotNativeFileToolMarkerDetector {
 }
 
 impl CopilotNativeFileToolMarkerDetector {
-    fn observe(&mut self, data: &[u8]) -> Vec<CopilotNativeFileToolMarker> {
+    fn observe(&mut self, data: &[u8]) -> Vec<TerminalToolMarker> {
         let mut markers = Vec::new();
         let mut idx = 0usize;
 
@@ -644,19 +673,84 @@ impl CopilotNativeFileToolMarkerDetector {
         markers
     }
 
-    fn maybe_push_marker(
-        markers: &mut Vec<CopilotNativeFileToolMarker>,
-        end: usize,
-        line: Vec<u8>,
-    ) {
+    fn maybe_push_marker(markers: &mut Vec<TerminalToolMarker>, end: usize, line: Vec<u8>) {
         let visible_line = String::from_utf8_lossy(&line).to_string();
         if TerminalState::is_copilot_native_file_tool_marker(&visible_line) {
-            markers.push(CopilotNativeFileToolMarker {
+            markers.push(TerminalToolMarker {
+                kind: TerminalToolMarkerKind::CopilotNativeFileTool,
                 end,
                 line: visible_line.trim_end().to_string(),
             });
         }
     }
+}
+
+#[derive(Debug, Default)]
+struct GooseRenderedToolBlockDetector {
+    emitted_completed_blocks: usize,
+}
+
+impl GooseRenderedToolBlockDetector {
+    fn observe(&mut self, state: &TerminalState) -> Vec<GooseRenderedToolBlock> {
+        let completed_blocks = completed_goose_rendered_tool_blocks(state);
+        let new_blocks = completed_blocks
+            .into_iter()
+            .skip(self.emitted_completed_blocks)
+            .collect::<Vec<_>>();
+        self.emitted_completed_blocks += new_blocks.len();
+        new_blocks
+    }
+}
+
+fn completed_goose_rendered_tool_blocks(state: &TerminalState) -> Vec<GooseRenderedToolBlock> {
+    let mut completed_blocks = Vec::new();
+    let mut active_header: Option<GooseRenderedToolBlock> = None;
+    let mut active_has_detail = false;
+    let mut header_ordinal = 0usize;
+
+    for idx in 0..state.total_output_lines() {
+        let Some(content) = state.line_content_by_line_index(LineIndex(idx)) else {
+            continue;
+        };
+        let trimmed = content.trim();
+        let is_header = TerminalState::is_goose_text_tool_header_marker(&content);
+
+        if is_header {
+            if let Some(header) = active_header.take() {
+                if active_has_detail {
+                    completed_blocks.push(header);
+                }
+            }
+
+            header_ordinal += 1;
+            active_header = Some(GooseRenderedToolBlock {
+                ordinal: header_ordinal,
+                header_line: content.trim_end().to_string(),
+            });
+            active_has_detail = false;
+            continue;
+        }
+
+        if active_header.is_none() {
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            if active_has_detail {
+                if let Some(header) = active_header.take() {
+                    completed_blocks.push(header);
+                }
+                active_has_detail = false;
+            }
+            continue;
+        }
+
+        if !TerminalState::is_tool_marker(&content) {
+            active_has_detail = true;
+        }
+    }
+
+    completed_blocks
 }
 
 fn skip_ansi_escape_sequence(data: &[u8], start: usize) -> usize {
@@ -1643,6 +1737,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     let mut shim_snapshot_id_counter: u64 = 1_000_000;
     let mut terminal_marker_snapshot_id_counter: u64 = 2_000_000;
     let mut copilot_terminal_marker_detector = CopilotNativeFileToolMarkerDetector::default();
+    let mut goose_rendered_tool_block_detector = GooseRenderedToolBlockDetector::default();
 
     // Channel for inbound inject messages coming from task manager socket
     let (tm_inject_tx, mut tm_inject_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -1828,6 +1923,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             )
         })
         .unwrap_or(true);
+    let goose_terminal_marker_snapshots_enabled = env::var("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -1914,7 +2018,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             } else {
                                 seen_tool_use_ids.insert(tool_use_id.clone());
                                 seen_modifying_tool_use_ids.insert(tool_use_id.clone());
-                                let prev = pending.fetch_add(1, Ordering::SeqCst);
+                                let prev = pending.load(Ordering::SeqCst);
                                 trace_idx += 1;
                                 write_trace(
                                     trace_idx,
@@ -1923,6 +2027,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         tool_name, tool_use_id, prev + 1,
                                     ),
                                 );
+                                pending.fetch_add(1, Ordering::SeqCst);
                                 debug!(
                                     tool_name,
                                     tool_use_id = tool_use_id.as_str(),
@@ -2046,6 +2151,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
         }
     };
+    write_terminal_marker_trace(&format!(
+        "GOOSE_DEVELOPER_TOOL_BLOCK enabled={}",
+        goose_terminal_marker_snapshots_enabled
+    ));
 
     // Spawn the command trace forwarding task now that we know the agent PID.
     // Only direct children of the agent process (parent_pid == agent_pid)
@@ -3154,6 +3263,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             } else {
                                 let mut cursor = 0usize;
                                 for marker in markers {
+                                    let marker_kind = marker.kind;
                                     let marker_line = marker.line;
                                     let marker_processed = if marker.end < cursor {
                                         false
@@ -3163,7 +3273,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         )) {
                                             Ok(()) => true,
                                             Err(e) => {
-                                                error!(error = %e, "Failed to process PTY data through Copilot terminal marker row");
+                                                error!(
+                                                    error = %e,
+                                                    marker_kind = marker_kind.trace_name(),
+                                                    "Failed to process PTY data through terminal marker row"
+                                                );
                                                 false
                                             }
                                         }
@@ -3173,7 +3287,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
                                     if !marker_processed {
                                         write_terminal_marker_trace(&format!(
-                                            "COPILOT_NATIVE_FILE_TOOL line={:?} REJECTED(process_marker_failed)",
+                                            "{} line={:?} REJECTED(process_marker_failed)",
+                                            marker_kind.trace_name(),
                                             marker_line
                                         ));
                                     } else if wait_for_pending_expected_event(
@@ -3190,13 +3305,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             terminal_marker_snapshot_id_counter += 1;
                                             let ts_ns = ah_recorder::now_ns();
                                             let label = format!(
-                                                "copilot-terminal-marker-{}",
+                                                "{}-{}",
+                                                marker_kind.snapshot_label_prefix(),
                                                 snapshot_id
                                             );
 
                                             write_terminal_marker_trace(&format!(
-                                                "COPILOT_NATIVE_FILE_TOOL line={:?} ACCEPTED(pending_remaining={})",
-                                                marker_line, pending_remaining
+                                                "{} line={:?} ACCEPTED(pending_remaining={})",
+                                                marker_kind.trace_name(),
+                                                marker_line,
+                                                pending_remaining
                                             ));
 
                                             if let Err(e) =
@@ -3213,13 +3331,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             needs_redraw = true;
                                         } else {
                                             write_terminal_marker_trace(&format!(
-                                                "COPILOT_NATIVE_FILE_TOOL line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                "{} line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                marker_kind.trace_name(),
                                                 marker_line
                                             ));
                                         }
                                     } else {
                                         write_terminal_marker_trace(&format!(
-                                            "COPILOT_NATIVE_FILE_TOOL line={:?} REJECTED(no_pending_expected)",
+                                            "{} line={:?} REJECTED(no_pending_expected)",
+                                            marker_kind.trace_name(),
                                             marker_line
                                         ));
                                     }
@@ -3232,7 +3352,74 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                     if let Err(e) =
                                         session.process_pty_event(PtyEvent::Data(segment))
                                     {
-                                        error!(error = %e, "Failed to process PTY data segment after Copilot marker");
+                                        error!(error = %e, "Failed to process PTY data segment after terminal marker");
+                                    }
+                                }
+                            }
+
+                            if !hooks_active.load(std::sync::atomic::Ordering::Relaxed)
+                                && has_notification_socket
+                                && goose_terminal_marker_snapshots_enabled
+                            {
+                                let completed_blocks = {
+                                    let terminal_state = recording_terminal_state.borrow();
+                                    goose_rendered_tool_block_detector.observe(&terminal_state)
+                                };
+
+                                for block in completed_blocks {
+                                    let marker_kind =
+                                        TerminalToolMarkerKind::GooseDeveloperToolBlock;
+                                    let marker_line = block.header_line;
+                                    if wait_for_pending_expected_event(&pending_expected_events)
+                                        .await
+                                    {
+                                        if let Some(pending_remaining) =
+                                            try_consume_pending_expected_event(
+                                                &pending_expected_events,
+                                            )
+                                        {
+                                            let snapshot_id = terminal_marker_snapshot_id_counter;
+                                            terminal_marker_snapshot_id_counter += 1;
+                                            let ts_ns = ah_recorder::now_ns();
+                                            let label = format!(
+                                                "{}-{}-{}",
+                                                marker_kind.snapshot_label_prefix(),
+                                                block.ordinal,
+                                                snapshot_id
+                                            );
+
+                                            write_terminal_marker_trace(&format!(
+                                                "{} line={:?} ACCEPTED(pending_remaining={})",
+                                                marker_kind.trace_name(),
+                                                marker_line,
+                                                pending_remaining
+                                            ));
+
+                                            if let Err(e) =
+                                                session.process_snapshot_event_with_correlation(
+                                                    snapshot_id,
+                                                    Some(&label),
+                                                    ts_ns,
+                                                    None,
+                                                    0,
+                                                )
+                                            {
+                                                error!(error = %e, "Failed to process Goose terminal-marker snapshot");
+                                            }
+                                            needs_redraw = true;
+                                        } else {
+                                            write_terminal_marker_trace(&format!(
+                                                "{} line={:?} REJECTED(no_pending_expected_after_wait)",
+                                                marker_kind.trace_name(),
+                                                marker_line
+                                            ));
+                                        }
+                                    } else {
+                                        write_terminal_marker_trace(&format!(
+                                            "{} line={:?} REJECTED(no_pending_expected)",
+                                            marker_kind.trace_name(),
+                                            marker_line
+                                        ));
                                     }
                                 }
                             }
@@ -4034,9 +4221,10 @@ mod esc_action_tests {
 #[cfg(test)]
 mod shim_snapshot_gate_tests {
     use super::{
-        CopilotNativeFileToolMarkerDetector, DirectChildTracker, ShimSnapshotGate,
-        ShimSnapshotGateDecision,
+        CopilotNativeFileToolMarkerDetector, DirectChildTracker, GooseRenderedToolBlockDetector,
+        ShimSnapshotGate, ShimSnapshotGateDecision,
     };
+    use ah_recorder::TerminalState;
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
     use std::time::SystemTime;
@@ -4243,6 +4431,51 @@ mod shim_snapshot_gate_tests {
         assert_eq!(markers.len(), 1);
         assert_eq!(markers[0].end, b"st.txt +1\r\n".len());
         assert_eq!(markers[0].line, "● Create test.txt +1");
+    }
+
+    #[test]
+    fn goose_rendered_tool_block_marker_reads_cursor_addressed_state() {
+        let mut log = TestLog::new("goose_rendered_tool_block_marker_reads_cursor_addressed_state");
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(b"\x1b[?2026h");
+        frame.extend_from_slice(
+            "\x1b[1;1H─── shell | developer ──────────────────────────".as_bytes(),
+        );
+        frame.extend_from_slice(
+            "\x1b[2;1Hcommand: printf \"%s\\n\" \"hello\" > test.txt".as_bytes(),
+        );
+        frame.extend_from_slice(b"\x1b[3;1H");
+        frame.extend_from_slice(b"\x1b[?2026l");
+        state.process_data(&frame);
+
+        let mut detector = GooseRenderedToolBlockDetector::default();
+        let blocks = detector.observe(&state);
+        let duplicate_blocks = detector.observe(&state);
+
+        let _ = writeln!(
+            log.file,
+            "blocks={blocks:?}, duplicate_blocks={duplicate_blocks:?}"
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0].ordinal, 1);
+        assert!(blocks[0].header_line.starts_with("─── shell | developer"));
+        assert!(duplicate_blocks.is_empty());
+    }
+
+    #[test]
+    fn goose_rendered_tool_block_marker_requires_detail_before_separator() {
+        let mut log =
+            TestLog::new("goose_rendered_tool_block_marker_requires_detail_before_separator");
+        let mut state = TerminalState::new_with_scrollback(8, 100, 100);
+        state.process_data("─── shell | developer ──────────────────────────\r\n".as_bytes());
+        state.process_data(b"\r\n");
+
+        let mut detector = GooseRenderedToolBlockDetector::default();
+        let blocks = detector.observe(&state);
+
+        let _ = writeln!(log.file, "blocks={blocks:?}");
+        assert!(blocks.is_empty());
     }
 }
 

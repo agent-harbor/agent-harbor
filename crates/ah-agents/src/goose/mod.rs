@@ -651,6 +651,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_goose_prepare_launch_interactive_prompt_uses_tui_session_flags() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = GooseAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.interactive = true;
+        config.output_config.non_interactive = false;
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = command_args(&cmd);
+
+        assert_eq!(args.first().map(String::as_str), Some("run"));
+        assert!(args.contains(&"--interactive".to_string()));
+        assert!(!args.contains(&"--no-session".to_string()));
+        assert!(args.windows(2).any(|w| w == ["--text", "write a file"]));
+        assert!(args.windows(2).any(|w| w == ["--with-builtin", "developer"]));
+        assert!(args.windows(2).any(|w| w == ["--provider", "openai"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "gpt-4o"]));
+        assert!(args.windows(2).any(|w| w == ["--output-format", "text"]));
+    }
+
+    #[tokio::test]
     async fn test_goose_prepare_launch_accepts_openai_host_and_base_path_env() {
         let home = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
