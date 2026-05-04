@@ -448,6 +448,92 @@ pub fn extract_first_word(input: &str) -> String {
     Ok(())
 }
 
+fn cursor_workspace_project_slug(workspace: &Path) -> String {
+    let mut slug = String::new();
+    let mut needs_separator = false;
+
+    for ch in workspace.to_string_lossy().chars() {
+        if ch.is_ascii_alphanumeric() {
+            if needs_separator && !slug.is_empty() {
+                slug.push('-');
+            }
+            slug.push(ch);
+            needs_separator = false;
+        } else {
+            needs_separator = true;
+        }
+    }
+
+    if slug.is_empty() {
+        "workspace".to_string()
+    } else {
+        slug
+    }
+}
+
+fn seed_cursor_workspace_trust(agent_home: &Path, workspace: &Path) -> anyhow::Result<PathBuf> {
+    // Cursor Agent 2026.02.27 stores per-workspace trust markers under
+    // ~/.cursor/projects/<workspace-slug>/.workspace-trusted. The interactive
+    // CLI's --trust flag is print/headless-only, so the live TUI test seeds the
+    // same marker rather than spending the run on the first-run trust prompt.
+    let project_dir = agent_home
+        .join(".cursor")
+        .join("projects")
+        .join(cursor_workspace_project_slug(workspace));
+    std::fs::create_dir_all(&project_dir).with_context(|| {
+        format!(
+            "create Cursor workspace trust directory {}",
+            project_dir.display()
+        )
+    })?;
+
+    let trust_path = project_dir.join(".workspace-trusted");
+    let content = serde_json::json!({
+        "trustedAt": "2026-05-04T00:00:00.000Z",
+        "workspacePath": workspace.to_string_lossy(),
+    });
+    std::fs::write(&trust_path, serde_json::to_string_pretty(&content)?).with_context(|| {
+        format!(
+            "write Cursor workspace trust marker {}",
+            trust_path.display()
+        )
+    })?;
+
+    Ok(trust_path)
+}
+
+#[test]
+fn cursor_workspace_project_slug_matches_cli_path_shape() {
+    assert_eq!(
+        cursor_workspace_project_slug(Path::new("/private/var/folders/7x/tmpAbC123/workspace")),
+        "private-var-folders-7x-tmpAbC123-workspace"
+    );
+    assert_eq!(
+        cursor_workspace_project_slug(Path::new("/tmp/a space/with.symbols/workspace")),
+        "tmp-a-space-with-symbols-workspace"
+    );
+}
+
+#[test]
+fn seed_cursor_workspace_trust_writes_expected_marker() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let agent_home = temp_dir.path().join(".agent-harbor/agents/cursor-cli");
+    let workspace = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+    let trust_path =
+        seed_cursor_workspace_trust(&agent_home, &workspace).expect("seed Cursor trust");
+    assert!(trust_path.ends_with(".workspace-trusted"));
+    assert!(trust_path.exists());
+
+    let content = std::fs::read_to_string(&trust_path).expect("trust marker");
+    let value: serde_json::Value = serde_json::from_str(&content).expect("trust marker json");
+    assert_eq!(
+        value["workspacePath"],
+        workspace.to_string_lossy().to_string()
+    );
+}
+
 // ── Test infrastructure ─────────────────────────────────────────────────
 
 /// Shared setup: start proxy + `ah <agent>`, return handles.
@@ -502,6 +588,11 @@ impl TestHarness {
         let agent_cmd = config.agent_cmd;
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
+        if agent_cmd == "cursor" && !config.force_non_interactive {
+            let agent_home = temp_canonical.join(".agent-harbor/agents/cursor-cli");
+            let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
+            eprintln!("Seeded Cursor workspace trust: {}", trust_path.display());
+        }
         let gemini_trusted_folders_path = if agent_cmd == "gemini" {
             // Gemini's interactive TUI asks for workspace trust before it will
             // execute `--prompt-interactive`. Seed the same trust file the CLI
@@ -939,6 +1030,8 @@ impl TestHarness {
                 || screen.contains("trust the files")
                 || screen.contains("safety check")
                 || screen.contains("Security guide")
+                || screen.contains("Workspace Trust Required")
+                || screen.contains("Trust this workspace")
                 || screen.contains("Do you trust the files")
                 || screen.contains("Bypass Permissions")
                 || screen.contains("Yes, I accept")
@@ -1821,6 +1914,40 @@ fn cursor_config() -> AgentTestConfig {
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: None,
         force_non_interactive: true,
+        skip_reason: None,
+    }
+}
+
+fn cursor_tui_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "cursor",
+        snapshot_name: "cursor_tui",
+        agent_binary: "cursor-agent",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/cursor_cli_all_events.yaml",
+        mock_agent_type: "cursor",
+        // Regular Cursor TUI uses the same native Connect/protobuf endpoint as
+        // `cursor-agent --print`; the launch abstraction omits `--print` when
+        // `force_non_interactive` is false.
+        api_base_env: "CURSOR_API_ENDPOINT",
+        api_base_path_suffix: "",
+        api_key_env: "CURSOR_AUTH_TOKEN",
+        api_key: "test-key-main_agent",
+        extra_env: vec![
+            ("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1"),
+            ("AH_CURSOR_FORCE_HTTP1_AGENT", "1"),
+        ],
+        model: None,
+        expected_min_snapshots: 2,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: true,
+        settle_after_expected_snapshots_ms: 3_000,
+        initial_recorder_input: None,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: None,
+        force_non_interactive: false,
         skip_reason: None,
     }
 }
@@ -2972,6 +3099,16 @@ async fn snapshot_indicator_cursor() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(cursor_config()).await
+}
+
+/// Snapshot indicators with the regular interactive Cursor TUI via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_cursor_tui() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _cursor = skip_if_missing!("cursor-agent");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(cursor_tui_config()).await
 }
 
 /// Snapshot indicators with Goose via mock LLM.

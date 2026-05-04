@@ -1064,6 +1064,42 @@ mod tests {
         assert_eq!(xdg_cli_config["network"]["useHttp1ForAgent"], true);
     }
 
+    /// Verifies regular interactive TUI launches keep Cursor out of `--print`
+    /// mode while still forwarding the mock endpoint/auth settings.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_cursor_mock_endpoint_interactive_tui_omits_print() {
+        use crate::test_support::EnvVarGuard;
+        use tempfile::TempDir;
+
+        let temp_dir = TempDir::new().expect("temp dir");
+        let endpoint = "http://127.0.0.1:18082";
+        let _endpoint_guard = EnvVarGuard::set("CURSOR_API_ENDPOINT", endpoint);
+        let _auth_guard = EnvVarGuard::set("CURSOR_AUTH_TOKEN", "test-token");
+        let _api_guard = EnvVarGuard::remove("CURSOR_API_KEY");
+        let _node_options_guard = EnvVarGuard::remove("NODE_OPTIONS");
+        let _file_creds_guard = EnvVarGuard::set("AH_CURSOR_FORCE_FILE_CREDENTIALS", "1");
+        let _http1_guard = EnvVarGuard::set("AH_CURSOR_FORCE_HTTP1_AGENT", "1");
+
+        let agent = CursorAgent {
+            binary_path: "cursor-agent".to_string(),
+        };
+        let config = AgentLaunchConfig::new(temp_dir.path())
+            .interactive(true)
+            .prompt("Create a file");
+        let cmd = agent.prepare_launch(config).await.expect("prepare launch");
+        let args: Vec<_> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().to_string()).collect();
+
+        assert!(!args.contains(&"--print".to_string()));
+        assert!(!args.contains(&"--trust".to_string()));
+        assert!(args.windows(2).any(|pair| pair[0] == "--auth-token" && pair[1] == "test-token"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--endpoint" && pair[1] == endpoint));
+        assert!(args.windows(2).any(|pair| pair[0] == "--agent-endpoint" && pair[1] == endpoint));
+        assert!(args.windows(2).any(|pair| pair[0] == "--repo-endpoint" && pair[1] == endpoint));
+        assert!(args.windows(2).any(|pair| pair[0] == "--http-version" && pair[1] == "1.1"));
+    }
+
     /// Verifies config directory is ~/.cursor under home.
     #[tokio::test]
     async fn test_config_dir() {

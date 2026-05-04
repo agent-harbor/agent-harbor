@@ -2,7 +2,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Codex and Gemini regular TUIs are complete; Copilot regular TUI is blocked on deterministic prompt submission in Copilot CLI 1.0.21; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock.
+  :next_steps: Non-interactive snapshot-indicator milestones are complete for Qwen, Goose, Copilot, Gemini, and Cursor; Codex, Gemini, and Cursor regular TUIs are complete; Copilot regular TUI is blocked on deterministic prompt submission in Copilot CLI 1.0.21; Amp remains blocked for a genuine E2E until provider redirect or Amp service mock.
   :last_updated: 2026-05-04
   :current_milestone: M13
   :END:
@@ -1605,8 +1605,8 @@
 **** 2026-05-03 Cursor Milestone Verification
      Cursor Agent CLI 2026.02.27-e7d2ef6 is now verified for deterministic
      non-interactive snapshot-indicator coverage against a mock native
-     Cursor Connect/protobuf endpoint. This does not claim live interactive
-     Cursor TUI support.
+     Cursor Connect/protobuf endpoint. The follow-up below adds live interactive
+     Cursor TUI coverage without replacing this non-interactive milestone.
 
      Implementation status:
      - =crates/ah-agents/src/cursor.rs= launches mock-endpoint
@@ -1640,9 +1640,9 @@
        snapshot.
 
      Known limitations:
-     - Coverage is non-interactive Cursor Agent with the mock native
-       Connect/protobuf endpoint. Live interactive Cursor terminal behavior
-       remains to be reviewed separately.
+     - This section covers non-interactive Cursor Agent with the mock native
+       Connect/protobuf endpoint. Live interactive Cursor terminal behavior is
+       covered separately in the 2026-05-04 follow-up below.
      - The mock implements the subset of Cursor's native protocol needed for
        deterministic file-write/edit scenario playback: model discovery, basic
        dashboard/config probes, AgentService Run/RunSSE, and BidiAppend write
@@ -1670,6 +1670,63 @@
      - =git diff --check= (passed)
      - =just lint-rust= (passed)
      - =prek run= (passed on the staged Cursor milestone files)
+
+**** 2026-05-04 Cursor Interactive TUI Verification
+     Cursor Agent CLI 2026.02.27-e7d2ef6 is now also verified through the
+     regular interactive terminal UI against the same mock native
+     Cursor Connect/protobuf endpoint. The existing non-interactive
+     =snapshot_indicator_cursor= path remains active and passing.
+
+     Implementation status:
+     - =crates/ah-agents/src/cursor.rs= has regression coverage proving that
+       mock-endpoint interactive launches omit =--print= and =--trust= while
+       preserving =--auth-token=, =--endpoint=, =--agent-endpoint=,
+       =--repo-endpoint=, and =--http-version 1.1=.
+     - =crates/ah-tui/tests/snapshot_indicator_integration.rs= now defines a
+       separate =cursor_tui_config()= and =snapshot_indicator_cursor_tui= test.
+       It leaves =cursor_config()= forced non-interactive, so print-mode Cursor
+       coverage is not replaced or weakened.
+     - The interactive test pre-seeds Cursor's per-workspace trust marker in
+       the isolated =.agent-harbor/agents/cursor-cli= home, because the
+       installed Cursor TUI's =--trust= flag is documented as print/headless
+       only. This keeps the run focused on the live TUI session and avoids
+       timing-sensitive first-run dialog input.
+     - The Cursor trust seeding helper is covered by unit tests for the project
+       slug shape and expected =.workspace-trusted= marker content.
+     - Snapshot timing remains gated by native Cursor ToolResult notifications:
+       two modifying expected events are observed, two successful matching write
+       results are accepted, and the trace validator rejects direct-child,
+       =FILE_WRITE=, and terminal-marker fallback snapshots for this path.
+
+     Known limitations:
+     - The installed Cursor TUI does not render durable completed
+       file-operation rows for the mocked native write/edit commands. The AHR
+       replay shows the prompt and assistant transcript, but not stable
+       =WriteFile= / =EditFile= rows analogous to Codex or Gemini. Therefore
+       Cursor TUI placement is validated at the protocol ToolResult boundary
+       rather than by replaying a visible terminal marker row.
+     - The mock still implements only the deterministic protocol subset needed
+       for file-write/edit playback; it is not a complete Cursor backend.
+     - No fresh complete =just test-rust= full-suite result is claimed for this
+       Cursor TUI follow-up.
+
+     Verification commands:
+     - =cursor-agent --version && cursor-agent --help= (reported
+       =2026.02.27-e7d2ef6= and documented positional prompt mode plus
+       =--print= / =--trust= for headless use)
+     - =cargo build -p ah-cli -p llm-api-proxy= (passed)
+     - =just test-rust-package ah-agents cursor --no-capture= (16 passed,
+       including the new interactive launch assertion)
+     - =just test-rust-package ah-cli cursor_recording --no-capture= (2 passed)
+     - =just test-rust-package llm-api-proxy cursor --no-capture= (12 passed)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration cursor_workspace --no-capture= (2 passed for Cursor trust seeding helpers)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor_tui --no-capture= (passed with two accepted ToolResult snapshots)
+     - =just test-rust-package ah-tui --test snapshot_indicator_integration snapshot_indicator_cursor --no-capture= (passed; substring filter also ran and passed the TUI test)
+     - =cargo fmt --check= (passed)
+     - =git diff --check= (passed)
+     - =just lint-rust= (passed)
+     - =prek run= (passed after temporarily staging only the three Cursor
+       milestone files, then unstaging them before handoff)
 
 **** 2026-05-03 Amp Milestone Assessment
      Sourcegraph Amp CLI 0.0.1775693160-g23ecff remains blocked for a genuine
