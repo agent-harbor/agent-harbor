@@ -2,5 +2,43 @@
 source: crates/ah-tui/tests/snapshot_indicator_integration.rs
 expression: normalized
 ---
-▶
+▶ Done. Created test.txt and verified the final content.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
   Scroll: [N]/[N] • Snapshots: [N] • Last snapshot at line [N] • NORMAL

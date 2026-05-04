@@ -818,6 +818,10 @@ impl TerminalState {
         Self::is_gemini_tui_tool_name(rest.trim_start())
     }
 
+    pub fn is_completed_qwen_tui_tool_marker(line: &str) -> bool {
+        Self::is_completed_gemini_tui_tool_marker(line)
+    }
+
     fn is_active_gemini_tui_tool_marker(line: &str) -> bool {
         let trimmed = Self::trim_gemini_tui_tool_cell_prefix(line);
         let Some(rest) = trimmed
@@ -847,6 +851,7 @@ impl TerminalState {
             "Edit ",
             "FindFiles ",
             "ReadFile ",
+            "Shell ",
             "Shell Command ",
             "WriteFile ",
         ];
@@ -868,6 +873,12 @@ impl TerminalState {
         label.is_some_and(|label| label.starts_with("shim-tool-result-"))
     }
 
+    fn tool_result_snapshot_tool_name(label: Option<&str>) -> Option<&str> {
+        let rest = label?.strip_prefix("shim-tool-result-")?;
+        let (tool_name, _tool_use_id) = rest.split_once(':')?;
+        (!tool_name.is_empty()).then_some(tool_name)
+    }
+
     fn is_copilot_terminal_marker_snapshot_label(label: Option<&str>) -> bool {
         label.is_some_and(|label| label.starts_with("copilot-terminal-marker-"))
     }
@@ -885,6 +896,36 @@ impl TerminalState {
     fn is_completed_gemini_tui_tool_marker_line(&self, mem: usize) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::is_completed_gemini_tui_tool_marker(content.trim_start())
+    }
+
+    fn completed_gemini_tui_tool_marker_text(line: &str) -> Option<&str> {
+        let trimmed = Self::trim_gemini_tui_tool_cell_prefix(line);
+        let rest = trimmed.strip_prefix('\u{2713}')?.trim_start();
+        Self::is_gemini_tui_tool_name(rest).then_some(rest)
+    }
+
+    fn completed_gemini_tui_tool_marker_matches_tool_name(line: &str, tool_name: &str) -> bool {
+        let Some(rest) = Self::completed_gemini_tui_tool_marker_text(line) else {
+            return false;
+        };
+
+        match tool_name {
+            "write_file" | "writeFile" => rest.starts_with("WriteFile "),
+            "edit" | "edit_file" | "replace" | "replace_string" => rest.starts_with("Edit "),
+            "run_shell_command" | "shell" | "bash" | "run_command" => {
+                rest == "Shell" || rest.starts_with("Shell ") || rest.starts_with("Shell Command ")
+            }
+            _ => true,
+        }
+    }
+
+    fn is_completed_gemini_tui_tool_marker_matching_line(
+        &self,
+        mem: usize,
+        tool_name: &str,
+    ) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        Self::completed_gemini_tui_tool_marker_matches_tool_name(content.trim_start(), tool_name)
     }
 
     fn find_completed_codex_tui_tool_marker_forward(
@@ -945,6 +986,57 @@ impl TerminalState {
             .find(|mem| self.is_completed_gemini_tui_tool_marker_line(*mem))
     }
 
+    fn find_completed_gemini_tui_tool_marker_matching_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+        tool_name: &str,
+    ) -> Option<usize> {
+        for offset in 0..=limit {
+            let mem = base_mem + offset;
+            if mem >= total {
+                break;
+            }
+            if self.is_completed_gemini_tui_tool_marker_matching_line(mem, tool_name) {
+                return Some(mem);
+            }
+        }
+        None
+    }
+
+    fn find_completed_gemini_tui_tool_marker_matching_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+        tool_name: &str,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem)
+            .rev()
+            .find(|mem| self.is_completed_gemini_tui_tool_marker_matching_line(*mem, tool_name))
+    }
+
+    fn nearest_marker_to_base(
+        base_mem: usize,
+        backward_marker: Option<usize>,
+        forward_marker: Option<usize>,
+    ) -> Option<usize> {
+        match (backward_marker, forward_marker) {
+            (Some(backward), Some(forward)) => {
+                let backward_distance = base_mem.saturating_sub(backward);
+                let forward_distance = forward.saturating_sub(base_mem);
+                if backward_distance <= forward_distance {
+                    Some(backward)
+                } else {
+                    Some(forward)
+                }
+            }
+            (Some(marker), None) | (None, Some(marker)) => Some(marker),
+            (None, None) => None,
+        }
+    }
+
     fn find_copilot_native_file_tool_marker_forward(
         &self,
         base_mem: usize,
@@ -982,11 +1074,30 @@ impl TerminalState {
                 break;
             }
             indicator_mem = mem;
+            if Self::is_tui_tool_block_bottom_border(&content) {
+                let next_mem = mem.saturating_add(1);
+                if next_mem < total {
+                    let next_content = self.line_content(InMemoryLineIndex(next_mem));
+                    if next_content.trim().is_empty() {
+                        indicator_mem = next_mem;
+                    }
+                }
+                break;
+            }
             if content.trim().is_empty() {
                 break;
             }
         }
         indicator_mem
+    }
+
+    /// True for a full-width Unicode bottom border that closes boxed TUI tool
+    /// output. Qwen Code renders adjacent tool blocks without a blank separator,
+    /// so this border is the stable line after the completed tool details and
+    /// before the next operation begins.
+    pub fn is_tui_tool_block_bottom_border(line: &str) -> bool {
+        let trimmed = line.trim();
+        trimmed.starts_with('\u{2570}') && trimmed.ends_with('\u{256F}')
     }
 
     /// Copilot CLI text output uses `●` for both assistant rows and tool
@@ -1111,19 +1222,42 @@ impl TerminalState {
                     continue;
                 }
 
-                // Gemini's regular TUI also redraws completed tool rows in a
-                // stable transcript (`✓ WriteFile ...`, `✓ Edit ...`). Native
-                // GenerateContent ToolResult notifications can arrive while
-                // the cursor is still near the composer/status chrome, so
-                // anchor to the completed visible tool row when it is present.
-                let marker_mem = self
-                    .find_completed_gemini_tui_tool_marker_forward(base_mem.as_usize(), total, 100)
-                    .or_else(|| {
+                // Gemini and Qwen Code redraw completed tool rows in a stable
+                // transcript (`✓ WriteFile ...`, `✓ Shell ...`). Native
+                // protocol ToolResult notifications can arrive while the
+                // cursor is still near composer/status chrome, so anchor to
+                // the completed visible tool row when it is present.
+                let marker_mem = if let Some(tool_name) =
+                    Self::tool_result_snapshot_tool_name(self.snapshots[snap_idx].label.as_deref())
+                {
+                    Self::nearest_marker_to_base(
+                        base_mem.as_usize(),
+                        self.find_completed_gemini_tui_tool_marker_matching_backward(
+                            base_mem.as_usize(),
+                            100,
+                            tool_name,
+                        ),
+                        self.find_completed_gemini_tui_tool_marker_matching_forward(
+                            base_mem.as_usize(),
+                            total,
+                            100,
+                            tool_name,
+                        ),
+                    )
+                } else {
+                    Self::nearest_marker_to_base(
+                        base_mem.as_usize(),
                         self.find_completed_gemini_tui_tool_marker_backward(
                             base_mem.as_usize(),
                             100,
-                        )
-                    });
+                        ),
+                        self.find_completed_gemini_tui_tool_marker_forward(
+                            base_mem.as_usize(),
+                            total,
+                            100,
+                        ),
+                    )
+                };
                 if let Some(marker_mem) = marker_mem {
                     let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
                     self.snapshots[snap_idx].indicator_line =
@@ -2245,6 +2379,222 @@ mod tests {
 
         assert_eq!(effective_indicator_line, expected_indicator_line);
         assert!(!state.has_snapshot_at_line(active_marker_line));
+    }
+
+    #[test]
+    fn test_qwen_tui_completed_tool_marker_patterns() {
+        assert!(TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2713} Shell Command printf hello > test.txt"
+        ));
+        assert!(TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2502} \u{2713}  Shell printf hello > test.txt"
+        ));
+        assert!(TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2502} \u{2713} WriteFile Writing to test.txt"
+        ));
+        assert!(TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2713} Edit test.txt"
+        ));
+
+        assert!(!TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{22B7} Shell Command printf hello > test.txt"
+        ));
+        assert!(!TerminalState::is_completed_qwen_tui_tool_marker(
+            "Done. Created test.txt"
+        ));
+    }
+
+    /// Verifies Qwen ToolResult snapshots use the same completed-tool anchoring
+    /// as Gemini while accepting Qwen's compact `✓ Shell <command>` rows.
+    #[test]
+    fn test_tool_result_indicator_snaps_after_qwen_tui_tool_block() {
+        let mut log = TestLog::new("tool_result_indicator_snaps_after_qwen_tui_tool_block");
+        let mut state = TerminalState::new_with_scrollback(16, 100, 100);
+
+        state.process_data(b"Qwen Code\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-qwen-shell-write-test".to_string()),
+        );
+        state.process_data(
+            "\u{2502} \u{2713}  Shell printf \"%s\\n\" \"hello\" > test.txt\r\n".as_bytes(),
+        );
+        state.process_data("\u{2502}    Created test.txt\r\n".as_bytes());
+        state.process_data("\u{2570}\u{2500}\u{2500}\u{2500}\u{256F}\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data(b"Done. Created test.txt.\r\n");
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "Shell printf");
+        let expected_indicator_line = LineIndex(marker_line.as_usize() + 3);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
+    /// Verifies Qwen's adjacent boxed tool blocks use the completed block's
+    /// bottom border when there is no blank separator, instead of drifting to
+    /// the next tool block's top border.
+    #[test]
+    fn test_tool_result_indicator_snaps_to_qwen_tui_box_bottom_before_next_tool() {
+        let mut log =
+            TestLog::new("tool_result_indicator_snaps_to_qwen_tui_box_bottom_before_next_tool");
+        let mut state = TerminalState::new_with_scrollback(24, 120, 100);
+
+        state.process_data(b"Qwen Code\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-qwen-write-test".to_string()),
+        );
+        state.process_data("\u{2502} \u{2713}  WriteFile Writing to test.txt\r\n".as_bytes());
+        state.process_data("\u{2502}    1 hello\r\n".as_bytes());
+        state.process_data(
+            "\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256F}\r\n".as_bytes(),
+        );
+        state.process_data("\u{2726} I'll edit it next.\r\n".as_bytes());
+        state.process_data(
+            "\u{256D}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256E}\r\n".as_bytes(),
+        );
+        state.process_data("\u{2502} \u{2713}  Edit test.txt: hello => hello\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
+        let bottom_border_line = find_line_containing(&state, "\u{2570}\u{2500}");
+        let next_top_border_line = find_line_containing(&state, "\u{256D}\u{2500}");
+        let next_marker_line = find_line_containing(&state, "Edit test.txt");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, bottom={}, next_top={}, next_marker={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            bottom_border_line.as_usize(),
+            next_top_border_line.as_usize(),
+            next_marker_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, bottom_border_line);
+        assert!(state.has_snapshot_at_line(bottom_border_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+        assert!(!state.has_snapshot_at_line(next_top_border_line));
+        assert!(!state.has_snapshot_at_line(next_marker_line));
+    }
+
+    /// Verifies a Qwen ToolResult observed after the completed row but before
+    /// the next boxed operation prefers the previous completed marker instead
+    /// of drifting forward to the next operation.
+    #[test]
+    fn test_tool_result_indicator_prefers_previous_qwen_tui_tool_before_next_tool() {
+        let mut log =
+            TestLog::new("tool_result_indicator_prefers_previous_qwen_tui_tool_before_next_tool");
+        let mut state = TerminalState::new_with_scrollback(24, 120, 100);
+
+        state.process_data(b"Qwen Code\r\n");
+        state.process_data("\u{2502} \u{2713}  WriteFile Writing to test.txt\r\n".as_bytes());
+        state.process_data("\u{2502}    1 hello\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-qwen-write-test".to_string()),
+        );
+        state.process_data(
+            "\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256F}\r\n".as_bytes(),
+        );
+        state.process_data(b"\r\n");
+        state.process_data(
+            "\u{256D}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256E}\r\n".as_bytes(),
+        );
+        state.process_data("\u{2502} \u{2713}  Edit test.txt: hello => hello\r\n".as_bytes());
+        state.process_data(
+            "\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256F}\r\n".as_bytes(),
+        );
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
+        let expected_indicator_line = find_line_containing(&state, "\u{2570}\u{2500}") + 1;
+        let next_top_border_line = find_line_containing(&state, "\u{256D}\u{2500}");
+        let next_marker_line = find_line_containing(&state, "Edit test.txt");
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, marker={}, expected={}, next_top={}, next_marker={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            next_top_border_line.as_usize(),
+            next_marker_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(effective_indicator_line < next_top_border_line);
+        assert!(effective_indicator_line < next_marker_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+        assert!(!state.has_snapshot_at_line(next_top_border_line));
+        assert!(!state.has_snapshot_at_line(next_marker_line));
+    }
+
+    /// Verifies Qwen ToolResult labels that include the native tool name can
+    /// anchor forward to the matching completed marker when the TUI cursor is
+    /// still near the previous tool block.
+    #[test]
+    fn test_tool_result_indicator_uses_qwen_tool_name_to_match_next_marker() {
+        let mut log =
+            TestLog::new("tool_result_indicator_uses_qwen_tool_name_to_match_next_marker");
+        let mut state = TerminalState::new_with_scrollback(24, 120, 100);
+
+        state.process_data(b"Qwen Code\r\n");
+        state.process_data("\u{2502} \u{2713}  WriteFile Writing to test.txt\r\n".as_bytes());
+        state.process_data("\u{2502}    1 hello\r\n".as_bytes());
+        state.process_data(
+            "\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256F}\r\n".as_bytes(),
+        );
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-edit:qwen-edit-test".to_string()),
+        );
+        state.process_data(
+            "\u{256D}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256E}\r\n".as_bytes(),
+        );
+        state.process_data("\u{2502} \u{2713}  Edit test.txt: hello => hello\r\n".as_bytes());
+        state.process_data(
+            "\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{256F}\r\n".as_bytes(),
+        );
+
+        state.compute_indicator_lines();
+
+        let previous_marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
+        let edit_marker_line = find_line_containing(&state, "Edit test.txt");
+        let expected_indicator_line = edit_marker_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, previous_marker={}, edit_marker={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            previous_marker_line.as_usize(),
+            edit_marker_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(previous_marker_line));
+        assert!(!state.has_snapshot_at_line(edit_marker_line));
     }
 
     /// Verifies Goose developer tool rows are recognized as marker lines by the

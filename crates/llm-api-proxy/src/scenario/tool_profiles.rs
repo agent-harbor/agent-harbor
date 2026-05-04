@@ -135,6 +135,13 @@ impl ToolProfiles {
                 return Some(call);
             }
         }
+        if agent == AgentSoftware::Qwen {
+            if let Some(call) =
+                self.map_qwen_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
 
         let mapping = self.get_tool_mapping(agent, scenario_event_type)?;
 
@@ -391,7 +398,84 @@ impl ToolProfiles {
         }
     }
 
+    fn map_qwen_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "writeFile" | "write_file" => {
+                let file_path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["text", "content"])?;
+                let file_path = self.resolve_workspace_relative_path(file_path);
+                Some(super::ToolCall {
+                    id,
+                    name: "write_file".to_string(),
+                    args: HashMap::from([
+                        (
+                            "file_path".to_string(),
+                            serde_yaml::Value::String(file_path),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "readFile" | "read_file" => {
+                let file_path =
+                    Self::first_string_arg(scenario_args, &["path", "file_path", "absolute_path"])?;
+                let file_path = self.resolve_workspace_relative_path(file_path);
+                Some(super::ToolCall {
+                    id,
+                    name: "read_file".to_string(),
+                    args: HashMap::from([(
+                        "absolute_path".to_string(),
+                        serde_yaml::Value::String(file_path),
+                    )]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let file_path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let file_path = self.resolve_workspace_relative_path(file_path);
+                let mut args = HashMap::from([
+                    (
+                        "file_path".to_string(),
+                        serde_yaml::Value::String(file_path),
+                    ),
+                    (
+                        "old_string".to_string(),
+                        serde_yaml::Value::String(old_string.to_string()),
+                    ),
+                    (
+                        "new_string".to_string(),
+                        serde_yaml::Value::String(new_string.to_string()),
+                    ),
+                ]);
+                if let Some(replace_all) = scenario_args.get("replace_all") {
+                    args.insert("replace_all".to_string(), replace_all.clone());
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "edit".to_string(),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_copilot_native_file_path(&self, path: &str) -> String {
+        self.resolve_workspace_relative_path(path)
+    }
+
+    fn resolve_workspace_relative_path(&self, path: &str) -> String {
         if path.is_empty() || path.contains('\0') || Path::new(path).is_absolute() {
             return path.to_string();
         }
@@ -2038,6 +2122,56 @@ mod tests {
             Some(&string_arg("printf hi > test.txt"))
         );
         assert!(!shell.args.contains_key("cmd"));
+    }
+
+    #[test]
+    fn test_tool_profiles_qwen_relative_path_uses_workspace_root() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-qwen-workspace");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("src/test.txt"));
+        write_args.insert("text".to_string(), string_arg("hello qwen"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Qwen, "writeFile", &write_args)
+            .expect("writeFile should map for Qwen");
+        assert_eq!(write.name, "write_file");
+        assert_eq!(
+            write.args.get("file_path"),
+            Some(&string_arg("/tmp/ah-qwen-workspace/src/test.txt"))
+        );
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("file_path".to_string(), string_arg("./src/test.txt"));
+        edit_args.insert("old_string".to_string(), string_arg("hello"));
+        edit_args.insert("new_string".to_string(), string_arg("hello qwen"));
+        let edit = profiles
+            .map_tool_call(AgentSoftware::Qwen, "editFile", &edit_args)
+            .expect("editFile should map for Qwen");
+        assert_eq!(edit.name, "edit");
+        assert_eq!(
+            edit.args.get("file_path"),
+            Some(&string_arg("/tmp/ah-qwen-workspace/src/test.txt"))
+        );
+        assert_eq!(edit.args.get("old_string"), Some(&string_arg("hello")));
+        assert_eq!(edit.args.get("new_string"), Some(&string_arg("hello qwen")));
+    }
+
+    #[test]
+    fn test_tool_profiles_qwen_relative_escape_is_not_absolutized() {
+        let profiles = ToolProfiles::with_workspace_root("/tmp/ah-qwen-workspace");
+
+        let mut write_args = HashMap::new();
+        write_args.insert("path".to_string(), string_arg("../outside.txt"));
+        write_args.insert("text".to_string(), string_arg("hello qwen"));
+        let write = profiles
+            .map_tool_call(AgentSoftware::Qwen, "writeFile", &write_args)
+            .expect("writeFile should map for Qwen");
+
+        assert_eq!(write.name, "write_file");
+        assert_eq!(
+            write.args.get("file_path"),
+            Some(&string_arg("../outside.txt"))
+        );
     }
 
     #[test]

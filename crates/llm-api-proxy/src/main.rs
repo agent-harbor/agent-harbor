@@ -2222,6 +2222,9 @@ async fn handle_chat_completion(
     // Create a proxy request from the incoming body
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
+    if let Some(tx) = &event_tx {
+        extract_and_broadcast_openai_chat_tool_results(&body, &request_id, tx);
+    }
     let proxy_request = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
         mode,
@@ -2976,21 +2979,21 @@ fn extract_and_broadcast_openai_chat_sse_events(
     }
 }
 
-fn openai_responses_tool_result_text(value: &serde_json::Value) -> String {
+fn openai_tool_result_text(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(text) => text.clone(),
         other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 
-fn openai_responses_tool_result_indicates_incomplete(value: &serde_json::Value) -> bool {
-    let text = openai_responses_tool_result_text(value).to_ascii_lowercase();
+fn openai_tool_result_indicates_incomplete(value: &serde_json::Value) -> bool {
+    let text = openai_tool_result_text(value).to_ascii_lowercase();
     text.contains("still running after")
         || text.contains("command is still running")
         || text.contains("in_progress")
 }
 
-fn openai_responses_tool_result_indicates_failure(value: &serde_json::Value) -> bool {
+fn openai_tool_result_indicates_failure(value: &serde_json::Value) -> bool {
     match value {
         serde_json::Value::Object(object) => {
             if object.get("success").and_then(|success| success.as_bool()) == Some(false) {
@@ -3017,11 +3020,9 @@ fn openai_responses_tool_result_indicates_failure(value: &serde_json::Value) -> 
             {
                 return true;
             }
-            object.values().any(openai_responses_tool_result_indicates_failure)
+            object.values().any(openai_tool_result_indicates_failure)
         }
-        serde_json::Value::Array(values) => {
-            values.iter().any(openai_responses_tool_result_indicates_failure)
-        }
+        serde_json::Value::Array(values) => values.iter().any(openai_tool_result_indicates_failure),
         serde_json::Value::String(text) => {
             let lower = text.to_ascii_lowercase();
             if let Some(rest) = lower.split("process exited with code ").nth(1) {
@@ -3033,6 +3034,118 @@ fn openai_responses_tool_result_indicates_failure(value: &serde_json::Value) -> 
                 || lower.contains("command failed")
         }
         _ => false,
+    }
+}
+
+fn openai_chat_tool_call_details(
+    tool_call: &serde_json::Value,
+) -> Option<(String, String, serde_json::Value)> {
+    let id = tool_call.get("id").and_then(|id| id.as_str())?.to_string();
+    let function = tool_call.get("function")?;
+    let name = function
+        .get("name")
+        .and_then(|name| name.as_str())
+        .unwrap_or("unknown")
+        .to_string();
+    let args = match function.get("arguments") {
+        Some(serde_json::Value::String(arguments)) => {
+            serde_json::from_str(arguments).unwrap_or(serde_json::json!({}))
+        }
+        Some(arguments @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => {
+            arguments.clone()
+        }
+        _ => serde_json::json!({}),
+    };
+
+    Some((id, name, args))
+}
+
+fn extract_openai_chat_tool_result_events(
+    payload: &serde_json::Value,
+    session_id: &str,
+    starting_index: usize,
+) -> Vec<ExpectedEventData> {
+    use ah_core::expected_events::{ApiFormat, ExpectedEvent};
+
+    let Some(messages) = payload.get("messages").and_then(|messages| messages.as_array()) else {
+        return Vec::new();
+    };
+
+    let mut first_trailing_tool_result = messages.len();
+    while first_trailing_tool_result > 0
+        && messages[first_trailing_tool_result - 1]
+            .get("role")
+            .and_then(|role| role.as_str())
+            == Some("tool")
+    {
+        first_trailing_tool_result -= 1;
+    }
+    if first_trailing_tool_result == messages.len() || first_trailing_tool_result == 0 {
+        return Vec::new();
+    }
+
+    let assistant = &messages[first_trailing_tool_result - 1];
+    if assistant.get("role").and_then(|role| role.as_str()) != Some("assistant") {
+        return Vec::new();
+    }
+    let Some(tool_calls) = assistant.get("tool_calls").and_then(|calls| calls.as_array()) else {
+        return Vec::new();
+    };
+
+    let tool_calls_by_id = tool_calls
+        .iter()
+        .filter_map(openai_chat_tool_call_details)
+        .map(|(id, name, args)| (id, (name, args)))
+        .collect::<HashMap<_, _>>();
+
+    let mut events = Vec::new();
+    for tool_result in &messages[first_trailing_tool_result..] {
+        let Some(tool_call_id) = tool_result.get("tool_call_id").and_then(|id| id.as_str()) else {
+            continue;
+        };
+        let Some(output) = tool_result.get("content") else {
+            continue;
+        };
+        if openai_tool_result_indicates_incomplete(output)
+            || openai_tool_result_indicates_failure(output)
+        {
+            continue;
+        }
+
+        let (tool_name, args) = tool_calls_by_id.get(tool_call_id).cloned().unwrap_or_else(|| {
+            (
+                tool_result
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .unwrap_or("tool_result")
+                    .to_string(),
+                serde_json::json!({ "output": output }),
+            )
+        });
+        let event = ExpectedEvent::new(
+            tool_call_id.to_string(),
+            starting_index + events.len(),
+            tool_name,
+            args,
+            ApiFormat::OpenAi,
+        );
+        events.push(ExpectedEventData::from_expected_event(&event, session_id));
+    }
+
+    events
+}
+
+fn extract_and_broadcast_openai_chat_tool_results(
+    payload: &serde_json::Value,
+    session_id: &str,
+    tx: &Arc<broadcast::Sender<ExpectedEventRequest>>,
+) {
+    for event_data in extract_openai_chat_tool_result_events(payload, session_id, 0) {
+        if let Err(error) =
+            llm_api_proxy::notification_socket::send_tool_result_event(tx, event_data)
+        {
+            tracing::warn!("Failed to broadcast OpenAI Chat tool result: {:?}", error);
+        }
     }
 }
 
@@ -3073,8 +3186,8 @@ fn extract_openai_responses_tool_result_events(
         }) {
             continue;
         }
-        if openai_responses_tool_result_indicates_incomplete(output)
-            || openai_responses_tool_result_indicates_failure(output)
+        if openai_tool_result_indicates_incomplete(output)
+            || openai_tool_result_indicates_failure(output)
         {
             continue;
         }
@@ -3593,6 +3706,201 @@ data: [DONE]
             "run_shell_command"
         );
         assert_eq!(String::from_utf8_lossy(&event.session_id), "stream-session");
+        assert!(event.may_modify_fs);
+        assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[test]
+    fn openai_chat_tool_result_events_extract_trailing_successful_results() {
+        let body = serde_json::json!({
+            "messages": [
+                { "role": "user", "content": "create and verify a file" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        {
+                            "id": "qwen-shell-write-test",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": "{\"command\":\"printf hi > test.txt\",\"directory\":\"/tmp/work\"}"
+                            }
+                        },
+                        {
+                            "id": "qwen-shell-verify-test",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": "{\"command\":\"diff -u - test.txt\",\"directory\":\"/tmp/work\"}"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "qwen-shell-write-test",
+                    "content": "Created test.txt"
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "qwen-shell-verify-test",
+                    "content": [{ "type": "text", "text": "Verified test.txt" }]
+                }
+            ]
+        });
+
+        let events = extract_openai_chat_tool_result_events(&body, "qwen-session", 5);
+
+        assert_eq!(events.len(), 2);
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_use_id),
+            "qwen-shell-write-test"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&events[0].tool_name),
+            "run_shell_command"
+        );
+        assert_eq!(events[0].event_index, 5);
+        assert!(events[0].may_modify_fs);
+        assert_eq!(
+            events[0].source_format,
+            llm_api_proxy::notification_socket::source_formats::OPENAI
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&events[1].tool_use_id),
+            "qwen-shell-verify-test"
+        );
+        assert_eq!(events[1].event_index, 6);
+        assert!(events[1].may_modify_fs);
+    }
+
+    #[test]
+    fn openai_chat_tool_result_events_only_use_current_trailing_batch() {
+        let body = serde_json::json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "historical-tool",
+                        "type": "function",
+                        "function": {
+                            "name": "run_shell_command",
+                            "arguments": "{\"command\":\"printf old > old.txt\"}"
+                        }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "historical-tool",
+                    "content": "Created old.txt"
+                },
+                { "role": "assistant", "content": "Done." },
+                { "role": "user", "content": "anything else?" }
+            ]
+        });
+
+        let events = extract_openai_chat_tool_result_events(&body, "qwen-session", 0);
+
+        assert!(
+            events.is_empty(),
+            "historical tool results must not be rebroadcast on later turns"
+        );
+    }
+
+    #[test]
+    fn openai_chat_tool_result_events_skip_failed_and_incomplete_outputs() {
+        let body = serde_json::json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "failed-tool",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": "{\"command\":\"false\"}"
+                            }
+                        },
+                        {
+                            "id": "running-tool",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": "{\"command\":\"sleep 30\"}"
+                            }
+                        },
+                        {
+                            "id": "ok-tool",
+                            "type": "function",
+                            "function": {
+                                "name": "run_shell_command",
+                                "arguments": "{\"command\":\"printf ok > test.txt\"}"
+                            }
+                        }
+                    ]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "failed-tool",
+                    "content": "Process exited with code 1\nOutput:\nfailed\n"
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "running-tool",
+                    "content": "command is still running after 30 seconds"
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "ok-tool",
+                    "content": { "status": "ok", "output": "done" }
+                }
+            ]
+        });
+
+        let events = extract_openai_chat_tool_result_events(&body, "qwen-session", 0);
+
+        assert_eq!(events.len(), 1);
+        assert_eq!(String::from_utf8_lossy(&events[0].tool_use_id), "ok-tool");
+    }
+
+    #[tokio::test]
+    async fn openai_chat_tool_results_broadcast_tool_result_requests() {
+        let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
+        let tx = Arc::new(tx);
+        let body = serde_json::json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "qwen-shell-write-test",
+                        "type": "function",
+                        "function": {
+                            "name": "run_shell_command",
+                            "arguments": "{\"command\":\"printf hi > test.txt\"}"
+                        }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "qwen-shell-write-test",
+                    "content": "Process exited with code 0\n"
+                }
+            ]
+        });
+
+        extract_and_broadcast_openai_chat_tool_results(&body, "qwen-session", &tx);
+
+        let event = match rx.try_recv().expect("expected tool-result event") {
+            ExpectedEventRequest::ToolResult(data) => data,
+            other => panic!("expected ToolResult, got {other:?}"),
+        };
+        assert_eq!(
+            String::from_utf8_lossy(&event.tool_use_id),
+            "qwen-shell-write-test"
+        );
+        assert_eq!(String::from_utf8_lossy(&event.session_id), "qwen-session");
         assert!(event.may_modify_fs);
         assert!(rx.try_recv().is_err(), "expected exactly one event");
     }

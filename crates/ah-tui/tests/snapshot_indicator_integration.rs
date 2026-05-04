@@ -331,6 +331,7 @@ enum RecordingPositionValidation {
     CodexTuiToolBoundaries,
     CopilotTerminalMarkers,
     GeminiTuiToolBoundaries,
+    QwenTuiToolBoundaries,
 }
 
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
@@ -1337,6 +1338,49 @@ fn is_copilot_tui_segment_boundary(line: &str) -> bool {
     line.trim_start().starts_with("● ")
 }
 
+fn is_qwen_tui_tool_block_top_border(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with('\u{256D}') && trimmed.ends_with('\u{256E}')
+}
+
+fn qwen_tui_trim_tool_cell_prefix(line: &str) -> &str {
+    line.trim_start()
+        .trim_start_matches(['\u{2502}', '\u{2503}', '\u{2551}'])
+        .trim_start()
+}
+
+fn is_qwen_tui_tool_name(rest: &str) -> bool {
+    const EXACT_LABELS: &[&str] = &["Shell"];
+    const PREFIX_LABELS: &[&str] = &[
+        "Edit ",
+        "FindFiles ",
+        "ReadFile ",
+        "Shell ",
+        "Shell Command ",
+        "WriteFile ",
+    ];
+
+    EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+}
+
+fn is_active_qwen_tui_tool_marker(line: &str) -> bool {
+    let trimmed = qwen_tui_trim_tool_cell_prefix(line);
+    let Some(rest) = trimmed
+        .strip_prefix('\u{22B7}')
+        .or_else(|| trimmed.strip_prefix('o'))
+        .or_else(|| trimmed.strip_prefix('?'))
+    else {
+        return false;
+    };
+    is_qwen_tui_tool_name(rest.trim_start())
+}
+
+fn is_qwen_tui_operation_start(line: &str) -> bool {
+    is_qwen_tui_tool_block_top_border(line)
+        || TerminalState::is_completed_qwen_tui_tool_marker(line)
+        || is_active_qwen_tui_tool_marker(line)
+}
+
 fn line_content_for_failure(state: &TerminalState, line: LineIndex) -> String {
     state
         .line_content_by_line_index(line)
@@ -1372,6 +1416,9 @@ fn validate_recording_snapshot_positions(
         }
         RecordingPositionValidation::GeminiTuiToolBoundaries => {
             validate_gemini_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+        RecordingPositionValidation::QwenTuiToolBoundaries => {
+            validate_qwen_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
     }
 }
@@ -1653,6 +1700,123 @@ fn validate_gemini_tui_recording_snapshot_positions(
 
     eprintln!(
         "Validated Gemini TUI recording positions in {} (completed tool boundaries: {})",
+        recording_path.display(),
+        completed_tool_boundary_count
+    );
+    Ok(())
+}
+
+fn validate_qwen_tui_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let tool_result_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| {
+            snapshot
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("shim-tool-result-"))
+        })
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        tool_result_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Qwen TUI ToolResult snapshots in {}, found {}",
+        recording_path.display(),
+        tool_result_snapshots.len()
+    );
+
+    let mut completed_tool_boundary_count = 0usize;
+    let mut marker_search_start = LineIndex(0);
+    for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let expected_tool_line = find_following_line_matching(
+            &state,
+            marker_search_start,
+            state.total_output_lines(),
+            TerminalState::is_completed_qwen_tui_tool_marker,
+        );
+
+        let expected_tool_line = expected_tool_line.with_context(|| {
+            format!(
+                "Qwen TUI snapshot {:?} did not have a matching completed tool marker in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                snapshot.label,
+                snapshot.line,
+                effective_line,
+                effective_content,
+                terminal_lines_for_failure(&state, effective_line, 30)
+            )
+        })?;
+
+        let next_operation_line = find_following_line_matching(
+            &state,
+            expected_tool_line + 1,
+            100,
+            is_qwen_tui_operation_start,
+        );
+
+        anyhow::ensure!(
+            effective_line > expected_tool_line,
+            "Qwen TUI snapshot {:?} should render after completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        anyhow::ensure!(
+            effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 30,
+            "Qwen TUI snapshot {:?} drifted too far from completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        if let Some(next_operation_line) = next_operation_line {
+            anyhow::ensure!(
+                effective_line < next_operation_line,
+                "Qwen TUI snapshot {:?} should render before the next tool operation starts at line {} ({:?}); completed marker line {} ({:?}), effective line {} ({:?}), raw line {}",
+                snapshot.label,
+                next_operation_line,
+                line_content_for_failure(&state, next_operation_line),
+                expected_tool_line,
+                line_content_for_failure(&state, expected_tool_line),
+                effective_line,
+                effective_content,
+                snapshot.line
+            );
+        }
+        anyhow::ensure!(
+            effective_content.trim().is_empty()
+                || TerminalState::is_tui_tool_block_bottom_border(&effective_content),
+            "Qwen TUI snapshot {:?} should render on the separator after a completed tool block; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_tool_boundary_count += 1;
+        marker_search_start = expected_tool_line + 1;
+    }
+
+    anyhow::ensure!(
+        completed_tool_boundary_count >= expected_min_snapshots,
+        "Qwen TUI recording {} validated only {} of {} required completed-tool snapshot boundaries",
+        recording_path.display(),
+        completed_tool_boundary_count,
+        expected_min_snapshots
+    );
+
+    eprintln!(
+        "Validated Qwen TUI recording positions in {} (completed tool boundaries: {})",
         recording_path.display(),
         completed_tool_boundary_count
     );
@@ -2085,6 +2249,37 @@ fn qwen_config() -> AgentTestConfig {
         shim_trace_validation: None,
         recording_position_validation: None,
         force_non_interactive: true,
+        skip_reason: None,
+    }
+}
+
+fn qwen_tui_config() -> AgentTestConfig {
+    AgentTestConfig {
+        agent_cmd: "qwen",
+        snapshot_name: "qwen_tui",
+        agent_binary: "qwen",
+        scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
+                         session_format/qwen_tui_all_events.yaml",
+        mock_agent_type: "qwen",
+        // Regular Qwen TUI uses the same OpenAI-compatible Chat Completions API
+        // as headless `qwen --prompt`; `--prompt-interactive` executes the
+        // seeded prompt and keeps the TUI open.
+        api_base_env: "OPENAI_BASE_URL",
+        api_base_path_suffix: "/v1",
+        api_key_env: "OPENAI_API_KEY",
+        api_key: "test-key-main_agent",
+        extra_env: vec![("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "1000")],
+        model: Some("gpt-4o"),
+        expected_min_snapshots: 3,
+        capture_initial_screen: false,
+        capture_after_screens: false,
+        capture_after_screen_counts: None,
+        stop_after_expected_snapshots: false,
+        settle_after_expected_snapshots_ms: 10_000,
+        initial_recorder_input: None,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
+        recording_position_validation: Some(RecordingPositionValidation::QwenTuiToolBoundaries),
+        force_non_interactive: false,
         skip_reason: None,
     }
 }
@@ -3149,6 +3344,16 @@ async fn snapshot_indicator_qwen() -> anyhow::Result<()> {
     let _proxy = skip_if_missing!("llm-api-proxy");
 
     run_snapshot_indicator_test(qwen_config()).await
+}
+
+/// Snapshot indicators with the regular interactive Qwen TUI via mock LLM.
+#[tokio::test]
+async fn snapshot_indicator_qwen_tui() -> anyhow::Result<()> {
+    let _ah = skip_if_missing!("ah");
+    let _qwen = skip_if_missing!("qwen");
+    let _proxy = skip_if_missing!("llm-api-proxy");
+
+    run_snapshot_indicator_test(qwen_tui_config()).await
 }
 
 /// Verify that "Last snapshot at line N" in the status bar corresponds to

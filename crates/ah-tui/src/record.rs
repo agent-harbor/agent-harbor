@@ -1985,7 +1985,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             ),
                                         );
                                         let req = CmdTraceSnapshotRequest {
-                                            execution_id: format!("tool-result-{tool_use_id}"),
+                                            execution_id: format!(
+                                                "tool-result-{tool_name}:{tool_use_id}"
+                                            ),
                                         };
                                         if tool_result_snapshot_delay.is_zero() {
                                             let _ = tool_result_snapshot_tx.send(req);

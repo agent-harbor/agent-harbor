@@ -272,6 +272,12 @@ impl AgentExecutor for QwenAgent {
                 }
             }
         } else {
+            // Qwen Code 0.10.5 currently crashes in its Ink banner renderer when
+            // NO_COLOR selects the built-in no-color theme: the theme exposes an
+            // empty gradient list, while the banner passes it to ink-gradient.
+            // Interactive sessions need to reach the TUI; headless output can
+            // continue to inherit the user's color preferences.
+            cmd.env_remove("NO_COLOR");
             cmd.stdin(Stdio::inherit());
             cmd.stdout(Stdio::inherit());
             cmd.stderr(Stdio::inherit());
@@ -457,6 +463,33 @@ mod tests {
         assert_eq!(
             envs.get("QWEN_DEFAULT_AUTH_TYPE").map(String::as_str),
             Some("openai")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_qwen_prepare_launch_openai_interactive_prompt_flags() {
+        let home = TempDir::new().unwrap();
+        let work = TempDir::new().unwrap();
+        let agent = QwenAgent::new();
+        let mut config = test_config(home.path(), work.path());
+        config.interactive = true;
+        config.output_config.non_interactive = false;
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args: Vec<String> =
+            cmd.as_std().get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+
+        assert!(args.windows(2).any(|w| w == ["--auth-type", "openai"]));
+        assert!(args.windows(2).any(|w| w == ["--openai-base-url", "http://127.0.0.1:12345/v1"]));
+        assert!(args.windows(2).any(|w| w == ["--openai-api-key", "test-key"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "gpt-4o"]));
+        assert!(args.windows(2).any(|w| w == ["--prompt-interactive", "write a file"]));
+        assert!(!args.iter().any(|arg| arg == "--prompt"));
+        assert!(!args.iter().any(|arg| arg == "--input-format"));
+        assert!(
+            cmd.as_std()
+                .get_envs()
+                .any(|(key, value)| { key == "NO_COLOR" && value.is_none() })
         );
     }
 }

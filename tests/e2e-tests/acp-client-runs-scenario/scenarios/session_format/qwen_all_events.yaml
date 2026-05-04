@@ -63,7 +63,7 @@ timeline:
       toolName: runCmd
       toolCallId: qwen-shell-verify-test
       args:
-        cmd: 'test "$(cat test.txt)" = "$(printf "%s\n%s" "hello" "qwen")"'
+        cmd: 'printf "%s\n%s\n" "hello" "qwen" | diff -u - test.txt'
         description: 'Verify test.txt content'
       result: 'Verified test.txt'
       status: ok

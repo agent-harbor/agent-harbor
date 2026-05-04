@@ -1,0 +1,85 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Scenario: qwen_tui_all_events
+#
+# Purpose: Exercise the interactive Qwen TUI with one native file tool call per
+# assistant turn so protocol ToolResult snapshots can be correlated with
+# individual completed TUI tool rows.
+#
+# Qwen-specific notes:
+#   - Uses OpenAI API format.
+#   - Qwen's native file tools require absolute paths. The Qwen tool profile
+#     resolves relative scenario paths against the workspace_root define so the
+#     scenario remains portable across temporary test workspaces.
+
+name: qwen_tui_all_events
+description: 'Qwen TUI scenario exercising sequential file write, edit, and verify operations'
+tags: [e2e, qwen, snapshot-test, tui]
+
+server:
+  mode: mock
+  llmApiStyle: openai
+
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create a file named test.txt with content hello'
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll create the file first."
+
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: qwen-tui-write-test
+      args:
+        path: test.txt
+        text: |
+          hello
+      result: 'Created test.txt'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll replace it with the final contents."
+
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: qwen-tui-edit-test
+      args:
+        path: test.txt
+        old_string: |
+          hello
+        new_string: |
+          hello
+          qwen
+        replace_all: false
+      result: 'Updated test.txt'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll verify the final contents."
+
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: qwen-tui-verify-test
+      args:
+        cmd: 'printf "%s\n%s\n" "hello" "qwen" | diff -u - test.txt'
+        description: 'Verify test.txt content'
+      result: 'Verified test.txt'
+      status: ok
+
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: 'Done. Created test.txt and verified the final content.'
+
+  - complete: true
+
+expect:
+  exitCode: 0
