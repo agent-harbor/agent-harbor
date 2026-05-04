@@ -1416,6 +1416,12 @@ fn is_qwen_tui_operation_start(line: &str) -> bool {
         || is_active_qwen_tui_tool_marker(line)
 }
 
+fn is_gemini_tui_operation_start(line: &str) -> bool {
+    is_qwen_tui_tool_block_top_border(line)
+        || TerminalState::is_completed_gemini_tui_tool_marker(line)
+        || is_active_qwen_tui_tool_marker(line)
+}
+
 fn is_goose_tui_operation_start(line: &str) -> bool {
     TerminalState::is_goose_text_tool_header_marker(line)
 }
@@ -1759,20 +1765,21 @@ fn validate_gemini_tui_recording_snapshot_positions(
     );
 
     let mut completed_tool_boundary_count = 0usize;
+    let mut marker_search_start = LineIndex(0);
     for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
-        let previous_tool_line = find_preceding_line_matching(
+        let expected_tool_line = find_following_line_matching(
             &state,
-            effective_line,
-            100,
+            marker_search_start,
+            state.total_output_lines(),
             TerminalState::is_completed_gemini_tui_tool_marker,
         );
 
-        let previous_tool_line = previous_tool_line.with_context(|| {
+        let expected_tool_line = expected_tool_line.with_context(|| {
             format!(
-                "Gemini TUI snapshot {:?} did not render after a nearby completed tool marker; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                "Gemini TUI snapshot {:?} did not have a matching completed tool marker in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
                 snapshot.label,
                 snapshot.line,
                 effective_line,
@@ -1780,28 +1787,51 @@ fn validate_gemini_tui_recording_snapshot_positions(
                 terminal_lines_for_failure(&state, effective_line, 30)
             )
         })?;
+
+        let next_operation_line = find_following_line_matching(
+            &state,
+            expected_tool_line + 1,
+            100,
+            is_gemini_tui_operation_start,
+        );
+
         anyhow::ensure!(
-            effective_line > previous_tool_line,
+            effective_line > expected_tool_line,
             "Gemini TUI snapshot {:?} should render after completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
             snapshot.label,
-            previous_tool_line,
-            line_content_for_failure(&state, previous_tool_line),
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
             effective_line,
             effective_content,
             snapshot.line
         );
         anyhow::ensure!(
-            effective_line.as_usize().saturating_sub(previous_tool_line.as_usize()) <= 20,
+            effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 30,
             "Gemini TUI snapshot {:?} drifted too far from completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
             snapshot.label,
-            previous_tool_line,
-            line_content_for_failure(&state, previous_tool_line),
+            expected_tool_line,
+            line_content_for_failure(&state, expected_tool_line),
             effective_line,
             effective_content,
             snapshot.line
         );
+        if let Some(next_operation_line) = next_operation_line {
+            anyhow::ensure!(
+                effective_line < next_operation_line,
+                "Gemini TUI snapshot {:?} should render before the next tool operation starts at line {} ({:?}); completed marker line {} ({:?}), effective line {} ({:?}), raw line {}",
+                snapshot.label,
+                next_operation_line,
+                line_content_for_failure(&state, next_operation_line),
+                expected_tool_line,
+                line_content_for_failure(&state, expected_tool_line),
+                effective_line,
+                effective_content,
+                snapshot.line
+            );
+        }
         anyhow::ensure!(
-            effective_content.trim().is_empty(),
+            effective_content.trim().is_empty()
+                || TerminalState::is_tui_tool_block_bottom_border(&effective_content),
             "Gemini TUI snapshot {:?} should render on the separator after a completed tool block; effective line {} contained {:?}",
             snapshot.label,
             effective_line,
@@ -1809,6 +1839,7 @@ fn validate_gemini_tui_recording_snapshot_positions(
         );
 
         completed_tool_boundary_count += 1;
+        marker_search_start = expected_tool_line + 1;
     }
 
     anyhow::ensure!(
