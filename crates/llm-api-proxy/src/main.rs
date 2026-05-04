@@ -3665,8 +3665,119 @@ fn extract_and_broadcast_anthropic_sse_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::{SinkExt, StreamExt};
     use std::sync::Arc;
     use tokio::sync::broadcast;
+    use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    #[derive(Debug, Default)]
+    struct WsResponsesTurn {
+        response_id: Option<String>,
+        text_done: Vec<String>,
+        function_calls: Vec<(String, String)>,
+        completed_output_len: usize,
+    }
+
+    async fn send_ws_response_create(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        frame: serde_json::Value,
+    ) -> WsResponsesTurn {
+        socket
+            .send(WsMessage::Text(frame.to_string()))
+            .await
+            .expect("send response.create frame");
+
+        let mut turn = WsResponsesTurn::default();
+        loop {
+            let message = tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+                .await
+                .expect("websocket response event")
+                .expect("websocket stream should stay open")
+                .expect("websocket frame should be ok");
+            let WsMessage::Text(text) = message else {
+                continue;
+            };
+            let payload: serde_json::Value =
+                serde_json::from_str(&text).expect("websocket event should be JSON");
+            match payload.get("type").and_then(|value| value.as_str()) {
+                Some("response.output_text.done") => {
+                    if let Some(text) = payload.get("text").and_then(|value| value.as_str()) {
+                        turn.text_done.push(text.to_string());
+                    }
+                }
+                Some("response.output_item.done") => {
+                    let Some(item) = payload.get("item") else {
+                        continue;
+                    };
+                    if item.get("type").and_then(|value| value.as_str()) == Some("function_call") {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(|value| value.as_str())
+                            .expect("function call should include call_id")
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(|value| value.as_str())
+                            .expect("function call should include name")
+                            .to_string();
+                        turn.function_calls.push((call_id, name));
+                    }
+                }
+                Some("response.completed") => {
+                    let response =
+                        payload.get("response").expect("completed event should include response");
+                    turn.response_id =
+                        response.get("id").and_then(|value| value.as_str()).map(str::to_string);
+                    turn.completed_output_len = response
+                        .get("output")
+                        .and_then(|value| value.as_array())
+                        .map(Vec::len)
+                        .unwrap_or(0);
+                    return turn;
+                }
+                Some("response.failed") | Some("response.error") | Some("error") => {
+                    panic!("unexpected websocket error event: {payload}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn start_responses_ws_test_server(scenario_path: &std::path::Path) -> SocketAddr {
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario_path.to_string_lossy().to_string());
+        config.scenario.agent_type = Some("codex".to_string());
+
+        let proxy = Arc::new(tokio::sync::RwLock::new(
+            LlmApiProxy::new(config).await.expect("create proxy"),
+        ));
+        let proxy_for_ws = proxy.clone();
+        let app = Router::new().route(
+            "/v1/responses",
+            get(
+                move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
+                    let request_headers = extract_headers_for_proxy(&headers);
+                    let proxy = proxy_for_ws.clone();
+                    async move {
+                        ws.on_upgrade(move |socket| {
+                            handle_openai_responses_websocket(proxy, socket, request_headers, None)
+                        })
+                    }
+                },
+            ),
+        );
+
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve websocket test app");
+        });
+        addr
+    }
 
     #[test]
     fn test_sub_agent_tracker_first_request_establishes_main() {
@@ -3708,6 +3819,142 @@ data: [DONE]
         assert_eq!(String::from_utf8_lossy(&event.session_id), "stream-session");
         assert!(event.may_modify_fs);
         assert!(rx.try_recv().is_err(), "expected exactly one event");
+    }
+
+    #[tokio::test]
+    async fn openai_responses_websocket_handles_warmup_and_multi_turn_tool_results() {
+        let temp_dir = tempfile::TempDir::new().expect("temp dir");
+        let scenario_path = temp_dir.path().join("codex_ws_multi_turn.yaml");
+        std::fs::write(
+            &scenario_path,
+            r#"
+name: codex_ws_multi_turn
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "start multi turn"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "Run first command"
+  - agentToolUse:
+      toolName: "runCmd"
+      toolCallId: "call_first"
+      args:
+        cmd: "printf first"
+      result: "first"
+      status: "ok"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "Run second command"
+  - agentToolUse:
+      toolName: "runCmd"
+      toolCallId: "call_second"
+      args:
+        cmd: "printf second"
+      result: "second"
+      status: "ok"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "All done"
+"#,
+        )
+        .expect("write scenario");
+
+        let addr = start_responses_ws_test_server(&scenario_path).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+            .await
+            .expect("connect websocket");
+
+        let warmup = send_ws_response_create(
+            &mut socket,
+            serde_json::json!({
+                "type": "response.create",
+                "generate": false
+            }),
+        )
+        .await;
+        assert!(
+            warmup.response_id.is_some(),
+            "warmup should complete without closing the websocket"
+        );
+        assert_eq!(
+            warmup.completed_output_len, 0,
+            "warmup must not generate output items"
+        );
+
+        let first = send_ws_response_create(
+            &mut socket,
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-4o",
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "start multi turn"}]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(first.text_done, vec!["Run first command"]);
+        assert_eq!(
+            first.function_calls,
+            vec![("call_first".to_string(), "exec_command".to_string())]
+        );
+        assert_eq!(
+            first.completed_output_len, 2,
+            "terminal response should preserve message and function_call output items"
+        );
+
+        let second = send_ws_response_create(
+            &mut socket,
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-4o",
+                "previous_response_id": first.response_id.expect("first response id"),
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "call_first",
+                    "output": {"stdout": "first", "exit_code": 0}
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(second.text_done, vec!["Run second command"]);
+        assert_eq!(
+            second.function_calls,
+            vec![("call_second".to_string(), "exec_command".to_string())]
+        );
+        assert_eq!(
+            second.completed_output_len, 2,
+            "continuation response should preserve completed output items"
+        );
+
+        let third = send_ws_response_create(
+            &mut socket,
+            serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-4o",
+                "previous_response_id": second.response_id.expect("second response id"),
+                "input": [{
+                    "type": "function_call_output",
+                    "call_id": "call_second",
+                    "output": {"stdout": "second", "exit_code": 0}
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(third.text_done, vec!["All done"]);
+        assert!(
+            third.function_calls.is_empty(),
+            "final response should not request another tool"
+        );
+        assert_eq!(third.completed_output_len, 1);
     }
 
     #[test]

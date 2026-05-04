@@ -2257,6 +2257,9 @@ fn codex_config() -> AgentTestConfig {
             ("CODEX_QUIET_MODE", "1"),
         ],
         model: None,
+        // codex_all_events.yaml contains 10 tool uses total, but 3 are scoped
+        // to the sub_agent role. `codex exec` records the main-agent flow here:
+        // 6 exec_command completions plus the spawn_agent completion.
         expected_min_snapshots: 7,
         capture_initial_screen: false,
         capture_after_screens: false,

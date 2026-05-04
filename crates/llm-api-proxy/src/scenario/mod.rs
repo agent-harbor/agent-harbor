@@ -2944,6 +2944,7 @@ impl ScenarioSession {
                 // And: vendor/codex/codex-rs/core/tests/cli_responses_fixture.sse
 
                 let response_id = format!("resp-{}", uuid::Uuid::new_v4());
+                let mut completed_output_items = Vec::new();
 
                 // 1. response.created - Initial response creation event
                 let created_event = serde_json::json!({
@@ -3051,20 +3052,23 @@ impl ScenarioSession {
 
                 // 3. response.output_item.done - Emit completed message item
                 if !assistant_text.is_empty() || tool_calls.is_empty() {
+                    let item = serde_json::json!({
+                        "id": &message_item_id,
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{
+                            "type": "output_text",
+                            "text": assistant_text
+                        }],
+                        "phase": message_phase
+                    });
                     let message_item = serde_json::json!({
                         "type": "response.output_item.done",
                         "output_index": 0,
-                        "item": {
-                            "id": &message_item_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{
-                                "type": "output_text",
-                                "text": assistant_text
-                            }],
-                            "phase": message_phase
-                        }
+                        "item": item
                     });
+                    completed_output_items.push(item);
                     sse_events.push(format!(
                         "event: response.output_item.done\ndata: {}\n\n",
                         message_item
@@ -3127,6 +3131,7 @@ impl ScenarioSession {
                             "output_index": output_index,
                             "item": item
                         });
+                        completed_output_items.push(item);
                         sse_events.push(format!(
                             "event: response.output_item.done\ndata: {}\n\n",
                             done
@@ -3168,20 +3173,23 @@ impl ScenarioSession {
                                 "arguments": args_str
                             })
                         ));
+                        let item = serde_json::json!({
+                            "type": "function_call",
+                            "id": tool_call.id,
+                            "name": tool_call.name,
+                            "call_id": tool_call.id,
+                            "status": "completed",
+                            "arguments": args_str
+                        });
+                        let done = serde_json::json!({
+                            "type": "response.output_item.done",
+                            "output_index": output_index,
+                            "item": item
+                        });
+                        completed_output_items.push(item);
                         sse_events.push(format!(
                             "event: response.output_item.done\ndata: {}\n\n",
-                            serde_json::json!({
-                                "type": "response.output_item.done",
-                                "output_index": output_index,
-                                "item": {
-                                    "type": "function_call",
-                                    "id": tool_call.id,
-                                    "name": tool_call.name,
-                                    "call_id": tool_call.id,
-                                    "status": "completed",
-                                    "arguments": args_str
-                                }
-                            })
+                            done
                         ));
                     }
                 }
@@ -3192,7 +3200,7 @@ impl ScenarioSession {
                     "response": {
                         "id": &response_id,
                         "status": "completed",
-                        "output": [],
+                        "output": completed_output_items,
                         "usage": {
                             "input_tokens": 100,
                             "input_tokens_details": {
