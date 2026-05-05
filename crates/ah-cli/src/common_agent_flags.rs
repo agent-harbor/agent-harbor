@@ -283,6 +283,11 @@ pub struct CommonAgentFlags {
 }
 
 impl CommonAgentFlags {
+    /// Whether direct-launcher recording should avoid the interactive viewer.
+    pub(crate) fn recording_headless(&self) -> bool {
+        self.no_viewer || self.non_interactive
+    }
+
     /// Convert these common flags into a full `AgentStartArgs` for the given agent type.
     ///
     /// Sandbox is enabled by default unless `--no-sandbox` is set.
@@ -807,6 +812,38 @@ mod tests {
             args.llm_api.as_deref(),
             Some("http://localhost:8080"),
             "llm_api should be propagated to AgentStartArgs"
+        );
+    }
+
+    #[test]
+    fn non_interactive_recording_is_headless() {
+        let mut flags = default_flags();
+        flags.non_interactive = true;
+
+        assert!(
+            flags.recording_headless(),
+            "--non-interactive direct launchers must not require a terminal viewer"
+        );
+    }
+
+    #[test]
+    fn no_viewer_recording_is_headless() {
+        let mut flags = default_flags();
+        flags.no_viewer = true;
+
+        assert!(
+            flags.recording_headless(),
+            "--no-viewer should keep recording headless"
+        );
+    }
+
+    #[test]
+    fn interactive_recording_keeps_viewer_by_default() {
+        let flags = default_flags();
+
+        assert!(
+            !flags.recording_headless(),
+            "interactive launcher recording should keep the viewer by default"
         );
     }
 

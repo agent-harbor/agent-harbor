@@ -39,6 +39,8 @@ use ah_domain_types::{
 };
 use ah_fs_snapshots::{PreparedWorkspace, WorkingCopyMode};
 
+const CUSTOM_LLM_API_PLACEHOLDER_KEY: &str = "agent-harbor-custom-llm-api-key";
+
 /// Agent Harbor isolation directory path patterns.
 ///
 /// These patterns identify paths that are already within an Agent Harbor
@@ -1598,6 +1600,11 @@ impl AgentStartArgs {
         // Set API key if provided (will be overridden if using proxy)
         if let Some(key) = &self.llm_api_key {
             config = config.api_key(key.clone());
+        } else if self.should_use_custom_llm_api_placeholder_key(resolved_credentials) {
+            // Custom endpoints are explicit backend overrides. Do not require
+            // ambient provider credentials for local mocks, and do not leak
+            // stored user credentials to arbitrary compatible endpoints.
+            config = config.api_key(CUSTOM_LLM_API_PLACEHOLDER_KEY);
         }
 
         // Set working directory
@@ -1633,7 +1640,7 @@ impl AgentStartArgs {
             }
             ResolvedCredentials::EnvironmentFallback => {
                 // Enable default credential copying (fallback to env vars / system credentials)
-                config = config.copy_credentials(true);
+                config = config.copy_credentials(self.llm_api.is_none());
             }
         }
 
@@ -1808,6 +1815,14 @@ impl AgentStartArgs {
     /// 4. Interactive prompt (if multiple accounts, no default)
     /// 5. Fallback to environment variables (existing behavior)
     async fn resolve_credentials(&self) -> anyhow::Result<ResolvedCredentials> {
+        if self.should_skip_stored_credentials_for_custom_llm_api() {
+            tracing::debug!(
+                llm_api = ?self.llm_api,
+                "Skipping stored credential resolution for explicit custom LLM API"
+            );
+            return Ok(ResolvedCredentials::EnvironmentFallback);
+        }
+
         // Load credentials configuration
         let credentials_config = self.load_credentials_config()?;
 
@@ -1822,6 +1837,21 @@ impl AgentStartArgs {
         resolve_account(&credentials_config, &resolution_config)
             .await
             .context("Failed to resolve credential account")
+    }
+
+    fn should_skip_stored_credentials_for_custom_llm_api(&self) -> bool {
+        self.llm_api.is_some() && self.account.is_none()
+    }
+
+    fn should_use_custom_llm_api_placeholder_key(
+        &self,
+        resolved_credentials: &ResolvedCredentials,
+    ) -> bool {
+        self.should_skip_stored_credentials_for_custom_llm_api()
+            && matches!(
+                resolved_credentials,
+                ResolvedCredentials::EnvironmentFallback
+            )
     }
 
     /// Load the credentials configuration from the system.
@@ -3787,6 +3817,37 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let original = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.original {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    fn create_test_log(test_name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("ah-cli-{test_name}-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&path, format!("starting {test_name}\n"))
+            .expect("test log should be created");
+        path
+    }
+
     /// Tests parse_bool handles yes/no, true/false, 1/0, y/n values.
     #[test]
     fn test_parse_bool() {
@@ -3836,6 +3897,210 @@ mod tests {
         let launch = config.acp_stdio_command.expect("command parsed");
         assert_eq!(launch.binary, PathBuf::from("/tmp/acp-agent"));
         assert_eq!(launch.args, vec!["--flag-a", "foo"]);
+    }
+
+    /// Verifies custom LLM API launches do not depend on ambient stored credentials.
+    #[tokio::test]
+    async fn custom_llm_api_uses_placeholder_credentials_without_copying() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("custom-llm-api-placeholder");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--llm-api",
+            "http://127.0.0.1:52795/v1",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("config builds");
+
+        assert_eq!(
+            config.api_server.as_deref(),
+            Some("http://127.0.0.1:52795/v1")
+        );
+        assert_eq!(
+            config.api_key.as_deref(),
+            Some(CUSTOM_LLM_API_PLACEHOLDER_KEY)
+        );
+        assert!(
+            !config.copy_credentials,
+            "custom LLM API launches should not copy ambient credentials"
+        );
+    }
+
+    /// Verifies explicit stored accounts are copied for custom endpoints without
+    /// exporting the hermetic placeholder API key.
+    #[tokio::test]
+    #[serial_test::serial(custom_llm_api_env)]
+    async fn custom_llm_api_with_account_copies_credentials_without_placeholder() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("custom-llm-api-account");
+        let temp_dir = tempfile::TempDir::new().expect("temp AH_HOME should be created");
+        let _ah_home = EnvVarGuard::set_path("AH_HOME", temp_dir.path());
+
+        let account =
+            ah_credentials::Account::new("work".to_string(), ah_credentials::AgentSoftware::Codex);
+        let stored_credentials = serde_json::json!({
+            "OPENAI_API_KEY": "stored-account-secret"
+        });
+        ah_credentials::storage::write_account_credentials(
+            &ah_credentials::CredentialsConfig::default(),
+            &account,
+            &stored_credentials,
+            None,
+            None,
+        )
+        .await
+        .expect("stored account credentials should be written");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--llm-api",
+            "http://127.0.0.1:52795/v1",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::Account(Box::new(account)),
+            )
+            .await
+            .expect("config builds and stored credentials are copied");
+
+        assert_eq!(
+            config.api_server.as_deref(),
+            Some("http://127.0.0.1:52795/v1")
+        );
+        assert_eq!(
+            config.api_key.as_deref(),
+            None,
+            "stored-account launches must not retain the placeholder API key"
+        );
+        assert!(
+            !config.copy_credentials,
+            "stored account credentials are copied explicitly, not via ambient fallback"
+        );
+
+        let copied_credentials_path = config.home_dir.join(".codex").join("auth.json");
+        let copied_credentials: serde_json::Value = serde_json::from_slice(
+            &tokio::fs::read(&copied_credentials_path)
+                .await
+                .expect("copied Codex credentials should exist"),
+        )
+        .expect("copied credentials should be valid JSON");
+        assert_eq!(copied_credentials, stored_credentials);
+    }
+
+    /// Verifies explicit API keys win over the custom-endpoint placeholder.
+    #[tokio::test]
+    async fn custom_llm_api_key_wins_over_placeholder_credentials() {
+        use super::super::account_resolution::ResolvedCredentials;
+
+        let _log = create_test_log("custom-llm-api-key");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let wrapper = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--llm-api",
+            "http://127.0.0.1:52795/v1",
+            "--llm-api-key",
+            "explicit-api-key",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+
+        let config = wrapper
+            .args
+            .build_agent_config(
+                AgentSoftware::Codex,
+                &ResolvedCredentials::EnvironmentFallback,
+            )
+            .await
+            .expect("config builds");
+
+        assert_eq!(config.api_key.as_deref(), Some("explicit-api-key"));
+    }
+
+    /// Verifies explicit accounts still opt in to stored credentials with custom endpoints.
+    #[test]
+    fn custom_llm_api_only_skips_implicit_stored_credentials() {
+        let _log = create_test_log("custom-llm-api-skip-resolution");
+
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: AgentStartArgs,
+        }
+
+        let implicit = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--llm-api",
+            "http://127.0.0.1:52795/v1",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+        assert!(implicit.args.should_skip_stored_credentials_for_custom_llm_api());
+
+        let explicit = Wrapper::parse_from([
+            "cmd",
+            "--agent",
+            "codex",
+            "--account",
+            "work",
+            "--llm-api",
+            "http://127.0.0.1:52795/v1",
+            "--prompt",
+            "hello",
+            "--non-interactive",
+        ]);
+        assert!(
+            !explicit.args.should_skip_stored_credentials_for_custom_llm_api(),
+            "explicit --account should still use stored credentials"
+        );
     }
 
     /// Tests prepend_path_var deduplicates existing paths in LD_PRELOAD.

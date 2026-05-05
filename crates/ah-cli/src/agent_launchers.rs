@@ -149,7 +149,7 @@ macro_rules! define_agent_launcher {
             pub async fn run(self) -> anyhow::Result<()> {
                 // Check recording flags before consuming self
                 let should_record = !self.common.no_record;
-                let headless = self.common.no_viewer;
+                let headless = self.common.recording_headless();
 
                 if should_record {
                     // Wrap execution with the recorder: re-invoke ourselves
