@@ -54,6 +54,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
 use anyhow::Context;
 
+const SNAPSHOT_TEST_PROMPT: &str = "Create a file named test.txt with content hello";
+
 /// Locate a binary by checking the workspace `target/debug` directory first,
 /// then falling back to `$PATH`.
 fn find_binary(name: &str) -> Option<PathBuf> {
@@ -66,14 +68,13 @@ fn find_binary(name: &str) -> Option<PathBuf> {
     which::which(name).ok()
 }
 
-/// Skip the test gracefully if a required binary is not available.
-macro_rules! skip_if_missing {
+/// Require a binary needed by an active snapshot-indicator scenario.
+macro_rules! require_binary {
     ($name:expr) => {
         match find_binary($name) {
             Some(path) => path,
             None => {
-                eprintln!("SKIP: {} binary not found, skipping test", $name);
-                return Ok(());
+                anyhow::bail!("required binary {} not found", $name);
             }
         }
     };
@@ -259,7 +260,7 @@ struct AgentTestConfig {
     agent_cmd: &'static str,
     /// Name used for golden snapshot files.
     snapshot_name: &'static str,
-    /// Binary name to check with skip_if_missing (e.g., "claude", "codex")
+    /// Binary name to require before running the scenario (e.g., "claude", "codex")
     agent_binary: &'static str,
     /// Scenario file path relative to workspace root
     scenario_file: &'static str,
@@ -302,8 +303,9 @@ struct AgentTestConfig {
     /// the expected count. This allows live TUIs to render the final transcript
     /// rows before replay-based assertions inspect the recording.
     settle_after_expected_snapshots_ms: u64,
-    /// Optional recorder-level input injected directly into the agent PTY after
-    /// startup. Values use the recorder's escaped byte notation, e.g. "\\r".
+    /// Optional input sent directly into the agent PTY after the status bar is
+    /// visible. When set, the harness does not pass the prompt as a CLI
+    /// argument; this exercises the regular interactive input path.
     initial_recorder_input: Option<&'static str>,
     /// Validate command-trace/expected-event ordering for shim snapshots.
     shim_trace_validation: Option<ShimTraceValidation>,
@@ -328,6 +330,8 @@ enum ShimTraceValidation {
 
 #[derive(Clone, Copy)]
 enum RecordingPositionValidation {
+    ClaudeToolBoundaries,
+    ClaudeHookSnapshots,
     CodexTuiToolBoundaries,
     CopilotTerminalMarkers,
     GeminiTuiToolBoundaries,
@@ -505,6 +509,46 @@ fn seed_cursor_workspace_trust(agent_home: &Path, workspace: &Path) -> anyhow::R
     Ok(trust_path)
 }
 
+fn seed_codex_workspace_trust(agent_home: &Path, workspace: &Path) -> anyhow::Result<PathBuf> {
+    // Codex stores workspace trust in ~/.codex/config.toml. Seeding the same
+    // project entry keeps interactive TUI tests focused on agent output instead
+    // of the first-run trust prompt.
+    let codex_dir = agent_home.join(".codex");
+    std::fs::create_dir_all(&codex_dir)
+        .with_context(|| format!("create Codex config directory {}", codex_dir.display()))?;
+
+    let mut project = toml::Table::new();
+    project.insert(
+        "trust_level".to_string(),
+        toml::Value::String("trusted".to_string()),
+    );
+
+    let mut projects = toml::Table::new();
+    projects.insert(
+        workspace.to_string_lossy().into_owned(),
+        toml::Value::Table(project),
+    );
+
+    let mut model_availability_nux = toml::Table::new();
+    model_availability_nux.insert("gpt-5.5".to_string(), toml::Value::Integer(1));
+
+    let mut tui = toml::Table::new();
+    tui.insert(
+        "model_availability_nux".to_string(),
+        toml::Value::Table(model_availability_nux),
+    );
+
+    let mut root = toml::Table::new();
+    root.insert("projects".to_string(), toml::Value::Table(projects));
+    root.insert("tui".to_string(), toml::Value::Table(tui));
+
+    let config_path = codex_dir.join("config.toml");
+    std::fs::write(&config_path, toml::to_string_pretty(&root)?)
+        .with_context(|| format!("write Codex workspace trust {}", config_path.display()))?;
+
+    Ok(config_path)
+}
+
 fn seed_goose_telemetry_opt_out(agent_home: &Path) -> anyhow::Result<PathBuf> {
     // Goose prompts for anonymous telemetry on a fresh interactive TUI home.
     // The same YAML key is written by `goose configure` after choosing "No".
@@ -548,6 +592,30 @@ fn seed_cursor_workspace_trust_writes_expected_marker() {
     assert_eq!(
         value["workspacePath"],
         workspace.to_string_lossy().to_string()
+    );
+}
+
+#[test]
+fn seed_codex_workspace_trust_writes_project_entry() {
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let agent_home = temp_dir.path().join(".agent-harbor/agents/codex");
+    let workspace = temp_dir.path().join("workspace");
+    std::fs::create_dir_all(&workspace).expect("workspace dir");
+
+    let config_path =
+        seed_codex_workspace_trust(&agent_home, &workspace).expect("seed Codex trust");
+    assert!(config_path.ends_with(".codex/config.toml"));
+    assert!(config_path.exists());
+
+    let content = std::fs::read_to_string(&config_path).expect("Codex config");
+    let value: toml::Value = toml::from_str(&content).expect("Codex config toml");
+    assert_eq!(
+        value["projects"][workspace.to_string_lossy().as_ref()]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    assert_eq!(
+        value["tui"]["model_availability_nux"]["gpt-5.5"].as_integer(),
+        Some(1)
     );
 }
 
@@ -619,6 +687,11 @@ impl TestHarness {
         let agent_cmd = config.agent_cmd;
         let snapshot_name = config.snapshot_name;
         seed_snapshot_workspace(agent_cmd, &workspace)?;
+        if agent_cmd == "codex" && !config.force_non_interactive {
+            let agent_home = temp_canonical.join(".agent-harbor/agents/codex");
+            let config_path = seed_codex_workspace_trust(&agent_home, &workspace)?;
+            eprintln!("Seeded Codex workspace trust: {}", config_path.display());
+        }
         if agent_cmd == "cursor" && !config.force_non_interactive {
             let agent_home = temp_canonical.join(".agent-harbor/agents/cursor-cli");
             let trust_path = seed_cursor_workspace_trust(&agent_home, &workspace)?;
@@ -742,7 +815,9 @@ impl TestHarness {
         } else {
             std::env::var("AH_SNAPSHOT_TRACE_LOG").ok().map(PathBuf::from)
         };
-        let recording_path = if config.recording_position_validation.is_some() {
+        let recording_path = if config.recording_position_validation.is_some()
+            || config.shim_trace_validation.is_some()
+        {
             let unique = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .context("system clock before UNIX_EPOCH")?
@@ -805,7 +880,9 @@ impl TestHarness {
             args_vec.push("--model".to_string());
             args_vec.push(model.to_string());
         }
-        args_vec.push("Create a file named test.txt with content hello".to_string());
+        if config.initial_recorder_input.is_none() {
+            args_vec.push(SNAPSHOT_TEST_PROMPT.to_string());
+        }
         let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
         let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_str().unwrap())
             .args(args_refs)
@@ -821,6 +898,8 @@ impl TestHarness {
             // doesn't copy credentials from the real user's HOME.
             .env("_AH_TEST_HOME", temp_canonical.to_str().unwrap())
             .env("AH_TUI_MINIMAL_TERMINAL", "1")
+            .env("AH_CMDTRACE_LOG", "0")
+            .env("STACKABLE_HOOKS_LOG", "0")
             // Force git provider for snapshots -- auto-detection on macOS selects
             // AgentFS/FSKit (score 80) over Git (score 10), but AgentFS requires
             // a registered workspace which doesn't exist in tests.
@@ -851,17 +930,6 @@ impl TestHarness {
         // Add agent-specific extra env vars
         for (key, value) in &config.extra_env {
             program = program.env(*key, *value);
-        }
-
-        if let Some(initial_input) = config.initial_recorder_input {
-            let has_initial_input_delay_override = config
-                .extra_env
-                .iter()
-                .any(|(key, _)| *key == "AH_RECORD_INITIAL_INPUT_DELAY_MS");
-            program = program.env("AH_RECORD_INITIAL_INPUT", initial_input);
-            if !has_initial_input_delay_override {
-                program = program.env("AH_RECORD_INITIAL_INPUT_DELAY_MS", "1000");
-            }
         }
 
         // OpenCode needs ANTHROPIC_BASE_URL pointing to the mock server too
@@ -1171,7 +1239,7 @@ impl TestHarness {
         let mut reached_stop_count_at: Option<Instant> = None;
         // Track consecutive zero-byte drains to detect PTY closure.
         let mut consecutive_empty_drains: usize = 0;
-        const MAX_EMPTY_DRAINS_BEFORE_CLOSED: usize = 20; // ~10s at 500ms drain
+        const MAX_EMPTY_DRAINS_BEFORE_CLOSED: usize = 240; // ~120s at 500ms drain
 
         let agent_name = self.agent_name.clone();
 
@@ -1401,7 +1469,8 @@ fn is_qwen_tui_tool_name(rest: &str) -> bool {
 fn is_active_qwen_tui_tool_marker(line: &str) -> bool {
     let trimmed = qwen_tui_trim_tool_cell_prefix(line);
     let Some(rest) = trimmed
-        .strip_prefix('\u{22B7}')
+        .strip_prefix('\u{22B6}')
+        .or_else(|| trimmed.strip_prefix('\u{22B7}'))
         .or_else(|| trimmed.strip_prefix('o'))
         .or_else(|| trimmed.strip_prefix('?'))
     else {
@@ -1445,6 +1514,12 @@ fn is_unstructured_hook_snapshot_label(label: Option<&str>) -> bool {
         }
     }
     true
+}
+
+fn tool_result_snapshot_tool_name(label: Option<&str>) -> Option<&str> {
+    let rest = label?.strip_prefix("shim-tool-result-")?;
+    let (tool_name, _tool_use_id) = rest.split_once(':')?;
+    (!tool_name.is_empty()).then_some(tool_name)
 }
 
 fn is_opencode_hook_snapshot_label(label: Option<&str>) -> bool {
@@ -1529,6 +1604,12 @@ fn validate_recording_snapshot_positions(
     validation: RecordingPositionValidation,
 ) -> anyhow::Result<()> {
     match validation {
+        RecordingPositionValidation::ClaudeToolBoundaries => {
+            validate_claude_recording_snapshot_positions(recording_path, expected_min_snapshots)
+        }
+        RecordingPositionValidation::ClaudeHookSnapshots => {
+            validate_claude_hook_snapshots(recording_path, expected_min_snapshots)
+        }
         RecordingPositionValidation::CodexTuiToolBoundaries => {
             validate_codex_tui_recording_snapshot_positions(recording_path, expected_min_snapshots)
         }
@@ -1550,13 +1631,149 @@ fn validate_recording_snapshot_positions(
     }
 }
 
+fn validate_claude_hook_snapshots(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let hook_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| is_unstructured_hook_snapshot_label(snapshot.label.as_deref()))
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        hook_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Claude hook snapshots in {}, found {}",
+        recording_path.display(),
+        hook_snapshots.len()
+    );
+
+    for pair in hook_snapshots.windows(2) {
+        anyhow::ensure!(
+            pair[0].ts_ns < pair[1].ts_ns,
+            "Claude hook snapshot timestamps should be strictly increasing: {:?} then {:?}",
+            pair[0].label,
+            pair[1].label
+        );
+    }
+
+    for snapshot in hook_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        anyhow::ensure!(
+            state.has_snapshot_at_line(effective_line),
+            "Claude hook snapshot {:?} should have a gutter indicator at effective line {} in {}",
+            snapshot.label,
+            effective_line,
+            recording_path.display()
+        );
+    }
+
+    eprintln!(
+        "Validated Claude hook snapshots in {} (snapshots: {})",
+        recording_path.display(),
+        expected_min_snapshots
+    );
+    Ok(())
+}
+
+fn validate_claude_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+) -> anyhow::Result<()> {
+    let state = replay_terminal_state_from_recording(recording_path)?;
+    let hook_snapshots = state
+        .all_snapshots()
+        .iter()
+        .filter(|snapshot| is_unstructured_hook_snapshot_label(snapshot.label.as_deref()))
+        .collect::<Vec<_>>();
+
+    anyhow::ensure!(
+        hook_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Claude hook snapshots in {}, found {}",
+        recording_path.display(),
+        hook_snapshots.len()
+    );
+
+    let mut completed_tool_boundary_count = 0usize;
+    for snapshot in hook_snapshots.into_iter().take(expected_min_snapshots) {
+        let effective_line = snapshot.effective_indicator_line();
+        let effective_content = line_content_for_failure(&state, effective_line);
+
+        let previous_tool_line = find_preceding_line_matching(
+            &state,
+            effective_line,
+            100,
+            TerminalState::is_claude_code_tool_marker,
+        )
+        .with_context(|| {
+            format!(
+                "Claude snapshot {:?} did not render after a nearby tool row; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                snapshot.label,
+                snapshot.line,
+                effective_line,
+                effective_content,
+                terminal_lines_for_failure(&state, effective_line, 30)
+            )
+        })?;
+
+        let next_tool_line = find_following_line_matching(
+            &state,
+            previous_tool_line + 1,
+            100,
+            TerminalState::is_claude_code_tool_marker,
+        );
+
+        anyhow::ensure!(
+            effective_line > previous_tool_line,
+            "Claude snapshot {:?} should render after tool row at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            snapshot.label,
+            previous_tool_line,
+            line_content_for_failure(&state, previous_tool_line),
+            effective_line,
+            effective_content,
+            snapshot.line
+        );
+        if let Some(next_tool_line) = next_tool_line {
+            anyhow::ensure!(
+                effective_line < next_tool_line,
+                "Claude snapshot {:?} should render before the next tool operation starts at line {} ({:?}); completed tool line {} ({:?}), effective line {} ({:?}), raw line {}",
+                snapshot.label,
+                next_tool_line,
+                line_content_for_failure(&state, next_tool_line),
+                previous_tool_line,
+                line_content_for_failure(&state, previous_tool_line),
+                effective_line,
+                effective_content,
+                snapshot.line
+            );
+        }
+        anyhow::ensure!(
+            effective_content.trim().is_empty(),
+            "Claude snapshot {:?} should render on the separator after a tool block; effective line {} contained {:?}",
+            snapshot.label,
+            effective_line,
+            effective_content
+        );
+
+        completed_tool_boundary_count += 1;
+    }
+
+    eprintln!(
+        "Validated Claude recording positions in {} (completed tool boundaries: {})",
+        recording_path.display(),
+        completed_tool_boundary_count
+    );
+    Ok(())
+}
+
 fn validate_codex_tui_recording_snapshot_positions(
     recording_path: &Path,
     expected_min_snapshots: usize,
 ) -> anyhow::Result<()> {
     let state = replay_terminal_state_from_recording(recording_path)?;
-    let all_snapshots = state.all_snapshots();
-    let tool_result_snapshots = all_snapshots
+    let tool_result_snapshots = state
+        .all_snapshots()
         .iter()
         .filter(|snapshot| {
             snapshot
@@ -1565,21 +1782,16 @@ fn validate_codex_tui_recording_snapshot_positions(
                 .is_some_and(|label| label.starts_with("shim-tool-result-"))
         })
         .collect::<Vec<_>>();
-    let snapshots = if tool_result_snapshots.is_empty() {
-        all_snapshots.iter().collect::<Vec<_>>()
-    } else {
-        tool_result_snapshots
-    };
 
     anyhow::ensure!(
-        snapshots.len() >= expected_min_snapshots,
-        "expected at least {expected_min_snapshots} replayed Codex TUI snapshots in {}, found {}",
+        tool_result_snapshots.len() >= expected_min_snapshots,
+        "expected at least {expected_min_snapshots} replayed Codex TUI ToolResult snapshots in {}, found {}",
         recording_path.display(),
-        snapshots.len()
+        tool_result_snapshots.len()
     );
 
     let mut completed_tool_boundary_count = 0usize;
-    for snapshot in snapshots.into_iter().take(expected_min_snapshots) {
+    for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
@@ -1767,26 +1979,60 @@ fn validate_gemini_tui_recording_snapshot_positions(
     let mut completed_tool_boundary_count = 0usize;
     let mut marker_search_start = LineIndex(0);
     for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
+        let tool_name =
+            tool_result_snapshot_tool_name(snapshot.label.as_deref()).with_context(|| {
+                format!(
+                    "Gemini TUI ToolResult snapshot label lacks tool name and id: {:?}",
+                    snapshot.label
+                )
+            })?;
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
-        let expected_tool_line = find_following_line_matching(
+        let expected_completed_tool_line = find_following_line_matching(
             &state,
             marker_search_start,
             state.total_output_lines(),
-            TerminalState::is_completed_gemini_tui_tool_marker,
+            |line| {
+                TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(line, tool_name)
+            },
         );
 
-        let expected_tool_line = expected_tool_line.with_context(|| {
-            format!(
-                "Gemini TUI snapshot {:?} did not have a matching completed tool marker in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+        let expected_tool_line = if let Some(line) = expected_completed_tool_line {
+            line
+        } else {
+            let line = find_following_line_matching(
+                &state,
+                marker_search_start,
+                state.total_output_lines(),
+                |line| {
+                    TerminalState::active_gemini_tui_tool_marker_matches_tool_name(
+                        line, tool_name,
+                    )
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "Gemini TUI snapshot {:?} did not have a matching durable tool marker for tool {tool_name:?} in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                    snapshot.label,
+                    snapshot.line,
+                    effective_line,
+                    effective_content,
+                    terminal_lines_for_failure(&state, effective_line, 30)
+                )
+            })?;
+            anyhow::ensure!(
+                line < effective_line,
+                "Gemini TUI snapshot {:?} matched an active tool row after the indicator at line {} ({:?}); effective line {} ({:?}), raw line {}",
                 snapshot.label,
-                snapshot.line,
+                line,
+                line_content_for_failure(&state, line),
                 effective_line,
                 effective_content,
-                terminal_lines_for_failure(&state, effective_line, 30)
-            )
-        })?;
+                snapshot.line
+            );
+            line
+        };
 
         let next_operation_line = find_following_line_matching(
             &state,
@@ -1797,7 +2043,7 @@ fn validate_gemini_tui_recording_snapshot_positions(
 
         anyhow::ensure!(
             effective_line > expected_tool_line,
-            "Gemini TUI snapshot {:?} should render after completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            "Gemini TUI snapshot {:?} should render after durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
             snapshot.label,
             expected_tool_line,
             line_content_for_failure(&state, expected_tool_line),
@@ -1807,7 +2053,7 @@ fn validate_gemini_tui_recording_snapshot_positions(
         );
         anyhow::ensure!(
             effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 30,
-            "Gemini TUI snapshot {:?} drifted too far from completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            "Gemini TUI snapshot {:?} drifted too far from durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
             snapshot.label,
             expected_tool_line,
             line_content_for_failure(&state, expected_tool_line),
@@ -2118,26 +2364,60 @@ fn validate_qwen_tui_recording_snapshot_positions(
     let mut completed_tool_boundary_count = 0usize;
     let mut marker_search_start = LineIndex(0);
     for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
+        let tool_name =
+            tool_result_snapshot_tool_name(snapshot.label.as_deref()).with_context(|| {
+                format!(
+                    "Qwen TUI ToolResult snapshot label lacks tool name and id: {:?}",
+                    snapshot.label
+                )
+            })?;
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
-        let expected_tool_line = find_following_line_matching(
+        let expected_completed_tool_line = find_following_line_matching(
             &state,
             marker_search_start,
             state.total_output_lines(),
-            TerminalState::is_completed_qwen_tui_tool_marker,
+            |line| {
+                TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(line, tool_name)
+            },
         );
 
-        let expected_tool_line = expected_tool_line.with_context(|| {
-            format!(
-                "Qwen TUI snapshot {:?} did not have a matching completed tool marker in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+        let expected_tool_line = if let Some(line) = expected_completed_tool_line {
+            line
+        } else {
+            let line = find_following_line_matching(
+                &state,
+                marker_search_start,
+                state.total_output_lines(),
+                |line| {
+                    TerminalState::active_gemini_tui_tool_marker_matches_tool_name(
+                        line, tool_name,
+                    )
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "Qwen TUI snapshot {:?} did not have a matching durable tool marker for tool {tool_name:?} in sequence; raw line {}, effective line {} ({:?})\nNearby lines:\n{}",
+                    snapshot.label,
+                    snapshot.line,
+                    effective_line,
+                    effective_content,
+                    terminal_lines_for_failure(&state, effective_line, 30)
+                )
+            })?;
+            anyhow::ensure!(
+                line < effective_line,
+                "Qwen TUI snapshot {:?} matched an active tool row after the indicator at line {} ({:?}); effective line {} ({:?}), raw line {}",
                 snapshot.label,
-                snapshot.line,
+                line,
+                line_content_for_failure(&state, line),
                 effective_line,
                 effective_content,
-                terminal_lines_for_failure(&state, effective_line, 30)
-            )
-        })?;
+                snapshot.line
+            );
+            line
+        };
 
         let next_operation_line = find_following_line_matching(
             &state,
@@ -2148,7 +2428,7 @@ fn validate_qwen_tui_recording_snapshot_positions(
 
         anyhow::ensure!(
             effective_line > expected_tool_line,
-            "Qwen TUI snapshot {:?} should render after completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            "Qwen TUI snapshot {:?} should render after durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
             snapshot.label,
             expected_tool_line,
             line_content_for_failure(&state, expected_tool_line),
@@ -2158,7 +2438,7 @@ fn validate_qwen_tui_recording_snapshot_positions(
         );
         anyhow::ensure!(
             effective_line.as_usize().saturating_sub(expected_tool_line.as_usize()) <= 30,
-            "Qwen TUI snapshot {:?} drifted too far from completed tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
+            "Qwen TUI snapshot {:?} drifted too far from durable tool marker at line {} ({:?}); effective line {} ({:?}), raw line {}",
             snapshot.label,
             expected_tool_line,
             line_content_for_failure(&state, expected_tool_line),
@@ -2226,14 +2506,14 @@ fn claude_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
         shim_trace_validation: None,
-        recording_position_validation: None,
+        recording_position_validation: Some(RecordingPositionValidation::ClaudeToolBoundaries),
         force_non_interactive: false,
         skip_reason: None,
     }
@@ -2254,14 +2534,18 @@ fn claude_print_config() -> AgentTestConfig {
         extra_env: vec![],
         model: None,
         expected_min_snapshots: 3,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
         shim_trace_validation: None,
-        recording_position_validation: None,
+        // Claude `--print` exits before the session viewer status bar renders
+        // and does not leave durable tool rows in the PTY transcript. Validate
+        // hook snapshot capture honestly instead of pretending the print-mode
+        // transcript has TUI tool boundaries.
+        recording_position_validation: Some(RecordingPositionValidation::ClaudeHookSnapshots),
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -2330,7 +2614,7 @@ fn codex_tui_config() -> AgentTestConfig {
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 5_000,
-        initial_recorder_input: Some("\\r"),
+        initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: Some(RecordingPositionValidation::CodexTuiToolBoundaries),
         force_non_interactive: false,
@@ -2360,7 +2644,7 @@ fn copilot_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
-        capture_initial_screen: true,
+        capture_initial_screen: false,
         capture_after_screens: true,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
@@ -2389,8 +2673,8 @@ fn gemini_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gemini-2.5-flash"),
         expected_min_snapshots: 1,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
@@ -2458,8 +2742,8 @@ fn cursor_config() -> AgentTestConfig {
         ],
         model: None,
         expected_min_snapshots: 2,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
@@ -2726,13 +3010,13 @@ fn qwen_config() -> AgentTestConfig {
         extra_env: vec![],
         model: Some("gpt-4o"),
         expected_min_snapshots: 3,
-        capture_initial_screen: true,
-        capture_after_screens: true,
+        capture_initial_screen: false,
+        capture_after_screens: false,
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
-        shim_trace_validation: None,
+        shim_trace_validation: Some(ShimTraceValidation::ToolResult),
         recording_position_validation: None,
         force_non_interactive: true,
         skip_reason: None,
@@ -3681,6 +3965,7 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         Duration::from_millis(config.settle_after_expected_snapshots_ms);
     let shim_trace_validation = config.shim_trace_validation;
     let recording_position_validation = config.recording_position_validation;
+    let initial_recorder_input = config.initial_recorder_input;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
     // Wait for TUI to render with status bar visible.
@@ -3713,26 +3998,56 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         }
         let has_indicator = TestHarness::has_gutter_indicator_in(&screen);
         if expected_min_snapshots > 0 && has_indicator {
-            eprintln!(
-                "{} exited before the status bar appeared, but the final screen contains a snapshot gutter indicator",
+            anyhow::ensure!(
+                shim_trace_validation.is_some() || recording_position_validation.is_some(),
+                "{} exited before the status bar appeared with a gutter indicator, but no structural trace or replay validation is configured",
                 agent_name
             );
-            h.capture_golden(&format!(
-                "snapshot_indicator_{}_after_{}",
-                agent_name, expected_min_snapshots
-            ));
+
+            let trace_log_path = h.trace_log_path.clone();
+            let recording_path = h.recording_path.clone();
+            h.shutdown().await;
+
+            let replay_snapshot_count = if let Some(recording_path) = &recording_path {
+                let state = replay_terminal_state_from_recording(recording_path)?;
+                anyhow::ensure!(
+                    state.all_snapshots().len() >= expected_min_snapshots,
+                    "AHR replay for early-exit {} recording {} should contain at least {} snapshots, found {}",
+                    agent_name,
+                    recording_path.display(),
+                    expected_min_snapshots,
+                    state.all_snapshots().len()
+                );
+                Some(state.all_snapshots().len())
+            } else {
+                None
+            };
+
             if let Some(validation) = shim_trace_validation {
-                let trace_log_path = h.trace_log_path.as_ref().with_context(|| {
+                let trace_log_path = trace_log_path.as_ref().with_context(|| {
                     format!("{agent_name} requested shim trace validation without a trace log path")
                 })?;
                 validate_shim_trace_log(
                     trace_log_path,
                     expected_min_snapshots,
+                    replay_snapshot_count.unwrap_or(expected_min_snapshots),
+                    validation,
+                )?;
+            }
+
+            if let Some(validation) = recording_position_validation {
+                let recording_path = recording_path.as_ref().with_context(|| {
+                    format!(
+                        "{agent_name} requested recording position validation without an AHR path"
+                    )
+                })?;
+                validate_recording_snapshot_positions(
+                    recording_path,
                     expected_min_snapshots,
                     validation,
                 )?;
             }
-            h.shutdown().await;
+
             return Ok(());
         }
         eprintln!(
@@ -3749,6 +4064,14 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
     // status_bar_found == true from here
     {
+        if let Some(input) = initial_recorder_input {
+            h.recorder
+                .send(input)
+                .await
+                .with_context(|| format!("send initial input to {agent_name} TUI"))?;
+            h.pump_output_for(Duration::from_millis(750)).await;
+        }
+
         let initial_count_before_pump = h.snapshot_count_from_screen().unwrap_or(0);
 
         // Capture the initial screen only when no snapshots have already
@@ -3877,9 +4200,9 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 /// Snapshot indicators with Claude Code via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_claude_code() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _claude = skip_if_missing!("claude");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _claude = require_binary!("claude");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(claude_config()).await
 }
@@ -3887,9 +4210,9 @@ async fn snapshot_indicator_claude_code() -> anyhow::Result<()> {
 /// Snapshot indicators with Claude Code `--print` via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_claude_print() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _claude = skip_if_missing!("claude");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _claude = require_binary!("claude");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(claude_print_config()).await
 }
@@ -3897,9 +4220,9 @@ async fn snapshot_indicator_claude_print() -> anyhow::Result<()> {
 /// Snapshot indicators with Codex via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_codex() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _codex = skip_if_missing!("codex");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _codex = require_binary!("codex");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(codex_config()).await
 }
@@ -3907,9 +4230,9 @@ async fn snapshot_indicator_codex() -> anyhow::Result<()> {
 /// Snapshot indicators with the regular interactive Codex TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_codex_tui() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _codex = skip_if_missing!("codex");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _codex = require_binary!("codex");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(codex_tui_config()).await
 }
@@ -3917,9 +4240,9 @@ async fn snapshot_indicator_codex_tui() -> anyhow::Result<()> {
 /// Snapshot indicators with Copilot via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_copilot() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _copilot = skip_if_missing!("copilot");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _copilot = require_binary!("copilot");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(copilot_config()).await
 }
@@ -3927,9 +4250,9 @@ async fn snapshot_indicator_copilot() -> anyhow::Result<()> {
 /// Snapshot indicators with Gemini via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_gemini() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _gemini = skip_if_missing!("gemini");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _gemini = require_binary!("gemini");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(gemini_config()).await
 }
@@ -3937,9 +4260,9 @@ async fn snapshot_indicator_gemini() -> anyhow::Result<()> {
 /// Snapshot indicators with the regular interactive Gemini TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_gemini_tui() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _gemini = skip_if_missing!("gemini");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _gemini = require_binary!("gemini");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(gemini_tui_config()).await
 }
@@ -3947,9 +4270,9 @@ async fn snapshot_indicator_gemini_tui() -> anyhow::Result<()> {
 /// Snapshot indicators with Cursor CLI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_cursor() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _cursor = skip_if_missing!("cursor-agent");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _cursor = require_binary!("cursor-agent");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(cursor_config()).await
 }
@@ -3957,9 +4280,9 @@ async fn snapshot_indicator_cursor() -> anyhow::Result<()> {
 /// Snapshot indicators with the regular interactive Cursor TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_cursor_tui() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _cursor = skip_if_missing!("cursor-agent");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _cursor = require_binary!("cursor-agent");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(cursor_tui_config()).await
 }
@@ -3967,9 +4290,9 @@ async fn snapshot_indicator_cursor_tui() -> anyhow::Result<()> {
 /// Snapshot indicators with Goose via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_goose() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _goose = skip_if_missing!("goose");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _goose = require_binary!("goose");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(goose_config()).await
 }
@@ -3977,9 +4300,9 @@ async fn snapshot_indicator_goose() -> anyhow::Result<()> {
 /// Snapshot indicators with the regular interactive Goose TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_goose_tui() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _goose = skip_if_missing!("goose");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _goose = require_binary!("goose");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(goose_tui_config()).await
 }
@@ -3987,9 +4310,9 @@ async fn snapshot_indicator_goose_tui() -> anyhow::Result<()> {
 /// Snapshot indicators with Amp via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_amp() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _amp = skip_if_missing!("amp");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _amp = require_binary!("amp");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(amp_config()).await
 }
@@ -3997,9 +4320,9 @@ async fn snapshot_indicator_amp() -> anyhow::Result<()> {
 /// Snapshot indicators with OpenCode via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_opencode() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _opencode = skip_if_missing!("opencode");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _opencode = require_binary!("opencode");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(opencode_config()).await
 }
@@ -4007,9 +4330,9 @@ async fn snapshot_indicator_opencode() -> anyhow::Result<()> {
 /// Snapshot indicators with the regular interactive OpenCode TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_opencode_tui() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _opencode = skip_if_missing!("opencode");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _opencode = require_binary!("opencode");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(opencode_tui_config()).await
 }
@@ -4017,9 +4340,9 @@ async fn snapshot_indicator_opencode_tui() -> anyhow::Result<()> {
 /// Snapshot indicators with Qwen via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_qwen() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _qwen = skip_if_missing!("qwen");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _qwen = require_binary!("qwen");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(qwen_config()).await
 }
@@ -4027,35 +4350,30 @@ async fn snapshot_indicator_qwen() -> anyhow::Result<()> {
 /// Snapshot indicators with the regular interactive Qwen TUI via mock LLM.
 #[tokio::test]
 async fn snapshot_indicator_qwen_tui() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _qwen = skip_if_missing!("qwen");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _qwen = require_binary!("qwen");
+    let _proxy = require_binary!("llm-api-proxy");
 
     run_snapshot_indicator_test(qwen_tui_config()).await
 }
 
-/// Verify that "Last snapshot at line N" in the status bar corresponds to
-/// an actual `▶` indicator in the gutter.
-///
-/// This tests the spatial relationship: the line number reported by the
-/// status bar should have a visible indicator somewhere on screen (if the
-/// line is within the current scroll viewport).
+/// Verify that snapshot indicators are rendered at their computed gutter
+/// lines, and that the live status-bar line corresponds to the visible gutter
+/// row when that line is inside the current viewport.
 #[tokio::test]
 async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
-    let _ah = skip_if_missing!("ah");
-    let _claude = skip_if_missing!("claude");
-    let _proxy = skip_if_missing!("llm-api-proxy");
+    let _ah = require_binary!("ah");
+    let _claude = require_binary!("claude");
+    let _proxy = require_binary!("llm-api-proxy");
 
     let mut h = TestHarness::start_claude(120, 40).await?;
 
     let status_bar_found = h.wait_for_status_bar().await?;
     if !status_bar_found {
-        eprintln!(
-            "SKIP: PTY closed before status bar appeared, \
-             cannot test gutter line correspondence."
-        );
         h.shutdown().await;
-        return Ok(());
+        anyhow::bail!(
+            "PTY closed before status bar appeared; cannot verify gutter line correspondence"
+        );
     }
 
     // Poll for at least one snapshot. Use the resilient polling approach
@@ -4065,23 +4383,26 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
             Duration::from_secs(90),
             None,
             Duration::from_secs(2),
-            true,
+            false,
             None,
         )
         .await;
 
     if max_count == 0 {
-        eprintln!(
-            "SKIP: No snapshots were recorded during the session. \
-             Cannot test gutter line correspondence.\nLast screen:\n{}",
+        h.shutdown().await;
+        anyhow::bail!(
+            "No snapshots were recorded during the Claude gutter correspondence session.\nLast screen:\n{}",
             screen_prefix(&last_screen, 2000)
         );
-        h.shutdown().await;
-        return Ok(());
     }
 
-    // Use the last screen that had snapshots
+    // Use the last screen that had snapshots. The final viewport may have
+    // scrolled past earlier completed tool rows, so live gutter assertions are
+    // only valid when the reported last-snapshot line is inside the current
+    // scroll viewport.
     let screen = last_screen;
+    let screen_lines = screen.lines().collect::<Vec<_>>();
+    let terminal_rows = screen_lines.len().saturating_sub(1);
 
     // Extract "Last snapshot at line N" from status bar
     let line_number: Option<usize> = regex::Regex::new(r"Last snapshot at line (\d+)")
@@ -4090,27 +4411,79 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         .and_then(|caps| caps.get(1))
         .and_then(|m| m.as_str().parse().ok());
 
-    if line_number.is_none() {
-        // The status bar may not always include "Last snapshot at line N"
-        // (depends on the TUI layout). If we have a snapshot count > 0
-        // that's still a valid state.
-        eprintln!(
-            "Status bar does not contain 'Last snapshot at line N' \
-             (snapshot count={}). This may be expected if the status bar \
-             format changed.",
-            max_count
-        );
-    }
+    let line_number = line_number.with_context(|| {
+        format!(
+            "status bar did not contain 'Last snapshot at line N' with snapshot count {max_count}. Screen:\n{}",
+            screen_prefix(&screen, 2000)
+        )
+    })?;
 
-    // The gutter must have at least one indicator
-    assert!(
-        TestHarness::has_gutter_indicator_in(&screen),
-        "Gutter should contain at least one triangle indicator when snapshot count \
-         is {}. Screen:\n{}",
-        max_count,
-        screen_prefix(&screen, 2000)
+    let scroll_position: Option<(usize, usize)> = regex::Regex::new(r"Scroll:\s*(\d+)/(\d+)")
+        .unwrap()
+        .captures(&screen)
+        .and_then(|caps| {
+            Some((
+                caps.get(1)?.as_str().parse().ok()?,
+                caps.get(2)?.as_str().parse().ok()?,
+            ))
+        });
+
+    let (last_visible, total_rows) = scroll_position.with_context(|| {
+        format!(
+            "status bar did not contain a parseable Scroll: current/total segment. Screen:\n{}",
+            screen_prefix(&screen, 2000)
+        )
+    })?;
+    anyhow::ensure!(
+        line_number <= total_rows,
+        "Status bar reported last snapshot line {line_number}, but total terminal rows is {total_rows}"
     );
 
+    if terminal_rows > 0 {
+        let first_visible = last_visible.saturating_sub(terminal_rows.saturating_sub(1)).max(1);
+        if (first_visible..=last_visible).contains(&line_number) {
+            let screen_row = line_number - first_visible;
+            let line = screen_lines.get(screen_row).copied().unwrap_or("");
+            let gutter_prefix = line.chars().take(4).collect::<String>();
+            anyhow::ensure!(
+                gutter_prefix.contains('▶') || gutter_prefix.contains('\u{25B6}'),
+                "Status bar reported visible last snapshot at line {line_number}, \
+                 but screen row {} did not contain a gutter indicator. \
+                 Scroll window: {first_visible}..={last_visible}; row content: {:?}",
+                screen_row + 1,
+                line
+            );
+        } else {
+            eprintln!(
+                "Status bar line {} is outside the visible scroll window {}..={}; \
+                 replay assertions below verify the persisted gutter positions.",
+                line_number, first_visible, last_visible
+            );
+        }
+    }
+
+    let recording_path = h
+        .recording_path
+        .clone()
+        .context("Claude gutter correspondence test requires an AHR recording path")?;
+
     h.shutdown().await;
+    let state = replay_terminal_state_from_recording(&recording_path)?;
+    anyhow::ensure!(
+        state.all_snapshots().len() >= max_count,
+        "AHR replay for {} should contain at least {max_count} snapshots, found {}",
+        recording_path.display(),
+        state.all_snapshots().len()
+    );
+    for snapshot in state.all_snapshots().iter().take(max_count) {
+        let indicator_line = snapshot.effective_indicator_line();
+        anyhow::ensure!(
+            state.has_snapshot_at_line(indicator_line),
+            "Snapshot {:?} should render a gutter indicator at effective line {} in {}",
+            snapshot.label,
+            indicator_line,
+            recording_path.display()
+        );
+    }
     Ok(())
 }

@@ -20,9 +20,9 @@
 #   3. Agent reads a file via shell (readFile -> exec_command with cat)
 #   4. Agent writes a new file (writeFile -> exec_command)
 #   5. Agent runs a shell command (runCmd -> exec_command)
-#   6. Agent dispatches sub-agent for test creation
-#   7. Sub-agent reads source, writes tests, runs them
-#   8. Agent runs final verification
+#   6. Agent runs a format check
+#   7. Agent dispatches sub-agent for test creation
+#   8. Sub-agent reads source, writes tests, runs them
 #   9. Agent completion summary
 #
 # Role matching: main_agent and sub_agent are distinguished by initial
@@ -298,9 +298,33 @@ timeline:
       - assistant:
           - relativeTime: 60
             content: |
-              Clippy passes with no warnings. Now I'll dispatch a
-              sub-agent to create comprehensive unit tests for the
-              validation module.
+              Clippy passes with no warnings. I'll run a quick format
+              check, then dispatch a sub-agent to create comprehensive
+              unit tests for the validation module.
+
+  - role: main_agent
+    agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-check-format
+      args:
+        cmd: 'cargo fmt --check 2>&1 | head -30'
+      toolExecution:
+        startTimeMs: 100
+        events:
+          - type: completion
+            timeMs: 2000
+            exitCode: 0
+      result: |
+        All files are formatted correctly.
+      status: ok
+
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 60
+            content: |
+              Format check passes. Now I'll dispatch a sub-agent to
+              create comprehensive unit tests for the validation module.
 
   # =============================================================
   # Step 8: Agent dispatches sub-agent for test creation
@@ -586,58 +610,7 @@ timeline:
     complete: true
 
   # =============================================================
-  # Step 10: Parent agent receives sub-agent result, runs verification
-  # =============================================================
-
-  - role: main_agent
-    llmResponse:
-      - think:
-          - relativeTime: 30
-            content: |
-              The sub-agent created 15 tests and they all pass. I should
-              run the full test suite including doc tests to make sure
-              everything integrates correctly.
-      - assistant:
-          - relativeTime: 60
-            content: |
-              The sub-agent created 15 unit tests and they all pass.
-              Let me run the full test suite for final verification.
-
-  - role: main_agent
-    agentToolUse:
-      toolName: runCmd
-      toolCallId: codex-run-verify
-      args:
-        cmd: 'cargo test 2>&1'
-      toolExecution:
-        startTimeMs: 100
-        events:
-          - type: completion
-            timeMs: 5000
-            exitCode: 0
-      result: |
-        running 15 tests
-        test test_email_valid_simple ... ok
-        test test_email_valid_with_dots ... ok
-        test test_email_invalid_no_at ... ok
-        test test_email_invalid_no_domain ... ok
-        test test_email_invalid_empty ... ok
-        test test_range_within ... ok
-        test test_range_at_min_boundary ... ok
-        test test_range_at_max_boundary ... ok
-        test test_range_below_min ... ok
-        test test_range_above_max ... ok
-        test test_required_non_empty ... ok
-        test test_required_empty_string ... ok
-        test test_required_whitespace_only ... ok
-        test test_error_display_email ... ok
-        test test_error_display_range ... ok
-
-        test result: ok. 15 passed; 0 failed; 0 ignored
-      status: ok
-
-  # =============================================================
-  # Step 11: Agent responds with completion summary
+  # Step 10: Parent agent receives sub-agent result and completes
   # =============================================================
 
   - role: main_agent
@@ -656,7 +629,7 @@ timeline:
               4. Updated src/lib.rs to register the module and re-export ValidationError
               5. Ran clippy — no warnings
               6. Dispatched sub-agent to create tests/test_validate.rs (15 tests)
-              7. Full test suite passes (15/15)
+              7. Sub-agent test suite passes (15/15)
 
               Files created:
               - src/validate.rs (validation helpers)

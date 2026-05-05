@@ -798,7 +798,7 @@ impl TerminalState {
     /// Extend this function to support additional agent patterns.
     pub fn is_tool_marker(line: &str) -> bool {
         let trimmed = line.trim_start();
-        trimmed.starts_with('\u{23FA}') // ⏺ Claude Code
+        Self::is_claude_code_tool_marker(trimmed)
             || Self::is_opencode_file_tool_marker(trimmed)
             || trimmed == "exec" // Codex shell command block
             || trimmed.starts_with("collab: ") // Codex collaboration/sub-agent block
@@ -807,6 +807,50 @@ impl TerminalState {
             || Self::is_gemini_tui_tool_marker(trimmed)
             || Self::is_goose_developer_tool_marker(trimmed)
             || Self::is_goose_text_tool_header_marker(trimmed)
+    }
+
+    /// Return true for Claude Code rows that describe actual tool activity.
+    /// Claude also prefixes ordinary assistant narration with `⏺`; those rows
+    /// are intentionally excluded so snapshot indicators do not drift to
+    /// prose between tool operations.
+    pub fn is_claude_code_tool_marker(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix("\u{23FA} ") else {
+            return false;
+        };
+
+        const EXACT_LABELS: &[&str] = &["Read", "Write", "Edit", "MultiEdit", "Bash"];
+        const PREFIX_LABELS: &[&str] = &[
+            "Agent(",
+            "Bash(",
+            "Edit(",
+            "Grep(",
+            "Glob(",
+            "LS(",
+            "MultiEdit(",
+            "NotebookEdit(",
+            "NotebookRead(",
+            "Read(",
+            "Task(",
+            "TodoRead(",
+            "TodoWrite(",
+            "Update(",
+            "WebFetch(",
+            "WebSearch(",
+            "Write(",
+            "Read ",
+            "Reading ",
+            "Wrote ",
+            "Writing ",
+            "Edited ",
+            "Editing ",
+            "Updated ",
+            "Updating ",
+            "Deleted ",
+            "Running ",
+        ];
+
+        EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
     }
 
     fn is_opencode_file_tool_marker(trimmed: &str) -> bool {
@@ -1068,15 +1112,18 @@ impl TerminalState {
     }
 
     fn is_active_gemini_tui_tool_marker(line: &str) -> bool {
+        Self::active_gemini_tui_tool_marker_text(line).is_some()
+    }
+
+    fn active_gemini_tui_tool_marker_text(line: &str) -> Option<&str> {
         let trimmed = Self::trim_gemini_tui_tool_cell_prefix(line);
-        let Some(rest) = trimmed
-            .strip_prefix('\u{22B7}')
+        let rest = trimmed
+            .strip_prefix('\u{22B6}')
+            .or_else(|| trimmed.strip_prefix('\u{22B7}'))
             .or_else(|| trimmed.strip_prefix('o'))
-            .or_else(|| trimmed.strip_prefix('?'))
-        else {
-            return false;
-        };
-        Self::is_gemini_tui_tool_name(rest.trim_start())
+            .or_else(|| trimmed.strip_prefix('?'))?;
+        let rest = rest.trim_start();
+        Self::is_gemini_tui_tool_name(rest).then_some(rest)
     }
 
     fn is_gemini_tui_tool_marker(line: &str) -> bool {
@@ -1142,6 +1189,11 @@ impl TerminalState {
         Self::is_completed_codex_tui_tool_marker(content.trim_start())
     }
 
+    fn is_claude_code_tool_marker_line(&self, mem: usize) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        Self::is_claude_code_tool_marker(content.trim_start())
+    }
+
     fn is_copilot_native_file_tool_marker_line(&self, mem: usize) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::is_copilot_native_file_tool_marker(content.trim_start())
@@ -1158,19 +1210,69 @@ impl TerminalState {
         Self::is_gemini_tui_tool_name(rest).then_some(rest)
     }
 
-    fn completed_gemini_tui_tool_marker_matches_tool_name(line: &str, tool_name: &str) -> bool {
+    fn canonical_gemini_tui_marker_tool_name(marker_text: &str) -> Option<&'static str> {
+        if marker_text.starts_with("WriteFile ") {
+            return Some("write");
+        }
+        if marker_text.starts_with("Edit ") {
+            return Some("edit");
+        }
+        if marker_text == "Shell"
+            || marker_text.starts_with("Shell ")
+            || marker_text.starts_with("Shell Command ")
+        {
+            return Some("shell");
+        }
+        if marker_text.starts_with("ReadFile ") {
+            return Some("read");
+        }
+        if marker_text.starts_with("FindFiles ") {
+            return Some("find");
+        }
+        None
+    }
+
+    fn canonical_gemini_tool_result_tool_name(tool_name: &str) -> Option<&'static str> {
+        let normalized: String = tool_name
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+
+        match normalized.as_str() {
+            "write" | "writefile" => Some("write"),
+            "edit" | "editfile" | "replace" | "replacestring" => Some("edit"),
+            "runshellcommand" | "shell" | "bash" | "runcommand" => Some("shell"),
+            "read" | "readfile" => Some("read"),
+            "find" | "findfiles" | "glob" => Some("find"),
+            _ => None,
+        }
+    }
+
+    fn gemini_tui_tool_marker_text_matches_tool_name(marker_text: &str, tool_name: &str) -> bool {
+        let Some(marker_tool) = Self::canonical_gemini_tui_marker_tool_name(marker_text) else {
+            return false;
+        };
+        let Some(expected_tool) = Self::canonical_gemini_tool_result_tool_name(tool_name) else {
+            return false;
+        };
+        marker_tool == expected_tool
+    }
+
+    pub fn completed_gemini_tui_tool_marker_matches_tool_name(line: &str, tool_name: &str) -> bool {
         let Some(rest) = Self::completed_gemini_tui_tool_marker_text(line) else {
             return false;
         };
 
-        match tool_name {
-            "write_file" | "writeFile" => rest.starts_with("WriteFile "),
-            "edit" | "edit_file" | "replace" | "replace_string" => rest.starts_with("Edit "),
-            "run_shell_command" | "shell" | "bash" | "run_command" => {
-                rest == "Shell" || rest.starts_with("Shell ") || rest.starts_with("Shell Command ")
-            }
-            _ => true,
-        }
+        Self::gemini_tui_tool_marker_text_matches_tool_name(rest, tool_name)
+    }
+
+    pub fn active_gemini_tui_tool_marker_matches_tool_name(line: &str, tool_name: &str) -> bool {
+        let Some(rest) = Self::active_gemini_tui_tool_marker_text(line) else {
+            return false;
+        };
+
+        Self::gemini_tui_tool_marker_text_matches_tool_name(rest, tool_name)
     }
 
     fn is_completed_gemini_tui_tool_marker_matching_line(
@@ -1180,6 +1282,11 @@ impl TerminalState {
     ) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::completed_gemini_tui_tool_marker_matches_tool_name(content.trim_start(), tool_name)
+    }
+
+    fn is_active_gemini_tui_tool_marker_matching_line(&self, mem: usize, tool_name: &str) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        Self::active_gemini_tui_tool_marker_matches_tool_name(content.trim_start(), tool_name)
     }
 
     fn find_completed_codex_tui_tool_marker_forward(
@@ -1209,6 +1316,33 @@ impl TerminalState {
         (first..=base_mem)
             .rev()
             .find(|mem| self.is_completed_codex_tui_tool_marker_line(*mem))
+    }
+
+    fn find_claude_code_tool_marker_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem).rev().find(|mem| self.is_claude_code_tool_marker_line(*mem))
+    }
+
+    fn find_claude_code_tool_marker_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        for offset in 0..=limit {
+            let mem = base_mem + offset;
+            if mem >= total {
+                break;
+            }
+            if self.is_claude_code_tool_marker_line(mem) {
+                return Some(mem);
+            }
+        }
+        None
     }
 
     fn find_completed_gemini_tui_tool_marker_forward(
@@ -1269,6 +1403,18 @@ impl TerminalState {
         (first..=base_mem)
             .rev()
             .find(|mem| self.is_completed_gemini_tui_tool_marker_matching_line(*mem, tool_name))
+    }
+
+    fn find_active_gemini_tui_tool_marker_matching_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+        tool_name: &str,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem)
+            .rev()
+            .find(|mem| self.is_active_gemini_tui_tool_marker_matching_line(*mem, tool_name))
     }
 
     fn nearest_marker_to_base(
@@ -1657,6 +1803,29 @@ impl TerminalState {
                     continue;
                 }
 
+                if let Some(tool_name) =
+                    Self::tool_result_snapshot_tool_name(self.snapshots[snap_idx].label.as_deref())
+                {
+                    // Some Gemini/Qwen TUI versions keep the durable tool row
+                    // on its active glyph after the protocol ToolResult has
+                    // arrived. Treat only a preceding row with a matching tool
+                    // name as the completed operation boundary; never scan
+                    // forward to an active row because that can be the next
+                    // operation starting.
+                    if let Some(marker_mem) = self
+                        .find_active_gemini_tui_tool_marker_matching_backward(
+                            base_mem.as_usize(),
+                            100,
+                            tool_name,
+                        )
+                    {
+                        let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                        self.snapshots[snap_idx].indicator_line =
+                            Some(LineIndex(fallen + indicator_mem));
+                        continue;
+                    }
+                }
+
                 let marker_mem = if let Some(tool_name) =
                     Self::tool_result_snapshot_tool_name(self.snapshots[snap_idx].label.as_deref())
                 {
@@ -1750,6 +1919,25 @@ impl TerminalState {
 
             if Self::is_unstructured_hook_snapshot_label(self.snapshots[snap_idx].label.as_deref())
             {
+                let previous_mem = base_mem.as_usize().saturating_sub(1);
+                if let Some(marker_mem) =
+                    self.find_claude_code_tool_marker_backward(previous_mem, 100)
+                {
+                    let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+
+                if let Some(marker_mem) =
+                    self.find_claude_code_tool_marker_forward(base_mem.as_usize(), total, 100)
+                {
+                    let indicator_mem = self.indicator_after_tool_block(marker_mem, total);
+                    self.snapshots[snap_idx].indicator_line =
+                        Some(LineIndex(fallen + indicator_mem));
+                    continue;
+                }
+
                 // OpenCode plugin snapshots currently arrive with the generated
                 // filesystem snapshot id as their label instead of a tool-use
                 // label. Depending on renderer timing, the raw cursor can be on
@@ -2502,6 +2690,130 @@ mod tests {
         panic!("line containing {needle:?} not found");
     }
 
+    fn find_line_containing_after(
+        state: &TerminalState,
+        needle: &str,
+        after: LineIndex,
+    ) -> LineIndex {
+        for line_idx in after.as_usize().saturating_add(1)..state.total_output_lines_in_memory() {
+            if state.line_content(InMemoryLineIndex(line_idx)).contains(needle) {
+                return LineIndex(line_idx);
+            }
+        }
+        panic!("line containing {needle:?} after line {after:?} not found");
+    }
+
+    #[test]
+    fn test_claude_code_tool_marker_patterns_reject_assistant_rows() {
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{23FA} Update(src/utils.rs)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{23FA} Bash(cargo test)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{23FA} Read 1 file (ctrl+o to expand)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{23FA} Reading 1 file\u{2026} (ctrl+o to expand)"
+        ));
+
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{23FA} I'll inspect the project first."
+        ));
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{23FA} Added module documentation with an example."
+        ));
+    }
+
+    /// Verifies hook snapshots from Claude Code anchor after the completed
+    /// tool block instead of drifting to composer chrome or the next assistant
+    /// narration row.
+    #[test]
+    fn test_unstructured_hook_snapshot_anchors_after_claude_tool_block() {
+        let mut log = TestLog::new("unstructured_hook_snapshot_anchors_after_claude_tool_block");
+        let mut state = TerminalState::new_with_scrollback(14, 100, 100);
+
+        state.process_data("\u{23FA} Read 1 file (ctrl+o to expand)\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data("\u{23FA} Good, this is a Rust project.\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("12345678-1234-1234-1234-123456789abc".to_string()),
+        );
+        state.process_data("\u{23FA} Bash(cargo test)\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let tool_marker_line = find_line_containing(&state, "Read 1 file");
+        let assistant_line = find_line_containing(&state, "Good, this is");
+        let next_tool_line = find_line_containing(&state, "Bash(cargo test)");
+        let expected_indicator_line = tool_marker_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, tool_marker={}, assistant={}, next_tool={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            tool_marker_line.as_usize(),
+            assistant_line.as_usize(),
+            next_tool_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(assistant_line));
+        assert!(!state.has_snapshot_at_line(next_tool_line));
+    }
+
+    /// Claude Code can emit the hook snapshot while a tool row is still an
+    /// active redraw (`Reading 1 file...`) and only later redraw the durable
+    /// completed `⏺` row. The indicator should follow the completed row, not
+    /// remain on startup/composer chrome from the raw hook position.
+    #[test]
+    fn test_unstructured_hook_snapshot_anchors_after_following_claude_tool_redraw() {
+        let mut log =
+            TestLog::new("unstructured_hook_snapshot_anchors_after_following_claude_tool_redraw");
+        let mut state = TerminalState::new_with_scrollback(20, 120, 120);
+
+        state.process_data(b"Claude Code v2.1.77\r\n");
+        state.process_data(b"> Create a file named test.txt with content hello\r\n");
+        state.process_data("\u{23FA} I'll inspect the project first.\r\n".as_bytes());
+        state.process_data("  Reading 1 file\u{2026} (ctrl+o to expand)\r\n".as_bytes());
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("12345678-1234-1234-1234-123456789abc".to_string()),
+        );
+        state.process_data("\u{23FA} Reading 1 file\u{2026} (ctrl+o to expand)\r\n".as_bytes());
+        state.process_data("  \u{23BF}  project.toml\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data("\u{23FA} Update(src/utils.rs)\r\n".as_bytes());
+
+        state.compute_indicator_lines();
+
+        let completed_read_line = find_line_containing(&state, "\u{23FA} Reading 1 file");
+        let result_line = find_line_containing(&state, "project.toml");
+        let next_tool_line = find_line_containing(&state, "Update(src/utils.rs)");
+        let expected_indicator_line = result_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, completed_read={}, result={}, next_tool={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            completed_read_line.as_usize(),
+            result_line.as_usize(),
+            next_tool_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(completed_read_line));
+        assert!(!state.has_snapshot_at_line(next_tool_line));
+    }
+
     /// Verifies OpenCode-style tool rows place the indicator on the separator
     /// before the next tool, not on the completed tool row itself.
     #[test]
@@ -3121,6 +3433,51 @@ mod tests {
         assert!(!state.has_snapshot_at_line(active_marker_line));
     }
 
+    /// Verifies Gemini/Qwen ToolResult snapshots may anchor to a preceding
+    /// durable operation row that still uses an active glyph after the tool
+    /// result has arrived. This covers Gemini CLI versions that do not redraw
+    /// the row to `✓` before the snapshot is recorded.
+    #[test]
+    fn test_tool_result_indicator_anchors_after_preceding_active_gemini_tui_marker() {
+        let mut log =
+            TestLog::new("tool_result_indicator_anchors_after_preceding_active_gemini_tui_marker");
+        let mut state = TerminalState::new_with_scrollback(16, 120, 100);
+
+        state.process_data(b"Gemini CLI\r\n");
+        state.process_data("\u{256D}\u{2500}\u{2500}\u{256E}\r\n".as_bytes());
+        state.process_data(
+            "\u{2502} \u{22B6} WriteFile Writing to test.txt \u{2502}\r\n".as_bytes(),
+        );
+        state.process_data("\u{2502} \u{2502}\r\n".as_bytes());
+        state.process_data("\u{2570}\u{2500}\u{2500}\u{256F}\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-write_file:gemini-write-test".to_string()),
+        );
+        state.process_data(b"Done. Created test.txt with content hello.\r\n");
+
+        state.compute_indicator_lines();
+
+        let marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
+        let bottom_border_line = find_line_containing(&state, "\u{2570}\u{2500}");
+        let expected_indicator_line = bottom_border_line + 1;
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, active_marker={}, bottom_border={}, expected={}, effective={}",
+            recorded.line.as_usize(),
+            marker_line.as_usize(),
+            bottom_border_line.as_usize(),
+            expected_indicator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, expected_indicator_line);
+        assert!(state.has_snapshot_at_line(expected_indicator_line));
+        assert!(!state.has_snapshot_at_line(marker_line));
+    }
+
     #[test]
     fn test_qwen_tui_completed_tool_marker_patterns() {
         assert!(TerminalState::is_completed_qwen_tui_tool_marker(
@@ -3319,14 +3676,17 @@ mod tests {
 
         let previous_marker_line = find_line_containing(&state, "WriteFile Writing to test.txt");
         let edit_marker_line = find_line_containing(&state, "Edit test.txt");
-        let expected_indicator_line = edit_marker_line + 1;
+        let edit_bottom_border_line =
+            find_line_containing_after(&state, "\u{2570}\u{2500}", edit_marker_line);
+        let expected_indicator_line = edit_bottom_border_line + 1;
         let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
 
         log.record(&format!(
-            "raw={}, previous_marker={}, edit_marker={}, expected={}, effective={}",
+            "raw={}, previous_marker={}, edit_marker={}, edit_bottom={}, expected={}, effective={}",
             recorded.line.as_usize(),
             previous_marker_line.as_usize(),
             edit_marker_line.as_usize(),
+            edit_bottom_border_line.as_usize(),
             expected_indicator_line.as_usize(),
             effective_indicator_line.as_usize()
         ));

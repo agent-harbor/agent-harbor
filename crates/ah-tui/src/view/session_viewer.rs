@@ -739,7 +739,10 @@ fn render_status_bar(
             Style::default().fg(theme.border),
         ));
         spans.push(Span::styled(
-            format!("Last snapshot at line {}", last_snapshot.line + 1),
+            format!(
+                "Last snapshot at line {}",
+                last_snapshot.effective_indicator_line() + 1
+            ),
             Style::default().fg(theme.warning),
         ));
     }
