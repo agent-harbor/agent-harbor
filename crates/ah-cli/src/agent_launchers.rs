@@ -143,16 +143,15 @@ enum RecordingBackend {
 }
 
 fn recording_backend_for(
-    headless: bool,
-    hooks_available: bool,
-    initial_input: Option<&str>,
+    _headless: bool,
+    _hooks_available: bool,
+    _initial_input: Option<&str>,
 ) -> RecordingBackend {
-    let has_initial_input = initial_input.is_some_and(|input| !input.is_empty());
-    if headless && !hooks_available && !has_initial_input {
-        RecordingBackend::PassthroughApi
-    } else {
-        RecordingBackend::FullRecorder
-    }
+    // The full recorder owns snapshot IPC and the command-trace bridge. Hooked
+    // agents need that IPC; unhooked agents need the bridge. Passthrough is
+    // intentionally not selected by direct agent launchers because recorded
+    // agent sessions must preserve snapshot indicators in every mode.
+    RecordingBackend::FullRecorder
 }
 
 /// Generate a direct-launcher Args struct for a specific agent.
@@ -428,7 +427,7 @@ mod tests {
     fn recording_backend_keeps_full_recorder_when_hooks_need_snapshot_ipc() {
         assert_eq!(
             recording_backend_for(true, false, None),
-            RecordingBackend::PassthroughApi
+            RecordingBackend::FullRecorder
         );
         assert_eq!(
             recording_backend_for(false, false, None),

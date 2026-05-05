@@ -559,6 +559,43 @@ struct CmdTraceSnapshotRequest {
     execution_id: String,
 }
 
+fn process_cmdtrace_snapshot_request(
+    session: &mut RecordingSession,
+    hooks_active: &AtomicBool,
+    shim_snapshot_id_counter: &mut u64,
+    req: CmdTraceSnapshotRequest,
+) -> bool {
+    // Suppress shim snapshots when hooks are active. Native hooks are more
+    // precise and already write their own AHR snapshot events.
+    if hooks_active.load(std::sync::atomic::Ordering::Relaxed) {
+        return false;
+    }
+
+    let snapshot_id = *shim_snapshot_id_counter;
+    *shim_snapshot_id_counter += 1;
+    let ts_ns = ah_recorder::now_ns();
+    let label = format!("shim-{}", req.execution_id);
+
+    info!(
+        snapshot_id,
+        execution_id = %req.execution_id,
+        "Shim-triggered snapshot on CommandEnd"
+    );
+
+    if let Err(e) = session.process_snapshot_event_with_correlation(
+        snapshot_id,
+        Some(&label),
+        ts_ns,
+        None, // tool_use_id: shim doesn't know the LLM tool_use_id
+        0,    // observed_event_idx: not resolved by fusion buffer
+    ) {
+        error!(error = %e, "Failed to process shim-triggered snapshot");
+        return false;
+    }
+
+    true
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExpectedToolSnapshot {
     tool_name: String,
@@ -842,8 +879,8 @@ fn skip_ansi_escape_sequence(data: &[u8], start: usize) -> usize {
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` env var (explicit override)
 /// 2. Next to the current executable
-/// 3. Parent directory, parent/lib, parent/deps
-/// 4. Cargo target directory (dev builds)
+/// 3. Current executable's deps/lib siblings
+/// 4. Workspace Cargo target directory (dev builds)
 fn find_command_trace_shim_lib() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
         let candidate = PathBuf::from(path);
@@ -856,6 +893,8 @@ fn find_command_trace_shim_lib() -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             search_dirs.push(dir.to_path_buf());
+            search_dirs.push(dir.join("deps"));
+            search_dirs.push(dir.join("lib"));
             if let Some(parent) = dir.parent() {
                 search_dirs.push(parent.to_path_buf());
                 search_dirs.push(parent.join("lib"));
@@ -866,8 +905,24 @@ fn find_command_trace_shim_lib() -> Option<PathBuf> {
 
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
-        search_dirs
-            .push(Path::new(manifest_dir).join("..").join("target").join(profile).join("deps"));
+        if let Some(target_dir) = env::var_os("CARGO_TARGET_DIR") {
+            let target_dir = PathBuf::from(target_dir);
+            let target_dir = if target_dir.is_absolute() {
+                target_dir
+            } else {
+                Path::new(manifest_dir).join("..").join("..").join(target_dir)
+            };
+            search_dirs.push(target_dir.join(&profile).join("deps"));
+        }
+
+        search_dirs.push(
+            Path::new(manifest_dir)
+                .join("..")
+                .join("..")
+                .join("target")
+                .join(profile)
+                .join("deps"),
+        );
     }
 
     for dir in &search_dirs {
@@ -1715,6 +1770,37 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         env::var("AH_RECORDER_IPC_SOCKET")
     );
 
+    // Expected-event notification settings are needed before command-trace
+    // setup so the recorder can avoid injecting the shim when protocol
+    // ToolResult or terminal-marker snapshots are the configured mechanism.
+    let notification_socket_path = args
+        .notification_socket
+        .clone()
+        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok());
+    let has_notification_socket = notification_socket_path.is_some();
+    let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let tool_result_snapshots_enabled = env::var("AH_TOOL_RESULT_SNAPSHOTS")
+        .ok()
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "no" | "off"
+            )
+        })
+        .unwrap_or(true);
+    let goose_terminal_marker_snapshots_enabled = env::var("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS")
+        .ok()
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false);
+
     // ── Command Trace Bridge for shim-triggered snapshots ──────────────
     //
     // Start a CommandTraceServer so the interpose shim (LD_PRELOAD /
@@ -1751,7 +1837,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             }
         };
 
-    let inject_command_trace_shim = !args.hooks_available || args.agent_activity_ui;
+    let uses_protocol_tool_result_snapshots =
+        has_notification_socket && tool_result_snapshots_enabled;
+    let uses_terminal_marker_snapshots = goose_terminal_marker_snapshots_enabled;
+    let inject_command_trace_shim = (!args.hooks_available
+        && !uses_protocol_tool_result_snapshots
+        && !uses_terminal_marker_snapshots)
+        || args.agent_activity_ui;
     if inject_command_trace_shim {
         // Propagate AH_CMDTRACE_SOCKET and AH_CMDTRACE_ENABLED to child
         // processes so the shim knows where to send events.
@@ -1786,8 +1878,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         } else {
             debug!("Command trace shim library not found; shim injection skipped");
         }
-    } else {
+    } else if args.hooks_available {
         debug!("Native snapshot hooks available; command trace shim injection skipped");
+    } else {
+        debug!(
+            tool_result_snapshots = uses_protocol_tool_result_snapshots,
+            terminal_marker_snapshots = uses_terminal_marker_snapshots,
+            "Command trace shim injection skipped; another snapshot mechanism is active"
+        );
     }
 
     // Forward CommandEnd events from the bridge to the main event loop via
@@ -1970,37 +2068,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         Arc::new(Mutex::new(VecDeque::new()));
     let snapshotted_tool_result_ids: SharedSnapshottedToolResultIds =
         Arc::new(Mutex::new(HashSet::new()));
-
-    // Also check AH_NOTIFICATION_SOCKET env var as fallback (set by test harness)
-    let notification_socket_path = args
-        .notification_socket
-        .clone()
-        .or_else(|| env::var("AH_NOTIFICATION_SOCKET").ok());
-    // Protocol-level ToolResult notifications can arrive before cursor-addressed
-    // TUIs have redrawn the completed tool row. A short delay lets the terminal
-    // stream catch up while preserving an env override for fast non-TUI harnesses.
-    let tool_result_snapshot_delay_ms = env::var("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS")
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0);
-    let tool_result_snapshots_enabled = env::var("AH_TOOL_RESULT_SNAPSHOTS")
-        .ok()
-        .map(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "no" | "off"
-            )
-        })
-        .unwrap_or(true);
-    let goose_terminal_marker_snapshots_enabled = env::var("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS")
-        .ok()
-        .map(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false);
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
@@ -2233,12 +2300,6 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         });
     }
 
-    // Whether a notification socket was configured. When true, the shim
-    // snapshot handler gates on the pending_expected_events counter for
-    // deterministic snapshot counts. When false, every direct child exit
-    // triggers a snapshot (backward-compatible behavior).
-    let has_notification_socket =
-        args.notification_socket.is_some() || env::var("AH_NOTIFICATION_SOCKET").is_ok();
     let terminal_marker_trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
     let write_terminal_marker_trace = |msg: &str| {
         if let Some(ref path) = terminal_marker_trace_path {
@@ -3714,32 +3775,13 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             // triggers a filesystem snapshot here, making snapshots agent-agnostic.
             cmdtrace_req = cmdtrace_snapshot_rx.recv() => {
                 if let Some(req) = cmdtrace_req {
-                    // Suppress shim snapshots when hooks are active.
-                    // hooks_available is set from agent type at startup.
-                    if hooks_active.load(std::sync::atomic::Ordering::Relaxed) {
-                        // Hooks operational — shim snapshots redundant
-                    } else {
-                    let snapshot_id = shim_snapshot_id_counter;
-                    shim_snapshot_id_counter += 1;
-                    let ts_ns = ah_recorder::now_ns();
-                    let label = format!("shim-{}", req.execution_id);
-
-                    info!(
-                        snapshot_id,
-                        execution_id = %req.execution_id,
-                        "Shim-triggered snapshot on CommandEnd"
-                    );
-
-                    if let Err(e) = session.process_snapshot_event_with_correlation(
-                        snapshot_id,
-                        Some(&label),
-                        ts_ns,
-                        None, // tool_use_id: shim doesn't know the LLM tool_use_id
-                        0,    // observed_event_idx: not resolved by fusion buffer
+                    if process_cmdtrace_snapshot_request(
+                        &mut session,
+                        &hooks_active,
+                        &mut shim_snapshot_id_counter,
+                        req,
                     ) {
-                        error!(error = %e, "Failed to process shim-triggered snapshot");
-                    }
-                    needs_redraw = true;
+                        needs_redraw = true;
                     }
                 }
             }
@@ -3794,6 +3836,33 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                     }
                 }
             }
+        }
+    }
+
+    // The child PTY can exit in the same scheduling window as the expected
+    // event listener accepts a protocol ToolResult snapshot. Drain the queued
+    // requests before finalizing so accepted snapshots are not lost from the
+    // durable AHR stream.
+    let drain_timeout_ms = tool_result_snapshot_delay_ms.saturating_add(100).max(100);
+    let drain_deadline = std::time::Instant::now() + Duration::from_millis(drain_timeout_ms);
+    loop {
+        let mut drained_any = false;
+        while let Ok(req) = cmdtrace_snapshot_rx.try_recv() {
+            drained_any = true;
+            let _ = process_cmdtrace_snapshot_request(
+                &mut session,
+                &hooks_active,
+                &mut shim_snapshot_id_counter,
+                req,
+            );
+        }
+
+        if !drained_any && std::time::Instant::now() >= drain_deadline {
+            break;
+        }
+
+        if !drained_any {
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
@@ -4354,7 +4423,8 @@ mod shim_snapshot_gate_tests {
     use super::{
         CopilotNativeFileToolMarkerDetector, DirectChildTracker, ExpectedToolSnapshot,
         GooseRenderedToolBlockDetector, ShimSnapshotGate, ShimSnapshotGateDecision,
-        pop_expected_tool_snapshot, push_expected_tool_snapshot, tool_result_snapshot_execution_id,
+        pop_expected_tool_snapshot, push_expected_tool_snapshot, scan_dir_for_shim_lib,
+        tool_result_snapshot_execution_id,
     };
     use ah_recorder::TerminalState;
     use std::collections::VecDeque;
@@ -4484,6 +4554,25 @@ mod shim_snapshot_gate_tests {
 
         assert_eq!(execution_id, "tool-result-exec_command:codex-write-test");
         assert!(pop_expected_tool_snapshot(&queue).is_none());
+    }
+
+    #[test]
+    fn command_trace_shim_scan_ignores_non_library_artifacts() {
+        let mut log = TestLog::new("command_trace_shim_scan_ignores_non_library_artifacts");
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("libah_command_trace_shim.rmeta"), "").expect("write rmeta");
+        std::fs::write(dir.path().join("libah_command_trace_shim.d"), "").expect("write depfile");
+        let lib_name = if cfg!(target_os = "macos") {
+            "libah_command_trace_shim-test.dylib"
+        } else {
+            "libah_command_trace_shim-test.so"
+        };
+        let lib_path = dir.path().join(lib_name);
+        std::fs::write(&lib_path, "").expect("write shim library");
+
+        let found = scan_dir_for_shim_lib(dir.path()).expect("find shim library");
+        let _ = writeln!(log.file, "found={}", found.display());
+        assert_eq!(found, lib_path);
     }
 
     #[test]

@@ -91,6 +91,16 @@ pub fn encode_cursor_default_model(model: &str) -> Vec<u8> {
     out
 }
 
+pub fn encode_cursor_get_me_response() -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_string_field(&mut out, 1, "test-auth-id");
+    encode_varint_field(&mut out, 2, 1);
+    encode_string_field(&mut out, 3, "test@example.com");
+    encode_string_field(&mut out, 4, "Test");
+    encode_string_field(&mut out, 5, "User");
+    out
+}
+
 fn encode_model_details(model: &str) -> Vec<u8> {
     let mut out = Vec::new();
     encode_string_field(&mut out, 1, model);
@@ -729,5 +739,49 @@ mod tests {
             2
         );
         assert_eq!(&frame[5..], b"{}");
+    }
+
+    #[test]
+    fn encodes_cursor_get_me_response_with_identity_fields() {
+        let response = encode_cursor_get_me_response();
+        let fields = parse_proto_fields(&response).expect("GetMe response protobuf");
+
+        assert_eq!(
+            string_field_from_fields(&fields, 1).as_deref(),
+            Some("test-auth-id")
+        );
+        assert_eq!(varint_field_from_fields(&fields, 2), Some(1));
+        assert_eq!(
+            string_field_from_fields(&fields, 3).as_deref(),
+            Some("test@example.com")
+        );
+        assert_eq!(
+            string_field_from_fields(&fields, 4).as_deref(),
+            Some("Test")
+        );
+        assert_eq!(
+            string_field_from_fields(&fields, 5).as_deref(),
+            Some("User")
+        );
+    }
+
+    fn string_field_from_fields(fields: &[ProtoField<'_>], number: u32) -> Option<String> {
+        fields.iter().find_map(|field| {
+            if field.number == number {
+                field.as_utf8_string()
+            } else {
+                None
+            }
+        })
+    }
+
+    fn varint_field_from_fields(fields: &[ProtoField<'_>], number: u32) -> Option<u64> {
+        fields.iter().find_map(|field| {
+            if let (field_number, ProtoValue::Varint(value)) = (field.number, field.value) {
+                (field_number == number).then_some(value)
+            } else {
+                None
+            }
+        })
     }
 }

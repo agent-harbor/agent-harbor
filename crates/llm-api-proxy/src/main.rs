@@ -1140,6 +1140,70 @@ fn proxy_response_to_axum_response(response: ProxyResponse) -> Response {
     axum::response::Json(response.payload).into_response()
 }
 
+fn is_openai_chat_session_title_request(body: &serde_json::Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(|messages| messages.as_array()) else {
+        return false;
+    };
+
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(|content| content.as_str())
+            .is_some_and(|content| {
+                content.contains("Reply with only a description in four words or less")
+                    || content.contains("provide a concise description of this session")
+            })
+    })
+}
+
+fn synthetic_openai_chat_text_response(content: &str, streaming: bool) -> ProxyResponse {
+    let id = format!("chatcmpl-{}", uuid::Uuid::new_v4());
+    let created = chrono::Utc::now().timestamp();
+
+    if streaming {
+        let escaped = serde_json::to_string(content).unwrap_or_else(|_| "\"Session\"".to_string());
+        let sse_data = format!(
+            "data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"gpt-4o-mini\",\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{escaped}}},\"finish_reason\":null}}]}}\n\n\
+data: {{\"id\":\"{id}\",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":\"gpt-4o-mini\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":0,\"completion_tokens\":1,\"total_tokens\":1}}}}\n\n\
+data: [DONE]\n\n"
+        );
+        return ProxyResponse {
+            status: 200,
+            payload: serde_json::Value::Null,
+            headers: HashMap::from([
+                ("content-type".to_string(), "text/event-stream".to_string()),
+                ("cache-control".to_string(), "no-cache".to_string()),
+            ]),
+            sse_data: Some(sse_data),
+        };
+    }
+
+    ProxyResponse {
+        status: 200,
+        payload: serde_json::json!({
+            "id": id,
+            "object": "chat.completion",
+            "created": created,
+            "model": "gpt-4o-mini",
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                },
+                "finish_reason": "stop",
+            }],
+            "usage": {
+                "prompt_tokens": 0,
+                "completion_tokens": 1,
+                "total_tokens": 1,
+            },
+        }),
+        headers: HashMap::new(),
+        sse_data: None,
+    }
+}
+
 fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
     let run_state = state.clone();
     let run_unary_state = state.clone();
@@ -1147,7 +1211,7 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
 
     app.route(
         "/aiserver.v1.DashboardService/GetMe",
-        post(handle_cursor_empty_proto),
+        post(handle_cursor_get_me),
     )
     .route(
         "/aiserver.v1.DashboardService/GetUserPrivacyMode",
@@ -1205,6 +1269,10 @@ fn add_cursor_routes(app: Router, state: CursorMockState) -> Router {
 
 async fn handle_cursor_empty_proto() -> Response {
     cursor_proto_response(Vec::new())
+}
+
+async fn handle_cursor_get_me() -> Response {
+    cursor_proto_response(llm_api_proxy::cursor_proto::encode_cursor_get_me_response())
 }
 
 async fn handle_cursor_get_usable_models() -> Response {
@@ -1288,10 +1356,7 @@ async fn drive_cursor_run_sse(
     request_headers: HashMap<String, String>,
     tx: &mut CursorFrameSender,
 ) -> Result<(), String> {
-    let prompt = state
-        .wait_for_prompt(&request_id, Duration::from_secs(5))
-        .await
-        .unwrap_or_else(|| "continue".to_string());
+    let prompt = resolve_cursor_initial_prompt(&state, &request_id, Duration::from_secs(5)).await;
 
     let initial_payload = serde_json::json!({
         "model": "gpt-4o",
@@ -1395,6 +1460,23 @@ async fn drive_cursor_run_sse(
     }
 
     Err("Cursor mock exceeded maximum scenario turns".to_string())
+}
+
+async fn resolve_cursor_initial_prompt(
+    state: &CursorMockState,
+    request_id: &str,
+    prompt_wait_timeout: Duration,
+) -> String {
+    match state.wait_for_prompt(request_id, prompt_wait_timeout).await {
+        Some(prompt) => prompt,
+        None => {
+            let proxy = state.proxy.read().await;
+            proxy
+                .first_scenario_initial_prompt()
+                .await
+                .unwrap_or_else(|| "continue".to_string())
+        }
+    }
 }
 
 async fn send_cursor_message(tx: &mut CursorFrameSender, payload: Vec<u8>) -> Result<(), String> {
@@ -2222,6 +2304,19 @@ async fn handle_chat_completion(
     // Create a proxy request from the incoming body
     let streaming = body.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
+    if mode == llm_api_proxy::proxy::ProxyMode::Scenario
+        && is_openai_chat_session_title_request(&body)
+    {
+        tracing::debug!(
+            request_id,
+            "Returning synthetic title response without advancing scenario playback"
+        );
+        return proxy_response_to_axum_response(synthetic_openai_chat_text_response(
+            "File creation task",
+            streaming,
+        ));
+    }
+
     if let Some(tx) = &event_tx {
         extract_and_broadcast_openai_chat_tool_results(&body, &request_id, tx);
     }
@@ -2635,7 +2730,15 @@ async fn handle_openai_responses_websocket(
             let response_id = format!("resp-{}", uuid::Uuid::new_v4());
             let created = serde_json::json!({
                 "type": "response.created",
-                "response": { "id": &response_id, "status": "in_progress" }
+                "response": {
+                    "id": &response_id,
+                    "created_at": chrono::Utc::now().timestamp(),
+                    "model": payload
+                        .get("model")
+                        .and_then(|value| value.as_str())
+                        .unwrap_or("gpt-4o"),
+                    "status": "in_progress"
+                }
             });
             let completed = serde_json::json!({
                 "type": "response.completed",
@@ -2774,6 +2877,11 @@ fn openai_responses_payload_to_ws_events(payload: &serde_json::Value) -> Vec<ser
         "type": "response.created",
         "response": {
             "id": response_id,
+            "created_at": chrono::Utc::now().timestamp(),
+            "model": payload
+                .get("model")
+                .and_then(|value| value.as_str())
+                .unwrap_or("gpt-4o"),
             "status": "in_progress"
         }
     });
@@ -2971,13 +3079,17 @@ async fn handle_openai_responses_stream(
 ) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
     tracing::info!("Streaming responses requested for id={}", response_id);
     let created_event = serde_json::json!({
+        "type": "response.created",
         "response": {
             "id": response_id,
+            "created_at": chrono::Utc::now().timestamp(),
+            "model": "gpt-4o",
             "status": "in_progress"
         }
     });
 
     let completed_event = serde_json::json!({
+        "type": "response.completed",
         "response": {
             "id": response_id,
             "status": "completed"
@@ -3993,6 +4105,32 @@ mod tests {
         assert!(!tracker.in_sub_agent);
     }
 
+    #[test]
+    fn openai_chat_session_title_request_is_detected() {
+        let body = serde_json::json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Reply with only a description in four words or less"
+                },
+                {
+                    "role": "user",
+                    "content": "Based on the conversation so far, provide a concise description of this session in 4 words or less."
+                }
+            ]
+        });
+        assert!(is_openai_chat_session_title_request(&body));
+
+        let normal = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": "Create a file named test.txt with content hello"
+            }]
+        });
+        assert!(!is_openai_chat_session_title_request(&normal));
+    }
+
     #[tokio::test]
     async fn test_openai_chat_sse_tool_calls_broadcast_expected_events() {
         let (tx, mut rx) = broadcast::channel::<ExpectedEventRequest>(8);
@@ -4215,6 +4353,18 @@ timeline:
                 .and_then(|event| event.get("type"))
                 .and_then(|value| value.as_str()),
             Some("response.created")
+        );
+        let created_response = events
+            .first()
+            .and_then(|event| event.get("response"))
+            .expect("created event should include response metadata");
+        assert!(
+            created_response.get("created_at").and_then(|value| value.as_i64()).is_some(),
+            "Responses clients require created_at on response.created"
+        );
+        assert_eq!(
+            created_response.get("model").and_then(|value| value.as_str()),
+            Some("gpt-4")
         );
         let text_done = events
             .iter()
@@ -5066,6 +5216,69 @@ timeline:
             String::from_utf8_lossy(&event.tool_use_id),
             "cursor-write-test"
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_initial_prompt_falls_back_to_loaded_scenario_prompt() {
+        let scenario = tempfile::NamedTempFile::new().expect("scenario temp file");
+        std::fs::write(
+            scenario.path(),
+            r#"
+name: cursor_prompt_fallback
+server:
+  mode: mock
+  llmApiStyle: openai
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: 'Create test.txt'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: 'Done.'
+  - complete: true
+"#,
+        )
+        .expect("write scenario");
+
+        let mut config = ProxyConfig::default();
+        config.scenario.enabled = true;
+        config.scenario.scenario_file = Some(scenario.path().to_string_lossy().to_string());
+        config.scenario.agent_type = Some("cursor".to_string());
+        config.scenario.agent_version = Some("test".to_string());
+        let state = CursorMockState::new(
+            Arc::new(tokio::sync::RwLock::new(
+                LlmApiProxy::new(config).await.expect("proxy"),
+            )),
+            None,
+        );
+
+        let prompt =
+            resolve_cursor_initial_prompt(&state, "cursor-missing-bidi", Duration::from_millis(1))
+                .await;
+
+        assert_eq!(prompt, "Create test.txt");
+    }
+
+    #[tokio::test]
+    async fn cursor_initial_prompt_uses_bidi_prompt_when_available() {
+        let state = CursorMockState::new(
+            Arc::new(tokio::sync::RwLock::new(
+                LlmApiProxy::new(ProxyConfig::default()).await.expect("proxy"),
+            )),
+            None,
+        );
+        state
+            .set_prompt(
+                "cursor-with-bidi",
+                Some("Prompt from BidiAppend".to_string()),
+            )
+            .await;
+
+        let prompt =
+            resolve_cursor_initial_prompt(&state, "cursor-with-bidi", Duration::from_secs(1)).await;
+
+        assert_eq!(prompt, "Prompt from BidiAppend");
     }
 
     #[tokio::test]

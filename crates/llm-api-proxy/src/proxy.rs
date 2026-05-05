@@ -402,6 +402,16 @@ impl LlmApiProxy {
         self.scenario_player.is_some()
     }
 
+    /// Return the first loaded scenario's initial prompt, when scenario mode is active.
+    pub async fn first_scenario_initial_prompt(&self) -> Option<String> {
+        let player = self.scenario_player.as_ref()?;
+        let player = player.read().await;
+        player
+            .scenarios
+            .first()
+            .and_then(|record| record.scenario.effective_initial_prompt())
+    }
+
     /// Prepare a session with custom routing configuration
     pub async fn prepare_session(
         &self,

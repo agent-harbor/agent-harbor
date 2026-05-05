@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 /// Core traits and types for agent abstraction layer
-use ah_domain_types::{AcpLaunchCommand, AgentOutputConfig};
+use ah_domain_types::{AcpLaunchCommand, AgentOutputConfig, OutputFormat};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -87,6 +87,13 @@ pub struct AgentLaunchConfig {
 
     /// Skill files to install for the agent
     pub skill_files: Vec<SkillConfig>,
+}
+
+fn should_pipe_exec_stdio(agent_name: &str, config: &AgentLaunchConfig) -> bool {
+    agent_name == "cursor-cli"
+        && (config.output_config.non_interactive
+            || !config.interactive
+            || matches!(config.output_config.output_format, OutputFormat::BasicText))
 }
 
 /// Agent version information
@@ -279,6 +286,7 @@ pub trait AgentExecutor: Send + Sync {
     /// we preserve the current log file path via the `AH_LOG_FILE` environment variable.
     /// This ensures the exec'd process continues logging to the same file.
     async fn exec(&self, config: AgentLaunchConfig) -> AgentResult<()> {
+        let pipe_stdio = should_pipe_exec_stdio(self.name(), &config);
         let mut cmd = self.prepare_launch(config).await?;
         // Log the command being executed
         let program = cmd.as_std().get_program().to_string_lossy();
@@ -301,6 +309,25 @@ pub trait AgentExecutor: Send + Sync {
                 "Setting {} for child process",
                 ah_logging::AH_LOG_FILE_ENV
             );
+        }
+
+        if pipe_stdio {
+            let mut child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .map_err(AgentError::ProcessSpawnFailed)?;
+
+            if let Some(mut stdout) = child.stdout.take() {
+                let mut parent_stdout = tokio::io::stdout();
+                tokio::io::copy(&mut stdout, &mut parent_stdout)
+                    .await
+                    .map_err(AgentError::ProcessSpawnFailed)?;
+            }
+
+            let status = child.wait().await.map_err(AgentError::ProcessSpawnFailed)?;
+            std::process::exit(status.code().unwrap_or(1));
         }
 
         #[cfg(unix)]
@@ -570,5 +597,26 @@ impl AgentLaunchConfig {
     pub fn task_manager_socket(mut self, socket: impl Into<PathBuf>) -> Self {
         self.task_manager_socket = Some(socket.into());
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_non_interactive_exec_pipes_stdio() {
+        let mut config = AgentLaunchConfig::new("/tmp/agent-home");
+        config.output_config.non_interactive = true;
+
+        assert!(should_pipe_exec_stdio("cursor-cli", &config));
+        assert!(!should_pipe_exec_stdio("codex", &config));
+    }
+
+    #[test]
+    fn cursor_interactive_exec_keeps_stdin() {
+        let config = AgentLaunchConfig::new("/tmp/agent-home").interactive(true);
+
+        assert!(!should_pipe_exec_stdio("cursor-cli", &config));
     }
 }

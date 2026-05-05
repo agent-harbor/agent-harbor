@@ -46,6 +46,7 @@
 //! cargo insta review
 //! ```
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -55,11 +56,21 @@ use anyhow::Context;
 
 const SNAPSHOT_TEST_PROMPT: &str = "Create a file named test.txt with content hello";
 const CLAUDE_SNAPSHOT_TEST_PROMPT: &str = "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent.";
+const CODEX_ALL_EVENTS_PROMPT: &str = "Create a data validation module for the project. Read the existing config, create the module with validation helpers, run the linter, then delegate test creation to a sub-agent.";
+const CURSOR_ALL_EVENTS_PROMPT: &str =
+    "Create a file named test.txt with content hello, then update it to hello cursor";
+const OPENCODE_ALL_EVENTS_PROMPT: &str = "Create a string helpers module for the project. Read the existing config, search for related patterns, list the source files, then create and refine the module. Run tests to verify everything works.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WorkspaceBinary {
     package: &'static str,
     bin: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceBinarySourceScope {
+    WholeWorkspace,
+    Package(&'static str),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -117,19 +128,22 @@ fn cargo_build_args(spec: WorkspaceBinary) -> [&'static str; 5] {
     ["build", "-p", spec.package, "--bin", spec.bin]
 }
 
+fn workspace_binary_source_scope(spec: WorkspaceBinary) -> WorkspaceBinarySourceScope {
+    match spec.bin {
+        // The ah launcher links a broad slice of the workspace; keep this
+        // conservative so recorder/test changes are reflected in the binary
+        // used by real-agent scenarios.
+        "ah" => WorkspaceBinarySourceScope::WholeWorkspace,
+        "llm-api-proxy" => WorkspaceBinarySourceScope::Package("llm-api-proxy"),
+        _ => WorkspaceBinarySourceScope::Package(spec.package),
+    }
+}
+
 fn executable_file_name(name: &str) -> String {
     if cfg!(windows) {
         format!("{name}.exe")
     } else {
         name.to_string()
-    }
-}
-
-fn snapshot_test_prompt(agent_cmd: &str) -> &'static str {
-    if agent_cmd == "claude" {
-        CLAUDE_SNAPSHOT_TEST_PROMPT
-    } else {
-        SNAPSHOT_TEST_PROMPT
     }
 }
 
@@ -204,12 +218,210 @@ fn build_workspace_binary(spec: WorkspaceBinary) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn binary_needs_rebuild(
+    binary_mtime: Option<SystemTime>,
+    newest_source_mtime: Option<SystemTime>,
+) -> bool {
+    let Some(binary_mtime) = binary_mtime else {
+        return true;
+    };
+    newest_source_mtime.is_some_and(|source_mtime| source_mtime > binary_mtime)
+}
+
+fn newest_workspace_source_mtime() -> anyhow::Result<Option<SystemTime>> {
+    let root = workspace_root();
+    let mut newest = None;
+
+    for path in [root.join("Cargo.toml"), root.join("Cargo.lock")] {
+        update_newest_mtime(&path, &mut newest)?;
+    }
+
+    let crates_dir = root.join("crates");
+    if crates_dir.exists() {
+        update_newest_source_mtime_recursive(&crates_dir, &mut newest)?;
+    }
+
+    Ok(newest)
+}
+
+fn newest_package_source_mtime(package_dir: &str) -> anyhow::Result<Option<SystemTime>> {
+    let root = workspace_root();
+    let mut newest = None;
+
+    for path in [root.join("Cargo.toml"), root.join("Cargo.lock")] {
+        update_newest_mtime(&path, &mut newest)?;
+    }
+
+    let package_root = root.join("crates").join(package_dir);
+    if package_root.exists() {
+        update_newest_source_mtime_recursive(&package_root, &mut newest)?;
+    }
+
+    Ok(newest)
+}
+
+fn newest_binary_source_mtime(spec: WorkspaceBinary) -> anyhow::Result<Option<SystemTime>> {
+    match workspace_binary_source_scope(spec) {
+        WorkspaceBinarySourceScope::WholeWorkspace => newest_workspace_source_mtime(),
+        WorkspaceBinarySourceScope::Package(package_dir) => {
+            newest_package_source_mtime(package_dir)
+        }
+    }
+}
+
+fn update_newest_source_mtime_recursive(
+    dir: &Path,
+    newest: &mut Option<SystemTime>,
+) -> anyhow::Result<()> {
+    for entry in std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
+        let entry = entry.with_context(|| format!("read entry in {}", dir.display()))?;
+        let path = entry.path();
+        let file_type =
+            entry.file_type().with_context(|| format!("read type for {}", path.display()))?;
+
+        if file_type.is_dir() {
+            if path.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+                matches!(name, "tests" | "benches" | "examples" | "agent-requests")
+            }) {
+                continue;
+            }
+            update_newest_source_mtime_recursive(&path, newest)?;
+            continue;
+        }
+
+        if !file_type.is_file() {
+            continue;
+        }
+
+        let is_source = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name == "Cargo.toml" || name == "build.rs")
+            || path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| ext == "rs" || ext == "toml");
+        if is_source {
+            update_newest_mtime(&path, newest)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn update_newest_mtime(path: &Path, newest: &mut Option<SystemTime>) -> anyhow::Result<()> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return Ok(());
+    };
+    let modified = metadata
+        .modified()
+        .with_context(|| format!("read mtime for {}", path.display()))?;
+    if newest.is_none_or(|current| modified > current) {
+        *newest = Some(modified);
+    }
+    Ok(())
+}
+
+fn workspace_binary_needs_build(spec: WorkspaceBinary) -> anyhow::Result<bool> {
+    let binary_mtime = find_target_binary(spec.bin)
+        .map(|path| {
+            std::fs::metadata(&path)
+                .and_then(|metadata| metadata.modified())
+                .with_context(|| format!("read mtime for {}", path.display()))
+        })
+        .transpose()?;
+    Ok(binary_needs_rebuild(
+        binary_mtime,
+        newest_binary_source_mtime(spec)?,
+    ))
+}
+
+fn build_workspace_package(package: &str) -> anyhow::Result<()> {
+    eprintln!("Building required workspace package `{package}` with: cargo build -p {package}");
+
+    let status = std::process::Command::new("cargo")
+        .args(["build", "-p", package])
+        .current_dir(workspace_root())
+        .status()
+        .with_context(|| format!("run cargo build for required package `{package}`"))?;
+
+    anyhow::ensure!(
+        status.success(),
+        "failed to build required package `{package}` with `cargo build -p {package}` (status: {status})"
+    );
+    Ok(())
+}
+
+fn command_trace_shim_file_parts() -> (&'static str, &'static str) {
+    #[cfg(target_os = "windows")]
+    {
+        ("ah_command_trace_shim", ".dll")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        ("libah_command_trace_shim", ".dylib")
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        ("libah_command_trace_shim", ".so")
+    }
+}
+
+fn find_command_trace_shim_artifact() -> Option<PathBuf> {
+    let (prefix, suffix) = command_trace_shim_file_parts();
+    let mut search_dirs = vec![target_dir().join("debug").join("deps")];
+    if let Some(profile) = std::env::var_os("PROFILE") {
+        search_dirs.push(target_dir().join(profile).join("deps"));
+    }
+    search_dirs.sort();
+    search_dirs.dedup();
+
+    for dir in search_dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut candidates = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(prefix) && name.ends_with(suffix))
+                    && path.is_file()
+            })
+            .collect::<Vec<_>>();
+        candidates.sort();
+        if let Some(path) = candidates.into_iter().next() {
+            return Some(path);
+        }
+    }
+
+    None
+}
+
+fn require_command_trace_shim_path() -> anyhow::Result<PathBuf> {
+    if let Some(path) = find_command_trace_shim_artifact() {
+        return Ok(path);
+    }
+
+    build_workspace_package("ah-command-trace-shim")?;
+    find_command_trace_shim_artifact().with_context(|| {
+        format!(
+            "required command-trace shim was built but not found under {}",
+            target_dir().display()
+        )
+    })
+}
+
 fn require_binary_path(name: &str) -> anyhow::Result<PathBuf> {
     if let Some(spec) = workspace_binary_spec(name) {
-        // Always ask Cargo for workspace-owned binaries. This still fixes
-        // clean-target runs where the binary is missing, and also prevents a
-        // stale `target/debug/ah` from masking source changes made by the test.
-        build_workspace_binary(spec)?;
+        // Build workspace-owned binaries after clean-target runs, and rebuild
+        // stale binaries when workspace sources changed. Avoid rebuilding on
+        // every snapshot test; the real-agent matrix is long enough that
+        // repeated no-op Cargo invocations can trip the nextest profile timeout.
+        if workspace_binary_needs_build(spec)? {
+            build_workspace_binary(spec)?;
+        }
         return find_target_binary(name).with_context(|| {
             format!(
                 "required workspace binary `{}` was built but not found at {}",
@@ -413,6 +625,8 @@ struct AgentTestConfig {
     agent_binary: &'static str,
     /// Scenario file path relative to workspace root
     scenario_file: &'static str,
+    /// Prompt that matches the first user input in the mock scenario.
+    test_prompt: &'static str,
     /// Mock server --agent-type value (parsed by AgentSoftware::from_str_flexible)
     mock_agent_type: &'static str,
     /// API base URL env var name (e.g., "ANTHROPIC_BASE_URL" or "OPENAI_BASE_URL")
@@ -757,6 +971,10 @@ fn workspace_binary_specs_map_required_binaries_to_build_targets() {
         cargo_build_args(ah),
         ["build", "-p", "ah-cli", "--bin", "ah"]
     );
+    assert_eq!(
+        workspace_binary_source_scope(ah),
+        WorkspaceBinarySourceScope::WholeWorkspace
+    );
 
     let proxy = workspace_binary_spec("llm-api-proxy").expect("proxy workspace binary spec");
     assert_eq!(
@@ -770,8 +988,45 @@ fn workspace_binary_specs_map_required_binaries_to_build_targets() {
         cargo_build_args(proxy),
         ["build", "-p", "llm-api-proxy", "--bin", "llm-api-proxy"]
     );
+    assert_eq!(
+        workspace_binary_source_scope(proxy),
+        WorkspaceBinarySourceScope::Package("llm-api-proxy")
+    );
 
     assert!(workspace_binary_spec("claude").is_none());
+}
+
+#[test]
+fn workspace_binary_rebuild_decision_uses_missing_or_stale_binary_only() {
+    let old = UNIX_EPOCH + Duration::from_secs(10);
+    let new = UNIX_EPOCH + Duration::from_secs(20);
+
+    assert!(binary_needs_rebuild(None, Some(old)));
+    assert!(binary_needs_rebuild(Some(old), Some(new)));
+    assert!(!binary_needs_rebuild(Some(new), Some(old)));
+    assert!(!binary_needs_rebuild(Some(new), None));
+}
+
+#[test]
+fn binary_source_mtime_scan_ignores_test_only_sources() -> anyhow::Result<()> {
+    let temp_dir = tempfile::tempdir()?;
+    let src_dir = temp_dir.path().join("src");
+    let tests_dir = temp_dir.path().join("tests");
+    std::fs::create_dir_all(&src_dir)?;
+    std::fs::create_dir_all(&tests_dir)?;
+
+    let production_source = src_dir.join("lib.rs");
+    std::fs::write(&production_source, "pub fn value() -> u8 { 1 }\n")?;
+    let production_mtime = std::fs::metadata(&production_source)?.modified()?;
+
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(tests_dir.join("newer_test.rs"), "#[test] fn newer() {}\n")?;
+
+    let mut newest = None;
+    update_newest_source_mtime_recursive(temp_dir.path(), &mut newest)?;
+
+    assert_eq!(newest, Some(production_mtime));
+    Ok(())
 }
 
 #[test]
@@ -893,6 +1148,14 @@ impl TestHarness {
         let ah_bin = require_binary_path("ah")?;
         let _agent_bin = require_binary_path(config.agent_binary)?;
         let proxy_bin = require_binary_path("llm-api-proxy")?;
+        let command_trace_shim_path = if matches!(
+            config.shim_trace_validation,
+            Some(ShimTraceValidation::DirectChildCommand)
+        ) {
+            Some(require_command_trace_shim_path()?)
+        } else {
+            None
+        };
 
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -1115,7 +1378,7 @@ impl TestHarness {
             args_vec.push(model.to_string());
         }
         if config.initial_recorder_input.is_none() {
-            args_vec.push(snapshot_test_prompt(config.agent_cmd).to_string());
+            args_vec.push(config.test_prompt.to_string());
         }
         let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
         let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_str().unwrap())
@@ -1155,6 +1418,11 @@ impl TestHarness {
         if let Some(recording_path) = &recording_path {
             program = program.env("AH_RECORD_OUT_FILE", recording_path.to_str().unwrap());
             eprintln!("AHR recording path: {}", recording_path.display());
+        }
+
+        if let Some(path) = &command_trace_shim_path {
+            program = program.env("AH_CMDTRACE_SHIM_PATH", path.to_str().unwrap());
+            eprintln!("Command trace shim path: {}", path.display());
         }
 
         if let Some(initial_input) = config.initial_recorder_input {
@@ -1872,34 +2140,74 @@ fn validate_recording_snapshot_positions(
     }
 }
 
-async fn wait_for_recording_snapshot_positions(
-    recording_path: &Path,
+async fn wait_for_headless_structural_snapshot_validation(
+    agent_name: &str,
+    recording_path: Option<&Path>,
+    trace_log_path: Option<&Path>,
     expected_min_snapshots: usize,
-    validation: RecordingPositionValidation,
+    shim_trace_validation: Option<ShimTraceValidation>,
+    recording_position_validation: Option<RecordingPositionValidation>,
     timeout: Duration,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        shim_trace_validation.is_some() || recording_position_validation.is_some(),
+        "{agent_name} produced no live viewer render, but no structural trace or replay validation is configured"
+    );
+
+    let recording_path = recording_path.with_context(|| {
+        format!("{agent_name} requested headless structural validation without an AHR path")
+    })?;
     let deadline = Instant::now() + timeout;
 
     loop {
-        match validate_recording_snapshot_positions(
-            recording_path,
-            expected_min_snapshots,
-            validation,
-        ) {
+        let result = (|| -> anyhow::Result<()> {
+            let state = replay_terminal_state_from_recording(recording_path)?;
+            let observed_snapshot_count = state.all_snapshots().len();
+            anyhow::ensure!(
+                observed_snapshot_count >= expected_min_snapshots,
+                "AHR replay for headless {agent_name} recording {} should contain at least {} snapshots, found {}",
+                recording_path.display(),
+                expected_min_snapshots,
+                observed_snapshot_count
+            );
+
+            if let Some(validation) = shim_trace_validation {
+                let trace_log_path = trace_log_path.with_context(|| {
+                    format!("{agent_name} requested shim trace validation without a trace log path")
+                })?;
+                validate_shim_trace_log(
+                    trace_log_path,
+                    expected_min_snapshots,
+                    observed_snapshot_count,
+                    validation,
+                )?;
+            }
+
+            if let Some(validation) = recording_position_validation {
+                validate_recording_snapshot_positions(
+                    recording_path,
+                    expected_min_snapshots,
+                    validation,
+                )?;
+            }
+
+            Ok(())
+        })();
+
+        match result {
             Ok(()) => return Ok(()),
-            Err(err) => {
-                if Instant::now() >= deadline {
-                    anyhow::bail!(
-                        "timed out after {:?} waiting for {} to contain {} validated snapshots: {err:#}",
-                        timeout,
-                        recording_path.display(),
-                        expected_min_snapshots
-                    );
-                }
+            Err(err) if Instant::now() >= deadline => {
+                anyhow::bail!(
+                    "timed out after {:?} waiting for headless {} recording {} to pass structural snapshot validation: {err:#}",
+                    timeout,
+                    agent_name,
+                    recording_path.display()
+                );
+            }
+            Err(_) => {
+                tokio::time::sleep(Duration::from_millis(250)).await;
             }
         }
-
-        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }
 
@@ -2851,6 +3159,7 @@ fn claude_config() -> AgentTestConfig {
         agent_binary: "claude",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/claude_code_all_events.yaml",
+        test_prompt: CLAUDE_SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "claude-code",
         api_base_env: "ANTHROPIC_BASE_URL",
         api_base_path_suffix: "",
@@ -2882,6 +3191,7 @@ fn claude_print_config() -> AgentTestConfig {
         agent_binary: "claude",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/claude_code_all_events.yaml",
+        test_prompt: CLAUDE_SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "claude-code",
         api_base_env: "ANTHROPIC_BASE_URL",
         api_base_path_suffix: "",
@@ -2914,6 +3224,7 @@ fn codex_config() -> AgentTestConfig {
         agent_binary: "codex",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/codex_all_events.yaml",
+        test_prompt: CODEX_ALL_EVENTS_PROMPT,
         mock_agent_type: "codex",
         api_base_env: "OPENAI_BASE_URL",
         // Codex treats OPENAI_BASE_URL as a complete base including /v1
@@ -2952,6 +3263,7 @@ fn codex_tui_config() -> AgentTestConfig {
         agent_binary: "codex",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/codex_simple_file_write.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "codex",
         // Regular Codex TUI uses the same Responses API path as `codex exec`.
         api_base_env: "OPENAI_BASE_URL",
@@ -2984,6 +3296,7 @@ fn copilot_config() -> AgentTestConfig {
         agent_binary: "copilot",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/copilot_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "copilot",
         // COPILOT_PROVIDER_BASE_URL activates BYOK mode which skips GitHub
         // auth and redirects all LLM traffic to the mock server.
@@ -3019,6 +3332,7 @@ fn gemini_config() -> AgentTestConfig {
         agent_binary: "gemini",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/gemini_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "gemini",
         // Gemini CLI reads GOOGLE_GEMINI_BASE_URL to redirect API traffic
         api_base_env: "GOOGLE_GEMINI_BASE_URL",
@@ -3048,6 +3362,7 @@ fn gemini_tui_config() -> AgentTestConfig {
         agent_binary: "gemini",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/gemini_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "gemini",
         // Regular Gemini TUI uses the same native GenerateContent API as
         // headless `gemini --prompt`; `--prompt-interactive` executes the
@@ -3083,6 +3398,7 @@ fn cursor_config() -> AgentTestConfig {
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
+        test_prompt: CURSOR_ALL_EVENTS_PROMPT,
         mock_agent_type: "cursor",
         // Cursor uses native Connect/protobuf endpoints. The Cursor launch
         // abstraction maps this endpoint to Cursor's hidden endpoint flags and
@@ -3120,6 +3436,7 @@ fn cursor_tui_config() -> AgentTestConfig {
         agent_binary: "cursor-agent",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/cursor_cli_all_events.yaml",
+        test_prompt: CURSOR_ALL_EVENTS_PROMPT,
         mock_agent_type: "cursor",
         // Regular Cursor TUI uses the same native Connect/protobuf endpoint as
         // `cursor-agent --print`; the launch abstraction omits `--print` when
@@ -3158,6 +3475,7 @@ fn goose_config() -> AgentTestConfig {
         agent_binary: "goose",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/goose_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "goose",
         // Goose 1.23.x OpenAI provider uses OPENAI_HOST plus OPENAI_BASE_PATH.
         api_base_env: "OPENAI_HOST",
@@ -3166,6 +3484,8 @@ fn goose_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![
             ("OPENAI_BASE_PATH", "v1/chat/completions"),
+            ("GOOSE_TELEMETRY_ENABLED", "false"),
+            ("AH_GOOSE_TERMINAL_MARKER_SNAPSHOTS", "1"),
             ("AH_TOOL_RESULT_SNAPSHOTS", "false"),
         ],
         model: Some("gpt-4o"),
@@ -3176,8 +3496,8 @@ fn goose_config() -> AgentTestConfig {
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: None,
-        shim_trace_validation: Some(ShimTraceValidation::DirectChildCommand),
-        recording_position_validation: None,
+        shim_trace_validation: Some(ShimTraceValidation::TerminalMarker),
+        recording_position_validation: Some(RecordingPositionValidation::GooseTuiToolBoundaries),
         force_non_interactive: true,
         skip_reason: None,
     }
@@ -3190,6 +3510,7 @@ fn goose_tui_config() -> AgentTestConfig {
         agent_binary: "goose",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/goose_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "goose",
         // Regular Goose TUI uses the same OpenAI-compatible Chat Completions
         // endpoint as `goose run --no-session`; the launcher switches to
@@ -3227,6 +3548,7 @@ fn amp_config() -> AgentTestConfig {
         agent_binary: "amp",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/amp_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "amp",
         api_base_env: "AMP_URL",
         api_base_path_suffix: "",
@@ -3273,6 +3595,7 @@ fn opencode_config() -> AgentTestConfig {
         agent_binary: "opencode",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/opencode_all_events.yaml",
+        test_prompt: OPENCODE_ALL_EVENTS_PROMPT,
         mock_agent_type: "opencode",
         // OpenCode sets both OPENAI_BASE_URL and ANTHROPIC_BASE_URL
         api_base_env: "OPENAI_BASE_URL",
@@ -3316,6 +3639,7 @@ fn opencode_tui_config() -> AgentTestConfig {
         agent_binary: "opencode",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/opencode_all_events.yaml",
+        test_prompt: OPENCODE_ALL_EVENTS_PROMPT,
         mock_agent_type: "opencode",
         // Regular OpenCode TUI uses the same OpenAI Responses endpoint as
         // `opencode run`; the launcher switches away from the `run`
@@ -3355,6 +3679,7 @@ fn qwen_config() -> AgentTestConfig {
         agent_binary: "qwen",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/qwen_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "qwen",
         // Qwen supports --openai-base-url and --openai-api-key flags for
         // OpenAI-compatible mode, which should work with our mock server.
@@ -3385,6 +3710,7 @@ fn qwen_tui_config() -> AgentTestConfig {
         agent_binary: "qwen",
         scenario_file: "tests/e2e-tests/acp-client-runs-scenario/scenarios/\
                          session_format/qwen_tui_all_events.yaml",
+        test_prompt: SNAPSHOT_TEST_PROMPT,
         mock_agent_type: "qwen",
         // Regular Qwen TUI uses the same OpenAI-compatible Chat Completions API
         // as headless `qwen --prompt`; `--prompt-interactive` executes the
@@ -4437,21 +4763,20 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     let status_bar_found = match h.wait_for_status_bar().await {
         Ok(found) => found,
         Err(err) => {
-            let (true, Some(validation)) = (force_non_interactive, recording_position_validation)
-            else {
+            if !force_non_interactive {
                 return Err(err);
-            };
+            }
             eprintln!(
-                "{} produced no live viewer render in non-interactive mode; validating the AHR recording directly: {err:#}",
+                "{} produced no live viewer render in non-interactive mode; validating AHR/trace output directly: {err:#}",
                 agent_name
             );
-            let recording_path = h.recording_path.clone().with_context(|| {
-                format!("{agent_name} requested recording validation without an AHR path")
-            })?;
-            wait_for_recording_snapshot_positions(
-                &recording_path,
+            wait_for_headless_structural_snapshot_validation(
+                &agent_name,
+                h.recording_path.as_deref(),
+                h.trace_log_path.as_deref(),
                 expected_min_snapshots,
-                validation,
+                shim_trace_validation,
+                recording_position_validation,
                 Duration::from_secs(120),
             )
             .await?;
@@ -4461,18 +4786,20 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
     };
 
     if !status_bar_found {
-        if let (true, Some(validation)) = (force_non_interactive, recording_position_validation) {
+        if force_non_interactive
+            && (shim_trace_validation.is_some() || recording_position_validation.is_some())
+        {
             eprintln!(
-                "{} exited before a live viewer status bar; validating the AHR recording directly",
+                "{} exited before a live viewer status bar; validating AHR/trace output directly",
                 agent_name
             );
-            let recording_path = h.recording_path.clone().with_context(|| {
-                format!("{agent_name} requested recording validation without an AHR path")
-            })?;
-            wait_for_recording_snapshot_positions(
-                &recording_path,
+            wait_for_headless_structural_snapshot_validation(
+                &agent_name,
+                h.recording_path.as_deref(),
+                h.trace_log_path.as_deref(),
                 expected_min_snapshots,
-                validation,
+                shim_trace_validation,
+                recording_position_validation,
                 Duration::from_secs(120),
             )
             .await?;
