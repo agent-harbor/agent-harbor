@@ -6,10 +6,67 @@
 //! Implements the Multiplexer trait for iTerm2 using its AppleScript interface.
 //! Based on the iTerm2 integration guide in specs/Public/Terminal-Multiplexers/iTerm2.md
 
+use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::*;
-use std::process::{Command, Stdio};
+use std::ffi::OsStr;
+use std::process::Command;
 use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
+
+const DEFAULT_APPLESCRIPT_TIMEOUT_SECS: u64 = 15;
+const PROCESS_TIMEOUT_GRACE_SECS: u64 = 5;
+const AVAILABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn env_timeout_secs(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(default)
+}
+
+fn applescript_timeout_secs() -> u64 {
+    env_timeout_secs(
+        "AH_ITERM2_APPLESCRIPT_TIMEOUT_SECS",
+        DEFAULT_APPLESCRIPT_TIMEOUT_SECS,
+    )
+}
+
+fn applescript_process_timeout(script_timeout_secs: u64) -> Duration {
+    Duration::from_secs(env_timeout_secs(
+        "AH_ITERM2_PROCESS_TIMEOUT_SECS",
+        script_timeout_secs.saturating_add(PROCESS_TIMEOUT_GRACE_SECS),
+    ))
+}
+
+fn timed_command_to_mux_error(command_name: &str, error: TimedCommandError) -> MuxError {
+    match error {
+        TimedCommandError::Timeout {
+            timeout, output, ..
+        } => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            error!(
+                command = command_name,
+                timeout_seconds = timeout.as_secs_f64(),
+                stdout = %stdout.trim(),
+                stderr = %stderr.trim(),
+                "external command timed out"
+            );
+            MuxError::CommandFailed(format!(
+                "{} timed out after {:?}; stdout: {}; stderr: {}",
+                command_name,
+                timeout,
+                stdout.trim(),
+                stderr.trim()
+            ))
+        }
+        other => {
+            error!(command = command_name, error = %other, "external command failed");
+            MuxError::CommandFailed(format!("Failed to run {}: {}", command_name, other))
+        }
+    }
+}
 
 /// iTerm2 multiplexer implementation using AppleScript
 #[derive(Debug)]
@@ -55,11 +112,31 @@ impl ITerm2Multiplexer {
     /// Execute an AppleScript command and return the output
     #[instrument(skip(script))]
     fn run_applescript(&self, script: &str) -> Result<String, MuxError> {
+        self.run_applescript_with_program(OsStr::new("osascript"), script)
+    }
+
+    fn run_applescript_with_program(
+        &self,
+        osascript_program: &OsStr,
+        script: &str,
+    ) -> Result<String, MuxError> {
+        let timeout_secs = applescript_timeout_secs();
+        self.run_applescript_with_program_and_timeout(
+            osascript_program,
+            script,
+            timeout_secs,
+            applescript_process_timeout(timeout_secs),
+        )
+    }
+
+    fn run_applescript_with_program_and_timeout(
+        &self,
+        osascript_program: &OsStr,
+        script: &str,
+        timeout_secs: u64,
+        process_timeout: Duration,
+    ) -> Result<String, MuxError> {
         debug!("Executing AppleScript command");
-        let timeout_secs = std::env::var("AH_ITERM2_APPLESCRIPT_TIMEOUT_SECS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(15);
         let wrapped_script = format!(
             r#"
             with timeout of {} seconds
@@ -68,21 +145,10 @@ impl ITerm2Multiplexer {
             "#,
             timeout_secs, script
         );
-        let child = Command::new("osascript")
-            .arg("-e")
-            .arg(&wrapped_script)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                error!("Failed to spawn osascript process: {}", e);
-                MuxError::CommandFailed(format!("Failed to run osascript: {}", e))
-            })?;
-
-        let output = child.wait_with_output().map_err(|e| {
-            error!("Failed to wait for osascript process: {}", e);
-            MuxError::CommandFailed(format!("Failed to wait for osascript: {}", e))
-        })?;
+        let mut command = Command::new(osascript_program);
+        command.arg("-e").arg(&wrapped_script);
+        let output = command_output_with_timeout(command, None, process_timeout)
+            .map_err(|error| timed_command_to_mux_error("osascript", error))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -124,36 +190,55 @@ impl ITerm2Multiplexer {
         Ok(count)
     }
 
-    /// Find a window by title substring
-    #[instrument]
-    fn find_window_by_title(&self, title_substr: &str) -> Result<Option<WindowId>, MuxError> {
-        debug!("Finding window by title substring: {}", title_substr);
+    fn find_windows_by_title(&self, title_substr: &str) -> Result<Vec<WindowId>, MuxError> {
+        debug!("Finding windows by title substring: {}", title_substr);
         let script = format!(
             r#"
             tell application "iTerm2"
-                set windowList to windows
-                repeat with w in windowList
-                    tell current session of current tab of w
-                        if name contains "{}" then
-                            return "window-" & (index of w)
+                set matchedWindows to {{}}
+                repeat with w in windows
+                    try
+                        set sessionName to ""
+                        try
+                            set sessionName to name of current session of current tab of w
+                        on error
+                            try
+                                set sessionName to name of current session of w
+                            end try
+                        end try
+                        if sessionName contains "{}" then
+                            set end of matchedWindows to "window-" & ((index of w) as text)
                         end if
-                    end tell
+                    end try
                 end repeat
-                return ""
+                set oldDelims to AppleScript's text item delimiters
+                set AppleScript's text item delimiters to linefeed
+                set output to matchedWindows as text
+                set AppleScript's text item delimiters to oldDelims
+                return output
             end tell
         "#,
             title_substr.replace("\"", "\\\"")
         );
 
         let result = self.run_applescript(&script)?;
-        if result.is_empty() {
+        let windows = parse_window_ids(&result);
+        if windows.is_empty() {
             debug!("No window found with title substring: {}", title_substr);
-            Ok(None)
         } else {
-            debug!("Found window: {}", result);
-            Ok(Some(result))
+            debug!("Found {} matching windows", windows.len());
         }
+        Ok(windows)
     }
+}
+
+fn parse_window_ids(output: &str) -> Vec<WindowId> {
+    output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToString::to_string)
+        .collect()
 }
 
 impl Multiplexer for ITerm2Multiplexer {
@@ -166,12 +251,16 @@ impl Multiplexer for ITerm2Multiplexer {
         debug!("Checking iTerm2 availability");
 
         // Check if osascript is available
-        let osascript_available = Command::new("osascript")
-            .arg("-e")
-            .arg("return \"test\"")
-            .output()
-            .map(|output| output.status.success())
-            .unwrap_or(false);
+        let mut osascript_probe = Command::new("osascript");
+        osascript_probe.arg("-e").arg("return \"test\"");
+        let osascript_available =
+            match command_output_with_timeout(osascript_probe, None, AVAILABILITY_PROBE_TIMEOUT) {
+                Ok(output) => output.status.success(),
+                Err(error) => {
+                    debug!(error = %error, "osascript availability probe failed");
+                    false
+                }
+            };
 
         if !osascript_available {
             debug!("osascript is not available");
@@ -457,21 +546,12 @@ impl Multiplexer for ITerm2Multiplexer {
     #[instrument]
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
         debug!("Listing iTerm2 windows, title filter: {:?}", title_substr);
-        let window_count = self.get_window_count()?;
-
-        let mut windows = Vec::new();
-        for i in 1..=window_count {
-            let window_id = format!("window-{}", i);
-            if let Some(substr) = title_substr {
-                if let Some(found_window) = self.find_window_by_title(substr)? {
-                    if found_window == window_id {
-                        windows.push(window_id);
-                    }
-                }
-            } else {
-                windows.push(window_id);
-            }
-        }
+        let windows = if let Some(substr) = title_substr {
+            self.find_windows_by_title(substr)?
+        } else {
+            let window_count = self.get_window_count()?;
+            (1..=window_count).map(|index| format!("window-{}", index)).collect()
+        };
 
         debug!("Found {} windows", windows.len());
         Ok(windows)
@@ -540,7 +620,7 @@ mod tests {
 
     // Global test iTerm2 instance tracker - stores the test window ID
     static TEST_ITERM2: Mutex<Option<String>> = Mutex::new(None);
-    const TEST_APPLESCRIPT_TIMEOUT_SECS: u64 = 15;
+    const TEST_APPLESCRIPT_TIMEOUT_SECS: u64 = DEFAULT_APPLESCRIPT_TIMEOUT_SECS;
 
     fn iterm2_automation_available_for_tests() -> bool {
         let check_script = format!(
@@ -554,7 +634,13 @@ mod tests {
             TEST_APPLESCRIPT_TIMEOUT_SECS
         );
 
-        match Command::new("osascript").arg("-e").arg(&check_script).output() {
+        let mut command = Command::new("osascript");
+        command.arg("-e").arg(&check_script);
+        match command_output_with_timeout(
+            command,
+            None,
+            applescript_process_timeout(TEST_APPLESCRIPT_TIMEOUT_SECS),
+        ) {
             Ok(output) if output.status.success() => true,
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -627,6 +713,37 @@ mod tests {
             .try_init();
     }
 
+    #[cfg(not(windows))]
+    fn unique_test_log_path(test_name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ah-mux-iterm2-{}-{}-{}.log",
+            test_name,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[cfg(not(windows))]
+    fn log_status(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        format!("log: {}, size: {} bytes", path.display(), size)
+    }
+
+    #[cfg(unix)]
+    fn write_sleeping_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, "#!/bin/sh\nprintf fake-osascript-started\nsleep 5\n")
+            .expect("write fake osascript");
+        let mut permissions = std::fs::metadata(path).expect("stat fake osascript").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("chmod fake osascript");
+    }
+
     /// Close any iTerm2 windows left over from previous test runs.
     ///
     /// When nextest kills a timed-out test process, the cleanup AppleScript never
@@ -651,7 +768,13 @@ tell application "iTerm2"
   return (count of staleWindows) as text
 end tell
 "#;
-        if let Ok(output) = Command::new("osascript").arg("-e").arg(script).output() {
+        let mut command = Command::new("osascript");
+        command.arg("-e").arg(script);
+        if let Ok(output) = command_output_with_timeout(
+            command,
+            None,
+            applescript_process_timeout(TEST_APPLESCRIPT_TIMEOUT_SECS),
+        ) {
             let count = String::from_utf8_lossy(&output.stdout).trim().to_string();
             if count != "0" {
                 tracing::debug!("Closed {} stale iTerm2 test window(s)", count);
@@ -698,22 +821,18 @@ end run
 "#;
 
         tracing::debug!("Creating test window in iTerm2 via AppleScript");
-        let _start_iterm_instance = Command::new("open").arg("-a").arg("iTerm").output();
+        let mut open_command = Command::new("open");
+        open_command.arg("-a").arg("iTerm");
+        let _start_iterm_instance =
+            command_output_with_timeout(open_command, None, Duration::from_secs(10));
 
-        let launch_result = Command::new("osascript")
-            .arg("-")
-            .arg(&test_window_name)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                use std::io::Write;
-                if let Some(stdin) = child.stdin.as_mut() {
-                    stdin.write_all(launch_script.as_bytes())?;
-                }
-                child.wait_with_output()
-            });
+        let mut launch_command = Command::new("osascript");
+        launch_command.arg("-").arg(&test_window_name);
+        let launch_result = command_output_with_timeout(
+            launch_command,
+            Some(launch_script.as_bytes()),
+            applescript_process_timeout(TEST_APPLESCRIPT_TIMEOUT_SECS),
+        );
 
         let window_id = match launch_result {
             Ok(output) if output.status.success() => {
@@ -807,20 +926,13 @@ end extractUUID
 "#;
 
             tracing::debug!("Closing test window via AppleScript");
-            let result = Command::new("osascript")
-                .arg("-")
-                .arg(&window_id)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .and_then(|mut child| {
-                    use std::io::Write;
-                    if let Some(stdin) = child.stdin.as_mut() {
-                        let _ = stdin.write_all(close_script.as_bytes());
-                    }
-                    child.wait_with_output()
-                });
+            let mut close_command = Command::new("osascript");
+            close_command.arg("-").arg(&window_id);
+            let result = command_output_with_timeout(
+                close_command,
+                Some(close_script.as_bytes()),
+                applescript_process_timeout(TEST_APPLESCRIPT_TIMEOUT_SECS),
+            );
 
             match result {
                 Ok(output) if output.status.success() => {
@@ -873,6 +985,64 @@ end extractUUID
         assert_ne!(id1, id2);
         assert!(id1.starts_with("iterm2-pane-"));
         assert!(id2.starts_with("iterm2-pane-"));
+    }
+
+    /// Verifies AppleScript newline-delimited window id output is parsed
+    /// without preserving blank lines or whitespace.
+    #[test]
+    fn test_parse_window_ids_from_applescript_output() {
+        let parsed = parse_window_ids(" window-1\n\nwindow-3 \r\n");
+        assert_eq!(parsed, vec!["window-1".to_string(), "window-3".to_string()]);
+    }
+
+    /// Verifies the iTerm2 AppleScript adapter terminates a stuck osascript
+    /// process before nextest has to kill the test process.
+    #[test]
+    #[cfg(unix)]
+    fn test_run_applescript_times_out_hung_osascript_process() {
+        let log_path = unique_test_log_path("hung-osascript-timeout");
+        std::fs::write(
+            &log_path,
+            "starting hung osascript timeout regression test\n",
+        )
+        .expect("write test log");
+
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let fake_osascript = temp_dir.path().join("osascript");
+        write_sleeping_executable(&fake_osascript);
+
+        let mux = ITerm2Multiplexer::default();
+        let started = std::time::Instant::now();
+        let result = mux.run_applescript_with_program_and_timeout(
+            fake_osascript.as_os_str(),
+            "return \"unreachable\"",
+            1,
+            Duration::from_millis(250),
+        );
+        let elapsed = started.elapsed();
+
+        std::fs::write(
+            &log_path,
+            format!("elapsed={elapsed:?}\nresult={result:?}\n"),
+        )
+        .expect("write timeout diagnostics");
+
+        let Err(MuxError::CommandFailed(message)) = result else {
+            panic!(
+                "expected CommandFailed timeout from hung osascript; {}",
+                log_status(&log_path)
+            );
+        };
+        assert!(
+            message.contains("timed out"),
+            "error should describe timeout, got {message:?}; {}",
+            log_status(&log_path)
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung osascript was not bounded ({elapsed:?}); {}",
+            log_status(&log_path)
+        );
     }
 
     /// Verifies that version() returns a valid version string when iTerm2 is available.

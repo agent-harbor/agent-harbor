@@ -36,10 +36,24 @@
 //!
 //! See: <https://sw.kovidgoyal.net/kitty/remote-control/>
 
+use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
+use std::ffi::OsStr;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use tracing::{debug, error, info, instrument, warn};
+
+const DEFAULT_KITTY_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn kitty_command_timeout() -> Duration {
+    std::env::var("AH_KITTY_COMMAND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_KITTY_COMMAND_TIMEOUT)
+}
 
 /// kitty multiplexer implementation
 ///
@@ -110,27 +124,58 @@ impl KittyMultiplexer {
     /// See: https://sw.kovidgoyal.net/kitty/remote-control/
     #[instrument(skip(self), fields(component = "ah_mux", operation = "run_kitty_command", socket_path = ?self.socket_path, args = ?args))]
     fn run_kitty_command(&self, args: &[&str]) -> Result<String, MuxError> {
+        self.run_kitty_program_command(OsStr::new("kitty"), args, kitty_command_timeout())
+    }
+
+    fn run_kitty_program_command(
+        &self,
+        kitty_program: &OsStr,
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<String, MuxError> {
         debug!("Executing kitty @ command");
-        // Use timeout to prevent hanging when remote control is disabled
+        // Bound remote-control calls so unavailable GUI/session sockets cannot
+        // hang the caller until the outer test or application timeout fires.
         let cmd_args = self.build_kitty_args(args);
         let str_args: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
 
         // Execute the kitty @ command
-        let output = Command::new("timeout")
-            .args(["30", "kitty"]) // 30 second timeout (longer for actual operations)
-            .args(&str_args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    error!("kitty command not found");
-                    MuxError::NotAvailable("kitty")
-                } else {
-                    error!(error = %e, "Failed to execute kitty command");
-                    MuxError::CommandFailed(format!("Failed to execute kitty command: {}", e))
+        let mut command = Command::new(kitty_program);
+        command.args(&str_args);
+        let output = command_output_with_timeout(command, None, timeout).map_err(|error| {
+            if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
+                error!("kitty command not found");
+                MuxError::NotAvailable("kitty")
+            } else {
+                match error {
+                    TimedCommandError::Timeout {
+                        timeout, output, ..
+                    } => {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        error!(
+                            timeout_seconds = timeout.as_secs_f64(),
+                            stdout = %stdout.trim(),
+                            stderr = %stderr.trim(),
+                            "kitty @ command timed out"
+                        );
+                        MuxError::CommandFailed(format!(
+                            "kitty @ command timed out after {:?}; stdout: {}; stderr: {}",
+                            timeout,
+                            stdout.trim(),
+                            stderr.trim()
+                        ))
+                    }
+                    other => {
+                        error!(error = %other, "Failed to execute kitty command");
+                        MuxError::CommandFailed(format!(
+                            "Failed to execute kitty command: {}",
+                            other
+                        ))
+                    }
                 }
-            })?;
+            }
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -965,6 +1010,37 @@ mod tests {
     static TEST_KITTY: Mutex<Option<std::process::Child>> = Mutex::new(None);
     static TEST_KITTY_SOCKET: Mutex<Option<String>> = Mutex::new(None);
 
+    #[cfg(not(windows))]
+    fn unique_test_log_path(test_name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock before unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "ah-mux-kitty-{}-{}-{}.log",
+            test_name,
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[cfg(not(windows))]
+    fn log_status(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        format!("log: {}, size: {} bytes", path.display(), size)
+    }
+
+    #[cfg(unix)]
+    fn write_sleeping_executable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::write(path, "#!/bin/sh\nprintf fake-kitty-started\nsleep 5\n")
+            .expect("write fake kitty");
+        let mut permissions = std::fs::metadata(path).expect("stat fake kitty").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).expect("chmod fake kitty");
+    }
+
     /// Return the worktree-scoped socket path for the test kitty instance.
     /// Panics if `start_test_kitty()` hasn't been called yet.
     fn test_kitty_socket() -> String {
@@ -1203,6 +1279,52 @@ mod tests {
         fn drop(&mut self) {
             stop_test_kitty();
         }
+    }
+
+    /// Verifies kitty remote-control calls terminate hung CLI processes instead
+    /// of waiting for the outer test timeout.
+    #[test]
+    #[cfg(unix)]
+    fn test_run_kitty_command_times_out_hung_remote_control_process() {
+        let log_path = unique_test_log_path("hung-remote-control-timeout");
+        std::fs::write(&log_path, "starting hung kitty timeout regression test\n")
+            .expect("write test log");
+
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let fake_kitty = temp_dir.path().join("kitty");
+        write_sleeping_executable(&fake_kitty);
+
+        let kitty = KittyMultiplexer::with_socket_path("/tmp/unused-kitty-test.sock".to_string());
+        let started = std::time::Instant::now();
+        let result = kitty.run_kitty_program_command(
+            fake_kitty.as_os_str(),
+            &["ls"],
+            Duration::from_millis(250),
+        );
+        let elapsed = started.elapsed();
+
+        std::fs::write(
+            &log_path,
+            format!("elapsed={elapsed:?}\nresult={result:?}\n"),
+        )
+        .expect("write timeout diagnostics");
+
+        let Err(MuxError::CommandFailed(message)) = result else {
+            panic!(
+                "expected CommandFailed timeout from hung kitty command; {}",
+                log_status(&log_path)
+            );
+        };
+        assert!(
+            message.contains("timed out"),
+            "error should describe timeout, got {message:?}; {}",
+            log_status(&log_path)
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hung kitty remote-control command was not bounded ({elapsed:?}); {}",
+            log_status(&log_path)
+        );
     }
 
     /// Verifies KittyMultiplexer can be created with various socket configurations.
