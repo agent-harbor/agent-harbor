@@ -489,6 +489,25 @@ impl TestContext {
         }
     }
 
+    /// Create a new test context and write scenario file-read fixtures into the workspace.
+    ///
+    /// ACP clients may either satisfy file reads through this test client or by
+    /// executing their own real filesystem tools. Materializing `agentFileReads`
+    /// fixtures during setup keeps both paths consistent.
+    pub async fn new_with_materialized_files(
+        scenario: ah_scenario_format::Scenario,
+        config: TestConfig,
+    ) -> anyhow::Result<Self> {
+        let context = Self::new(scenario, config);
+        context.materialize_expected_files().await?;
+        Ok(context)
+    }
+
+    /// Write registered expected file-read fixtures into the configured workspace.
+    pub async fn materialize_expected_files(&self) -> anyhow::Result<()> {
+        self.filesystem_manager.materialize_expected_files().await
+    }
+
     /// Add a diagnostic message
     pub fn add_diagnostic(&mut self, message: impl Into<String>) {
         let msg = message.into();

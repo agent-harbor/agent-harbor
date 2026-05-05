@@ -155,6 +155,7 @@ pub fn generate_opencode_config(
         },
         "model": OPENCODE_TEST_MODEL_ID,
         "small_model": OPENCODE_TEST_MODEL_ID,
+        "lsp": false,
         "disabled_providers": ["anthropic", "openai", "google"]
     });
 
@@ -348,6 +349,7 @@ pub fn generate_opencode_config_with_options(
         },
         "model": OPENCODE_TEST_MODEL_ID,
         "small_model": OPENCODE_TEST_MODEL_ID,
+        "lsp": false,
         "disabled_providers": ["anthropic", "openai", "google"]
     });
 
@@ -374,6 +376,14 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn assert_opencode_lsp_disabled(parsed: &serde_json::Value) {
+        assert_eq!(
+            parsed.get("lsp").and_then(serde_json::Value::as_bool),
+            Some(false),
+            "hermetic OpenCode configs must disable LSP so write/edit tools do not wait on workspace diagnostics"
+        );
+    }
+
     /// Tests generating basic opencode config with port and session ID.
     #[test]
     fn test_generate_opencode_config() -> Result<()> {
@@ -390,6 +400,7 @@ mod tests {
         // Verify structure
         assert_eq!(parsed["model"], OPENCODE_TEST_MODEL_ID);
         assert_eq!(parsed["small_model"], OPENCODE_TEST_MODEL_ID);
+        assert_opencode_lsp_disabled(&parsed);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:18081/v1"
@@ -446,6 +457,7 @@ mod tests {
         let content = fs::read_to_string(&config_path)?;
         let parsed: serde_json::Value = serde_json::from_str(&content)?;
 
+        assert_opencode_lsp_disabled(&parsed);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:19999/v1"

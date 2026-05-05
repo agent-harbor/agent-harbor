@@ -109,6 +109,16 @@ async fn test_acp_harness_simple_text() -> Result<()> {
     let scenario = Scenario::from_file(&scenario_file).context("Failed to load scenario")?;
     info!("Scenario loaded: {}", scenario.name);
 
+    // Create test context and materialize any expected read fixtures before the agent starts.
+    let test_config = TestConfig::new(&scenario_file)
+        .with_working_directory(temp_dir.path())
+        .with_timeout(30);
+    let context = Arc::new(Mutex::new(
+        TestContext::new_with_materialized_files(scenario, test_config)
+            .await
+            .context("Failed to materialize expected read fixtures")?,
+    ));
+
     // Create orchestrator
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
@@ -132,12 +142,6 @@ async fn test_acp_harness_simple_text() -> Result<()> {
     // Get stdin/stdout from agent
     let stdin = agent.stdin().context("Failed to get agent stdin")?;
     let stdout = agent.stdout().context("Failed to get agent stdout")?;
-
-    // Create test context
-    let test_config = TestConfig::new(&scenario_file)
-        .with_working_directory(temp_dir.path())
-        .with_timeout(30);
-    let context = Arc::new(Mutex::new(TestContext::new(scenario, test_config)));
 
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
@@ -287,6 +291,29 @@ async fn test_acp_harness_tool_call() -> Result<()> {
     let scenario = Scenario::from_file(&scenario_file).context("Failed to load scenario")?;
     info!("Scenario loaded: {}", scenario.name);
 
+    // Create test context and materialize expected read fixtures before OpenCode starts.
+    let test_config = TestConfig::new(&scenario_file)
+        .with_working_directory(temp_dir.path())
+        .with_timeout(30);
+    let context = Arc::new(Mutex::new(
+        TestContext::new_with_materialized_files(scenario, test_config)
+            .await
+            .context("Failed to materialize expected read fixtures")?,
+    ));
+
+    let config_fixture_path = temp_dir.path().join("config.json");
+    let config_fixture =
+        tokio::fs::read_to_string(&config_fixture_path).await.with_context(|| {
+            format!(
+                "Expected tool_read_file fixture to be materialized before agent spawn: {}",
+                config_fixture_path.display()
+            )
+        })?;
+    assert_eq!(
+        config_fixture, r#"{"key": "value", "enabled": true}"#,
+        "tool_read_file fixture content should match agentFileReads expectedContent"
+    );
+
     // Create orchestrator
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
@@ -310,12 +337,6 @@ async fn test_acp_harness_tool_call() -> Result<()> {
     // Get stdin/stdout from agent
     let stdin = agent.stdin().context("Failed to get agent stdin")?;
     let stdout = agent.stdout().context("Failed to get agent stdout")?;
-
-    // Create test context
-    let test_config = TestConfig::new(&scenario_file)
-        .with_working_directory(temp_dir.path())
-        .with_timeout(30);
-    let context = Arc::new(Mutex::new(TestContext::new(scenario, test_config)));
 
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
@@ -369,8 +390,9 @@ async fn test_acp_harness_tool_call() -> Result<()> {
 
             // Send prompt
             info!("Sending prompt: 'Read the contents of config.json'");
-            let prompt_response = connection
-                .prompt(acp::PromptRequest {
+            let prompt_response = tokio::time::timeout(
+                Duration::from_secs(120),
+                connection.prompt(acp::PromptRequest {
                     session_id: session_id.clone(),
                     prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                         text: "Read the contents of config.json".to_string(),
@@ -379,8 +401,10 @@ async fn test_acp_harness_tool_call() -> Result<()> {
                     })],
                     meta: None,
                 })
-                .await
-                .context("Prompt failed")?;
+            )
+            .await
+            .context("Prompt timed out after 120s while waiting for tool_read_file scenario")?
+            .context("Prompt failed")?;
 
             info!(
                 "Prompt response received: stop_reason={:?}",
@@ -397,6 +421,15 @@ async fn test_acp_harness_tool_call() -> Result<()> {
                 ctx.tool_call_updates.len()
             );
             info!("Collected {} thought chunks", ctx.thought_chunks.len());
+
+            let failed_tool_updates = ctx.tool_call_updates_with_status(
+                agent_client_protocol_schema::ToolCallStatus::Failed,
+            );
+            assert!(
+                failed_tool_updates.is_empty(),
+                "Expected successful tool execution, but agent reported failed tool call updates: {:?}",
+                failed_tool_updates
+            );
 
             // The tool_read_file scenario uses a mock proxy that returns tool_calls
             // in the LLM response. The scenario expects:
@@ -451,6 +484,38 @@ mod unit_tests {
             "tool_read_file.yaml should exist at: {}",
             tool_read_file.display()
         );
+    }
+
+    /// Verifies the real-agent harness setup materializes tool-call read fixtures.
+    #[tokio::test]
+    async fn test_tool_call_context_materializes_expected_read_fixture() -> Result<()> {
+        let scenario_file = scenarios_dir().join("e2e").join("tool_read_file.yaml");
+        let temp_dir = tempfile::TempDir::new().context("Failed to create temp dir")?;
+        let scenario =
+            ah_scenario_format::Scenario::from_file(&scenario_file).context("load scenario")?;
+        let test_config = acp_client_runs_scenario::TestConfig::new(&scenario_file)
+            .with_working_directory(temp_dir.path());
+
+        let context = acp_client_runs_scenario::TestContext::new_with_materialized_files(
+            scenario,
+            test_config,
+        )
+        .await
+        .context("materialize expected read fixtures")?;
+
+        assert_eq!(
+            context.filesystem_manager.expected_content("config.json").map(String::as_str),
+            Some(r#"{"key": "value", "enabled": true}"#),
+            "tool_read_file.yaml should register config.json as an expected read"
+        );
+
+        let materialized = tokio::fs::read_to_string(temp_dir.path().join("config.json")).await?;
+        assert_eq!(
+            materialized, r#"{"key": "value", "enabled": true}"#,
+            "real agents must find config.json in the workspace before tool execution"
+        );
+
+        Ok(())
     }
 }
 

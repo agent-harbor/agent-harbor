@@ -1056,6 +1056,20 @@ struct AggregatedResponse {
     thinking_steps: Vec<ThinkingStep>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UtilityRequestKind {
+    Title,
+    Summary,
+    ContinuationPrompt,
+    Classification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RequestTextMessage {
+    role: String,
+    text: String,
+}
+
 /// Response part collected from timeline events
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
@@ -1139,6 +1153,12 @@ impl ScenarioSession {
         request: &ProxyRequest,
         scenario: &Scenario,
     ) -> Result<ProxyResponse> {
+        let response_format = self.get_response_format(request.client_format);
+
+        if let Some(kind) = self.classify_non_user_facing_utility_request(request) {
+            return self.generate_utility_response(kind, response_format, request.streaming);
+        }
+
         self.requests_served += 1;
 
         // Guard against infinite loops: if we've served far more requests than
@@ -1172,12 +1192,10 @@ impl ScenarioSession {
                 self.scenario_started = true;
                 self.session_loaded = true;
                 // Return a successful session load response
-                let response_format = self.get_response_format(request.client_format);
-                return self.generate_session_load_response(response_format);
+                return self.generate_session_load_response(response_format, request.streaming);
             } else if !self.is_meaningful_request(request) {
                 // Non-session-load scenario: return minimal response for non-meaningful requests
-                let response_format = self.get_response_format(request.client_format);
-                return self.generate_minimal_response(response_format);
+                return self.generate_minimal_response(response_format, request.streaming);
             } else {
                 // This is the first meaningful request - start scenario playback
                 self.scenario_started = true;
@@ -1186,9 +1204,6 @@ impl ScenarioSession {
 
         // Analyze what the agent is currently expecting based on conversation history
         let expectation = self.analyze_agent_expectation(request)?;
-
-        // Get response format (use backend_style if set for cross-style translation)
-        let response_format = self.get_response_format(request.client_format);
 
         // Find the next appropriate scenario event based on agent expectation
         self.find_next_scenario_event(
@@ -1218,7 +1233,7 @@ impl ScenarioSession {
                     Err(_) if !self.has_visible_user_inputs_at_or_after_cursor(scenario) => {
                         self.find_next_sequential_response(scenario, client_format, streaming)
                     }
-                    Err(_) => self.generate_minimal_response(client_format),
+                    Err(_) => self.generate_minimal_response(client_format, streaming),
                 }
             }
             AgentExpectation::NextResponse => {
@@ -1243,13 +1258,13 @@ impl ScenarioSession {
                     Err(_) if self.last_consumed_visible_agent_action_was_edit(scenario) => {
                         self.find_next_sequential_response(scenario, client_format, streaming)
                     }
-                    Err(_) => self.generate_minimal_response(client_format),
+                    Err(_) => self.generate_minimal_response(client_format, streaming),
                 }
             }
             AgentExpectation::ToolResults | AgentExpectation::UserInput => {
                 // These are handled by the test harness, not the mock LLM API server
                 // Return a minimal response to keep the connection alive
-                self.generate_minimal_response(client_format)
+                self.generate_minimal_response(client_format, streaming)
             }
         }
     }
@@ -1962,7 +1977,7 @@ impl ScenarioSession {
         }
         // All timeline events have been consumed.
         tracing::debug!("Scenario exhausted — returning minimal end_turn response");
-        self.generate_minimal_response(client_format)
+        self.generate_minimal_response(client_format, streaming)
     }
 
     /// Analyze conversation history to determine what the agent is currently expecting
@@ -2103,11 +2118,273 @@ impl ScenarioSession {
         false
     }
 
+    fn classify_non_user_facing_utility_request(
+        &self,
+        request: &ProxyRequest,
+    ) -> Option<UtilityRequestKind> {
+        if !matches!(
+            request.client_format,
+            crate::converters::ApiFormat::OpenAI | crate::converters::ApiFormat::OpenAIResponses
+        ) {
+            return None;
+        }
+
+        if Self::request_declares_tools(&request.payload) {
+            return None;
+        }
+
+        let messages = Self::extract_text_messages_for_classification(&request.payload);
+        if messages.is_empty() {
+            return None;
+        }
+
+        if let Some(kind) = Self::classify_instruction_role_utility(&messages) {
+            return Some(kind);
+        }
+
+        if self.agent_type == tool_profiles::AgentSoftware::Opencode {
+            return Self::classify_opencode_user_template_utility(&messages);
+        }
+
+        Self::classify_background_history_utility(&messages)
+    }
+
+    fn request_declares_tools(payload: &JsonValue) -> bool {
+        for key in ["tools", "functions"] {
+            match payload.get(key) {
+                Some(JsonValue::Array(values)) if !values.is_empty() => return true,
+                Some(JsonValue::Object(values)) if !values.is_empty() => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn extract_text_messages_for_classification(payload: &JsonValue) -> Vec<RequestTextMessage> {
+        let mut messages = Vec::new();
+
+        if let Some(instructions) = payload.get("instructions").and_then(extract_text_from_content)
+        {
+            messages.push(RequestTextMessage {
+                role: "developer".to_string(),
+                text: instructions,
+            });
+        }
+
+        let raw_messages = payload
+            .get("messages")
+            .and_then(|m| m.as_array())
+            .or_else(|| payload.get("input").and_then(|m| m.as_array()));
+
+        let Some(raw_messages) = raw_messages else {
+            return messages;
+        };
+
+        for message in raw_messages {
+            let role = message.get("role").and_then(|role| role.as_str()).unwrap_or_default();
+            if role.is_empty() {
+                continue;
+            }
+            let Some(content) = message.get("content") else {
+                continue;
+            };
+            let text = Self::extract_all_text_from_content(content);
+            if text.trim().is_empty() {
+                continue;
+            }
+            messages.push(RequestTextMessage {
+                role: role.to_string(),
+                text,
+            });
+        }
+
+        messages
+    }
+
+    fn extract_all_text_from_content(content: &JsonValue) -> String {
+        if let Some(text) = content.as_str() {
+            return text.to_string();
+        }
+
+        let Some(parts) = content.as_array() else {
+            return String::new();
+        };
+
+        parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(|text| text.as_str())
+                    .or_else(|| part.get("content").and_then(|text| text.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn classify_instruction_role_utility(
+        messages: &[RequestTextMessage],
+    ) -> Option<UtilityRequestKind> {
+        messages
+            .iter()
+            .filter(|message| {
+                matches!(
+                    message.role.as_str(),
+                    "system" | "developer" | "instruction"
+                )
+            })
+            .find_map(|message| Self::classify_utility_instruction_text(&message.text))
+    }
+
+    fn classify_opencode_user_template_utility(
+        messages: &[RequestTextMessage],
+    ) -> Option<UtilityRequestKind> {
+        let user_messages =
+            messages.iter().filter(|message| message.role == "user").collect::<Vec<_>>();
+
+        let first_user = user_messages.first()?;
+        let first_kind = Self::classify_utility_instruction_text(&first_user.text);
+
+        // OpenCode sends title generation as a wrapper prompt plus the real
+        // user prompt. A single user message that asks for a title remains a
+        // legitimate scenario prompt.
+        if user_messages.len() > 1 && first_kind == Some(UtilityRequestKind::Title) {
+            return first_kind;
+        }
+
+        let combined_user_text = user_messages
+            .iter()
+            .map(|message| message.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let normalized = Self::normalize_classification_text(&combined_user_text);
+
+        if normalized.contains("text to summarize")
+            && normalized.contains("<text>")
+            && normalized.contains("</text>")
+        {
+            return Some(UtilityRequestKind::Summary);
+        }
+        if normalized.contains("provide a detailed prompt for continuing our conversation") {
+            return Some(UtilityRequestKind::ContinuationPrompt);
+        }
+
+        None
+    }
+
+    fn classify_background_history_utility(
+        messages: &[RequestTextMessage],
+    ) -> Option<UtilityRequestKind> {
+        let has_history = messages
+            .iter()
+            .any(|message| matches!(message.role.as_str(), "assistant" | "tool"));
+        if !has_history {
+            return None;
+        }
+
+        messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .and_then(|message| Self::classify_history_utility_text(&message.text))
+    }
+
+    fn classify_history_utility_text(text: &str) -> Option<UtilityRequestKind> {
+        let normalized = Self::normalize_classification_text(text);
+        if (normalized.contains("summarize")
+            || normalized.contains("summary")
+            || normalized.contains("condense"))
+            && (normalized.contains("conversation")
+                || normalized.contains("previous messages")
+                || normalized.contains("assistant history"))
+        {
+            return Some(UtilityRequestKind::Summary);
+        }
+        if normalized.contains("continuing our conversation")
+            || normalized.contains("continue this conversation")
+        {
+            return Some(UtilityRequestKind::ContinuationPrompt);
+        }
+        if (normalized.contains("classify") || normalized.contains("classification"))
+            && (normalized.contains("respond with")
+                || normalized.contains("return only")
+                || normalized.contains("one of"))
+        {
+            return Some(UtilityRequestKind::Classification);
+        }
+        None
+    }
+
+    fn classify_utility_instruction_text(text: &str) -> Option<UtilityRequestKind> {
+        let normalized = Self::normalize_classification_text(text);
+
+        if normalized.contains("generate a title for this conversation")
+            || normalized.contains("create a title for this conversation")
+            || normalized.contains("conversation title")
+                && (normalized.contains("generate")
+                    || normalized.contains("create")
+                    || normalized.contains("write"))
+        {
+            return Some(UtilityRequestKind::Title);
+        }
+        if (normalized.contains("summarize") || normalized.contains("summary"))
+            && (normalized.contains("conversation")
+                || normalized.contains("previous messages")
+                || normalized.contains("assistant history")
+                || normalized.contains("text to summarize"))
+        {
+            return Some(UtilityRequestKind::Summary);
+        }
+        if normalized.contains("provide a detailed prompt for continuing our conversation")
+            || normalized.contains("prompt for continuing our conversation")
+        {
+            return Some(UtilityRequestKind::ContinuationPrompt);
+        }
+        if (normalized.contains("classify") || normalized.contains("classification"))
+            && (normalized.contains("respond with")
+                || normalized.contains("return only")
+                || normalized.contains("one of"))
+        {
+            return Some(UtilityRequestKind::Classification);
+        }
+        None
+    }
+
+    fn normalize_classification_text(text: &str) -> String {
+        text.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn generate_utility_response(
+        &self,
+        kind: UtilityRequestKind,
+        client_format: crate::converters::ApiFormat,
+        streaming: bool,
+    ) -> Result<ProxyResponse> {
+        let text = match kind {
+            UtilityRequestKind::Title => "Test session",
+            UtilityRequestKind::Summary => "Summary generated.",
+            UtilityRequestKind::ContinuationPrompt => "Continue the conversation.",
+            UtilityRequestKind::Classification => "none",
+        };
+        self.generate_synthetic_text_response(text, client_format, streaming)
+    }
+
     /// Generate a minimal response to keep client connection alive before scenario starts
     fn generate_minimal_response(
         &self,
         client_format: crate::converters::ApiFormat,
+        streaming: bool,
     ) -> Result<ProxyResponse> {
+        if streaming {
+            return self.generate_streaming_response(
+                AggregatedResponse {
+                    assistant_text: String::new(),
+                    tool_calls: Vec::new(),
+                    thinking_steps: Vec::new(),
+                },
+                client_format,
+            );
+        }
+
         match client_format {
             crate::converters::ApiFormat::Anthropic => {
                 let content = vec![serde_json::json!({
@@ -2199,7 +2476,16 @@ impl ScenarioSession {
     fn generate_session_load_response(
         &self,
         client_format: crate::converters::ApiFormat,
+        streaming: bool,
     ) -> Result<ProxyResponse> {
+        if streaming {
+            return self.generate_synthetic_text_response(
+                "Session loaded successfully",
+                client_format,
+                true,
+            );
+        }
+
         match client_format {
             crate::converters::ApiFormat::Anthropic => {
                 let content = vec![serde_json::json!({
@@ -2284,6 +2570,24 @@ impl ScenarioSession {
                     sse_data: None,
                 })
             }
+        }
+    }
+
+    fn generate_synthetic_text_response(
+        &self,
+        text: &str,
+        client_format: crate::converters::ApiFormat,
+        streaming: bool,
+    ) -> Result<ProxyResponse> {
+        let aggregate = AggregatedResponse {
+            assistant_text: text.to_string(),
+            tool_calls: Vec::new(),
+            thinking_steps: Vec::new(),
+        };
+        if streaming {
+            self.generate_streaming_response(aggregate, client_format)
+        } else {
+            self.generate_api_response(aggregate, client_format)
         }
     }
 
@@ -3458,6 +3762,85 @@ timeline:
         serde_yaml::from_str(yaml).expect("parse scenario YAML")
     }
 
+    fn make_opencode_session() -> ScenarioSession {
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Opencode;
+        session
+    }
+
+    fn openai_chat_user_request(content: &str, streaming: bool) -> ProxyRequest {
+        ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": content}
+                ],
+                "stream": streaming
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-openai-chat-user".to_string(),
+            streaming,
+        }
+    }
+
+    fn openai_responses_user_request(content: &str, streaming: bool) -> ProxyRequest {
+        ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": content
+                    }]
+                }],
+                "stream": streaming
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-openai-responses-user".to_string(),
+            streaming,
+        }
+    }
+
+    fn collect_openai_chat_sse_text(sse: &str) -> String {
+        let mut text = String::new();
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            for choice in chunk["choices"].as_array().expect("choices array") {
+                if let Some(delta) = choice["delta"]["content"].as_str() {
+                    text.push_str(delta);
+                }
+            }
+        }
+        text
+    }
+
+    fn collect_openai_responses_sse_text(sse: &str) -> String {
+        let mut text = String::new();
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            if event.get("type").and_then(|value| value.as_str())
+                == Some("response.output_text.delta")
+            {
+                text.push_str(
+                    event
+                        .get("delta")
+                        .and_then(|value| value.as_str())
+                        .expect("text delta should be a string"),
+                );
+            }
+        }
+        text
+    }
+
     #[test]
     fn workspace_root_from_scenario_defines_prefers_explicit_root() {
         let defines = vec![
@@ -4231,6 +4614,344 @@ timeline:
         );
         assert!(session.scenario_started);
         assert!(!session.session_loaded);
+    }
+
+    #[tokio::test]
+    async fn opencode_title_utility_request_does_not_start_or_consume_scenario() {
+        let mut log =
+            TestLog::new("opencode_title_utility_request_does_not_start_or_consume_scenario");
+        let scenario = parse_scenario(
+            r#"
+name: opencode_title_utility
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a Button component in React"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I will create a Button component for you."
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Opencode,
+            None,
+        );
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Generate a title for this conversation:\n"
+                    },
+                    {
+                        "role": "user",
+                        "content": "Create a Button component in React"
+                    }
+                ],
+                "stream": true
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-opencode-title-utility".to_string(),
+            streaming: true,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("title utility request should receive a synthetic response");
+        let sse = title_response.sse_data.expect("streaming utility response should be SSE");
+        let _ = writeln!(log.file, "title_sse={sse}");
+        assert_eq!(
+            collect_openai_chat_sse_text(&sse),
+            "Test session",
+            "title utility response should be deterministic non-scenario text"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "title request must not consume scenario events"
+        );
+        assert!(
+            !session.scenario_started,
+            "title request must not start scenario playback"
+        );
+        assert_eq!(
+            session.requests_served, 0,
+            "utility requests should not count toward loop detection"
+        );
+
+        let prompt_request = openai_chat_user_request("Create a Button component in React", false);
+        let prompt_response = session
+            .process_request(&prompt_request, &scenario)
+            .await
+            .expect("real prompt should receive scripted scenario response");
+        let content = prompt_response.payload["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("scripted response content");
+        assert_eq!(content, "I will create a Button component for you.");
+        assert!(session.scenario_started);
+    }
+
+    #[tokio::test]
+    async fn opencode_developer_title_utility_request_preserves_first_scripted_response() {
+        let mut log = TestLog::new(
+            "opencode_developer_title_utility_request_preserves_first_scripted_response",
+        );
+        let scenario = parse_scenario(
+            r#"
+name: opencode_developer_title_utility
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a Button component in React"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I will create a Button component for you."
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Opencode,
+            None,
+        );
+        let title_request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "developer",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "Generate a title for this conversation. Return only the title."
+                        }]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "Create a Button component in React"
+                        }]
+                    }
+                ],
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-opencode-developer-title-utility".to_string(),
+            streaming: false,
+        };
+
+        let title_response = session
+            .process_request(&title_request, &scenario)
+            .await
+            .expect("developer title utility request should receive a synthetic response");
+        let _ = writeln!(log.file, "title_payload={}", title_response.payload);
+        assert_eq!(
+            title_response.payload["output"][0]["content"][0]["text"],
+            "Test session"
+        );
+        assert_eq!(session.current_event_index, 0);
+        assert!(!session.scenario_started);
+        assert!(!session.session_loaded);
+        assert_eq!(session.requests_served, 0);
+
+        let prompt_response = session
+            .process_request(
+                &openai_chat_user_request("Create a Button component in React", false),
+                &scenario,
+            )
+            .await
+            .expect("real prompt should still receive first scenario response");
+        assert_eq!(
+            prompt_response.payload["choices"][0]["message"]["content"],
+            "I will create a Button component for you."
+        );
+        assert!(session.scenario_started);
+    }
+
+    #[tokio::test]
+    async fn opencode_single_user_title_prompt_remains_a_real_prompt() {
+        let scenario = parse_scenario(
+            r#"
+name: opencode_real_title_prompt
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Generate a title for this conversation about React components"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "React Component Conversation"
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Opencode,
+            None,
+        );
+        let response = session
+            .process_request(
+                &openai_chat_user_request(
+                    "Generate a title for this conversation about React components",
+                    false,
+                ),
+                &scenario,
+            )
+            .await
+            .expect("single user title request should play the scenario");
+
+        assert_eq!(
+            response.payload["choices"][0]["message"]["content"],
+            "React Component Conversation"
+        );
+        assert!(session.scenario_started);
+        assert_eq!(session.requests_served, 1);
+        assert_eq!(session.current_event_index, 2);
+    }
+
+    #[tokio::test]
+    async fn opencode_summary_utility_request_does_not_advance_cursor_after_playback_started() {
+        let mut log = TestLog::new(
+            "opencode_summary_utility_request_does_not_advance_cursor_after_playback_started",
+        );
+        let scenario = parse_scenario(
+            r#"
+name: opencode_summary_utility
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a Button component in React"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I will create a Button component for you."
+  - userInputs:
+      - relativeTime: 100
+        input: "Now add TypeScript types to the Button component"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: "I will add TypeScript types."
+"#,
+        );
+        let mut session = make_opencode_session();
+
+        let first = session
+            .process_request(
+                &openai_chat_user_request("Create a Button component in React", false),
+                &scenario,
+            )
+            .await
+            .expect("first real prompt should play scenario");
+        let _ = writeln!(log.file, "first_payload={}", first.payload);
+        assert_eq!(session.current_event_index, 2);
+        assert_eq!(session.requests_served, 1);
+
+        let summary_request = openai_responses_user_request(
+            r#"
+              The following is the text to summarize:
+              <text>
+              Create a Button component in React
+              </text>
+            "#,
+            true,
+        );
+
+        let summary_response = session
+            .process_request(&summary_request, &scenario)
+            .await
+            .expect("summary utility request should receive a synthetic response");
+        let sse = summary_response.sse_data.expect("streaming summary response should be SSE");
+        let _ = writeln!(log.file, "summary_sse={sse}");
+        assert!(sse.contains("response.completed"));
+        assert_eq!(
+            collect_openai_responses_sse_text(&sse),
+            "Summary generated."
+        );
+        assert_eq!(
+            session.current_event_index, 2,
+            "summary request must not advance past pending user input"
+        );
+        assert_eq!(
+            session.requests_served, 1,
+            "summary request should not count toward loop detection"
+        );
+
+        let second = session
+            .process_request(
+                &openai_chat_user_request(
+                    "Now add TypeScript types to the Button component",
+                    false,
+                ),
+                &scenario,
+            )
+            .await
+            .expect("second real prompt should still receive scripted response");
+        assert_eq!(
+            second.payload["choices"][0]["message"]["content"],
+            "I will add TypeScript types."
+        );
+    }
+
+    #[test]
+    fn openai_compatible_streaming_minimal_response_is_valid_sse() {
+        let scenario = parse_scenario(
+            r#"
+name: streaming_minimal
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "expected prompt"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Expected response."
+"#,
+        );
+        let mut session = make_session(None);
+        let request = openai_chat_user_request("different unrelated request", true);
+        let response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &request,
+                crate::converters::ApiFormat::OpenAI,
+                true,
+            )
+            .expect("unmatched streaming prompt should receive minimal SSE");
+        let sse = response.sse_data.expect("minimal streaming response should be SSE");
+        let mut saw_done = false;
+        let mut checked_choices = 0usize;
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            if line == "[DONE]" {
+                saw_done = true;
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            for choice in chunk["choices"].as_array().expect("choices array") {
+                assert!(
+                    choice.as_object().is_some_and(|object| object.contains_key("finish_reason")),
+                    "streaming choice must include finish_reason key: {choice}"
+                );
+                checked_choices += 1;
+            }
+        }
+        assert!(checked_choices > 0);
+        assert!(saw_done, "OpenAI chat streams should terminate with [DONE]");
+        assert_eq!(
+            session.current_event_index, 0,
+            "minimal streaming response must not consume pending events"
+        );
     }
 
     #[test]

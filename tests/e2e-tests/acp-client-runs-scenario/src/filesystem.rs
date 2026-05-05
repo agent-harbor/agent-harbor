@@ -7,7 +7,7 @@
 //! validation against scenario expectations.
 
 use ah_scenario_format::{FileReadSpec, TimelineEvent};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_yaml::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +54,16 @@ impl FilesystemManager {
             } = event
             {
                 for file_spec in &agent_file_reads.files {
-                    let path = PathBuf::from(&file_spec.path);
+                    let path = match self.resolve_path(Path::new(&file_spec.path)) {
+                        Ok(path) => path,
+                        Err(e) => {
+                            warn!(
+                                "Failed to resolve expected file path '{}': {}",
+                                file_spec.path, e
+                            );
+                            continue;
+                        }
+                    };
                     let content = self.extract_expected_content(file_spec);
                     debug!(
                         "Registering expected file: {} ({} bytes)",
@@ -65,6 +74,44 @@ impl FilesystemManager {
                 }
             }
         }
+    }
+
+    /// Write registered expected files into the test workspace.
+    ///
+    /// Real agents such as OpenCode execute their own file tools against the
+    /// workspace instead of calling the test client's `read_text_file` method.
+    /// Materializing `agentFileReads` fixtures keeps those real tool calls
+    /// aligned with the scenario expectations.
+    pub async fn materialize_expected_files(&self) -> Result<()> {
+        for (full_path, content) in &self.expected_files {
+            if full_path.strip_prefix(&self.base_dir).is_err() {
+                bail!(
+                    "Refusing to materialize expected file outside test workspace: {}",
+                    full_path.display()
+                );
+            }
+
+            if let Some(parent) = full_path.parent() {
+                tokio::fs::create_dir_all(parent).await.with_context(|| {
+                    format!(
+                        "Failed to create parent directories for expected file: {}",
+                        full_path.display()
+                    )
+                })?;
+            }
+
+            tokio::fs::write(full_path, content).await.with_context(|| {
+                format!("Failed to write expected file: {}", full_path.display())
+            })?;
+
+            info!(
+                "Materialized expected file: {} ({} bytes)",
+                full_path.display(),
+                content.len()
+            );
+        }
+
+        Ok(())
     }
 
     /// Extract expected content from a file read spec
@@ -244,6 +291,39 @@ impl FilesystemManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Tests expected files can be materialized for real agent filesystem tools.
+    #[tokio::test]
+    async fn test_materialize_expected_files_writes_relative_fixtures() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let scenario: ah_scenario_format::Scenario = serde_yaml::from_str(
+            r#"
+name: materialize_expected_files
+timeline:
+  - agentFileReads:
+      files:
+        - path: "config.json"
+          expectedContent: '{"key": "value"}'
+"#,
+        )?;
+        let plain_events: Vec<TimelineEvent> =
+            scenario.timeline.iter().map(|t| t.event.clone()).collect();
+        let mut fs_mgr = FilesystemManager::new(temp_dir.path());
+
+        fs_mgr.register_expected_files(&plain_events);
+
+        assert_eq!(
+            fs_mgr.expected_content("config.json").map(String::as_str),
+            Some(r#"{"key": "value"}"#)
+        );
+
+        fs_mgr.materialize_expected_files().await?;
+
+        let materialized = tokio::fs::read_to_string(temp_dir.path().join("config.json")).await?;
+        assert_eq!(materialized, r#"{"key": "value"}"#);
+
+        Ok(())
+    }
 
     /// Tests apply_line_range returns full content when no range specified.
     #[test]

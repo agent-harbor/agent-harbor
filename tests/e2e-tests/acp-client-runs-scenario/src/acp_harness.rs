@@ -179,8 +179,9 @@ impl TestHarness for AcpClientHarness {
         let connection = self.connection.as_ref().context("Connection not initialized")?;
 
         info!("Sending prompt to session: {}", session_id.0);
-        let prompt_response = connection
-            .prompt(acp::PromptRequest {
+        let prompt_response = tokio::time::timeout(
+            self.timeout,
+            connection.prompt(acp::PromptRequest {
                 session_id: session_id.clone(),
                 prompt: vec![acp::ContentBlock::Text(acp::TextContent {
                     text: prompt.to_string(),
@@ -188,9 +189,11 @@ impl TestHarness for AcpClientHarness {
                     meta: None,
                 })],
                 meta: None,
-            })
-            .await
-            .context("Prompt failed")?;
+            }),
+        )
+        .await
+        .with_context(|| format!("Prompt timed out after {:?}", self.timeout))?
+        .context("Prompt failed")?;
 
         info!(
             "Prompt response received: stop_reason={:?}",
@@ -476,6 +479,15 @@ impl AcpHarnessBuilder {
             Scenario::from_file(&scenario_path).context("Failed to load scenario file")?;
         info!("Loaded scenario: {}", scenario.name);
 
+        let test_config = TestConfig::new(&scenario_path)
+            .with_working_directory(temp_dir.path())
+            .with_timeout(timeout.as_secs());
+        let context = Arc::new(Mutex::new(
+            TestContext::new_with_materialized_files(scenario.clone(), test_config)
+                .await
+                .context("Failed to materialize expected read fixtures")?,
+        ));
+
         // Spawn agent - MockAgent is handled specially (no proxy needed)
         let (agent, orchestrator, port) = if agent_type == AgentType::MockAgent {
             info!("Spawning MockAgent directly with scenario (no proxy needed)...");
@@ -517,12 +529,6 @@ impl AcpHarnessBuilder {
         // Get stdin/stdout using async methods (avoids block_in_place inside LocalSet).
         let stdin = agent.stdin_async().await.context("Failed to get agent stdin")?;
         let stdout = agent.stdout_async().await.context("Failed to get agent stdout")?;
-
-        let test_config = TestConfig::new(&scenario_path)
-            .with_working_directory(temp_dir.path())
-            .with_timeout(timeout.as_secs());
-
-        let context = Arc::new(Mutex::new(TestContext::new(scenario.clone(), test_config)));
 
         Ok(PreparedAcpHarness {
             agent_type,

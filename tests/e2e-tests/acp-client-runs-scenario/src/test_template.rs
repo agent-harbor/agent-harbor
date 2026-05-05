@@ -111,6 +111,16 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
     let scenario = Scenario::from_file(scenario_path).context("Failed to load scenario file")?;
     info!("Loaded scenario: {}", scenario.name);
 
+    // Create test context and materialize expected read fixtures before real agents start.
+    let test_config = TestConfig::new(scenario_path)
+        .with_working_directory(temp_dir.path())
+        .with_timeout(30);
+    let context = Arc::new(Mutex::new(
+        TestContext::new_with_materialized_files(scenario, test_config)
+            .await
+            .context("Failed to materialize expected read fixtures")?,
+    ));
+
     // 3. Setup orchestrator and temp directory
     let mut orchestrator = TestOrchestrator::new()
         .with_working_dir(temp_dir.path())
@@ -153,12 +163,6 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
     // 6. Connect ACP client
     let stdin = agent.stdin().context("Failed to get agent stdin")?;
     let stdout = agent.stdout().context("Failed to get agent stdout")?;
-
-    // Create test context
-    let test_config = TestConfig::new(scenario_path)
-        .with_working_directory(temp_dir.path())
-        .with_timeout(30);
-    let context = Arc::new(Mutex::new(TestContext::new(scenario, test_config)));
 
     // Create test ACP client
     let test_client = TestAcpClient::new(context.clone());
