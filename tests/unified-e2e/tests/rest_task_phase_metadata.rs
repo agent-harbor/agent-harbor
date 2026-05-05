@@ -19,6 +19,7 @@ use ah_rest_server::{Server, ServerConfig, dependencies::DefaultServerDependenci
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::task::AbortHandle;
+use unified_e2e::test_prereqs::init_git_repo_with_initial_commit;
 
 // =============================================================================
 // Helpers
@@ -61,27 +62,8 @@ async fn start_rest_server() -> anyhow::Result<(std::net::SocketAddr, Vec<AbortH
 
 /// Initialize a git repo with an initial commit.
 fn init_git_repo(dir: &Path) {
-    let run = |args: &[&str]| {
-        let output =
-            std::process::Command::new("git").args(args).current_dir(dir).output().unwrap();
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
-    run(&["init", "--initial-branch", "main"]);
-    run(&["add", "."]);
-    run(&[
-        "-c",
-        "user.email=test@e2e.test",
-        "-c",
-        "user.name=E2E Test",
-        "commit",
-        "-m",
-        "Initial commit",
-    ]);
+    init_git_repo_with_initial_commit(dir, "Initial commit")
+        .expect("workspace git initialization should succeed");
 }
 
 /// Create a minimal task via the REST API. Returns (task_id, session_id).

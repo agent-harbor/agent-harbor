@@ -11,6 +11,7 @@
 //!   LLM provider URL pointing at the proxy), the proxy subprocess, and a seeded
 //!   workspace copied from a fixture directory.
 
+use crate::test_prereqs::ensure_workspace_binary;
 use ah_rest_server::fleet_assignment::DynamicHostRegistry;
 use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex, SqliteSemanticIndex};
 use anyhow::{Context, Result};
@@ -212,24 +213,8 @@ async fn discover_port(stdout: tokio::process::ChildStdout) -> Result<u16> {
 
 /// Locate the llm-api-proxy binary.
 fn find_proxy_binary() -> Result<PathBuf> {
-    // Check environment variable first.
-    if let Ok(path) = std::env::var("LLM_API_PROXY_BIN") {
-        return Ok(PathBuf::from(path));
-    }
-
-    // Check target/debug relative to repo root.
-    let candidates = ["target/debug/llm-api-proxy", "target/release/llm-api-proxy"];
-
-    for candidate in &candidates {
-        let path = PathBuf::from(candidate);
-        if path.exists() {
-            return Ok(path);
-        }
-    }
-
-    // Fallback to PATH.
-    which::which("llm-api-proxy")
-        .context("llm-api-proxy binary not found. Build with: cargo build -p llm-api-proxy")
+    ensure_workspace_binary("llm-api-proxy", "llm-api-proxy", "LLM_API_PROXY_BIN")
+        .context("llm-api-proxy binary should be available or buildable from source")
 }
 
 // =============================================================================
@@ -844,9 +829,12 @@ mod tests {
     #[test]
     fn test_find_proxy_binary_env_override() {
         // When env var is set, it should be used directly.
-        std::env::set_var("LLM_API_PROXY_BIN", "/tmp/test-proxy");
+        let temp_dir = tempfile::TempDir::new().unwrap();
+        let proxy_path = temp_dir.path().join("test-proxy");
+        std::fs::write(&proxy_path, "").unwrap();
+        std::env::set_var("LLM_API_PROXY_BIN", &proxy_path);
         let result = find_proxy_binary().unwrap();
-        assert_eq!(result, PathBuf::from("/tmp/test-proxy"));
+        assert_eq!(result, proxy_path);
         std::env::remove_var("LLM_API_PROXY_BIN");
     }
 }

@@ -105,12 +105,25 @@ impl TaskController for TaskExecutor {
 /// Default dependency builder that mirrors the legacy in-process setup
 pub struct DefaultServerDependencies {
     state: AppState,
-    executor_abort_handle: tokio::task::AbortHandle,
+    executor_abort_handle: Option<tokio::task::AbortHandle>,
 }
 
 impl DefaultServerDependencies {
     /// Build default dependencies (SQLite + TaskExecutor) and start background workers
     pub async fn new(config: ServerConfig) -> Result<Self> {
+        Self::build(config, true).await
+    }
+
+    /// Build dependencies for read-only replay/inspection.
+    ///
+    /// This wires the same database and session-store stack as `new()`, but does
+    /// not start the task executor. Historical replay servers must not pick up
+    /// queued persisted sessions and execute them as fresh work.
+    pub async fn new_read_only(config: ServerConfig) -> Result<Self> {
+        Self::build(config, false).await
+    }
+
+    async fn build(config: ServerConfig, start_executor: bool) -> Result<Self> {
         let db = if config.database_path == ":memory:" {
             Arc::new(Database::open_in_memory().await?)
         } else {
@@ -145,15 +158,23 @@ impl DefaultServerDependencies {
             Arc::new(DatabaseSessionStore::new(Arc::clone(&db)))
         };
 
-        let task_executor = Arc::new(TaskExecutor::new(
-            Arc::clone(&db),
-            Arc::clone(&session_store),
-            config.config_file.clone(),
-        ));
-        let executor_abort_handle = task_executor.start();
+        let (task_controller, executor_abort_handle): (
+            Option<Arc<dyn TaskController>>,
+            Option<tokio::task::AbortHandle>,
+        ) = if start_executor {
+            let task_executor = Arc::new(TaskExecutor::new(
+                Arc::clone(&db),
+                Arc::clone(&session_store),
+                config.config_file.clone(),
+            ));
+            let executor_abort_handle = task_executor.start();
+            let task_controller: Arc<dyn TaskController> = task_executor.clone();
+            (Some(task_controller), Some(executor_abort_handle))
+        } else {
+            (None, None)
+        };
 
         let session_store_trait: Arc<dyn SessionStore> = session_store.clone();
-        let task_controller: Arc<dyn TaskController> = task_executor.clone();
 
         // For now, use the baked-in default catalog; once remote discovery is wired,
         // this can be constructed from configuration.
@@ -163,7 +184,7 @@ impl DefaultServerDependencies {
             db,
             config,
             session_store: session_store_trait,
-            task_controller: Some(task_controller),
+            task_controller,
             agent_catalog,
             mock_control_state: None,
             starting_point_provider: None,
@@ -182,7 +203,7 @@ impl DefaultServerDependencies {
 
     /// Consume the dependency builder and return the resulting app state.
     ///
-    /// The executor abort handle is intentionally dropped here — in production
+    /// Any executor abort handle is intentionally dropped here — in production
     /// the executor runs for the lifetime of the process. Use
     /// `into_state_with_abort_handles()` in tests where cleanup matters.
     pub fn into_state(self) -> AppState {
@@ -194,6 +215,34 @@ impl DefaultServerDependencies {
     /// The returned abort handles allow tests to cancel background tasks
     /// (e.g. the TaskExecutor poll loop) so the tokio runtime can shut down.
     pub fn into_state_with_abort_handles(self) -> (AppState, Vec<tokio::task::AbortHandle>) {
-        (self.state, vec![self.executor_abort_handle])
+        (self.state, self.executor_abort_handle.into_iter().collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_only_dependencies_do_not_start_executor_or_task_controller() -> anyhow::Result<()>
+    {
+        let config = ServerConfig {
+            database_path: ":memory:".to_string(),
+            ..Default::default()
+        };
+
+        let deps = DefaultServerDependencies::new_read_only(config).await?;
+        let (state, abort_handles) = deps.into_state_with_abort_handles();
+
+        assert!(
+            state.task_controller.is_none(),
+            "read-only dependencies should not expose live task controls"
+        );
+        assert!(
+            abort_handles.is_empty(),
+            "read-only dependencies should not start executor background tasks"
+        );
+
+        Ok(())
     }
 }

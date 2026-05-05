@@ -35,6 +35,33 @@ fn is_terminal_status_event(event: &SessionEvent) -> bool {
     }
 }
 
+fn write_event_to_ahr(
+    writers: Option<&Arc<AhrEventWriterRegistry>>,
+    session_id: &str,
+    event: &SessionEvent,
+    event_idx: u32,
+) {
+    if let Some(writers) = writers {
+        if let Err(e) = writers.write_event(session_id, event, event_idx) {
+            warn!(
+                session_id = %session_id,
+                error = %e,
+                "Failed to write event to AHR"
+            );
+        }
+
+        // Flush (but don't finalize) the AHR writer when session reaches a
+        // terminal state. This ensures all buffered events are written to disk
+        // while still allowing late events (post-completion status transitions).
+        // The writer will be finalized when the server shuts down or the
+        // registry is dropped.
+        if is_terminal_status_event(event) {
+            debug!(session_id = %session_id, "Flushing AHR writer on terminal status");
+            writers.flush_session(session_id);
+        }
+    }
+}
+
 /// Internal session model with additional fields
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InternalSession {
@@ -232,12 +259,13 @@ impl SessionStore for InMemorySessionStore {
                     },
                 };
 
+                let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
                     session,
                     created_at: now,
                     updated_at: now,
                     logs: vec![],
-                    events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
+                    events: vec![status_event.clone()],
                     observed_timeline: None, // Timeline is populated when command tracing is enabled
                 };
 
@@ -248,6 +276,12 @@ impl SessionStore for InMemorySessionStore {
                 let (tx, _) = broadcast::channel(128);
                 tx.send(SessionEvent::status(SessionStatus::Queued, now_ms)).ok();
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
+                write_event_to_ahr(
+                    self.ahr_event_writers.as_ref(),
+                    &session_id,
+                    &status_event,
+                    0,
+                );
 
                 session_ids.push(session_id.clone());
             }
@@ -441,26 +475,12 @@ impl InMemorySessionStore {
         };
         drop(sessions);
 
-        // Write to AHR events file
-        if let Some(ref writers) = self.ahr_event_writers {
-            if let Err(e) = writers.write_event(session_id, &event, event_idx) {
-                warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "Failed to write event to AHR"
-                );
-            }
-
-            // Flush (but don't finalize) the AHR writer when session reaches a
-            // terminal state. This ensures all buffered events are written to disk
-            // while still allowing late events (post-completion status transitions).
-            // The writer will be finalized when the server shuts down or the
-            // registry is dropped.
-            if is_terminal_status_event(&event) {
-                debug!(session_id = %session_id, "Flushing AHR writer on terminal status");
-                writers.flush_session(session_id);
-            }
-        }
+        write_event_to_ahr(
+            self.ahr_event_writers.as_ref(),
+            session_id,
+            &event,
+            event_idx,
+        );
 
         // Broadcast to child session subscribers
         if let Some(tx) = self.broadcasters.try_read().ok().and_then(|m| m.get(session_id).cloned())
@@ -480,11 +500,16 @@ impl InMemorySessionStore {
                 );
                 // Store in parent's event list
                 let mut sessions = self.sessions.write().await;
+                let mut parent_event_idx = None;
                 if let Some(parent) = sessions.get_mut(&parent_id) {
+                    parent_event_idx = Some(parent.events.len() as u32);
                     parent.events.push(wrapped.clone());
                     parent.updated_at = Utc::now();
                 }
                 drop(sessions);
+                if let Some(idx) = parent_event_idx {
+                    write_event_to_ahr(self.ahr_event_writers.as_ref(), &parent_id, &wrapped, idx);
+                }
                 // Broadcast to parent's subscribers
                 if let Some(tx) =
                     self.broadcasters.try_read().ok().and_then(|m| m.get(&parent_id).cloned())
@@ -739,6 +764,78 @@ impl DatabaseSessionStore {
             observed_timeline: None, // Timeline is populated when command tracing is enabled
         }
     }
+
+    async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
+        tracing::debug!(
+            session_id = %session_id,
+            event = ?event,
+            "DatabaseSessionStore: storing and broadcasting event"
+        );
+
+        let event_idx;
+        {
+            let mut events = self.events.write().await;
+            let entry = events.entry(session_id.to_string()).or_default();
+            event_idx = entry.len() as u32;
+            entry.push(event.clone());
+        }
+
+        write_event_to_ahr(
+            self.ahr_event_writers.as_ref(),
+            session_id,
+            &event,
+            event_idx,
+        );
+
+        if let Some(sender) = self.broadcasters.read().await.get(session_id) {
+            let receiver_count = sender.receiver_count();
+            tracing::debug!(
+                session_id = %session_id,
+                receiver_count = receiver_count,
+                "DatabaseSessionStore: broadcasting to receivers"
+            );
+            let _ = sender.send(event.clone());
+        } else {
+            tracing::warn!(
+                session_id = %session_id,
+                "DatabaseSessionStore: no broadcaster found for session"
+            );
+        }
+
+        // Fan-out to parent session (if registered). SubAgent events are not
+        // fanned out again to avoid recursive wrapping.
+        if !matches!(event, SessionEvent::SubAgent(_)) {
+            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
+                let wrapped = SessionEvent::sub_agent(
+                    session_id.to_string(),
+                    parent_id.clone(),
+                    serde_json::to_string(&event).unwrap_or_default(),
+                    event.timestamp(),
+                );
+
+                let parent_event_idx;
+                {
+                    let mut events = self.events.write().await;
+                    let entry = events.entry(parent_id.clone()).or_default();
+                    parent_event_idx = entry.len() as u32;
+                    entry.push(wrapped.clone());
+                }
+
+                write_event_to_ahr(
+                    self.ahr_event_writers.as_ref(),
+                    &parent_id,
+                    &wrapped,
+                    parent_event_idx,
+                );
+
+                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
+                    let _ = sender.send(wrapped);
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -767,6 +864,7 @@ impl SessionStore for DatabaseSessionStore {
                 // as "git" instead of preserving the requested working_copy_mode.
                 let now = Utc::now();
                 let now_ms = now.timestamp_millis() as u64;
+                let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 let internal_session = InternalSession {
                     session: Session {
                         id: session_id.clone(),
@@ -813,7 +911,7 @@ impl SessionStore for DatabaseSessionStore {
                     created_at: now,
                     updated_at: now,
                     logs: vec![],
-                    events: vec![SessionEvent::status(SessionStatus::Queued, now_ms)],
+                    events: vec![status_event.clone()],
                     observed_timeline: None,
                 };
                 tracing::debug!(
@@ -825,12 +923,17 @@ impl SessionStore for DatabaseSessionStore {
 
                 // Seed per-session event history and broadcaster (in-memory)
                 let (tx, _) = broadcast::channel(128);
-                let status_event = SessionEvent::status(SessionStatus::Queued, now_ms);
                 {
                     let mut events = self.events.write().await;
                     events.insert(session_id.clone(), vec![status_event.clone()]);
                 }
                 self.broadcasters.write().await.insert(session_id.clone(), tx);
+                write_event_to_ahr(
+                    self.ahr_event_writers.as_ref(),
+                    &session_id,
+                    &status_event,
+                    0,
+                );
                 if let Some(sender) = self.broadcasters.read().await.get(&session_id) {
                     let _ = sender.send(status_event);
                 }
@@ -955,7 +1058,12 @@ impl SessionStore for DatabaseSessionStore {
         session: &InternalSession,
     ) -> anyhow::Result<()> {
         // Update the in-memory cache
-        self.sessions.write().await.insert(session_id.to_string(), session.clone());
+        let previous_status = {
+            let mut sessions = self.sessions.write().await;
+            let previous = sessions.get(session_id).map(|existing| existing.session.status.clone());
+            sessions.insert(session_id.to_string(), session.clone());
+            previous
+        };
 
         let record = Self::internal_session_to_record(session);
         {
@@ -965,20 +1073,15 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         // If status changed, emit event
-        let mut events_guard = self.events.write().await;
-        let entry = events_guard.entry(session_id.to_string()).or_default();
-        if let Some(SessionEvent::Status(prev)) = entry.last() {
-            if prev.status != session.session.status {
-                let evt = SessionEvent::status(
-                    session.session.status.clone(),
-                    Utc::now().timestamp_millis() as u64,
-                );
-                entry.push(evt.clone());
-                drop(events_guard);
-                if let Some(sender) = self.broadcasters.read().await.get(session_id) {
-                    let _ = sender.send(evt);
-                }
-            }
+        if previous_status
+            .as_ref()
+            .is_some_and(|previous| previous != &session.session.status)
+        {
+            let evt = SessionEvent::status(
+                session.session.status.clone(),
+                Utc::now().timestamp_millis() as u64,
+            );
+            self.push_event(session_id, evt).await?;
         }
 
         Ok(())
@@ -1062,66 +1165,7 @@ impl SessionStore for DatabaseSessionStore {
     }
 
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
-        tracing::debug!(
-            session_id = %session_id,
-            event = ?event,
-            "DatabaseSessionStore: storing and broadcasting event"
-        );
-        let event_idx;
-        {
-            let mut events = self.events.write().await;
-            let entry = events.entry(session_id.to_string()).or_default();
-            event_idx = entry.len() as u32;
-            entry.push(event.clone());
-        }
-
-        // Write to AHR events file
-        if let Some(ref writers) = self.ahr_event_writers {
-            if let Err(e) = writers.write_event(session_id, &event, event_idx) {
-                warn!(
-                    session_id = %session_id,
-                    error = %e,
-                    "Failed to write event to AHR"
-                );
-            }
-        }
-
-        if let Some(sender) = self.broadcasters.read().await.get(session_id) {
-            let receiver_count = sender.receiver_count();
-            tracing::debug!(
-                session_id = %session_id,
-                receiver_count = receiver_count,
-                "DatabaseSessionStore: broadcasting to receivers"
-            );
-            let _ = sender.send(event.clone());
-        } else {
-            tracing::warn!(
-                session_id = %session_id,
-                "DatabaseSessionStore: no broadcaster found for session"
-            );
-        }
-
-        // Fan-out to parent session (if registered)
-        // Don't fan out SubAgent events to avoid infinite recursion
-        if !matches!(event, SessionEvent::SubAgent(_)) {
-            if let Some(parent_id) = self.parent_registry.read().await.get(session_id).cloned() {
-                let wrapped = SessionEvent::sub_agent(
-                    session_id.to_string(),
-                    parent_id.clone(),
-                    serde_json::to_string(&event).unwrap_or_default(),
-                    event.timestamp(),
-                );
-                // Store in parent's event list
-                {
-                    let mut events = self.events.write().await;
-                    events.entry(parent_id.clone()).or_default().push(wrapped.clone());
-                }
-                // Broadcast to parent's subscribers
-                if let Some(sender) = self.broadcasters.read().await.get(&parent_id) {
-                    let _ = sender.send(wrapped);
-                }
-            }
-        }
+        self.push_event(session_id, event.clone()).await?;
 
         // Spawn auto_snapshot in the background so it doesn't block the socket handler
         // from reading more events. This is critical because snapshot creation can be slow
@@ -1206,6 +1250,155 @@ impl SessionStore for DatabaseSessionStore {
             .write()
             .await
             .insert(child_session_id.to_string(), parent_session_id.to_string());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_core::EventStoragePolicy;
+    use ah_local_db::Database;
+    use std::path::Path;
+
+    fn test_request(parent_session_id: Option<String>) -> CreateTaskRequest {
+        CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "verify event persistence".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: OutputConfig::default(),
+            task_executor: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id,
+        }
+    }
+
+    async fn recording_store(recordings_dir: &Path) -> anyhow::Result<DatabaseSessionStore> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let writers = Arc::new(AhrEventWriterRegistry::new(
+            recordings_dir.to_path_buf(),
+            EventStoragePolicy::AhrOnly,
+        ));
+        Ok(DatabaseSessionStore::with_ahr_writers(db, writers))
+    }
+
+    fn statuses(events: &[SessionEvent]) -> Vec<SessionStatus> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                SessionEvent::Status(status) => Some(status.status.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn database_store_persists_initial_and_updated_status_events_to_ahr() -> anyhow::Result<()>
+    {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let session_id =
+            store.create_session(&test_request(None)).await?.pop().expect("session id");
+
+        let events_path = crate::ahr_events::events_ahr_path(tmp.path(), &session_id);
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        assert_eq!(statuses(&events), vec![SessionStatus::Queued]);
+
+        let mut session = store.get_session(&session_id).await?.expect("cached session");
+        session.session.status = SessionStatus::Running;
+        store.update_session(&session_id, &session).await?;
+
+        let mut session = store.get_session(&session_id).await?.expect("cached session");
+        session.session.status = SessionStatus::Completed;
+        store.update_session(&session_id, &session).await?;
+
+        let events = crate::ahr_events::reconstruct_session_events(&events_path)?;
+        assert_eq!(
+            statuses(&events),
+            vec![
+                SessionStatus::Queued,
+                SessionStatus::Running,
+                SessionStatus::Completed
+            ]
+        );
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn database_store_persists_parent_fanout_events_to_ahr() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = recording_store(tmp.path()).await?;
+        let parent_id = store
+            .create_session(&test_request(None))
+            .await?
+            .pop()
+            .expect("parent session id");
+        let child_id = store
+            .create_session(&test_request(Some(parent_id.clone())))
+            .await?
+            .pop()
+            .expect("child session id");
+        store.register_parent_session(&child_id, &parent_id).await?;
+
+        store
+            .add_session_event(
+                &child_id,
+                SessionEvent::log(SessionLogLevel::Info, "child log event".into(), None, 42),
+            )
+            .await?;
+
+        let child_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &child_id),
+        )?;
+        assert!(
+            child_events.iter().any(|event| matches!(event, SessionEvent::Log(_))),
+            "child AHR should contain the original log event: {child_events:?}"
+        );
+
+        let parent_events = crate::ahr_events::reconstruct_session_events(
+            &crate::ahr_events::events_ahr_path(tmp.path(), &parent_id),
+        )?;
+        assert!(
+            parent_events.iter().any(|event| matches!(event, SessionEvent::SubAgent(_))),
+            "parent AHR should contain the fanned-out SubAgent event: {parent_events:?}"
+        );
+
         Ok(())
     }
 }

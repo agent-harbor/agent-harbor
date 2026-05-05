@@ -272,8 +272,22 @@ pub async fn stop_session(
     Path(session_id): Path<String>,
 ) -> ServerResult<()> {
     if let Some(mut internal_session) = state.session_store.get_session(&session_id).await? {
-        internal_session.session.status = SessionStatus::Stopping;
-        state.session_store.update_session(&session_id, &internal_session).await?;
+        if let Some(controller) = state.task_controller.as_ref() {
+            controller
+                .stop_task(&session_id)
+                .await
+                .map_err(|e| ServerError::Internal(format!("failed to stop session: {e}")))?;
+        } else if !matches!(
+            internal_session.session.status,
+            SessionStatus::Completed
+                | SessionStatus::Failed
+                | SessionStatus::Cancelled
+                | SessionStatus::Stopped
+        ) {
+            internal_session.session.status = SessionStatus::Stopped;
+            internal_session.session.ended_at = Some(chrono::Utc::now());
+            state.session_store.update_session(&session_id, &internal_session).await?;
+        }
         Ok(())
     } else {
         Err(ServerError::SessionNotFound(session_id))

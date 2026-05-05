@@ -37,6 +37,7 @@ use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tracing::{debug, info, warn};
 use unified_e2e::process_orchestrator::ProxyHandle;
+use unified_e2e::test_prereqs::ensure_mock_agent_binary;
 use url::Url;
 
 /// Embedded scenario YAML for the full-loop E2E test.
@@ -97,11 +98,6 @@ expect:
   stopReason: end_turn
 "#;
 
-/// Helper: check if mock-agent binary is available.
-fn mock_agent_available() -> bool {
-    which::which("mock-agent").is_ok()
-}
-
 /// Start an in-process REST server on a dynamic port.
 ///
 /// Returns (server_addr, abort_handles) for cleanup.
@@ -151,8 +147,10 @@ async fn create_task(
     scenario_path: &std::path::Path,
     workspace_path: &std::path::Path,
 ) -> Result<String> {
+    let mock_agent_binary = ensure_mock_agent_binary()
+        .context("mock-agent binary should be available or buildable from source")?;
     let acp_launch_cmd = AcpLaunchCommand {
-        binary: PathBuf::from("mock-agent"),
+        binary: mock_agent_binary,
         args: vec![
             "--disable-follower".to_string(),
             "--scenario".to_string(),
@@ -348,8 +346,10 @@ async fn create_task_with_parent(
     prompt: &str,
     parent_session_id: Option<String>,
 ) -> Result<String> {
+    let mock_agent_binary = ensure_mock_agent_binary()
+        .context("mock-agent binary should be available or buildable from source")?;
     let acp_launch_cmd = AcpLaunchCommand {
-        binary: PathBuf::from("mock-agent"),
+        binary: mock_agent_binary,
         args: vec![
             "--disable-follower".to_string(),
             "--scenario".to_string(),
@@ -440,12 +440,6 @@ async fn test_full_e2e_mock_agent_creates_files() {
         )
         .with_test_writer()
         .try_init();
-
-    // --- Prerequisite: mock-agent must be available ---
-    assert!(
-        mock_agent_available(),
-        "mock-agent binary not found in PATH. Build with: cargo build -p mock-agent"
-    );
 
     // --- Step 1: Write scenario YAML to temp file ---
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -639,12 +633,6 @@ async fn test_event_fan_out_via_rest_api() {
         )
         .with_test_writer()
         .try_init();
-
-    // --- Prerequisite: mock-agent must be available ---
-    assert!(
-        mock_agent_available(),
-        "mock-agent binary not found in PATH. Build with: cargo build -p mock-agent"
-    );
 
     // --- Step 1: Write scenario files ---
     let temp_dir = TempDir::new().expect("Failed to create temp dir");

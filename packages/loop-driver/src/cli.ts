@@ -22,6 +22,7 @@ import * as fs from 'node:fs/promises';
 import { parseStatusFileFromPath } from '@agent-harbor/status-file';
 import { createLoopDriver, LoopDriver, type LoopEventHandler } from './driver.js';
 import { generateSummary } from './dump/summary.js';
+import { defaultAcpAgentCmd, defaultApiBaseUrl } from './api-url.js';
 import { readTransitionLog, getPhaseDescription } from './state-machine.js';
 import type { LoopConfig, Strategy, LoopState } from './types.js';
 
@@ -43,7 +44,7 @@ program
   .option('-w, --workspace <path>', 'Path to the workspace directory', process.cwd())
   .requiredOption('-p, --prompt <text>', 'Task prompt to execute')
   .option('-d, --dump <dir>', 'Directory to store dump data')
-  .option('-a, --api-url <url>', 'REST API base URL', process.env['AH_API_URL'] || 'http://localhost:8080/api/v1')
+  .option('-a, --api-url <url>', 'REST API base URL', defaultApiBaseUrl())
   .option('-s, --status-file <path>', 'Path to status.org file')
   .requiredOption(
     '--strategy <strategy>',
@@ -233,7 +234,7 @@ async function runCommand(options: RunOptions): Promise<void> {
     sessionTimeoutMs: parseInt(options.timeout, 10),
     workingCopyMode: options.workingCopyMode as LoopConfig['workingCopyMode'],
     parallelReviews: options.parallelReviews ?? false,
-    acpAgentCmd: options.acpAgentCmd,
+    acpAgentCmd: options.acpAgentCmd ?? defaultAcpAgentCmd(),
     llmProvider,
     parentSessionId: options.parentSessionId,
   };

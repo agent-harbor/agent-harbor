@@ -12,3 +12,4 @@ pub mod orchestrator;
 pub mod presence_tracker;
 pub mod process_orchestrator;
 pub mod scenario_fixture;
+pub mod test_prereqs;

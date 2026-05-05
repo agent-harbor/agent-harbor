@@ -434,19 +434,9 @@ impl AgentExecutor {
                 cmd_parts.push("--headless".to_string());
             }
 
-            // Pass sockets exactly once to avoid duplicate CLI args.
-            // ACP agents forward sockets internally; recorder only needs the task-manager socket.
-            // Native agents rely on recorder forwarding, so include both sockets.
-            let is_acp = agent_type.eq_ignore_ascii_case("acp");
             if let Some(socket_name) = task_manager_socket_path {
                 cmd_parts.push("--task-manager-socket".to_string());
                 cmd_parts.push(socket_name.to_string());
-            }
-            if !is_acp {
-                if let Some(session_sock) = session_socket_path {
-                    cmd_parts.push("--session-socket".to_string());
-                    cmd_parts.push(session_sock.to_string_lossy().to_string());
-                }
             }
 
             // Add --out-file parameter with the default recordings path only when persistence is requested
@@ -1005,6 +995,7 @@ impl AgentExecutor {
 
             let mut cmd = Command::new(&command_args[0]);
             cmd.args(&command_args[1..]);
+            cmd.kill_on_drop(true);
 
             // Set additional environment variables for the spawned process
             for (key, value) in env_vars {
@@ -1043,6 +1034,32 @@ impl AgentExecutor {
 mod tests {
     use super::*;
     use ah_rest_api_contract::{SandboxConfig, SandboxLimits, SandboxMode};
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct RestoreEnv {
+        key: &'static str,
+        value: Option<std::ffi::OsString>,
+    }
+
+    impl RestoreEnv {
+        fn set_path(key: &'static str, value: &Path) -> Self {
+            let old = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self { key, value: old }
+        }
+    }
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            if let Some(value) = &self.value {
+                std::env::set_var(self.key, value);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1051,6 +1068,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         use tempfile::TempDir;
 
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
         let temp = TempDir::new().expect("tempdir");
         let bin_dir = temp.path().join("bin");
         fs::create_dir_all(&bin_dir).expect("create bin dir");
@@ -1099,6 +1117,106 @@ mod tests {
             args.windows(2).any(|w| w == ["--model", "gpt-5.2-codex/xhigh"]),
             "expected --model gpt-5.2-codex/xhigh, got args={args:?}"
         );
+    }
+
+    fn create_fake_ah(temp: &tempfile::TempDir) -> PathBuf {
+        let ah_path = temp.path().join(if cfg!(windows) { "ah.exe" } else { "ah" });
+        std::fs::write(&ah_path, b"#!/bin/sh\nexit 0\n").expect("write fake ah");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&ah_path).expect("metadata").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&ah_path, perms).expect("chmod fake ah");
+        }
+        ah_path
+    }
+
+    fn assert_arg_count(args: &[String], arg: &str, expected: usize) {
+        assert_eq!(
+            args.iter().filter(|value| value.as_str() == arg).count(),
+            expected,
+            "expected {arg} to appear {expected} time(s), got args={args:?}"
+        );
+    }
+
+    #[test]
+    fn recording_command_includes_session_socket_once_for_native_agents() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let session_socket = temp.path().join("session.sock");
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "opencode",
+                "model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                true,
+                false,
+                Some("/tmp/task-manager.sock"),
+                Some(&session_socket),
+                true,
+            )
+            .expect("command args");
+
+        assert!(args.iter().any(|arg| arg == "--passthrough"));
+        assert_arg_count(&args, "--session-socket", 1);
+        assert_arg_count(&args, "--task-manager-socket", 1);
+        assert!(
+            args.windows(2).any(|w| w[0] == "--session-socket"
+                && w[1].as_str() == session_socket.to_string_lossy().as_ref()),
+            "session socket path missing from args={args:?}"
+        );
+    }
+
+    #[test]
+    fn recording_command_includes_session_socket_once_for_acp_agents() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let session_socket = temp.path().join("session.sock");
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "acp",
+                "model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                true,
+                false,
+                Some("/tmp/task-manager.sock"),
+                Some(&session_socket),
+                true,
+            )
+            .expect("command args");
+
+        assert!(args.iter().any(|arg| arg == "--passthrough"));
+        assert_arg_count(&args, "--session-socket", 1);
+        assert_arg_count(&args, "--task-manager-socket", 1);
     }
 
     /// Test that `resolve_exe_path` returns the canonical path for a valid file.

@@ -26,6 +26,7 @@
 //!          Historical SSE stream replays events from AHR → verify counts match
 //! ```
 
+use ah_rest_api_contract::{SessionEvent, SessionStatus};
 use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -37,6 +38,7 @@ use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use tracing::{debug, info};
 use unified_e2e::process_orchestrator::ProxyHandle;
+use unified_e2e::test_prereqs::{ensure_mock_agent_binary, find_loop_driver_script};
 
 // =============================================================================
 // Prerequisite helpers (same as ultimate_e2e)
@@ -48,32 +50,6 @@ fn fixture_dir() -> PathBuf {
 
 fn find_multi_phase_scenario() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/multi-phase-loop.yaml")
-}
-
-fn find_mock_agent_binary() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent()?.parent()?;
-    let debug_bin = repo_root.join("target/debug/mock-agent");
-    if debug_bin.exists() {
-        return Some(debug_bin);
-    }
-    which::which("mock-agent").ok()
-}
-
-fn find_loop_driver_script() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
-    let candidate = repo_root.join("packages/loop-driver/dist/cli.js");
-    if candidate.exists() {
-        return Some(candidate);
-    }
-    None
 }
 
 // =============================================================================
@@ -123,6 +99,14 @@ fn sse_data_line_count(body: &str) -> usize {
     body.lines().filter(|l| l.starts_with("data: ")).count()
 }
 
+fn session_poll_signature(session_ids: &[String], event_counts: &HashMap<String, usize>) -> String {
+    let mut ids = session_ids.to_vec();
+    ids.sort();
+    let mut counts: Vec<_> = event_counts.iter().map(|(id, count)| (id.clone(), *count)).collect();
+    counts.sort_by(|a, b| a.0.cmp(&b.0));
+    format!("{ids:?}:{counts:?}")
+}
+
 // =============================================================================
 // Recording / Replay helpers
 // =============================================================================
@@ -157,7 +141,7 @@ async fn start_replay_server(
         ..Default::default()
     };
 
-    let deps = DefaultServerDependencies::new(config.clone())
+    let deps = DefaultServerDependencies::new_read_only(config.clone())
         .await
         .context("Failed to create server dependencies for replay")?;
 
@@ -271,10 +255,10 @@ async fn test_recording_replay_pipeline() {
         fixture_path.display()
     );
 
-    let mock_agent_binary =
-        find_mock_agent_binary().expect("mock-agent binary not found (cargo build -p mock-agent)");
+    let mock_agent_binary = ensure_mock_agent_binary()
+        .expect("mock-agent binary should be available or buildable from source");
     let loop_driver_path =
-        find_loop_driver_script().expect("Loop driver not found (just build-loop-driver)");
+        find_loop_driver_script().expect("loop-driver script should be built for E2E tests");
 
     std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path);
 
@@ -406,18 +390,22 @@ async fn test_recording_replay_pipeline() {
     // Poll for sessions and DEVELOPMENT_COMPLETE.
     tokio::time::sleep(Duration::from_secs(5)).await;
 
+    const MIN_EXPECTED_SESSIONS: usize = 5;
+    const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut found_development_complete = false;
     let mut session_ids: Vec<String> = Vec::new();
     let mut session_event_counts: HashMap<String, usize> = HashMap::new();
+    let mut last_poll_signature: Option<String> = None;
+    let mut stable_since: Option<Instant> = None;
 
-    while Instant::now() < deadline && !found_development_complete {
+    while Instant::now() < deadline {
         if let Ok(resp) = http.get(format!("{}/sessions", api_url)).send().await {
             if let Ok(body) = resp.json::<serde_json::Value>().await {
                 if let Some(items) = body["items"].as_array() {
                     for item in items {
                         if let Some(id) = item["id"].as_str() {
-                            if !session_ids.contains(&id.to_string()) {
+                            if !session_ids.iter().any(|seen| seen == id) {
                                 info!("Phase 1: Discovered session: {}", id);
                                 session_ids.push(id.to_string());
                             }
@@ -439,10 +427,28 @@ async fn test_recording_replay_pipeline() {
             }
         }
 
-        if !found_development_complete {
+        let enough_sessions = session_ids.len() >= MIN_EXPECTED_SESSIONS;
+        let signature = session_poll_signature(&session_ids, &session_event_counts);
+        if found_development_complete && enough_sessions {
+            if last_poll_signature.as_deref() == Some(signature.as_str()) {
+                let stable_from = stable_since.get_or_insert_with(Instant::now);
+                if stable_from.elapsed() >= SESSION_QUIET_PERIOD {
+                    break;
+                }
+            } else {
+                stable_since = Some(Instant::now());
+            }
+        } else {
+            stable_since = None;
+        }
+        last_poll_signature = Some(signature);
+
+        if !(found_development_complete && enough_sessions) || stable_since.is_some() {
             info!(
-                "Phase 1: Polling... sessions={}, remaining={:.0}s",
+                "Phase 1: Polling... sessions={}, development_complete={}, stable_for_ms={}, remaining={:.0}s",
                 session_ids.len(),
+                found_development_complete,
+                stable_since.map(|since| since.elapsed().as_millis()).unwrap_or(0),
                 (deadline - Instant::now()).as_secs_f64()
             );
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -450,7 +456,7 @@ async fn test_recording_replay_pipeline() {
     }
 
     assert!(
-        session_ids.len() >= 5,
+        session_ids.len() >= MIN_EXPECTED_SESSIONS,
         "Expected at least 5 sessions (manager + planning + impl + coordinator + reviewer/supervisor), got {}",
         session_ids.len()
     );
@@ -476,6 +482,26 @@ async fn test_recording_replay_pipeline() {
         recorded_counts.insert(sid.clone(), count);
         info!("Phase 1: session {} has {} SSE data lines", sid, count);
     }
+
+    // Stop every discovered session before tearing the server down. The replay
+    // test intentionally records a bounded slice of the pipeline; it must still
+    // terminate queued and running sessions deterministically so the test runner
+    // does not leak async tasks or subprocesses. The AHR file, not this sampled
+    // SSE count, is the ground truth for Phase 2 and replay assertions.
+    for sid in &session_ids {
+        let resp = http
+            .post(format!("{}/sessions/{}/stop", api_url, sid))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("POST /sessions/{sid}/stop failed to send: {e}"));
+        assert!(
+            resp.status().is_success(),
+            "POST /sessions/{}/stop returned {}",
+            sid,
+            resp.status()
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
 
     info!(
         "Phase 1 complete: {} sessions, {} total events, DEVELOPMENT_COMPLETE found",
@@ -522,55 +548,88 @@ async fn test_recording_replay_pipeline() {
         recordings_dir.display()
     );
 
-    // Verify per-session AHR files — every session that received events should
-    // have an AHR file with meaningful content.
+    // Verify per-session AHR files. Every discovered session has at least the
+    // queued status event in its SSE history; recording must persist that event
+    // too. Phase 1 stops every discovered session before shutdown, so every AHR
+    // file must also contain a terminal status at verification time.
     let mut sessions_with_ahr = 0;
     let mut ahr_event_counts: HashMap<String, usize> = HashMap::new();
     for sid in &session_ids {
         let events_ahr = ah_rest_server::ahr_events::events_ahr_path(&recordings_dir, sid);
-        if events_ahr.exists() {
-            sessions_with_ahr += 1;
-            let ahr_size = std::fs::metadata(&events_ahr).map(|m| m.len()).unwrap_or(0);
+        let recorded_count = recorded_counts.get(sid).copied().unwrap_or(0);
+        assert!(
+            recorded_count > 0,
+            "Session {} was listed by the server but had no SSE history",
+            sid
+        );
+        assert!(
+            events_ahr.exists(),
+            "Session {} had {} SSE events but no persisted AHR file at {}",
+            sid,
+            recorded_count,
+            events_ahr.display()
+        );
 
-            match ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr) {
-                Ok(events) => {
-                    let ahr_count = events.len();
-                    ahr_event_counts.insert(sid.clone(), ahr_count);
+        sessions_with_ahr += 1;
+        let ahr_size = std::fs::metadata(&events_ahr).map(|m| m.len()).unwrap_or(0);
+        let events = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
+            .unwrap_or_else(|e| panic!("Phase 2: Failed to read AHR for session {sid}: {e}"));
+        let ahr_count = events.len();
+        ahr_event_counts.insert(sid.clone(), ahr_count);
 
-                    // Count event types in AHR for diagnostics.
-                    let mut type_counts: HashMap<String, usize> = HashMap::new();
-                    for evt in &events {
-                        let t = serde_json::to_value(evt)
-                            .ok()
-                            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from))
-                            .unwrap_or_else(|| "unknown".to_string());
-                        *type_counts.entry(t).or_default() += 1;
-                    }
-
-                    info!(
-                        "Phase 2: session {} AHR: {} bytes, {} events {:?}",
-                        sid, ahr_size, ahr_count, type_counts
-                    );
-
-                    // Every AHR file with events should have at least 2 events
-                    // (typically a status + at least one content event).
-                    assert!(
-                        ahr_count >= 2,
-                        "Session {} AHR should have >= 2 events, got {}",
-                        sid,
-                        ahr_count
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("Phase 2: Failed to read AHR for session {}: {}", sid, e);
-                }
-            }
-        } else {
-            info!(
-                "Phase 2: No AHR file for session {} (may be expected for short sessions)",
-                sid
-            );
+        // Count event types in AHR for diagnostics.
+        let mut type_counts: HashMap<String, usize> = HashMap::new();
+        for evt in &events {
+            let t = serde_json::to_value(evt)
+                .ok()
+                .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(String::from))
+                .unwrap_or_else(|| "unknown".to_string());
+            *type_counts.entry(t).or_default() += 1;
         }
+
+        info!(
+            "Phase 2: session {} AHR: {} bytes, {} events {:?}",
+            sid, ahr_size, ahr_count, type_counts
+        );
+
+        assert!(
+            ahr_count >= recorded_count,
+            "Session {} AHR should contain at least the {} events observed via SSE before stop, got {}",
+            sid,
+            recorded_count,
+            ahr_count
+        );
+        assert!(
+            ahr_count >= 2,
+            "Session {} should have at least queued and terminal status events after stop, got {}",
+            sid,
+            ahr_count
+        );
+        assert!(
+            matches!(
+                events.first(),
+                Some(SessionEvent::Status(status)) if status.status == SessionStatus::Queued
+            ),
+            "Session {} AHR should start with the queued status event, got {:?}",
+            sid,
+            events.first()
+        );
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                SessionEvent::Status(status)
+                    if matches!(
+                        status.status,
+                        SessionStatus::Completed
+                            | SessionStatus::Failed
+                            | SessionStatus::Cancelled
+                            | SessionStatus::Stopped
+                    )
+            )),
+            "Session {} AHR should contain a terminal status after stop, got {:?}",
+            sid,
+            events
+        );
     }
     info!(
         "Phase 2: {}/{} sessions have AHR files",
@@ -578,12 +637,11 @@ async fn test_recording_replay_pipeline() {
         session_ids.len()
     );
 
-    // At least 80% of sessions should have AHR files — sessions that received
-    // events must have them persisted.
     let ahr_pct = (sessions_with_ahr as f64 / session_ids.len() as f64) * 100.0;
-    assert!(
-        ahr_pct >= 80.0,
-        "At least 80% of sessions should have AHR files: {}/{} ({:.0}%)",
+    assert_eq!(
+        sessions_with_ahr,
+        session_ids.len(),
+        "Every discovered session should have an AHR file: {}/{} ({:.0}%)",
         sessions_with_ahr,
         session_ids.len(),
         ahr_pct
@@ -684,7 +742,17 @@ async fn test_recording_replay_pipeline() {
             continue;
         }
 
-        let ahr_count = ahr_event_counts.get(sid).copied().unwrap_or(0);
+        let ahr_count = ah_rest_server::ahr_events::reconstruct_session_events(&events_ahr)
+            .map(|events| events.len())
+            .unwrap_or_else(|e| {
+                panic!(
+                    "Phase 3: failed to reconstruct AHR for session {} from {}: {}",
+                    sid,
+                    events_ahr.display(),
+                    e
+                )
+            });
+        ahr_event_counts.insert(sid.clone(), ahr_count);
 
         let resp = http
             .get(format!(
@@ -893,35 +961,23 @@ async fn test_extended_pipeline_recording() {
 
     // Prerequisites
     let scenario_path = find_extended_pipeline_scenario();
-    if !scenario_path.exists() {
-        info!(
-            "SKIP: extended-pipeline.yaml not found at {}",
-            scenario_path.display()
-        );
-        return;
-    }
+    assert!(
+        scenario_path.exists(),
+        "extended-pipeline.yaml not found at {}",
+        scenario_path.display()
+    );
 
     let fixture_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/seeded-workspace");
-    if !fixture_path.exists() {
-        info!("SKIP: fixture not found");
-        return;
-    }
+    assert!(
+        fixture_path.exists(),
+        "fixture not found at {}",
+        fixture_path.display()
+    );
 
-    let mock_agent_binary = match find_mock_agent_binary() {
-        Some(b) => b,
-        None => {
-            info!("SKIP: mock-agent not found");
-            return;
-        }
-    };
-
-    let loop_driver_path = match find_loop_driver_script() {
-        Some(p) => p,
-        None => {
-            info!("SKIP: loop driver not found");
-            return;
-        }
-    };
+    let mock_agent_binary = ensure_mock_agent_binary()
+        .expect("mock-agent binary should be available or buildable from source");
+    let loop_driver_path =
+        find_loop_driver_script().expect("loop-driver script should be built for E2E tests");
 
     std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path);
 

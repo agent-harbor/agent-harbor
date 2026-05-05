@@ -825,15 +825,19 @@ impl TaskExecutor {
             Vec::new()
         };
 
+        let mut env_vars: Vec<(String, String)> = Vec::new();
+
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
         //   --acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"
         if let Some(ref acp_cmd) = internal_session.session.agent.acp_stdio_launch_command {
+            let acp_cmd_string = acp_cmd.to_command_string();
             extra_cli_args.push("--acp-agent-cmd".to_string());
-            extra_cli_args.push(acp_cmd.to_command_string());
+            extra_cli_args.push(acp_cmd_string.clone());
+            env_vars.push(("AH_ACP_AGENT_CMD".to_string(), acp_cmd_string.clone()));
             debug!(
                 session_id = %session_id,
-                acp_cmd = %acp_cmd.to_command_string(),
+                acp_cmd = %acp_cmd_string,
                 "Using ACP stdio launch command from agent config"
             );
         }
@@ -853,7 +857,6 @@ impl TaskExecutor {
         // The CommandTraceBridge listens on a Unix socket for command execution events
         // from the shim (LD_PRELOAD/DYLD_INSERT_LIBRARIES) and forwards them as
         // SessionEvents to SSE clients.
-        let mut env_vars: Vec<(String, String)> = Vec::new();
         if self.enable_command_tracing {
             match self.start_command_trace_bridge(session_id).await {
                 Ok(socket_path) => {
@@ -1560,15 +1563,24 @@ impl TaskExecutor {
 
     /// Stop a running task
     pub async fn stop_task(&self, session_id: &str) -> Result<()> {
-        // TODO: Implement proper process termination
-        // For now, just mark as stopping
-        if let Some(mut internal_session) = self.session_store.get_session(session_id).await? {
-            internal_session.session.status = SessionStatus::Stopping;
-            self.session_store.update_session(session_id, &internal_session).await?;
+        if let Some(handle) = self.running_tasks.write().await.remove(session_id) {
+            handle.abort();
         }
 
-        // Remove from running tasks if present
-        self.running_tasks.write().await.remove(session_id);
+        if let Some(mut internal_session) = self.session_store.get_session(session_id).await? {
+            if !matches!(
+                internal_session.session.status,
+                SessionStatus::Completed
+                    | SessionStatus::Failed
+                    | SessionStatus::Cancelled
+                    | SessionStatus::Stopped
+            ) {
+                internal_session.session.status = SessionStatus::Stopped;
+                internal_session.session.ended_at = Some(chrono::Utc::now());
+                self.session_store.update_session(session_id, &internal_session).await?;
+            }
+        }
+
         self.cleanup_session_socket(session_id).await;
 
         // Clean up command trace bridge if it exists
@@ -2777,9 +2789,10 @@ fn should_update_timeline(core_event: &ah_core::task_manager::SessionEvent) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::InMemorySessionStore;
+    use crate::models::{DatabaseSessionStore, InMemorySessionStore};
     use ah_core::task_manager_ipc::connect as ipc_connect;
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+    use ah_local_db::Database;
     use ah_rest_api_contract::{
         CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     };
@@ -2787,6 +2800,7 @@ mod tests {
     use std::time::Duration;
     use tempfile;
     use tokio::io::AsyncWriteExt;
+    use tokio::sync::oneshot;
     use tokio::time::timeout;
 
     /// Verifies recorder session events are persisted to store and broadcast.
@@ -2882,6 +2896,87 @@ mod tests {
             ),
             "log event from recorder should be stored and broadcast"
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stop_task_aborts_running_handle_and_marks_session_stopped() -> anyhow::Result<()> {
+        let db = Arc::new(Database::open_in_memory().await?);
+        let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+        let request = CreateTaskRequest {
+            tenant_id: None,
+            project_id: None,
+            prompt: "verify stop task".into(),
+            repo: RepoConfig {
+                mode: RepoMode::None,
+                url: None,
+                branch: None,
+                commit: None,
+            },
+            runtime: RuntimeConfig {
+                runtime_type: RuntimeType::Local,
+                devcontainer_path: None,
+                resources: None,
+            },
+            workspace: None,
+            workspace_path: None,
+            working_copy_mode: None,
+            sandbox: None,
+            agents: vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Claude,
+                    version: "latest".into(),
+                },
+                model: "sonnet".into(),
+                count: 1,
+                settings: HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }],
+            llm_provider: None,
+            statistics: None,
+            delivery: None,
+            output: ah_rest_api_contract::OutputConfig::default(),
+            task_executor: None,
+            labels: HashMap::new(),
+            webhooks: vec![],
+            fleet: None,
+            from_snapshot: None,
+            context_files: None,
+            with_desktop: None,
+            allow_desktop_sharing: false,
+            parent_session_id: None,
+        };
+        let session_id = store.create_session(&request).await?.pop().unwrap();
+        let executor = TaskExecutor::new(Arc::clone(&db), Arc::clone(&store), None);
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let handle = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await?;
+        executor.running_tasks.write().await.insert(session_id.clone(), handle);
+
+        executor.stop_task(&session_id).await?;
+
+        assert!(
+            !executor.running_tasks.read().await.contains_key(&session_id),
+            "stop_task should remove the running task handle"
+        );
+        let session = store
+            .get_session(&session_id)
+            .await?
+            .expect("session should remain persisted after stop");
+        assert_eq!(session.session.status, SessionStatus::Stopped);
+        let events = store.get_session_events(&session_id).await?;
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionEvent::Status(status) if status.status == SessionStatus::Stopped)),
+            "stop_task should persist a terminal stopped status event: {events:?}"
+        );
+
         Ok(())
     }
     fn make_request() -> CreateTaskRequest {

@@ -38,6 +38,7 @@ use unified_e2e::orchestrator::process_timeline;
 use unified_e2e::presence_tracker::PresenceTracker;
 use unified_e2e::process_orchestrator::UltimateTestOrchestrator;
 use unified_e2e::scenario_fixture::UNIFIED_SCENARIO;
+use unified_e2e::test_prereqs::{ensure_mock_agent_binary, find_loop_driver_script};
 
 // =============================================================================
 // Prerequisite helpers
@@ -49,32 +50,6 @@ fn fixture_dir() -> PathBuf {
 
 fn find_multi_phase_scenario() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/multi-phase-loop.yaml")
-}
-
-fn find_mock_agent_binary() -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent()?.parent()?;
-    let debug_bin = repo_root.join("target/debug/mock-agent");
-    if debug_bin.exists() {
-        return Some(debug_bin);
-    }
-    which::which("mock-agent").ok()
-}
-
-fn find_loop_driver_script() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("AH_LOOP_DRIVER_SCRIPT") {
-        let p = PathBuf::from(&path);
-        if p.exists() {
-            return Some(p);
-        }
-    }
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir.parent().and_then(|p| p.parent()).unwrap_or(&manifest_dir);
-    let candidate = repo_root.join("packages/loop-driver/dist/cli.js");
-    if candidate.exists() {
-        return Some(candidate);
-    }
-    None
 }
 
 // =============================================================================
@@ -187,10 +162,10 @@ async fn test_ultimate_e2e() {
         fixture_path.display()
     );
 
-    let mock_agent_binary =
-        find_mock_agent_binary().expect("mock-agent binary not found (cargo build -p mock-agent)");
+    let mock_agent_binary = ensure_mock_agent_binary()
+        .expect("mock-agent binary should be available or buildable from source");
     let loop_driver_path =
-        find_loop_driver_script().expect("Loop driver not found (just build-loop-driver)");
+        find_loop_driver_script().expect("loop-driver script should be built for E2E tests");
 
     std::env::set_var("AH_LOOP_DRIVER_SCRIPT", &loop_driver_path);
 
