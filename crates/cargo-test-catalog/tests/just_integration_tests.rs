@@ -85,6 +85,106 @@ fn just_is_available() -> bool {
     Command::new("just").arg("--version").output().is_ok()
 }
 
+/// Evaluate a Justfile variable from the workspace root.
+fn just_evaluate(workspace_root: &Path, variable: &str) -> anyhow::Result<String> {
+    let output = Command::new("just")
+        .arg("--evaluate")
+        .arg(variable)
+        .current_dir(workspace_root)
+        .output()?;
+
+    if !output.status.success() {
+        anyhow::bail!(
+            "just --evaluate {variable} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+}
+
+/// Check whether a whitespace-tokenized cargo flag list contains `-p <package>`.
+fn includes_package_flag(flags: &str, package: &str) -> bool {
+    flags
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0] == "-p" && pair[1] == package)
+}
+
+/// Verifies that TUI helper programs required by workspace tests are present in
+/// the shared Rust test-binary build list.
+#[test]
+fn just_build_rust_test_binaries_includes_required_tui_helpers() -> anyhow::Result<()> {
+    let tmp = TempDir::new()?;
+    let log = unique_log(&tmp, "just-build-rust-test-binaries-tui-helpers");
+
+    append_to_log(
+        &log,
+        "Testing build-rust-test-binaries includes required TUI helper packages...",
+    )?;
+
+    if !just_is_available() {
+        append_to_log(&log, "ERROR: just command not available")?;
+        panic_with_log("just command is required for this regression test", &log);
+    }
+
+    let workspace_root = match find_workspace_root() {
+        Ok(root) => root,
+        Err(e) => {
+            append_to_log(&log, &format!("ERROR: Could not find workspace root: {e}"))?;
+            panic_with_log("workspace root is required for this regression test", &log);
+        }
+    };
+
+    let shared_flags = just_evaluate(&workspace_root, "CARGO_BUILD_RUST_TEST_BINARIES")?;
+    append_to_log(
+        &log,
+        &format!("CARGO_BUILD_RUST_TEST_BINARIES={shared_flags}"),
+    )?;
+
+    for package in ["mock-tui-dashboard", "mock-session-viewer"] {
+        let expected_flag = format!("-p {package}");
+        if !includes_package_flag(&shared_flags, package) {
+            append_to_log(
+                &log,
+                &format!("ERROR: missing expected package flag {expected_flag}"),
+            )?;
+            panic_with_log(
+                &format!("build-rust-test-binaries does not include {expected_flag}"),
+                &log,
+            );
+        }
+    }
+
+    let platform_flags = just_evaluate(&workspace_root, "CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM")?;
+    append_to_log(
+        &log,
+        &format!("CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM={platform_flags}"),
+    )?;
+
+    for package in ["mock-tui-dashboard", "mock-session-viewer"] {
+        let expected_flag = format!("-p {package}");
+        if !includes_package_flag(&platform_flags, package) {
+            append_to_log(
+                &log,
+                &format!("ERROR: platform build flags omit {expected_flag}"),
+            )?;
+            panic_with_log(
+                &format!("platform build-rust-test-binaries flags omit {expected_flag}"),
+                &log,
+            );
+        }
+    }
+
+    append_to_log(
+        &log,
+        "just_build_rust_test_binaries_includes_required_tui_helpers: PASSED",
+    )?;
+
+    Ok(())
+}
+
 // =============================================================================
 // E2E Tests for just lint-test-catalog
 // =============================================================================
