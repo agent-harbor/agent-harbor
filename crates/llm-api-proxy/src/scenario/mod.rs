@@ -185,49 +185,105 @@ fn extract_system_prompt_from_request(request: &ProxyRequest) -> Option<String> 
     None
 }
 
-fn extract_prompt_from_request(request: &ProxyRequest) -> Option<String> {
+fn extract_prompt_candidates_from_request(request: &ProxyRequest) -> Vec<String> {
     if let Some(prompt) = request.headers.get("x-scenario-prompt") {
-        return Some(prompt.clone());
+        return vec![prompt.clone()];
     }
-    extract_prompt_from_payload(&request.payload)
+    extract_prompt_candidates_from_payload(&request.payload)
 }
 
-fn extract_prompt_from_payload(payload: &JsonValue) -> Option<String> {
+fn extract_prompt_candidates_from_payload(payload: &JsonValue) -> Vec<String> {
     if let Some(value) = payload.get("initialPrompt").and_then(|v| v.as_str()) {
-        return Some(value.to_string());
+        return vec![value.to_string()];
     }
     if let Some(value) = payload.get("prompt").and_then(|v| v.as_str()) {
-        return Some(value.to_string());
+        return vec![value.to_string()];
     }
     if let Some(messages) = payload.get("messages").and_then(|v| v.as_array()) {
         for message in messages.iter().rev() {
             if message.get("role").and_then(|role| role.as_str()) == Some("user") {
                 if let Some(content) = message.get("content") {
-                    if let Some(text) = extract_text_from_content(content) {
-                        return Some(text);
-                    }
+                    return extract_prompt_candidates_from_content(content);
                 }
             }
         }
     }
-    None
+    Vec::new()
 }
 
 fn extract_text_from_content(content: &JsonValue) -> Option<String> {
-    if let Some(text) = content.as_str() {
-        return Some(text.to_string());
+    join_nonempty_text_parts(extract_text_parts_from_content(content))
+}
+
+fn extract_prompt_candidates_from_content(content: &JsonValue) -> Vec<String> {
+    let parts = extract_text_parts_from_content(content);
+    let mut candidates = Vec::new();
+    for part in &parts {
+        push_unique_nonempty(&mut candidates, part.clone());
     }
-    if let Some(parts) = content.as_array() {
-        for part in parts {
-            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
-                return Some(text.to_string());
-            }
-            if let Some(value) = part.get("content").and_then(|t| t.as_str()) {
-                return Some(value.to_string());
-            }
+    if parts.len() > 1 {
+        if let Some(joined) = join_nonempty_text_parts(parts) {
+            push_unique_nonempty(&mut candidates, joined);
         }
     }
-    None
+    candidates
+}
+
+fn join_nonempty_text_parts(parts: Vec<String>) -> Option<String> {
+    let text = parts
+        .into_iter()
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn push_unique_nonempty(candidates: &mut Vec<String>, value: String) {
+    if value.trim().is_empty() || candidates.iter().any(|candidate| candidate == &value) {
+        return;
+    }
+    candidates.push(value);
+}
+
+fn extract_text_parts_from_content(content: &JsonValue) -> Vec<String> {
+    if let Some(text) = content.as_str() {
+        return vec![text.to_string()];
+    }
+    if let Some(parts) = content.as_array() {
+        let mut texts = Vec::new();
+        for part in parts {
+            if let Some(text) = part.get("text").and_then(|t| t.as_str()) {
+                texts.push(text.to_string());
+                continue;
+            }
+            if let Some(value) = part.get("content").and_then(|t| t.as_str()) {
+                texts.push(value.to_string());
+            }
+        }
+        return texts;
+    }
+    Vec::new()
+}
+
+fn user_input_text_matches(actual: &str, expected: &str) -> bool {
+    if expected.trim().is_empty() {
+        return false;
+    }
+    if actual.contains(expected) {
+        return true;
+    }
+
+    let normalized_actual = normalize_user_input_text(actual);
+    let normalized_expected = normalize_user_input_text(expected);
+    !normalized_expected.is_empty() && normalized_actual.contains(&normalized_expected)
+}
+
+fn normalize_user_input_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl ScenarioPlayer {
@@ -954,7 +1010,8 @@ impl ScenarioPlayer {
         }
 
         // 3. Initial prompt content matching against known role prompt prefixes
-        if let Some(prompt) = extract_prompt_from_request(request) {
+        let prompt_candidates = extract_prompt_candidates_from_request(request);
+        for prompt in &prompt_candidates {
             let role_prefixes = [
                 ("startup", "You are the Start-Up Agent"),
                 ("manager_agent", "You are the Start-Up Agent"),
@@ -975,7 +1032,6 @@ impl ScenarioPlayer {
         if let Some(ref server) = scenario.server {
             if let Some(ref roles) = server.roles {
                 let system_prompt = extract_system_prompt_from_request(request);
-                let user_prompt = extract_prompt_from_request(request);
 
                 for (role_name, role_config) in roles {
                     if let Some(ref contains) = role_config.prompt_contains {
@@ -985,8 +1041,8 @@ impl ScenarioPlayer {
                                 return Some(role_name.clone());
                             }
                         }
-                        if let Some(ref usr) = user_prompt {
-                            if usr.contains(contains.as_str()) {
+                        for user_prompt in &prompt_candidates {
+                            if user_prompt.contains(contains.as_str()) {
                                 return Some(role_name.clone());
                             }
                         }
@@ -1016,10 +1072,22 @@ impl ScenarioPlayer {
             });
         }
 
-        if let Some(prompt) = extract_prompt_from_request(request) {
+        let prompt_candidates = extract_prompt_candidates_from_request(request);
+        if !prompt_candidates.is_empty() {
             let matcher = ScenarioMatcher::new(&self.scenarios);
-            if let Some(matched) = matcher.best_match(&prompt) {
-                return Ok(matched.scenario);
+            let mut best_distance = usize::MAX;
+            let mut best_scenario = None;
+            for prompt in &prompt_candidates {
+                let Some(matched) = matcher.best_match(prompt) else {
+                    continue;
+                };
+                if matched.distance < best_distance {
+                    best_distance = matched.distance;
+                    best_scenario = Some(matched.scenario);
+                }
+            }
+            if let Some(scenario) = best_scenario {
+                return Ok(scenario);
             }
         }
 
@@ -1606,27 +1674,9 @@ impl ScenarioSession {
             message: "User message missing content field".to_string(),
         })?;
 
-        match content {
-            serde_json::Value::String(text) => Ok(text.clone()),
-            serde_json::Value::Array(blocks) => {
-                // Handle array content (e.g., Anthropic format or Responses API format)
-                let mut text_parts = Vec::new();
-                for block in blocks {
-                    // Try "text" first (Chat Completions), then check for "input_text" type (Responses API)
-                    if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                        text_parts.push(text.to_string());
-                    } else if block.get("type").and_then(|t| t.as_str()) == Some("input_text") {
-                        if let Some(text) = block.get("text").and_then(|t| t.as_str()) {
-                            text_parts.push(text.to_string());
-                        }
-                    }
-                }
-                Ok(text_parts.join("\n"))
-            }
-            _ => Err(Error::Scenario {
-                message: "Unsupported content format in user message".to_string(),
-            }),
-        }
+        extract_text_from_content(content).ok_or_else(|| Error::Scenario {
+            message: "Unsupported content format in user message".to_string(),
+        })
     }
 
     /// Extract tool result content from the last tool message
@@ -1867,7 +1917,7 @@ impl ScenarioSession {
     fn user_input_entries_match(&self, entries: &[UserInputEntry], actual_content: &str) -> bool {
         entries.iter().any(|entry| {
             extract_prompt_from_input_content(&entry.input)
-                .map(|prompt| actual_content.contains(&prompt))
+                .map(|prompt| user_input_text_matches(actual_content, &prompt))
                 .unwrap_or(false)
         })
     }
@@ -2202,23 +2252,7 @@ impl ScenarioSession {
     }
 
     fn extract_all_text_from_content(content: &JsonValue) -> String {
-        if let Some(text) = content.as_str() {
-            return text.to_string();
-        }
-
-        let Some(parts) = content.as_array() else {
-            return String::new();
-        };
-
-        parts
-            .iter()
-            .filter_map(|part| {
-                part.get("text")
-                    .and_then(|text| text.as_str())
-                    .or_else(|| part.get("content").and_then(|text| text.as_str()))
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        extract_text_from_content(content).unwrap_or_default()
     }
 
     fn classify_instruction_role_utility(
@@ -2812,6 +2846,11 @@ impl ScenarioSession {
         thinking_steps: Vec<ThinkingStep>,
     ) -> Result<ProxyResponse> {
         let mut content = Vec::new();
+        let stop_reason = if tool_calls.is_empty() {
+            "end_turn"
+        } else {
+            "tool_use"
+        };
 
         for step in thinking_steps {
             content.push(serde_json::json!({
@@ -2844,7 +2883,7 @@ impl ScenarioSession {
             "role": "assistant",
             "model": "claude-3-5-sonnet-20241022",
             "content": content,
-            "stop_reason": "end_turn",
+            "stop_reason": stop_reason,
             "stop_sequence": null,
             "usage": {
                 "input_tokens": 100,
@@ -3014,6 +3053,12 @@ impl ScenarioSession {
 
         match client_format {
             crate::converters::ApiFormat::Anthropic => {
+                let stop_reason = if tool_calls.is_empty() {
+                    "end_turn"
+                } else {
+                    "tool_use"
+                };
+
                 // Generate message_start
                 let message_start = serde_json::json!({
                     "type": "message_start",
@@ -3181,7 +3226,7 @@ impl ScenarioSession {
                 let message_delta = serde_json::json!({
                     "type": "message_delta",
                     "delta": {
-                        "stop_reason": "end_turn",
+                        "stop_reason": stop_reason,
                         "usage": {
                             "output_tokens": 150
                         }
@@ -3762,6 +3807,39 @@ timeline:
         serde_yaml::from_str(yaml).expect("parse scenario YAML")
     }
 
+    const CLAUDE_MULTI_BLOCK_PROMPT: &str = "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent.";
+
+    fn claude_multi_block_user_request(streaming: bool) -> ProxyRequest {
+        ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [{
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\nUse the available skills when appropriate.\n</system-reminder>"
+                        },
+                        {
+                            "type": "text",
+                            "text": "<system-reminder>\ncurrentDate: 2026-05-05\n</system-reminder>"
+                        },
+                        {
+                            "type": "text",
+                            "text": CLAUDE_MULTI_BLOCK_PROMPT,
+                            "cache_control": {"type": "ephemeral"}
+                        }
+                    ]
+                }],
+                "stream": streaming
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-claude-multi-block-user-request".to_string(),
+            streaming,
+        }
+    }
+
     fn make_opencode_session() -> ScenarioSession {
         let mut session = make_session(None);
         session.agent_type = tool_profiles::AgentSoftware::Opencode;
@@ -3839,6 +3917,137 @@ timeline:
             }
         }
         text
+    }
+
+    fn collect_anthropic_sse_text(sse: &str) -> String {
+        let mut text = String::new();
+        for line in sse.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: serde_json::Value =
+                serde_json::from_str(line).expect("SSE data line should be JSON");
+            if event.get("type").and_then(|value| value.as_str()) == Some("content_block_delta") {
+                if let Some(delta) = event["delta"]["text"].as_str() {
+                    text.push_str(delta);
+                }
+            }
+        }
+        text
+    }
+
+    fn anthropic_stream_stop_reason(sse_data: &str) -> Option<String> {
+        for line in sse_data.lines().filter_map(|line| line.strip_prefix("data: ")) {
+            let event: serde_json::Value = serde_json::from_str(line).ok()?;
+            if event.get("type").and_then(|value| value.as_str()) == Some("message_delta") {
+                return event["delta"]["stop_reason"].as_str().map(ToString::to_string);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn prompt_candidates_include_later_claude_user_text_block() {
+        let request = claude_multi_block_user_request(true);
+        let candidates = extract_prompt_candidates_from_request(&request);
+
+        assert!(
+            candidates.iter().any(|candidate| candidate == CLAUDE_MULTI_BLOCK_PROMPT),
+            "prompt candidates should include the actual user prompt block: {candidates:#?}"
+        );
+        assert!(
+            candidates.iter().any(|candidate| candidate.contains("currentDate")
+                && candidate.contains(CLAUDE_MULTI_BLOCK_PROMPT)),
+            "prompt candidates should retain a full joined view for role/content matching: {candidates:#?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scenario_matching_uses_later_claude_user_text_block() {
+        let mut player = make_player();
+        let wrong = parse_scenario(
+            r#"
+name: wrong_prompt
+initialPrompt: "Summarize the architecture"
+timeline: []
+"#,
+        );
+        let matching = parse_scenario(
+            r#"
+name: claude_multi_block_prompt
+initialPrompt: "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent."
+timeline: []
+"#,
+        );
+        player.scenarios = vec![
+            ScenarioRecord {
+                scenario: wrong,
+                path: std::path::PathBuf::from("wrong.yaml"),
+            },
+            ScenarioRecord {
+                scenario: matching,
+                path: std::path::PathBuf::from("matching.yaml"),
+            },
+        ];
+
+        let request = claude_multi_block_user_request(true);
+        let matched = player
+            .find_scenario_for_request(&request)
+            .await
+            .expect("scenario should be selected from a later content block");
+
+        assert_eq!(matched.name, "claude_multi_block_prompt");
+    }
+
+    #[test]
+    fn anthropic_claude_multi_block_user_content_matches_tool_turn() {
+        let scenario = parse_scenario(
+            r#"
+name: claude_multi_block_tool_turn
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: >
+          Create a utils module for the project. Read the existing config,
+          search for related patterns, then create and refine the module.
+          Delegate test file creation to a sub-agent.
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll inspect the project before editing."
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: toolu_read_config
+      args:
+        command: "cat src/config.rs"
+        description: "Read the existing config"
+      result: "pub struct Config;"
+      status: ok
+"#,
+        );
+        let mut session = make_session(None);
+        let request = claude_multi_block_user_request(true);
+
+        let response = session
+            .find_response_for_user_input(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::Anthropic,
+                true,
+            )
+            .expect("multi-block Claude prompt should drive the scenario tool turn");
+        let sse = response.sse_data.expect("streaming Anthropic response should include SSE data");
+        let text = collect_anthropic_sse_text(&sse);
+
+        assert!(
+            text.contains("I'll inspect the project before editing."),
+            "assistant text should be preserved in the tool turn SSE: {sse}"
+        );
+        assert!(
+            sse.contains(r#""type":"tool_use""#),
+            "matched turn should produce an Anthropic tool_use block: {sse}"
+        );
+        assert_eq!(
+            anthropic_stream_stop_reason(&sse).as_deref(),
+            Some("tool_use")
+        );
     }
 
     #[test]
@@ -4348,6 +4557,114 @@ timeline:
         assert!(
             checked_choices > 1,
             "test should inspect streaming delta chunks"
+        );
+    }
+
+    #[test]
+    fn anthropic_stop_reason_matches_tool_use_presence() {
+        let session = make_session(None);
+        fn stream_stop_reason(sse_data: &str) -> Option<String> {
+            for line in sse_data.lines().filter_map(|line| line.strip_prefix("data: ")) {
+                let event: serde_json::Value = serde_json::from_str(line).ok()?;
+                if event.get("type").and_then(|value| value.as_str()) == Some("message_delta") {
+                    return event["delta"]["stop_reason"].as_str().map(ToString::to_string);
+                }
+            }
+            None
+        }
+
+        let tool_response = session
+            .generate_api_response(
+                AggregatedResponse {
+                    assistant_text: "I will run a command.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "toolu_create".to_string(),
+                        name: "Bash".to_string(),
+                        args: HashMap::from([(
+                            "command".to_string(),
+                            serde_yaml::Value::String("printf hello > test.txt".to_string()),
+                        )]),
+                    }],
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::Anthropic,
+            )
+            .expect("Anthropic tool-use response should be generated");
+
+        assert_eq!(tool_response.payload["stop_reason"], "tool_use");
+        assert!(
+            tool_response.payload["content"]
+                .as_array()
+                .expect("content should be an array")
+                .iter()
+                .any(|part| part["type"] == "tool_use"),
+            "tool response should contain a tool_use block"
+        );
+
+        let streaming_tool_response = session
+            .generate_streaming_response(
+                AggregatedResponse {
+                    assistant_text: "I will run a command.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "toolu_create".to_string(),
+                        name: "Bash".to_string(),
+                        args: HashMap::from([(
+                            "command".to_string(),
+                            serde_yaml::Value::String("printf hello > test.txt".to_string()),
+                        )]),
+                    }],
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::Anthropic,
+            )
+            .expect("Anthropic streaming tool-use response should be generated");
+        let tool_sse = streaming_tool_response
+            .sse_data
+            .expect("streaming response should include SSE data");
+        assert_eq!(stream_stop_reason(&tool_sse).as_deref(), Some("tool_use"));
+        assert!(
+            tool_sse.contains(r#""type":"tool_use""#),
+            "streaming tool response should contain a tool_use block"
+        );
+
+        let text_response = session
+            .generate_api_response(
+                AggregatedResponse {
+                    assistant_text: "Done.".to_string(),
+                    tool_calls: Vec::new(),
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::Anthropic,
+            )
+            .expect("Anthropic text response should be generated");
+
+        assert_eq!(text_response.payload["stop_reason"], "end_turn");
+        assert!(
+            text_response.payload["content"]
+                .as_array()
+                .expect("content should be an array")
+                .iter()
+                .all(|part| part["type"] != "tool_use"),
+            "text response should not contain tool_use blocks"
+        );
+
+        let streaming_text_response = session
+            .generate_streaming_response(
+                AggregatedResponse {
+                    assistant_text: "Done.".to_string(),
+                    tool_calls: Vec::new(),
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::Anthropic,
+            )
+            .expect("Anthropic streaming text response should be generated");
+        let text_sse = streaming_text_response
+            .sse_data
+            .expect("streaming response should include SSE data");
+        assert_eq!(stream_stop_reason(&text_sse).as_deref(), Some("end_turn"));
+        assert!(
+            !text_sse.contains(r#""type":"tool_use""#),
+            "streaming text response should not contain tool_use blocks"
         );
     }
 

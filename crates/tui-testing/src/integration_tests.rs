@@ -203,6 +203,27 @@ async fn test_basic_echo() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verifies that PTY spawning preserves argv boundaries without adding literal quotes.
+#[tokio::test]
+async fn test_spawn_preserves_space_containing_arg() -> anyhow::Result<()> {
+    let mut runner = crate::TestedTerminalProgram::new("/bin/sh")
+        .args(["-c", "printf '<%s>' \"$1\"", "sh", "hello world"])
+        .spawn()
+        .await?;
+
+    runner.wait_for_render(5_000, 100).await?;
+    let screen = runner.screen_text();
+    assert!(
+        screen.contains("<hello world>"),
+        "expected arg with spaces to be preserved without quote characters, got {screen:?}"
+    );
+    assert!(
+        !screen.contains("<\"hello world\">"),
+        "space-containing arg should not include literal quote characters, got {screen:?}"
+    );
+    Ok(())
+}
+
 /// Verifies that the TestedTerminalProgram builder pattern works correctly,
 /// including setting arguments, custom dimensions (width/height), and waiting for completion.
 #[tokio::test]

@@ -99,6 +99,14 @@ fn build_no_record_command() -> (String, Vec<String>) {
 
 fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
     let keys: &[&str] = match agent {
+        AgentSoftware::Claude => &[
+            "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_API_KEY_FILE",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
         AgentSoftware::Copilot => &[
             "COPILOT_PROVIDER_BASE_URL",
             "COPILOT_PROVIDER_TYPE",
@@ -126,6 +134,25 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
     keys.iter()
         .filter_map(|key| std::env::var(key).ok().map(|value| format!("{key}={value}")))
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordingBackend {
+    FullRecorder,
+    PassthroughApi,
+}
+
+fn recording_backend_for(
+    headless: bool,
+    hooks_available: bool,
+    initial_input: Option<&str>,
+) -> RecordingBackend {
+    let has_initial_input = initial_input.is_some_and(|input| !input.is_empty());
+    if headless && !hooks_available && !has_initial_input {
+        RecordingBackend::PassthroughApi
+    } else {
+        RecordingBackend::FullRecorder
+    }
 }
 
 /// Generate a direct-launcher Args struct for a specific agent.
@@ -188,6 +215,9 @@ macro_rules! define_agent_launcher {
                 // precise snapshot timing. When hooks are available, suppress
                 // shim-triggered snapshots to avoid duplicates.
                 let hooks_available = $agent.has_snapshot_hooks();
+                let initial_input = std::env::var("AH_RECORD_INITIAL_INPUT").ok();
+                let recording_backend =
+                    recording_backend_for(headless, hooks_available, initial_input.as_deref());
 
                 let record_args = ah_tui::record::RecordArgs {
                     command,
@@ -211,23 +241,25 @@ macro_rules! define_agent_launcher {
                     session_socket: None,
                     parent_recorder_socket: None,
                     notification_socket: None,
-                    initial_input: std::env::var("AH_RECORD_INITIAL_INPUT").ok(),
+                    initial_input,
                     initial_input_delay_ms: std::env::var("AH_RECORD_INITIAL_INPUT_DELAY_MS")
                         .ok()
                         .and_then(|value| value.parse::<u64>().ok())
                         .unwrap_or(750),
                 };
 
-                if headless {
-                    // Headless mode: use the simpler passthrough API that
-                    // doesn't need TuiDependencies.
+                if recording_backend == RecordingBackend::PassthroughApi {
+                    // Simple headless mode: use the passthrough API when the
+                    // run does not need recorder-owned IPC or PTY injection.
                     ah_tui::record::execute_with_passthrough_api(record_args).await
                 } else {
-                    // Full viewer mode: need TuiDependencies.
+                    // Full recorder mode: need TuiDependencies.
                     // Use the headless recording dependencies to avoid the
                     // expensive full TUI dependency chain (multiplexer, task
                     // manager, etc.) that requires a running dashboard.
-                    // The recorder creates its own lightweight TUI.
+                    // The recorder creates its own lightweight TUI when a
+                    // viewer is requested, and keeps hook IPC available in
+                    // headless mode.
                     // Debug: trace that we're about to call execute
                     if let Ok(trace_path) = std::env::var("AH_SNAPSHOT_TRACE_LOG") {
                         use std::io::Write;
@@ -376,5 +408,39 @@ mod tests {
         assert!(env_vars.contains(&"COPILOT_PROVIDER_API_KEY=test-key".to_string()));
         assert!(env_vars.contains(&"COPILOT_MODEL=gpt-4".to_string()));
         assert!(env_vars.contains(&"COPILOT_PROVIDER_WIRE_API=completions".to_string()));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn claude_recording_forwards_mock_protocol_environment() {
+        let _base = EnvGuard::set("ANTHROPIC_BASE_URL", "http://127.0.0.1:12345");
+        let _key = EnvGuard::set("ANTHROPIC_API_KEY", "test-key-main_agent");
+        let _traffic = EnvGuard::set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+
+        let env_vars = recording_env_vars_for_agent(AgentSoftware::Claude);
+
+        assert!(env_vars.contains(&"ANTHROPIC_BASE_URL=http://127.0.0.1:12345".to_string()));
+        assert!(env_vars.contains(&"ANTHROPIC_API_KEY=test-key-main_agent".to_string()));
+        assert!(env_vars.contains(&"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1".to_string()));
+    }
+
+    #[test]
+    fn recording_backend_keeps_full_recorder_when_hooks_need_snapshot_ipc() {
+        assert_eq!(
+            recording_backend_for(true, false, None),
+            RecordingBackend::PassthroughApi
+        );
+        assert_eq!(
+            recording_backend_for(false, false, None),
+            RecordingBackend::FullRecorder
+        );
+        assert_eq!(
+            recording_backend_for(true, true, None),
+            RecordingBackend::FullRecorder
+        );
+        assert_eq!(
+            recording_backend_for(true, false, Some("prompt\\r")),
+            RecordingBackend::FullRecorder
+        );
     }
 }

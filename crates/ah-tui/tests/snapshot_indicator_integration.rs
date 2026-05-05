@@ -42,7 +42,6 @@
 //! # Running
 //!
 //! ```sh
-//! cargo build -p ah-cli -p llm-api-proxy
 //! AH_TEST_RESOURCE_GUARD=1 cargo test -p ah-tui --test snapshot_indicator_integration -- --nocapture
 //! cargo insta review
 //! ```
@@ -55,28 +54,178 @@ use ah_recorder::{AhrEvent, LineIndex, TerminalState, replay_ahr_file};
 use anyhow::Context;
 
 const SNAPSHOT_TEST_PROMPT: &str = "Create a file named test.txt with content hello";
+const CLAUDE_SNAPSHOT_TEST_PROMPT: &str = "Create a utils module for the project. Read the existing config, search for related patterns, then create and refine the module. Delegate test file creation to a sub-agent.";
 
-/// Locate a binary by checking the workspace `target/debug` directory first,
-/// then falling back to `$PATH`.
-fn find_binary(name: &str) -> Option<PathBuf> {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent()?.parent()?;
-    let debug_bin = workspace_root.join("target/debug").join(name);
-    if debug_bin.exists() {
-        return Some(debug_bin);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WorkspaceBinary {
+    package: &'static str,
+    bin: &'static str,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitialRecorderInput {
+    /// Inject bytes through `ah record --initial-input`, after the recorder has
+    /// spawned the child PTY. This reaches the agent TUI directly; outer viewer
+    /// keystrokes can be swallowed by the viewer path before they reach Claude.
+    ChildPty { text: &'static str, delay_ms: u64 },
+}
+
+impl InitialRecorderInput {
+    fn text(self) -> &'static str {
+        match self {
+            Self::ChildPty { text, .. } => text,
+        }
     }
-    which::which(name).ok()
+
+    fn delay_ms(self) -> u64 {
+        match self {
+            Self::ChildPty { delay_ms, .. } => delay_ms,
+        }
+    }
+
+    fn env_value(self) -> String {
+        let mut value = self.text().replace('\\', "\\\\");
+        value.push_str("\\r");
+        value
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("ah-tui manifest dir has crate parent")
+        .parent()
+        .expect("ah-tui crate dir has workspace parent")
+        .to_path_buf()
+}
+
+fn workspace_binary_spec(name: &str) -> Option<WorkspaceBinary> {
+    match name {
+        "ah" => Some(WorkspaceBinary {
+            package: "ah-cli",
+            bin: "ah",
+        }),
+        "llm-api-proxy" => Some(WorkspaceBinary {
+            package: "llm-api-proxy",
+            bin: "llm-api-proxy",
+        }),
+        _ => None,
+    }
+}
+
+fn cargo_build_args(spec: WorkspaceBinary) -> [&'static str; 5] {
+    ["build", "-p", spec.package, "--bin", spec.bin]
+}
+
+fn executable_file_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn snapshot_test_prompt(agent_cmd: &str) -> &'static str {
+    if agent_cmd == "claude" {
+        CLAUDE_SNAPSHOT_TEST_PROMPT
+    } else {
+        SNAPSHOT_TEST_PROMPT
+    }
+}
+
+fn target_dir() -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root().join(path)
+            }
+        })
+        .unwrap_or_else(|| workspace_root().join("target"))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn target_binary_path(name: &str) -> PathBuf {
+    target_dir().join("debug").join(executable_file_name(name))
+}
+
+fn find_target_binary(name: &str) -> Option<PathBuf> {
+    let path = target_binary_path(name);
+    is_executable_file(&path).then_some(path)
+}
+
+/// Locate a binary by checking workspace target dirs first, then `$PATH`.
+fn find_binary(name: &str) -> Option<PathBuf> {
+    find_target_binary(name).or_else(|| which::which(name).ok())
+}
+
+fn build_workspace_binary(spec: WorkspaceBinary) -> anyhow::Result<()> {
+    let args = cargo_build_args(spec);
+    eprintln!(
+        "Building required workspace binary `{}` with: cargo {}",
+        spec.bin,
+        args.join(" ")
+    );
+
+    let status = std::process::Command::new("cargo")
+        .args(args)
+        .current_dir(workspace_root())
+        .status()
+        .with_context(|| format!("run cargo build for required binary `{}`", spec.bin))?;
+
+    anyhow::ensure!(
+        status.success(),
+        "failed to build required binary `{}` with `cargo {}` (status: {})",
+        spec.bin,
+        args.join(" "),
+        status
+    );
+    Ok(())
+}
+
+fn require_binary_path(name: &str) -> anyhow::Result<PathBuf> {
+    if let Some(spec) = workspace_binary_spec(name) {
+        // Always ask Cargo for workspace-owned binaries. This still fixes
+        // clean-target runs where the binary is missing, and also prevents a
+        // stale `target/debug/ah` from masking source changes made by the test.
+        build_workspace_binary(spec)?;
+        return find_target_binary(name).with_context(|| {
+            format!(
+                "required workspace binary `{}` was built but not found at {}",
+                name,
+                target_binary_path(name).display()
+            )
+        });
+    }
+
+    find_binary(name).with_context(|| format!("required binary `{}` not found", name))
 }
 
 /// Require a binary needed by an active snapshot-indicator scenario.
 macro_rules! require_binary {
     ($name:expr) => {
-        match find_binary($name) {
-            Some(path) => path,
-            None => {
-                anyhow::bail!("required binary {} not found", $name);
-            }
-        }
+        require_binary_path($name)?
     };
 }
 
@@ -303,10 +452,10 @@ struct AgentTestConfig {
     /// the expected count. This allows live TUIs to render the final transcript
     /// rows before replay-based assertions inspect the recording.
     settle_after_expected_snapshots_ms: u64,
-    /// Optional input sent directly into the agent PTY after the status bar is
-    /// visible. When set, the harness does not pass the prompt as a CLI
-    /// argument; this exercises the regular interactive input path.
-    initial_recorder_input: Option<&'static str>,
+    /// Optional input injected directly into the recorded child PTY. When set,
+    /// the harness does not pass the prompt as a CLI argument; this exercises
+    /// the regular interactive input path.
+    initial_recorder_input: Option<InitialRecorderInput>,
     /// Validate command-trace/expected-event ordering for shim snapshots.
     shim_trace_validation: Option<ShimTraceValidation>,
     /// Validate indicator placement by replaying the recorded AHR stream.
@@ -341,6 +490,37 @@ enum RecordingPositionValidation {
 }
 
 fn seed_snapshot_workspace(agent_name: &str, workspace: &Path) -> anyhow::Result<()> {
+    if agent_name == "claude" {
+        let src_dir = workspace.join("src");
+        std::fs::create_dir_all(&src_dir)?;
+
+        std::fs::write(
+            workspace.join("project.toml"),
+            r#"[project]
+name = "example-project"
+version = "0.1.0"
+
+[dependencies]
+serde = "1.0"
+tokio = { version = "1", features = ["full"] }
+"#,
+        )?;
+        std::fs::write(src_dir.join("main.rs"), "pub fn main() {}\n")?;
+        std::fs::write(
+            src_dir.join("lib.rs"),
+            r#"pub fn init() -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
+}
+
+pub fn version() -> &'static str {
+    "0.1.0"
+}
+"#,
+        )?;
+        std::fs::write(src_dir.join("config.rs"), "pub struct Config;\n")?;
+        return Ok(());
+    }
+
     if agent_name == "codex" {
         let src_dir = workspace.join("src");
         std::fs::create_dir_all(&src_dir)?;
@@ -564,6 +744,37 @@ fn seed_goose_telemetry_opt_out(agent_home: &Path) -> anyhow::Result<PathBuf> {
 }
 
 #[test]
+fn workspace_binary_specs_map_required_binaries_to_build_targets() {
+    let ah = workspace_binary_spec("ah").expect("ah workspace binary spec");
+    assert_eq!(
+        ah,
+        WorkspaceBinary {
+            package: "ah-cli",
+            bin: "ah"
+        }
+    );
+    assert_eq!(
+        cargo_build_args(ah),
+        ["build", "-p", "ah-cli", "--bin", "ah"]
+    );
+
+    let proxy = workspace_binary_spec("llm-api-proxy").expect("proxy workspace binary spec");
+    assert_eq!(
+        proxy,
+        WorkspaceBinary {
+            package: "llm-api-proxy",
+            bin: "llm-api-proxy"
+        }
+    );
+    assert_eq!(
+        cargo_build_args(proxy),
+        ["build", "-p", "llm-api-proxy", "--bin", "llm-api-proxy"]
+    );
+
+    assert!(workspace_binary_spec("claude").is_none());
+}
+
+#[test]
 fn cursor_workspace_project_slug_matches_cli_path_shape() {
     assert_eq!(
         cursor_workspace_project_slug(Path::new("/private/var/folders/7x/tmpAbC123/workspace")),
@@ -633,6 +844,31 @@ fn seed_goose_telemetry_opt_out_writes_config() {
     assert!(content.contains("GOOSE_TELEMETRY_ENABLED: false"));
 }
 
+#[test]
+fn claude_interactive_config_submits_prompt_through_pty_input() {
+    let config = claude_config();
+
+    assert!(!config.force_non_interactive);
+    assert_eq!(
+        config.initial_recorder_input,
+        Some(InitialRecorderInput::ChildPty {
+            text: CLAUDE_SNAPSHOT_TEST_PROMPT,
+            delay_ms: 1_500,
+        })
+    );
+}
+
+#[test]
+fn initial_recorder_input_env_value_submits_with_carriage_return() {
+    let input = InitialRecorderInput::ChildPty {
+        text: r"say \r literally",
+        delay_ms: 1_500,
+    };
+
+    assert_eq!(input.env_value(), r"say \\r literally\r");
+    assert_eq!(input.delay_ms(), 1_500);
+}
+
 // ── Test infrastructure ─────────────────────────────────────────────────
 
 /// Shared setup: start proxy + `ah <agent>`, return handles.
@@ -654,11 +890,9 @@ struct TestHarness {
 
 impl TestHarness {
     async fn start_agent(config: AgentTestConfig, width: u16, height: u16) -> anyhow::Result<Self> {
-        let ah_bin = find_binary("ah").ok_or_else(|| anyhow::anyhow!("ah not found"))?;
-        let _agent_bin = find_binary(config.agent_binary)
-            .ok_or_else(|| anyhow::anyhow!("{} not found", config.agent_binary))?;
-        let proxy_bin =
-            find_binary("llm-api-proxy").ok_or_else(|| anyhow::anyhow!("proxy not found"))?;
+        let ah_bin = require_binary_path("ah")?;
+        let _agent_bin = require_binary_path(config.agent_binary)?;
+        let proxy_bin = require_binary_path("llm-api-proxy")?;
 
         let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
@@ -738,7 +972,7 @@ impl TestHarness {
                             "type": "command",
                             "command": format!(
                                 "{} agent fs snapshot 2>/dev/null || true",
-                                find_binary("ah").unwrap().display()
+                                ah_bin.display()
                             ),
                             "async": true
                         }]
@@ -881,7 +1115,7 @@ impl TestHarness {
             args_vec.push(model.to_string());
         }
         if config.initial_recorder_input.is_none() {
-            args_vec.push(SNAPSHOT_TEST_PROMPT.to_string());
+            args_vec.push(snapshot_test_prompt(config.agent_cmd).to_string());
         }
         let args_refs: Vec<&str> = args_vec.iter().map(|s| s.as_str()).collect();
         let mut program = tui_testing::TestedTerminalProgram::new(ah_bin.to_str().unwrap())
@@ -921,6 +1155,13 @@ impl TestHarness {
         if let Some(recording_path) = &recording_path {
             program = program.env("AH_RECORD_OUT_FILE", recording_path.to_str().unwrap());
             eprintln!("AHR recording path: {}", recording_path.display());
+        }
+
+        if let Some(initial_input) = config.initial_recorder_input {
+            program = program.env("AH_RECORD_INITIAL_INPUT", initial_input.env_value()).env(
+                "AH_RECORD_INITIAL_INPUT_DELAY_MS",
+                initial_input.delay_ms().to_string(),
+            );
         }
 
         if let Some(path) = &gemini_trusted_folders_path {
@@ -1631,11 +1872,55 @@ fn validate_recording_snapshot_positions(
     }
 }
 
+async fn wait_for_recording_snapshot_positions(
+    recording_path: &Path,
+    expected_min_snapshots: usize,
+    validation: RecordingPositionValidation,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
+
+    loop {
+        match validate_recording_snapshot_positions(
+            recording_path,
+            expected_min_snapshots,
+            validation,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if Instant::now() >= deadline {
+                    anyhow::bail!(
+                        "timed out after {:?} waiting for {} to contain {} validated snapshots: {err:#}",
+                        timeout,
+                        recording_path.display(),
+                        expected_min_snapshots
+                    );
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
 fn validate_claude_hook_snapshots(
     recording_path: &Path,
     expected_min_snapshots: usize,
 ) -> anyhow::Result<()> {
     let state = replay_terminal_state_from_recording(recording_path)?;
+    let durable_tool_rows = (0..state.total_output_lines())
+        .filter(|idx| {
+            state
+                .line_content_by_line_index(LineIndex(*idx))
+                .is_some_and(|line| TerminalState::is_claude_code_tool_marker(&line))
+        })
+        .count();
+    anyhow::ensure!(
+        durable_tool_rows == 0,
+        "Claude hook-only validation is only valid for transcripts without durable Claude tool rows; found {durable_tool_rows} in {}",
+        recording_path.display()
+    );
+
     let hook_snapshots = state
         .all_snapshots()
         .iter()
@@ -2579,7 +2864,10 @@ fn claude_config() -> AgentTestConfig {
         capture_after_screen_counts: None,
         stop_after_expected_snapshots: false,
         settle_after_expected_snapshots_ms: 2_000,
-        initial_recorder_input: None,
+        initial_recorder_input: Some(InitialRecorderInput::ChildPty {
+            text: CLAUDE_SNAPSHOT_TEST_PROMPT,
+            delay_ms: 1_500,
+        }),
         shim_trace_validation: None,
         recording_position_validation: Some(RecordingPositionValidation::ClaudeToolBoundaries),
         force_non_interactive: false,
@@ -4142,13 +4430,56 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
         Duration::from_millis(config.settle_after_expected_snapshots_ms);
     let shim_trace_validation = config.shim_trace_validation;
     let recording_position_validation = config.recording_position_validation;
-    let initial_recorder_input = config.initial_recorder_input;
+    let force_non_interactive = config.force_non_interactive;
     let mut h = TestHarness::start_agent(config, 120, 40).await?;
 
     // Wait for TUI to render with status bar visible.
-    let status_bar_found = h.wait_for_status_bar().await?;
+    let status_bar_found = match h.wait_for_status_bar().await {
+        Ok(found) => found,
+        Err(err) => {
+            let (true, Some(validation)) = (force_non_interactive, recording_position_validation)
+            else {
+                return Err(err);
+            };
+            eprintln!(
+                "{} produced no live viewer render in non-interactive mode; validating the AHR recording directly: {err:#}",
+                agent_name
+            );
+            let recording_path = h.recording_path.clone().with_context(|| {
+                format!("{agent_name} requested recording validation without an AHR path")
+            })?;
+            wait_for_recording_snapshot_positions(
+                &recording_path,
+                expected_min_snapshots,
+                validation,
+                Duration::from_secs(120),
+            )
+            .await?;
+            h.shutdown().await;
+            return Ok(());
+        }
+    };
 
     if !status_bar_found {
+        if let (true, Some(validation)) = (force_non_interactive, recording_position_validation) {
+            eprintln!(
+                "{} exited before a live viewer status bar; validating the AHR recording directly",
+                agent_name
+            );
+            let recording_path = h.recording_path.clone().with_context(|| {
+                format!("{agent_name} requested recording validation without an AHR path")
+            })?;
+            wait_for_recording_snapshot_positions(
+                &recording_path,
+                expected_min_snapshots,
+                validation,
+                Duration::from_secs(120),
+            )
+            .await?;
+            h.shutdown().await;
+            return Ok(());
+        }
+
         // Check if the agent is not yet implemented or exited with an error
         let screen = h.recorder.screen_text();
         // Check if the agent exited early without producing meaningful output.
@@ -4241,14 +4572,6 @@ async fn run_snapshot_indicator_test(config: AgentTestConfig) -> anyhow::Result<
 
     // status_bar_found == true from here
     {
-        if let Some(input) = initial_recorder_input {
-            h.recorder
-                .send(input)
-                .await
-                .with_context(|| format!("send initial input to {agent_name} TUI"))?;
-            h.pump_output_for(Duration::from_millis(750)).await;
-        }
-
         let initial_count_before_pump = h.snapshot_count_from_screen().unwrap_or(0);
 
         // Capture the initial screen only when no snapshots have already

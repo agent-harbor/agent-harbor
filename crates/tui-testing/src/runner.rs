@@ -244,34 +244,21 @@ impl TuiTestRunner {
             std::env::set_var(key, value);
         }
 
-        // Build the full command line.
-        // Prefix with `env -u VAR` for each sanitized env var so the child
-        // process doesn't inherit multiplexer state from the test runner.
-        let mut cmd = String::new();
-        if !builder.env_removes.is_empty() {
-            cmd.push_str("env");
-            for var in &builder.env_removes {
-                cmd.push_str(" -u ");
-                cmd.push_str(var);
-            }
-            cmd.push_str(" -- ");
+        let mut command = std::process::Command::new(&builder.program);
+        command.args(&builder.args);
+        for var in &builder.env_removes {
+            command.env_remove(var);
         }
-        cmd.push_str(&builder.program);
-        for arg in &builder.args {
-            cmd.push(' ');
-            // Simple quoting - add quotes if the arg contains spaces
-            if arg.contains(' ') {
-                cmd.push('"');
-                cmd.push_str(arg);
-                cmd.push('"');
-            } else {
-                cmd.push_str(arg);
-            }
+        for (key, value) in &env_vars {
+            command.env(key, value);
         }
 
-        info!("Spawning command: {}", cmd);
-        // Spawn the program with arguments
-        let mut session = expectrl::spawn(&cmd)?;
+        info!(
+            program = %builder.program,
+            args = ?builder.args,
+            "Spawning command"
+        );
+        let mut session = expectrl::session::Session::spawn(command)?;
 
         // Synchronize the PTY dimensions with the vt100 parser.
         // `expectrl::spawn()` inherits the parent terminal's size, which is
