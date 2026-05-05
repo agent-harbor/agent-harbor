@@ -234,6 +234,19 @@ unsafe fn set_errno(val: c_int) {
     unsafe { *libc::__errno_location() = val };
 }
 
+/// Return the errno for invalid path arguments that libc rejects before filesystem lookup.
+///
+/// POSIX path-based operations treat an empty pathname as no pathname, so the shim must
+/// preserve that result locally instead of forwarding it to AgentFS as the workspace root.
+/// Reference: https://pubs.opengroup.org/onlinepubs/9799919799/functions/open.html
+fn invalid_path_argument_errno(path: &CStr) -> Option<c_int> {
+    if path.to_bytes().is_empty() {
+        Some(libc::ENOENT)
+    } else {
+        None
+    }
+}
+
 // ===========================================================================
 // macOS-only: CoreFoundation, FSEvents, kqueue types, constants, and structs
 // ===========================================================================
@@ -2568,6 +2581,13 @@ mod interpose {
 
     /// Send fd_open request and receive file descriptor via SCM_RIGHTS
     fn send_fd_open_request(path: &CStr, flags: c_int, mode: mode_t) -> Result<RawFd, String> {
+        if let Some(errno) = invalid_path_argument_errno(path) {
+            return Err(format!(
+                "invalid empty path argument: {}",
+                std::io::Error::from_raw_os_error(errno)
+            ));
+        }
+
         let stream_arc = {
             let stream_guard = STREAM.lock().unwrap();
             log_message(&format!(
@@ -2648,6 +2668,34 @@ mod interpose {
         }
     }
 
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Verifies that an empty pathname is rejected locally before any daemon lookup.
+        #[test]
+        fn fd_open_rejects_empty_path_before_socket_lookup() {
+            let err = send_fd_open_request(c"", libc::O_RDONLY, 0)
+                .expect_err("empty path must be rejected before daemon forwarding");
+
+            assert!(
+                err.contains("invalid empty path argument"),
+                "unexpected error: {err}"
+            );
+            assert!(
+                err.contains("No such file or directory"),
+                "unexpected errno mapping: {err}"
+            );
+        }
+
+        /// Verifies that non-empty pathnames still pass local validation.
+        #[test]
+        fn non_empty_path_arguments_are_forwardable() {
+            assert_eq!(invalid_path_argument_errno(c"/"), None);
+            assert_eq!(invalid_path_argument_errno(c"file.txt"), None);
+        }
+    }
+
     /// Send file descriptor via SCM_RIGHTS (for testing/debugging)
     #[allow(dead_code)]
     fn send_fd_response(stream: &UnixStream, fd: RawFd) -> Result<(), String> {
@@ -2705,6 +2753,12 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("open: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
             // Some callers omit the mode argument when O_CREAT isn't set; when interposed we may
             // still receive a zeroed mode. Default to a sane create mask to mirror libc semantics
             // when O_CREAT is present but the provided mode is zero.
@@ -2759,6 +2813,11 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("openat: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
 
             log_message(&format!("interposing openat({}, {}, {:#x}, {:#o})", dirfd, c_path.to_string_lossy(), flags, mode));
 
@@ -2810,6 +2869,12 @@ mod interpose {
             }
 
             let c_path = unsafe { CStr::from_ptr(path) };
+            if let Some(errno) = invalid_path_argument_errno(c_path) {
+                log_message("creat: empty path argument, failing before daemon forwarding");
+                unsafe { set_errno(errno) };
+                return -1;
+            }
+
             let flags = libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY;
 
             log_message(&format!("interposing creat({}, {:#o})", c_path.to_string_lossy(), mode));
