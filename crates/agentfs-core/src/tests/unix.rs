@@ -1181,6 +1181,79 @@ fn test_fd_open_write_copyup_from_lower() {
     );
 }
 
+/// Test fd_open follows relative symlink targets with parent traversal using normalized paths.
+#[test]
+fn test_fd_open_relative_symlink_parent_traversal_uses_passthrough_when_outside_workspace() {
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let lower_dir = temp_dir.path().join("lower");
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(lower_dir.join("sympt_parent/child")).unwrap();
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let outside_file = temp_dir.path().join("outside.txt");
+    std::fs::write(&outside_file, b"outside passthrough content").unwrap();
+
+    let config = FsConfig {
+        case_sensitivity: CaseSensitivity::Sensitive,
+        memory: MemoryPolicy {
+            max_bytes_in_memory: Some(1024 * 1024),
+            spill_directory: None,
+        },
+        limits: FsLimits {
+            max_open_handles: 1000,
+            max_branches: 100,
+            max_snapshots: 1000,
+        },
+        cache: CachePolicy::default(),
+        enable_xattrs: true,
+        enable_ads: false,
+        track_events: false,
+        security: crate::config::SecurityPolicy::default(),
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir.clone(),
+            prefer_native_snapshots: false,
+        },
+        overlay: OverlayConfig {
+            enabled: true,
+            lower_root: Some(lower_dir.clone()),
+            copyup_mode: crate::config::CopyUpMode::Lazy,
+            visible_subdir: None,
+            ..Default::default()
+        },
+        interpose: InterposeConfig {
+            enabled: true,
+            max_copy_bytes: 64 * 1024 * 1024,
+            require_reflink: false,
+            allow_windows_reparse: false,
+        },
+    };
+
+    let core = FsCore::new(config).unwrap();
+    let pid = core.register_process(1, 1, 1000, 1000);
+    let link_path = lower_dir.join("sympt_parent/child/link.txt");
+    core.symlink(&pid, "../../../outside.txt", &link_path)
+        .expect("create parent-traversal symlink");
+
+    let fd = core
+        .fd_open(pid.as_u32(), &link_path, libc::O_RDONLY as u32, 0o644)
+        .expect("fd_open should follow parent-traversal symlink");
+
+    let mut buf = [0u8; 64];
+    let raw_fd = fd as libc::c_int;
+    let bytes_read = unsafe { libc::read(raw_fd, buf.as_mut_ptr() as *mut _, buf.len()) };
+    unsafe { libc::close(raw_fd) };
+    assert!(bytes_read > 0, "fd_open result should be readable");
+    assert_eq!(
+        &buf[..bytes_read as usize],
+        b"outside passthrough content",
+        "fd_open should read the lexically resolved symlink target"
+    );
+    assert!(
+        !backstore_dir.join("outside.txt").exists(),
+        "outside symlink target must not be copied into the workspace overlay"
+    );
+}
+
 /// Test fd_open create new file with write access
 #[test]
 fn test_fd_open_create_new_file_with_write() {

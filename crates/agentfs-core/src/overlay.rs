@@ -16,27 +16,40 @@ use std::path::{Component, Path, PathBuf};
 /// Lexically normalize a path by resolving `.` and `..` components without touching the filesystem.
 /// This is different from `canonicalize()` which requires the path to exist.
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
-    let mut components: Vec<Component> = Vec::new();
+    let mut normalized = PathBuf::new();
+    let mut normal_components = 0usize;
+    let is_absolute = path.is_absolute();
+
+
     for component in path.components() {
         match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                normalized.push(name);
+                normal_components += 1;
+            }
             Component::ParentDir => {
-                // Pop the last normal component if there is one
-                if matches!(components.last(), Some(Component::Normal(_))) {
-                    components.pop();
-                } else {
-                    // Keep the `..` if we can't resolve it (e.g., at the start of a relative path)
-                    components.push(component);
+                if normal_components > 0 {
+                    normalized.pop();
+                    normal_components -= 1;
+                } else if !is_absolute {
+                    normalized.push("..");
                 }
-            }
-            Component::CurDir => {
-                // Skip `.` components
-            }
-            _ => {
-                components.push(component);
             }
         }
     }
-    components.iter().collect()
+
+    if normalized.as_os_str().is_empty() {
+        if is_absolute {
+            PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+        } else {
+            PathBuf::from(".")
+        }
+    } else {
+        normalized
+    }
 }
 
 /// Host filesystem implementation of LowerFs trait

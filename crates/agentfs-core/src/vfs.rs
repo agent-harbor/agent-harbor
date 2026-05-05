@@ -1470,16 +1470,20 @@ impl FsCore {
     /// - Blacklisted: In the blacklist (all access denied)
     /// - ReadOnlyPassthrough: Outside workspace, not blacklisted (read-only access)
     fn classify_path(&self, path: &Path) -> PathCategory {
+        let path = Self::lexically_normalize_path(path);
+
         // Check blacklist first (highest priority)
         for blacklisted in &self.config.overlay.path_policy.blacklisted_paths {
-            if path.starts_with(blacklisted) {
+            let blacklisted = Self::lexically_normalize_path(blacklisted);
+            if path == blacklisted || path.starts_with(&blacklisted) {
                 return PathCategory::Blacklisted;
             }
         }
 
         // Check if inside any workspace root
         for workspace_root in &self.config.overlay.path_policy.workspace_roots {
-            if path == workspace_root || path.starts_with(workspace_root) {
+            let workspace_root = Self::lexically_normalize_path(workspace_root);
+            if path == workspace_root || path.starts_with(&workspace_root) {
                 return PathCategory::Workspace;
             }
         }
@@ -1488,7 +1492,8 @@ impl FsCore {
         // (if workspace_roots is empty, lower_root acts as the workspace)
         if self.config.overlay.path_policy.workspace_roots.is_empty() {
             if let Some(ref lower_root) = self.config.overlay.lower_root {
-                if path == lower_root || path.starts_with(lower_root) {
+                let lower_root = Self::lexically_normalize_path(lower_root);
+                if path == lower_root || path.starts_with(&lower_root) {
                     return PathCategory::Workspace;
                 }
             }
@@ -1496,13 +1501,81 @@ impl FsCore {
 
         // Check writable carve-outs
         for carveout in &self.config.overlay.path_policy.writable_carveouts {
-            if path.starts_with(carveout) {
+            let carveout = Self::lexically_normalize_path(carveout);
+            if path == carveout || path.starts_with(&carveout) {
                 return PathCategory::WritableCarveout;
             }
         }
 
         // Default to read-only passthrough based on policy
         PathCategory::ReadOnlyPassthrough
+    }
+
+    /// Normalize `.` and `..` path components without touching the filesystem.
+    ///
+    /// This intentionally differs from `canonicalize()`: symlinks are not followed and the path
+    /// does not need to exist. Absolute paths are clamped at their root, matching normal path
+    /// resolution inside a mounted filesystem.
+    fn lexically_normalize_path(path: &Path) -> PathBuf {
+        let mut normalized = PathBuf::new();
+        let mut normal_components = 0usize;
+        let is_absolute = path.is_absolute();
+
+        for component in path.components() {
+            match component {
+                std::path::Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+                std::path::Component::RootDir => normalized.push(std::path::MAIN_SEPARATOR_STR),
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(name) => {
+                    normalized.push(name);
+                    normal_components += 1;
+                }
+                std::path::Component::ParentDir => {
+                    if normal_components > 0 {
+                        normalized.pop();
+                        normal_components -= 1;
+                    } else if !is_absolute {
+                        normalized.push("..");
+                    }
+                }
+            }
+        }
+
+        if normalized.as_os_str().is_empty() {
+            if is_absolute {
+                PathBuf::from(std::path::MAIN_SEPARATOR_STR)
+            } else {
+                PathBuf::from(".")
+            }
+        } else {
+            normalized
+        }
+    }
+
+    /// Convert an interposed syscall path into the VFS namespace after lexical normalization.
+    ///
+    /// Interpose receives host paths under `lower_root`. Normalize before stripping the root so
+    /// parent-dir traversal in symlink targets has one consistent workspace classification for
+    /// VFS lookup, lower lookup, and upper copy-up.
+    fn effective_vfs_path(&self, path: &Path) -> FsResult<PathBuf> {
+        let normalized_path = Self::lexically_normalize_path(path);
+
+        if path.is_absolute() && self.config.interpose.enabled {
+            if let Some(ref lower_root) = self.config.overlay.lower_root {
+                let normalized_lower_root = Self::lexically_normalize_path(lower_root);
+                if normalized_path == normalized_lower_root {
+                    Ok(PathBuf::from("/"))
+                } else if let Ok(relative) = normalized_path.strip_prefix(&normalized_lower_root) {
+                    Ok(PathBuf::from("/").join(relative))
+                } else {
+                    Err(FsError::PathOutsideWorkspace)
+                }
+            } else {
+                Ok(normalized_path)
+            }
+        } else {
+            Ok(normalized_path)
+        }
     }
 
     /// Internal implementation of path resolution that takes explicit branch_id and user
@@ -1535,26 +1608,7 @@ impl FsCore {
         //
         // In FUSE/overlay mode (non-interpose), paths are already VFS paths like "/file.txt"
         // and should be used directly without workspace checking.
-        let effective_path: std::borrow::Cow<'_, Path> =
-            if path.is_absolute() && self.config.interpose.enabled {
-                if let Some(ref lower_root) = self.config.overlay.lower_root {
-                    if path == lower_root {
-                        // Path equals the workspace root - treat as VFS "/"
-                        std::borrow::Cow::Borrowed(Path::new("/"))
-                    } else if let Ok(relative) = path.strip_prefix(lower_root) {
-                        // Path is within workspace - use the relative portion
-                        std::borrow::Cow::Owned(PathBuf::from("/").join(relative))
-                    } else {
-                        // Path is outside the workspace - return specific error
-                        // The caller (stat/lstat) should handle this by proxying to real filesystem
-                        return Err(FsError::PathOutsideWorkspace);
-                    }
-                } else {
-                    std::borrow::Cow::Borrowed(path)
-                }
-            } else {
-                std::borrow::Cow::Borrowed(path)
-            };
+        let effective_path = self.effective_vfs_path(path)?;
 
         // Build a list of resolved components, handling ".." by walking up
         enum PathComponent<'a> {
@@ -4119,24 +4173,9 @@ impl FsCore {
             return Err(format!("{:?}", FsError::NameTooLong));
         }
 
-        // Convert host path to VFS-relative path
-        // In interpose mode, paths come from real syscalls with the lower_root prefix
-        let vfs_path: std::borrow::Cow<'_, Path> = if path.is_absolute() {
-            if let Some(ref lower_root) = self.config.overlay.lower_root {
-                if path == lower_root {
-                    std::borrow::Cow::Borrowed(Path::new("/"))
-                } else if let Ok(relative) = path.strip_prefix(lower_root) {
-                    std::borrow::Cow::Owned(PathBuf::from("/").join(relative))
-                } else {
-                    // Path is outside the workspace - will be handled by PathOutsideWorkspace
-                    std::borrow::Cow::Borrowed(path)
-                }
-            } else {
-                std::borrow::Cow::Borrowed(path)
-            }
-        } else {
-            std::borrow::Cow::Borrowed(path)
-        };
+        // Convert host path to a normalized VFS path. Outside-workspace paths are handled by the
+        // PathOutsideWorkspace branch after resolve_path().
+        let vfs_path = self.effective_vfs_path(path).ok();
 
         // Convert flags to OpenOptions for internal use
         let has_write = (flags & platform::O_WRONLY) != 0;
@@ -4222,7 +4261,9 @@ impl FsCore {
                         }
                     }
                 }
-                let effective_vfs_path = vfs_path.clone();
+                let effective_vfs_path = vfs_path
+                    .as_deref()
+                    .ok_or("Path outside workspace unexpectedly resolved in upper layer")?;
 
                 // File exists in upper layer - open directly from backstore
                 if let Some(backstore) = &self.backstore {
@@ -4231,7 +4272,7 @@ impl FsCore {
                     // Use effective_vfs_path for constructing the upper path
                     let upper_path = backstore
                         .root_path()
-                        .join(effective_vfs_path.strip_prefix("/").unwrap_or(&effective_vfs_path));
+                        .join(effective_vfs_path.strip_prefix("/").unwrap_or(effective_vfs_path));
 
                     let mut open_options = std::fs::OpenOptions::new();
                     open_options.read(read);
@@ -4258,7 +4299,10 @@ impl FsCore {
                 // Check if file exists in lower layer
                 // Use vfs_path for lower_fs operations since it expects VFS-relative paths
                 if let Some(lower_fs) = &self.lower_fs {
-                    match lower_fs.stat(&vfs_path) {
+                    let vfs_path = vfs_path
+                        .as_deref()
+                        .ok_or("Path outside workspace unexpectedly resolved as not found")?;
+                    match lower_fs.stat(vfs_path) {
                         Ok(attrs) => {
                             // O_CREAT|O_EXCL: file must not already exist (even in lower layer)
                             if create && excl {
@@ -4288,7 +4332,7 @@ impl FsCore {
                                 // Create the upper file path using vfs_path
                                 let upper_path = backstore
                                     .root_path()
-                                    .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                                    .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
 
                                 // Ensure parent directories exist
                                 if let Some(parent) = upper_path.parent() {
@@ -4307,8 +4351,8 @@ impl FsCore {
                                     .lower_root
                                     .as_ref()
                                     .ok_or("No lower root configured")?;
-                                let lower_path = lower_root
-                                    .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                                let lower_path =
+                                    lower_root.join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
 
                                 // Try reflink first, then copy
                                 let copy_result = if backstore_supports_reflink {
@@ -4330,7 +4374,7 @@ impl FsCore {
                                         if let Err(e) = self.register_fd_copyup_node(
                                             &pid_struct,
                                             path,
-                                            &vfs_path,
+                                            vfs_path,
                                             &attrs,
                                         ) {
                                             warn!(
@@ -4481,7 +4525,7 @@ impl FsCore {
                                     // Use vfs_path for the backstore path
                                     let upper_path = backstore
                                         .root_path()
-                                        .join(vfs_path.strip_prefix("/").unwrap_or(&vfs_path));
+                                        .join(vfs_path.strip_prefix("/").unwrap_or(vfs_path));
 
                                     // Ensure parent directories exist in backstore
                                     if let Some(parent) = upper_path.parent() {
@@ -4510,7 +4554,7 @@ impl FsCore {
                                     match open_options.open(&upper_path) {
                                         Ok(file) => {
                                             // Clear any whiteout so the new file is visible
-                                            self.clear_whiteout(&pid_struct, &vfs_path);
+                                            self.clear_whiteout(&pid_struct, vfs_path);
                                             Ok(file.into_raw_fd() as i64)
                                         }
                                         Err(e) => Err(format!("Failed to create new file: {}", e)),
