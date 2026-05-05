@@ -1519,7 +1519,7 @@ fn is_unstructured_hook_snapshot_label(label: Option<&str>) -> bool {
 fn tool_result_snapshot_tool_name(label: Option<&str>) -> Option<&str> {
     let rest = label?.strip_prefix("shim-tool-result-")?;
     let (tool_name, _tool_use_id) = rest.split_once(':')?;
-    (!tool_name.is_empty()).then_some(tool_name)
+    (!tool_name.is_empty() && !_tool_use_id.is_empty()).then_some(tool_name)
 }
 
 fn is_opencode_hook_snapshot_label(label: Option<&str>) -> bool {
@@ -1790,8 +1790,74 @@ fn validate_codex_tui_recording_snapshot_positions(
         tool_result_snapshots.len()
     );
 
+    let snapshots_to_validate = tool_result_snapshots
+        .into_iter()
+        .take(expected_min_snapshots)
+        .collect::<Vec<_>>();
+    let completed_tool_lines = (0..state.total_output_lines())
+        .filter_map(|idx| {
+            let line = LineIndex(idx);
+            let content = state.line_content_by_line_index(line)?;
+            TerminalState::is_completed_codex_tui_tool_marker(&content).then_some(line)
+        })
+        .collect::<Vec<_>>();
+
+    let mut previous_effective_line: Option<LineIndex> = None;
+    for snapshot in &snapshots_to_validate {
+        tool_result_snapshot_tool_name(snapshot.label.as_deref()).with_context(|| {
+            format!(
+                "Codex TUI ToolResult snapshot label lacks tool name and id: {:?}",
+                snapshot.label
+            )
+        })?;
+        let effective_line = snapshot.effective_indicator_line();
+        anyhow::ensure!(
+            state.has_snapshot_at_line(effective_line),
+            "Codex TUI protocol ToolResult snapshot {:?} should have a gutter indicator at effective line {} in {}",
+            snapshot.label,
+            effective_line,
+            recording_path.display()
+        );
+        if let Some(previous) = previous_effective_line {
+            anyhow::ensure!(
+                effective_line.as_usize() >= previous.as_usize(),
+                "Codex TUI ToolResult snapshot lines should be ordered; {:?} at {} followed {:?} at {} in {}",
+                snapshot.label,
+                effective_line,
+                line_content_for_failure(&state, previous),
+                previous,
+                recording_path.display()
+            );
+        }
+        previous_effective_line = Some(effective_line);
+    }
+
+    if completed_tool_lines.is_empty() {
+        let mut protocol_boundary_count = 0usize;
+        for snapshot in snapshots_to_validate {
+            let effective_line = snapshot.effective_indicator_line();
+            let effective_content = line_content_for_failure(&state, effective_line);
+            anyhow::ensure!(
+                effective_content.trim().is_empty()
+                    || effective_content.trim_start().starts_with('›'),
+                "Codex TUI protocol ToolResult snapshot {:?} without a durable completed tool row should render on a prompt/separator boundary; effective line {} contained {:?}",
+                snapshot.label,
+                effective_line,
+                effective_content
+            );
+            protocol_boundary_count += 1;
+        }
+
+        eprintln!(
+            "Validated Codex TUI recording positions in {} (protocol ToolResult boundaries without durable completed tool rows: {})",
+            recording_path.display(),
+            protocol_boundary_count
+        );
+        return Ok(());
+    }
+
     let mut completed_tool_boundary_count = 0usize;
-    for snapshot in tool_result_snapshots.into_iter().take(expected_min_snapshots) {
+    for snapshot in snapshots_to_validate {
         let effective_line = snapshot.effective_indicator_line();
         let effective_content = line_content_for_failure(&state, effective_line);
 
@@ -1810,8 +1876,10 @@ fn validate_codex_tui_recording_snapshot_positions(
 
         let previous_tool_line = previous_tool_line.with_context(|| {
             format!(
-                "Codex TUI snapshot {:?} did not render after a nearby completed tool marker; raw line {}, effective line {} ({:?})",
-                snapshot.label, snapshot.line, effective_line, effective_content
+                "Codex TUI snapshot {:?} has durable completed tool rows in the replay but no preceding completed tool row near effective line {}; completed rows: {:?}",
+                snapshot.label,
+                effective_line,
+                completed_tool_lines
             )
         })?;
         anyhow::ensure!(
@@ -2604,7 +2672,6 @@ fn codex_tui_config() -> AgentTestConfig {
         api_key: "test-key-main_agent",
         extra_env: vec![
             ("CODEX_API_KEY", "test-key-main_agent"),
-            ("CODEX_QUIET_MODE", "1"),
             ("AH_TOOL_RESULT_SNAPSHOT_DELAY_MS", "3500"),
         ],
         model: Some("gpt-4o"),
@@ -3619,6 +3686,116 @@ fn validates_cursor_tool_result_trace_log() -> anyhow::Result<()> {
     )?;
 
     validate_shim_trace_log(&fixture.path, 2, 2, ShimTraceValidation::ToolResult)
+}
+
+#[test]
+fn rejects_tool_result_trace_log_when_command_trace_consumes_pending() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture =
+        TraceFixture::new("rejects_tool_result_trace_log_when_command_trace_consumes_pending")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[cmdtrace] task started, agent_pid=Some(1000), has_notification_socket=true
+[expected #001] EXPECTED tool=exec_command id=codex-write-test may_modify_fs=true pending=1
+[cmdtrace] START exe=/bin/zsh pid=2001 ppid=Some(1000) direct=true
+[cmdtrace] END 0 key=0:pid:2001 exit=Some(0) ACCEPTED(pending_remaining=0)
+[expected #002] TOOL_RESULT tool=function_call_output id=codex-write-test REJECTED(no_pending_expected)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::ToolResult)
+        .expect_err("ToolResult validation must reject command-trace snapshot acceptance");
+    assert!(
+        err.to_string().contains("expected at least 1 accepted tool-result snapshots"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_tool_result_trace_log_when_file_write_consumes_pending() -> anyhow::Result<()> {
+    struct TraceFixture {
+        path: PathBuf,
+    }
+
+    impl TraceFixture {
+        fn new(test_name: &str) -> anyhow::Result<Self> {
+            let unique = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock before UNIX_EPOCH")?
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "ah-tui-{test_name}-{}-{unique}.log",
+                std::process::id()
+            ));
+            Ok(Self { path })
+        }
+    }
+
+    impl Drop for TraceFixture {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                eprintln!(
+                    "test log available at {} ({} bytes)",
+                    self.path.display(),
+                    trace_log_size(&self.path)
+                );
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    let fixture =
+        TraceFixture::new("rejects_tool_result_trace_log_when_file_write_consumes_pending")?;
+    std::fs::write(
+        &fixture.path,
+        "\
+[expected #001] EXPECTED tool=exec_command id=codex-write-test may_modify_fs=true pending=1
+[cmdtrace] FILE_WRITE path=/tmp/workspace/test.txt bytes=5 ACCEPTED(pending_remaining=0)
+[expected #002] TOOL_RESULT tool=function_call_output id=codex-write-test REJECTED(no_pending_expected)
+",
+    )?;
+
+    let err = validate_shim_trace_log(&fixture.path, 1, 1, ShimTraceValidation::ToolResult)
+        .expect_err("ToolResult validation must reject file-write snapshot acceptance");
+    assert!(
+        err.to_string().contains("expected at least 1 accepted tool-result snapshots"),
+        "unexpected error: {err:#}"
+    );
+    Ok(())
 }
 
 #[test]

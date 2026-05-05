@@ -559,6 +559,61 @@ struct CmdTraceSnapshotRequest {
     execution_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExpectedToolSnapshot {
+    tool_name: String,
+    tool_use_id: String,
+}
+
+type SharedExpectedToolSnapshots = Arc<Mutex<VecDeque<ExpectedToolSnapshot>>>;
+type SharedSnapshottedToolResultIds = Arc<Mutex<HashSet<String>>>;
+
+fn push_expected_tool_snapshot(
+    queue: &SharedExpectedToolSnapshots,
+    tool_name: &str,
+    tool_use_id: &str,
+) {
+    if let Ok(mut queue) = queue.lock() {
+        queue.push_back(ExpectedToolSnapshot {
+            tool_name: tool_name.to_string(),
+            tool_use_id: tool_use_id.to_string(),
+        });
+    }
+}
+
+fn pop_expected_tool_snapshot(queue: &SharedExpectedToolSnapshots) -> Option<ExpectedToolSnapshot> {
+    queue.lock().ok()?.pop_front()
+}
+
+fn remove_expected_tool_snapshot(
+    queue: &SharedExpectedToolSnapshots,
+    tool_use_id: &str,
+) -> Option<ExpectedToolSnapshot> {
+    let mut queue = queue.lock().ok()?;
+    let index = queue.iter().position(|expected| expected.tool_use_id == tool_use_id)?;
+    queue.remove(index)
+}
+
+fn mark_snapshotted_tool_result_id(
+    snapshotted_ids: &SharedSnapshottedToolResultIds,
+    tool_use_id: &str,
+) {
+    if let Ok(mut snapshotted_ids) = snapshotted_ids.lock() {
+        snapshotted_ids.insert(tool_use_id.to_string());
+    }
+}
+
+fn has_snapshotted_tool_result_id(
+    snapshotted_ids: &SharedSnapshottedToolResultIds,
+    tool_use_id: &str,
+) -> bool {
+    snapshotted_ids.lock().is_ok_and(|ids| ids.contains(tool_use_id))
+}
+
+fn tool_result_snapshot_execution_id(tool_name: &str, tool_use_id: &str) -> String {
+    format!("tool-result-{tool_name}:{tool_use_id}")
+}
+
 async fn wait_for_pending_expected_event(pending_expected_events: &AtomicUsize) -> bool {
     for _ in 0..20 {
         if pending_expected_events.load(Ordering::SeqCst) > 0 {
@@ -1905,13 +1960,16 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     // When a notification socket is configured, the recorder connects to the
     // LLM proxy and receives expected event notifications (one per tool_use
     // block in LLM responses). A counter tracks how many tool calls are
-    // pending. The shim CommandEnd handler only triggers a snapshot when the
-    // counter is positive, consuming one expected event per snapshot. This
-    // makes shim-triggered snapshots deterministic: exactly N snapshots for
-    // N tool_use blocks, regardless of how many child processes the agent
-    // spawns.
+    // pending. A parallel FIFO preserves expected tool name/id metadata for
+    // protocol ToolResult snapshots and configured terminal-marker modes. This
+    // makes snapshots deterministic: exactly N snapshots for N modifying
+    // tool_use blocks, regardless of how many child processes the agent spawns.
     let pending_expected_events = Arc::new(AtomicUsize::new(0));
     let pending_expected_for_shim = pending_expected_events.clone();
+    let pending_expected_tool_snapshots: SharedExpectedToolSnapshots =
+        Arc::new(Mutex::new(VecDeque::new()));
+    let snapshotted_tool_result_ids: SharedSnapshottedToolResultIds =
+        Arc::new(Mutex::new(HashSet::new()));
 
     // Also check AH_NOTIFICATION_SOCKET env var as fallback (set by test harness)
     let notification_socket_path = args
@@ -1946,6 +2004,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
 
     if let Some(socket_path) = notification_socket_path {
         let pending = pending_expected_events.clone();
+        let pending_tool_snapshots = pending_expected_tool_snapshots.clone();
+        let snapshotted_result_ids = snapshotted_tool_result_ids.clone();
         let tool_result_snapshot_tx = cmdtrace_snapshot_tx.clone();
         let tool_result_snapshot_delay = Duration::from_millis(tool_result_snapshot_delay_ms);
         tokio::spawn(async move {
@@ -2029,6 +2089,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             } else {
                                 seen_tool_use_ids.insert(tool_use_id.clone());
                                 seen_modifying_tool_use_ids.insert(tool_use_id.clone());
+                                push_expected_tool_snapshot(
+                                    &pending_tool_snapshots,
+                                    tool_name,
+                                    &tool_use_id,
+                                );
                                 let prev = pending.load(Ordering::SeqCst);
                                 trace_idx += 1;
                                 write_trace(
@@ -2072,6 +2137,18 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                         tool_name, tool_use_id
                                     ),
                                 );
+                            } else if has_snapshotted_tool_result_id(
+                                &snapshotted_result_ids,
+                                &tool_use_id,
+                            ) {
+                                seen_tool_result_ids.insert(tool_use_id.clone());
+                                write_trace(
+                                    trace_idx,
+                                    &format!(
+                                        "TOOL_RESULT tool={} id={} SKIPPED(already_snapshotted)",
+                                        tool_name, tool_use_id
+                                    ),
+                                );
                             } else if !data.may_modify_fs {
                                 seen_tool_result_ids.insert(tool_use_id);
                                 write_trace(
@@ -2093,6 +2170,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 seen_tool_result_ids.insert(tool_use_id.clone());
                                 match try_consume_pending_expected_event(&pending) {
                                     Some(pending_remaining) => {
+                                        let _ = remove_expected_tool_snapshot(
+                                            &pending_tool_snapshots,
+                                            &tool_use_id,
+                                        );
+                                        mark_snapshotted_tool_result_id(
+                                            &snapshotted_result_ids,
+                                            &tool_use_id,
+                                        );
                                         write_trace(
                                             trace_idx,
                                             &format!(
@@ -2101,8 +2186,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             ),
                                         );
                                         let req = CmdTraceSnapshotRequest {
-                                            execution_id: format!(
-                                                "tool-result-{tool_name}:{tool_use_id}"
+                                            execution_id: tool_result_snapshot_execution_id(
+                                                tool_name,
+                                                &tool_use_id,
                                             ),
                                         };
                                         if tool_result_snapshot_delay.is_zero() {
@@ -2258,7 +2344,15 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         }
 
                         // Gate on expected events counter for determinism.
+                        let snapshot_execution_id = snapshot_key.clone();
                         if has_notification_socket {
+                            if tool_result_snapshots_enabled {
+                                write_trace(&format!(
+                                    "END {} key={} exit={:?} REJECTED(tool_result_snapshots_enabled)",
+                                    execution_id, snapshot_key, exit_code
+                                ));
+                                continue;
+                            }
                             match snapshot_gate
                                 .try_accept_expected(&snapshot_key, &pending_expected_for_shim)
                             {
@@ -2292,7 +2386,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         }
 
                         let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest {
-                            execution_id: snapshot_key,
+                            execution_id: snapshot_execution_id,
                         });
                     } else {
                         // Not a direct child — don't log (too noisy)
@@ -2347,6 +2441,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         continue;
                     }
 
+                    let snapshot_execution_id = execution_id.clone();
+                    if tool_result_snapshots_enabled {
+                        write_trace(&format!(
+                            "FILE_WRITE path={} bytes={} REJECTED(tool_result_snapshots_enabled)",
+                            file_path, bytes_written
+                        ));
+                        continue;
+                    }
                     match snapshot_gate
                         .try_accept_expected(&execution_id, &pending_expected_for_shim)
                     {
@@ -2371,7 +2473,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                             continue;
                         }
                     }
-                    let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest { execution_id });
+                    let _ = cmdtrace_snapshot_tx.send(CmdTraceSnapshotRequest {
+                        execution_id: snapshot_execution_id,
+                    });
                 }
                 Ok(_) => {
                     // Other event types (CommandChunk) — ignore.
@@ -3312,6 +3416,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 &pending_expected_events,
                                             )
                                         {
+                                            if let Some(expected) = pop_expected_tool_snapshot(
+                                                &pending_expected_tool_snapshots,
+                                            ) {
+                                                mark_snapshotted_tool_result_id(
+                                                    &snapshotted_tool_result_ids,
+                                                    &expected.tool_use_id,
+                                                );
+                                            }
                                             let snapshot_id = terminal_marker_snapshot_id_counter;
                                             terminal_marker_snapshot_id_counter += 1;
                                             let ts_ns = ah_recorder::now_ns();
@@ -3389,6 +3501,14 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                                 &pending_expected_events,
                                             )
                                         {
+                                            if let Some(expected) = pop_expected_tool_snapshot(
+                                                &pending_expected_tool_snapshots,
+                                            ) {
+                                                mark_snapshotted_tool_result_id(
+                                                    &snapshotted_tool_result_ids,
+                                                    &expected.tool_use_id,
+                                                );
+                                            }
                                             let snapshot_id = terminal_marker_snapshot_id_counter;
                                             terminal_marker_snapshot_id_counter += 1;
                                             let ts_ns = ah_recorder::now_ns();
@@ -4232,12 +4352,15 @@ mod esc_action_tests {
 #[cfg(test)]
 mod shim_snapshot_gate_tests {
     use super::{
-        CopilotNativeFileToolMarkerDetector, DirectChildTracker, GooseRenderedToolBlockDetector,
-        ShimSnapshotGate, ShimSnapshotGateDecision,
+        CopilotNativeFileToolMarkerDetector, DirectChildTracker, ExpectedToolSnapshot,
+        GooseRenderedToolBlockDetector, ShimSnapshotGate, ShimSnapshotGateDecision,
+        pop_expected_tool_snapshot, push_expected_tool_snapshot, tool_result_snapshot_execution_id,
     };
     use ah_recorder::TerminalState;
+    use std::collections::VecDeque;
     use std::io::Write;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
     use std::time::SystemTime;
 
     struct TestLog {
@@ -4340,6 +4463,27 @@ mod shim_snapshot_gate_tests {
             ShimSnapshotGateDecision::RejectedAlreadySnapshotted
         );
         assert_eq!(pending.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn expected_tool_snapshot_queue_provides_stable_tool_result_label() {
+        let mut log =
+            TestLog::new("expected_tool_snapshot_queue_provides_stable_tool_result_label");
+        let queue = Arc::new(Mutex::new(VecDeque::<ExpectedToolSnapshot>::new()));
+
+        push_expected_tool_snapshot(&queue, "exec_command", "codex-write-test");
+        let expected =
+            pop_expected_tool_snapshot(&queue).expect("expected queued tool snapshot metadata");
+        let execution_id =
+            tool_result_snapshot_execution_id(&expected.tool_name, &expected.tool_use_id);
+
+        let _ = writeln!(
+            log.file,
+            "expected={expected:?} execution_id={execution_id}"
+        );
+
+        assert_eq!(execution_id, "tool-result-exec_command:codex-write-test");
+        assert!(pop_expected_tool_snapshot(&queue).is_none());
     }
 
     #[test]

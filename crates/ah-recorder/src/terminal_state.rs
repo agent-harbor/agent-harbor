@@ -1189,6 +1189,53 @@ impl TerminalState {
         Self::is_completed_codex_tui_tool_marker(content.trim_start())
     }
 
+    fn is_codex_tui_chrome_line(line: &str) -> bool {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('›') || trimmed.contains("OpenAI Codex")
+    }
+
+    fn has_codex_tui_chrome(&self, total: usize) -> bool {
+        (0..total).any(|mem| {
+            let content = self.line_content(InMemoryLineIndex(mem));
+            Self::is_codex_tui_chrome_line(&content)
+        })
+    }
+
+    fn is_codex_tui_prompt_or_separator_boundary_line(&self, mem: usize) -> bool {
+        let content = self.line_content(InMemoryLineIndex(mem));
+        let trimmed = content.trim();
+        trimmed.is_empty() || content.trim_start().starts_with('›')
+    }
+
+    fn find_codex_tui_prompt_or_separator_boundary_forward(
+        &self,
+        base_mem: usize,
+        total: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        for offset in 0..=limit {
+            let mem = base_mem + offset;
+            if mem >= total {
+                break;
+            }
+            if self.is_codex_tui_prompt_or_separator_boundary_line(mem) {
+                return Some(mem);
+            }
+        }
+        None
+    }
+
+    fn find_codex_tui_prompt_or_separator_boundary_backward(
+        &self,
+        base_mem: usize,
+        limit: usize,
+    ) -> Option<usize> {
+        let first = base_mem.saturating_sub(limit);
+        (first..=base_mem)
+            .rev()
+            .find(|mem| self.is_codex_tui_prompt_or_separator_boundary_line(*mem))
+    }
+
     fn is_claude_code_tool_marker_line(&self, mem: usize) -> bool {
         let content = self.line_content(InMemoryLineIndex(mem));
         Self::is_claude_code_tool_marker(content.trim_start())
@@ -1758,6 +1805,31 @@ impl TerminalState {
                     self.snapshots[snap_idx].indicator_line =
                         Some(LineIndex(fallen + indicator_mem));
                     continue;
+                }
+
+                // Some Codex TUI runs expose protocol ToolResult events without
+                // durable completed `• Ran ...` rows in the final replay. When
+                // the replay still clearly contains Codex chrome, keep the
+                // indicator on a prompt/separator boundary instead of leaving it
+                // on static welcome-card metadata.
+                if self.has_codex_tui_chrome(total) {
+                    let boundary_mem = Self::nearest_marker_to_base(
+                        base_mem.as_usize(),
+                        self.find_codex_tui_prompt_or_separator_boundary_backward(
+                            base_mem.as_usize(),
+                            100,
+                        ),
+                        self.find_codex_tui_prompt_or_separator_boundary_forward(
+                            base_mem.as_usize(),
+                            total,
+                            100,
+                        ),
+                    );
+                    if let Some(boundary_mem) = boundary_mem {
+                        self.snapshots[snap_idx].indicator_line =
+                            Some(LineIndex(fallen + boundary_mem));
+                        continue;
+                    }
                 }
 
                 // Gemini and Qwen Code redraw completed tool rows in a stable
@@ -3359,6 +3431,54 @@ mod tests {
 
         assert_eq!(effective_indicator_line, recorded.line);
         assert!(!state.has_snapshot_at_line(active_marker_line));
+    }
+
+    /// Verifies protocol ToolResult snapshots for Codex TUI runs that do not
+    /// retain completed tool rows still avoid static welcome-card metadata.
+    #[test]
+    fn test_tool_result_indicator_without_codex_completed_row_snaps_to_boundary() {
+        let mut log =
+            TestLog::new("tool_result_indicator_without_codex_completed_row_snaps_to_boundary");
+        let mut state = TerminalState::new_with_scrollback(12, 80, 100);
+
+        state.process_data(b"\r\n");
+        state.process_data("› Use /skills to list available skills\r\n".as_bytes());
+        state.process_data(b"\r\n");
+        state.process_data(
+            "╭──────────────────────────────────────────────────────────╮\r\n".as_bytes(),
+        );
+        state.process_data(
+            "│ >_ OpenAI Codex (v0.125.0)                               │\r\n".as_bytes(),
+        );
+        state.process_data(
+            "│ directory:   /tmp/workspace                              │\r\n".as_bytes(),
+        );
+        let recorded = state.record_snapshot(
+            crate::AhrSnapshot::new(1000)
+                .with_label("shim-tool-result-function_call_output:codex-write-test".to_string()),
+        );
+        state.process_data(
+            "│ permissions: YOLO mode                                   │\r\n".as_bytes(),
+        );
+        state.process_data(
+            "╰──────────────────────────────────────────────────────────╯\r\n".as_bytes(),
+        );
+        state.process_data(b"\r\n");
+
+        state.compute_indicator_lines();
+
+        let separator_line = LineIndex(find_line_containing(&state, "permissions").as_usize() + 2);
+        let effective_indicator_line = state.all_snapshots()[0].effective_indicator_line();
+
+        log.record(&format!(
+            "raw={}, separator={}, effective={}",
+            recorded.line.as_usize(),
+            separator_line.as_usize(),
+            effective_indicator_line.as_usize()
+        ));
+
+        assert_eq!(effective_indicator_line, separator_line);
+        assert!(state.has_snapshot_at_line(separator_line));
     }
 
     /// Verifies Gemini ToolResult snapshots anchor after completed Gemini TUI
