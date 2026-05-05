@@ -83,6 +83,21 @@ use crate::test_filesystem_detection::{SandboxProfile, TestFilesystemCapabilitie
 use crate::test_harness::{TestEvent, TestHarness};
 use ah_rest_api_contract::{LlmApiStyle, LlmProviderConfig};
 
+fn matrix_acp_agent_command(agent: AgentType, opencode_config_path: Option<&Path>) -> String {
+    if agent == AgentType::OpenCode {
+        let config_path =
+            opencode_config_path.expect("OpenCode matrix command requires generated config path");
+        return config_gen::opencode_acp_launch_command(config_path).to_command_string();
+    }
+
+    let args = agent.acp_args();
+    if args.is_empty() {
+        agent.binary_name().to_string()
+    } else {
+        format!("{} {}", agent.binary_name(), args.join(" "))
+    }
+}
+
 /// Execution mode for running scenarios.
 ///
 /// Controls how scenarios are executed in the matrix tests.
@@ -1752,14 +1767,19 @@ async fn run_scenario_via_rest_api(
 
         // Generate agent config (e.g., opencode.jsonc for OpenCode)
         let session_id = format!("sandbox-matrix-{}", uuid::Uuid::new_v4());
-        if agent == AgentType::OpenCode {
-            let _config_path =
+        let opencode_config_path = if agent == AgentType::OpenCode {
+            Some(
                 config_gen::generate_opencode_config(source_path, proxy_port, &session_id)
-                    .context("Failed to generate OpenCode config")?;
-        }
+                    .context("Failed to generate OpenCode config")?,
+            )
+        } else {
+            None
+        };
 
-        // Build agent command with ACP args
-        let agent_command = format!("{} {}", agent.binary_name(), agent.acp_args().join(" "));
+        // Build agent command with ACP args. OpenCode needs its generated config
+        // passed through the REST-created ACP launch command, because the spawned
+        // process may run in a provisioned workspace rather than `source_path`.
+        let agent_command = matrix_acp_agent_command(agent, opencode_config_path.as_deref());
 
         // Create LLM provider config pointing to the proxy.
         // This tells the REST server to configure the agent with environment variables
@@ -1772,7 +1792,8 @@ async fn run_scenario_via_rest_api(
             api_style: llm_api_style,
             base_url: format!("http://127.0.0.1:{}", proxy_port).parse().expect("valid URL"),
             api_key: "test-api-key".to_string(),
-            model: None,
+            model: (agent == AgentType::OpenCode)
+                .then(|| config_gen::OPENCODE_TEST_MODEL_ID.to_string()),
         };
 
         // Build the REST task harness using real agent mode
@@ -2157,6 +2178,19 @@ mod tests {
         assert!(!config.agents.is_empty());
         assert!(!config.working_copy_modes.is_empty());
         assert!(!config.sandbox_profiles.is_empty());
+    }
+
+    /// Test OpenCode matrix command propagates generated config through REST.
+    #[test]
+    fn test_matrix_opencode_command_includes_generated_config() {
+        let config_path = Path::new("/tmp/opencode-matrix.jsonc");
+        let command = matrix_acp_agent_command(AgentType::OpenCode, Some(config_path));
+
+        assert!(command.contains("OPENCODE_CONFIG=/tmp/opencode-matrix.jsonc"));
+        assert!(command.contains("OPENCODE_DISABLE_PROJECT_CONFIG=true"));
+        assert!(command.contains("OPENCODE_DISABLE_MODELS_FETCH=true"));
+        assert!(command.contains("OPENCODE_DISABLE_DEFAULT_PLUGINS=true"));
+        assert!(command.contains("opencode-local acp"));
     }
 
     /// Test cell count calculation.

@@ -778,12 +778,13 @@ impl NativeTuiHarness {
                     .clone()
                     .context("OpenCode config path not set - call build_agent_command first")?;
 
-                // Build command with environment variable for config
-                Ok(format!(
-                    "OPENCODE_CONFIG={} {}",
-                    shell_escape::escape(config_path.to_string_lossy()),
-                    self.agent_type.binary_name()
-                ))
+                let env_prefix = config_gen::opencode_test_env(&config_path)
+                    .into_iter()
+                    .map(|(key, value)| format!("{key}={}", shell_escape::escape(value.into())))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+
+                Ok(format!("{} {}", env_prefix, self.agent_type.binary_name()))
             }
             AgentType::ClaudeCode => {
                 // Claude Code needs Anthropic API environment
@@ -1242,10 +1243,10 @@ impl NativeTuiHarness {
             .context("OpenCode config path not set - was spawn_agent_pty called?")?;
 
         let mut cmd = Command::new("opencode-local");
-        cmd.arg("run")
-            .arg(prompt)
-            .current_dir(&self.working_dir)
-            .env("OPENCODE_CONFIG", &config_path);
+        cmd.arg("run").arg(prompt).current_dir(&self.working_dir);
+        for (key, value) in config_gen::opencode_test_env(&config_path) {
+            cmd.env(key, value);
+        }
 
         info!(
             "Spawning: opencode-local run '{}' with config {}",

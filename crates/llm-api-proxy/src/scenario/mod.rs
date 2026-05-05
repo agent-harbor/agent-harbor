@@ -1157,17 +1157,18 @@ impl ScenarioSession {
             });
         }
 
-        // Check if this is a session load scenario (has sessionStart boundary with loadSession)
-        // Detect load_session by checking if scenario has sessionStart and this is the first request
+        // Check if this is an explicit session load request. Many scenarios
+        // contain a sessionStart boundary after the first user input, so a
+        // meaningful prompt must start normal playback instead of receiving a
+        // synthetic load-session response.
         if !self.scenario_started {
             let has_session_boundary = scenario
                 .timeline
                 .iter()
                 .any(|tagged| matches!(&tagged.event, TimelineEvent::SessionStart { .. }));
 
-            if has_session_boundary {
+            if has_session_boundary && !self.is_meaningful_request(request) {
                 // For session load scenarios, mark the session as loaded and return success
-                // The first request (even if not meaningful) triggers session loading
                 self.scenario_started = true;
                 self.session_loaded = true;
                 // Return a successful session load response
@@ -1214,9 +1215,10 @@ impl ScenarioSession {
                 match self.find_response_for_user_input(scenario, request, client_format, streaming)
                 {
                     Ok(response) => Ok(response),
-                    Err(_) => {
+                    Err(_) if !self.has_visible_user_inputs_at_or_after_cursor(scenario) => {
                         self.find_next_sequential_response(scenario, client_format, streaming)
                     }
+                    Err(_) => self.generate_minimal_response(client_format),
                 }
             }
             AgentExpectation::NextResponse => {
@@ -1238,6 +1240,9 @@ impl ScenarioSession {
                     streaming,
                 ) {
                     Ok(response) => Ok(response),
+                    Err(_) if self.last_consumed_visible_agent_action_was_edit(scenario) => {
+                        self.find_next_sequential_response(scenario, client_format, streaming)
+                    }
                     Err(_) => self.generate_minimal_response(client_format),
                 }
             }
@@ -1271,7 +1276,8 @@ impl ScenarioSession {
                 .unwrap_or(0)
         } else {
             0
-        };
+        }
+        .max(self.current_event_index.min(scenario.timeline.len()));
 
         // Scan timeline from the appropriate starting point to find matching userInput.
         // Only match events that haven't been consumed yet (at or after current_event_index).
@@ -1281,7 +1287,12 @@ impl ScenarioSession {
             }
             if let TimelineEvent::UserInputs { user_inputs } = &tagged.event {
                 if self.user_input_entries_match(user_inputs, &user_content) {
-                    return self.llm_response_after_index(scenario, idx, client_format, streaming);
+                    return self.next_model_response_after_index(
+                        scenario,
+                        idx,
+                        client_format,
+                        streaming,
+                    );
                 }
             }
         }
@@ -1291,75 +1302,84 @@ impl ScenarioSession {
         })
     }
 
-    fn llm_response_after_index(
+    fn has_visible_user_inputs_at_or_after_cursor(&self, scenario: &Scenario) -> bool {
+        let start = self.current_event_index.min(scenario.timeline.len());
+        scenario.timeline.iter().skip(start).any(|tagged| {
+            self.event_visible(tagged) && matches!(&tagged.event, TimelineEvent::UserInputs { .. })
+        })
+    }
+
+    fn next_model_response_after_index(
         &mut self,
         scenario: &Scenario,
         idx: usize,
         client_format: crate::converters::ApiFormat,
         streaming: bool,
     ) -> Result<ProxyResponse> {
-        for next_idx in (idx + 1)..scenario.timeline.len() {
+        let start_idx = (idx + 1).max(self.current_event_index.min(scenario.timeline.len()));
+        for next_idx in start_idx..scenario.timeline.len() {
             let tagged = &scenario.timeline[next_idx];
             if !self.event_visible(tagged) {
                 continue;
             }
-            if let TimelineEvent::LlmResponse { llm_response, .. } = &tagged.event {
-                let mut response_parts = Vec::new();
-                for element in llm_response {
-                    match element {
-                        ResponseElement::Error { error } => {
-                            return self.generate_error_response(error.clone(), client_format);
-                        }
-                        _ => {
-                            let part = self.response_element_to_response_part(element)?;
-                            response_parts.push(part);
+            match &tagged.event {
+                TimelineEvent::LlmResponse { llm_response, .. } => {
+                    let mut response_parts = Vec::new();
+                    for element in llm_response {
+                        match element {
+                            ResponseElement::Error { error } => {
+                                return self.generate_error_response(error.clone(), client_format);
+                            }
+                            _ => {
+                                let part = self.response_element_to_response_part(element)?;
+                                response_parts.push(part);
+                            }
                         }
                     }
-                }
 
-                // Look-ahead: collect consecutive agentToolUse and agentEdits events that
-                // immediately follow the llmResponse. This implements the spec requirement
-                // (Scenario-Format.md lines 300-309) that tool use suggestions should be
-                // included in the LLM response when tool events follow immediately.
-                let mut look_ahead_idx = next_idx + 1;
-                while look_ahead_idx < scenario.timeline.len() {
-                    let look_tagged = &scenario.timeline[look_ahead_idx];
-                    if !self.event_visible(look_tagged) {
-                        look_ahead_idx += 1;
-                        continue;
+                    let look_ahead_idx = self.collect_following_agent_actions(
+                        scenario,
+                        next_idx + 1,
+                        &mut response_parts,
+                    );
+
+                    // Advance the session cursor past all consumed events so
+                    // subsequent requests don't replay the same content.
+                    // Only advance forward — backward matches (replays of earlier
+                    // events) should not rewind the cursor.
+                    if look_ahead_idx > self.current_event_index {
+                        self.current_event_index = look_ahead_idx;
                     }
-                    match &look_tagged.event {
-                        TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
-                            response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
-                            look_ahead_idx += 1;
-                        }
-                        TimelineEvent::AgentEdits { agent_edits, .. } => {
-                            response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
-                            look_ahead_idx += 1;
-                        }
-                        // Stop at any other event type (userInputs, llmResponse, etc.)
-                        _ => break,
+
+                    let aggregated = self.process_response_parts(response_parts)?;
+                    return if streaming {
+                        self.generate_streaming_response(aggregated, client_format)
+                    } else {
+                        self.generate_api_response(aggregated, client_format)
+                    };
+                }
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                    let mut response_parts = Vec::new();
+                    let look_ahead_idx = self.collect_following_agent_actions(
+                        scenario,
+                        next_idx,
+                        &mut response_parts,
+                    );
+                    if look_ahead_idx > self.current_event_index {
+                        self.current_event_index = look_ahead_idx;
                     }
+                    let aggregated = self.process_response_parts(response_parts)?;
+                    return if streaming {
+                        self.generate_streaming_response(aggregated, client_format)
+                    } else {
+                        self.generate_api_response(aggregated, client_format)
+                    };
                 }
-
-                // Advance the session cursor past all consumed events so
-                // subsequent requests don't replay the same content.
-                // Only advance forward — backward matches (replays of earlier
-                // events) should not rewind the cursor.
-                if look_ahead_idx > self.current_event_index {
-                    self.current_event_index = look_ahead_idx;
-                }
-
-                let aggregated = self.process_response_parts(response_parts)?;
-                return if streaming {
-                    self.generate_streaming_response(aggregated, client_format)
-                } else {
-                    self.generate_api_response(aggregated, client_format)
-                };
+                _ => {}
             }
         }
         Err(Error::Scenario {
-            message: "Found matching userInput but no following llmResponse".to_string(),
+            message: "Found matching event but no following model response".to_string(),
         })
     }
 
@@ -1384,7 +1404,7 @@ impl ScenarioSession {
                 if let Some(actual_call_id) = tool_call_id.as_deref() {
                     if let Some(expected_call_id) = agent_tool_use.tool_call_id.as_deref() {
                         if expected_call_id == actual_call_id {
-                            return self.llm_response_after_index(
+                            return self.next_model_response_after_index(
                                 scenario,
                                 idx,
                                 client_format,
@@ -1397,7 +1417,12 @@ impl ScenarioSession {
 
                 let agent_yaml = serde_yaml::to_value(agent_tool_use)?;
                 if self.tool_execution_matches(&agent_yaml, &tool_content)? {
-                    return self.llm_response_after_index(scenario, idx, client_format, streaming);
+                    return self.next_model_response_after_index(
+                        scenario,
+                        idx,
+                        client_format,
+                        streaming,
+                    );
                 }
             }
         }
@@ -1408,6 +1433,51 @@ impl ScenarioSession {
                 tool_content
             ),
         })
+    }
+
+    fn last_consumed_visible_agent_action_was_edit(&self, scenario: &Scenario) -> bool {
+        let upper_bound = self.current_event_index.min(scenario.timeline.len());
+        scenario.timeline[..upper_bound]
+            .iter()
+            .rev()
+            .find_map(|tagged| {
+                if !self.event_visible(tagged) {
+                    return None;
+                }
+                match &tagged.event {
+                    TimelineEvent::AgentEdits { .. } => Some(true),
+                    TimelineEvent::AgentToolUse { .. } => Some(false),
+                    _ => None,
+                }
+            })
+            .unwrap_or(false)
+    }
+
+    fn collect_following_agent_actions(
+        &self,
+        scenario: &Scenario,
+        mut idx: usize,
+        response_parts: &mut Vec<ResponsePart>,
+    ) -> usize {
+        while idx < scenario.timeline.len() {
+            let tagged = &scenario.timeline[idx];
+            if !self.event_visible(tagged) {
+                idx += 1;
+                continue;
+            }
+            match &tagged.event {
+                TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                    response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
+                    idx += 1;
+                }
+                TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
+                    idx += 1;
+                }
+                _ => break,
+            }
+        }
+        idx
     }
 
     /// Extract the tool call ID associated with the last tool result, when the
@@ -1858,28 +1928,11 @@ impl ScenarioSession {
                             }
                         }
                     }
-                    self.current_event_index += 1;
-
-                    // Look-ahead: collect consecutive agentToolUse/agentEdits
-                    // events that immediately follow, same as llm_response_after_index.
-                    while self.current_event_index < scenario.timeline.len() {
-                        let look = &scenario.timeline[self.current_event_index];
-                        if !self.event_visible(look) {
-                            self.current_event_index += 1;
-                            continue;
-                        }
-                        match &look.event {
-                            TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
-                                response_parts.push(ResponsePart::ToolUse(agent_tool_use.clone()));
-                                self.current_event_index += 1;
-                            }
-                            TimelineEvent::AgentEdits { agent_edits, .. } => {
-                                response_parts.push(ResponsePart::FileEdit(agent_edits.clone()));
-                                self.current_event_index += 1;
-                            }
-                            _ => break,
-                        }
-                    }
+                    self.current_event_index = self.collect_following_agent_actions(
+                        scenario,
+                        self.current_event_index + 1,
+                        &mut response_parts,
+                    );
 
                     let aggregated = self.process_response_parts(response_parts)?;
                     return if streaming {
@@ -1888,22 +1941,14 @@ impl ScenarioSession {
                         self.generate_api_response(aggregated, client_format)
                     };
                 }
-                TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
-                    self.current_event_index += 1;
-                    let aggregated = self.process_response_parts(vec![ResponsePart::ToolUse(
-                        agent_tool_use.clone(),
-                    )])?;
-                    return if streaming {
-                        self.generate_streaming_response(aggregated, client_format)
-                    } else {
-                        self.generate_api_response(aggregated, client_format)
-                    };
-                }
-                TimelineEvent::AgentEdits { agent_edits, .. } => {
-                    self.current_event_index += 1;
-                    let aggregated = self.process_response_parts(vec![ResponsePart::FileEdit(
-                        agent_edits.clone(),
-                    )])?;
+                TimelineEvent::AgentToolUse { .. } | TimelineEvent::AgentEdits { .. } => {
+                    let mut response_parts = Vec::new();
+                    self.current_event_index = self.collect_following_agent_actions(
+                        scenario,
+                        self.current_event_index,
+                        &mut response_parts,
+                    );
+                    let aggregated = self.process_response_parts(response_parts)?;
                     return if streaming {
                         self.generate_streaming_response(aggregated, client_format)
                     } else {
@@ -2519,29 +2564,27 @@ impl ScenarioSession {
     ) -> Result<ProxyResponse> {
         let mut output_items = Vec::new();
 
-        // Build assistant message content
-        let mut content_parts = Vec::new();
-        if !assistant_text.is_empty() {
-            content_parts.push(serde_json::json!({
-                "type": "output_text",
-                "text": assistant_text,
+        if !assistant_text.is_empty() || tool_calls.is_empty() {
+            let mut content_parts = Vec::new();
+            if !assistant_text.is_empty() {
+                content_parts.push(serde_json::json!({
+                    "type": "output_text",
+                    "text": assistant_text,
+                }));
+            }
+
+            output_items.push(serde_json::json!({
+                "type": "message",
+                "id": format!("msg_{}", Uuid::new_v4().simple()),
+                "role": "assistant",
+                "status": "completed",
+                "content": content_parts,
             }));
         }
 
         for call in tool_calls.into_iter() {
-            content_parts.push(serde_json::json!({
-                "type": "tool_use",
-                "id": call.id,
-                "name": call.name,
-                "input": call.args,
-            }));
+            output_items.push(Self::openai_responses_tool_output_item(call));
         }
-
-        output_items.push(serde_json::json!({
-            "type": "message",
-            "role": "assistant",
-            "content": content_parts,
-        }));
 
         let payload = serde_json::json!({
             "id": format!("resp-{}", Uuid::new_v4()),
@@ -2563,6 +2606,49 @@ impl ScenarioSession {
             headers: HashMap::new(),
             sse_data: None,
         })
+    }
+
+    fn openai_responses_tool_output_item(tool_call: ToolCall) -> serde_json::Value {
+        const FREEFORM_TOOLS: &[&str] = &["apply_patch", "js_repl"];
+
+        if FREEFORM_TOOLS.contains(&tool_call.name.as_str()) {
+            let id = tool_call.id;
+            let name = tool_call.name;
+            let input = tool_call
+                .args
+                .get("patch")
+                .and_then(|value| match value {
+                    serde_yaml::Value::String(text) => Some(text.clone()),
+                    _ => None,
+                })
+                .or_else(|| {
+                    tool_call.args.values().find_map(|value| match value {
+                        serde_yaml::Value::String(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default();
+
+            serde_json::json!({
+                "type": "custom_tool_call",
+                "id": id.clone(),
+                "call_id": id,
+                "name": name,
+                "status": "completed",
+                "input": input,
+            })
+        } else {
+            let id = tool_call.id;
+            let name = tool_call.name;
+            serde_json::json!({
+                "type": "function_call",
+                "id": id.clone(),
+                "call_id": id,
+                "name": name,
+                "status": "completed",
+                "arguments": serde_json::to_string(&tool_call.args).unwrap_or_default(),
+            })
+        }
     }
 
     /// Generate error response from error data
@@ -3941,6 +4027,535 @@ timeline:
         assert!(
             saw_tool_call,
             "stream should include the tool call after commentary"
+        );
+    }
+
+    #[test]
+    fn openai_responses_non_streaming_tool_calls_are_top_level_output_items() {
+        let mut log =
+            TestLog::new("openai_responses_non_streaming_tool_calls_are_top_level_output_items");
+        let session = make_session(None);
+        let response = session
+            .generate_api_response(
+                AggregatedResponse {
+                    assistant_text: "I will run a command.".to_string(),
+                    tool_calls: vec![ToolCall {
+                        id: "call_exec".to_string(),
+                        name: "bash".to_string(),
+                        args: HashMap::from([(
+                            "command".to_string(),
+                            serde_yaml::Value::String("printf hello > test.txt".to_string()),
+                        )]),
+                    }],
+                    thinking_steps: Vec::new(),
+                },
+                crate::converters::ApiFormat::OpenAIResponses,
+            )
+            .expect("OpenAI Responses payload should be generated");
+
+        let _ = writeln!(log.file, "payload={}", response.payload);
+        let output = response.payload["output"]
+            .as_array()
+            .expect("response output should be an array");
+        assert_eq!(output.len(), 2, "message and function_call output items");
+        assert_eq!(output[0]["type"], "message");
+        assert!(
+            output[0]["content"]
+                .as_array()
+                .is_some_and(|content| content.iter().all(|part| part["type"] != "tool_use")),
+            "Responses API tool calls must not be nested as message content"
+        );
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[1]["call_id"], "call_exec");
+        assert_eq!(output[1]["name"], "bash");
+        let arguments: serde_json::Value =
+            serde_json::from_str(output[1]["arguments"].as_str().expect("arguments string"))
+                .expect("function_call arguments should be JSON");
+        assert_eq!(arguments["command"], "printf hello > test.txt");
+    }
+
+    #[test]
+    fn consumed_user_prompt_does_not_replay_first_tool_response() {
+        let mut log = TestLog::new("consumed_user_prompt_does_not_replay_first_tool_response");
+        let scenario = parse_scenario(
+            r#"
+name: cursor_replay
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a file named test.txt with content hello"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "I'll inspect the project first."
+  - agentToolUse:
+      toolName: listDir
+      toolCallId: call_list
+      args:
+        pattern: "src/**/*.rs"
+        path: "."
+      result: "src/lib.rs"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Done after the tool result."
+"#,
+        );
+        let mut session = make_session(None);
+        session.agent_type = tool_profiles::AgentSoftware::Opencode;
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Create a file named test.txt with content hello"
+                    }]
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-replay-cursor".to_string(),
+            streaming: false,
+        };
+
+        let first = session
+            .find_response_for_user_input(
+                &scenario,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("first prompt should produce the first tool response");
+        let _ = writeln!(log.file, "first_payload={}", first.payload);
+        assert_eq!(
+            session.current_event_index, 3,
+            "cursor should advance past the coalesced tool event"
+        );
+        assert!(
+            serde_json::to_string(&first.payload)
+                .expect("serialize first payload")
+                .contains("call_list"),
+            "first response should include the listDir tool call"
+        );
+
+        let replay = session.find_response_for_user_input(
+            &scenario,
+            &request,
+            crate::converters::ApiFormat::OpenAIResponses,
+            false,
+        );
+        assert!(
+            replay.is_err(),
+            "consumed userInputs must not be matched again from the start of the timeline"
+        );
+
+        let follow_up = session
+            .find_next_sequential_response(
+                &scenario,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("sequential fallback should continue after the consumed tool");
+        let follow_up_payload =
+            serde_json::to_string(&follow_up.payload).expect("serialize follow-up payload");
+        let _ = writeln!(log.file, "follow_up_payload={follow_up_payload}");
+        assert!(
+            follow_up_payload.contains("Done after the tool result"),
+            "follow-up should advance to the next model response"
+        );
+        assert!(
+            !follow_up_payload.contains("call_list"),
+            "follow-up must not replay the already emitted tool call"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_boundary_meaningful_first_prompt_starts_playback() {
+        let mut log = TestLog::new("session_boundary_meaningful_first_prompt_starts_playback");
+        let scenario = parse_scenario(
+            r#"
+name: session_boundary_prompt
+timeline:
+  - sessionStart:
+      sessionId: resumed-session
+  - userInputs:
+      - relativeTime: 0
+        input: "Continue the loaded work"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Continuing the loaded work now."
+"#,
+        );
+        let mut session = ScenarioSession::new(
+            "test-session".to_string(),
+            Arc::new(tool_profiles::ToolProfiles::new()),
+            tool_profiles::AgentSoftware::Opencode,
+            None,
+        );
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [{
+                    "type": "message",
+                    "role": "user",
+                    "content": [{
+                        "type": "input_text",
+                        "text": "Continue the loaded work"
+                    }]
+                }]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-session-boundary-prompt".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .process_request(&request, &scenario)
+            .await
+            .expect("meaningful first prompt should play the scenario");
+        let payload = serde_json::to_string(&response.payload).expect("serialize payload");
+        let _ = writeln!(log.file, "payload={payload}");
+        assert!(
+            payload.contains("Continuing the loaded work now"),
+            "meaningful first prompt should not receive the synthetic load-session response"
+        );
+        assert!(
+            !payload.contains("Session loaded successfully"),
+            "synthetic load-session response is only for explicit non-meaningful load requests"
+        );
+        assert!(session.scenario_started);
+        assert!(!session.session_loaded);
+    }
+
+    #[test]
+    fn unmatched_user_prompt_with_future_user_inputs_does_not_advance() {
+        let mut log =
+            TestLog::new("unmatched_user_prompt_with_future_user_inputs_does_not_advance");
+        let scenario = parse_scenario(
+            r#"
+name: extra_prompt
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "hello"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Hello from the scenario."
+  - userInputs:
+      - relativeTime: 100
+        input: "show me files"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: "Showing files now."
+"#,
+        );
+        let mut session = make_session(None);
+        let extra_prompt = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "what is the weather today"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-extra-user-prompt".to_string(),
+            streaming: false,
+        };
+
+        let extra_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &extra_prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("unmatched prompt should receive a minimal response");
+        let _ = writeln!(log.file, "extra_payload={}", extra_response.payload);
+        assert!(
+            extra_response.payload["choices"][0]["message"]["content"].is_null(),
+            "unmatched prompt should not consume scripted assistant text"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "unmatched prompt must leave future userInputs available"
+        );
+
+        let matching_prompt = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "hello"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-matching-user-prompt".to_string(),
+            streaming: false,
+        };
+
+        let matching_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &matching_prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("matching prompt should still receive the scripted response");
+        let matching_content = matching_response.payload["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("scripted response content");
+        assert_eq!(matching_content, "Hello from the scenario.");
+    }
+
+    #[test]
+    fn unmatched_tool_result_after_agent_tool_use_does_not_advance() {
+        let mut log = TestLog::new("unmatched_tool_result_after_agent_tool_use_does_not_advance");
+        let scenario = parse_scenario(
+            r#"
+name: extra_tool_result
+timeline:
+  - llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Run test command"
+  - agentToolUse:
+      toolName: runCmd
+      args:
+        cmd: "echo test"
+      result: "test"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Test completed successfully"
+"#,
+        );
+        let mut session = make_session(None);
+        let prompt = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "run test"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-tool-prompt".to_string(),
+            streaming: false,
+        };
+
+        let first = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("no-userInput scenario should start sequentially");
+        let _ = writeln!(log.file, "first_payload={}", first.payload);
+        assert_eq!(
+            session.current_event_index, 2,
+            "initial response should consume the coalesced agentToolUse"
+        );
+
+        let unrelated_tool_result = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "Run test command",
+                        "tool_calls": [{
+                            "id": "call1",
+                            "type": "function",
+                            "function": {
+                                "name": "runCmd",
+                                "arguments": "{\"cmd\":\"echo test\"}"
+                            }
+                        }]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call1",
+                        "content": "unrelated tool result"
+                    }
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-unrelated-tool-result".to_string(),
+            streaming: false,
+        };
+
+        let extra_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::NextResponse,
+                &unrelated_tool_result,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("unmatched tool result should receive a minimal response");
+        let _ = writeln!(log.file, "extra_tool_payload={}", extra_response.payload);
+        assert!(
+            extra_response.payload["choices"][0]["message"]["content"].is_null(),
+            "unmatched tool result should not consume the follow-up response"
+        );
+        assert_eq!(
+            session.current_event_index, 2,
+            "unmatched tool result must not advance past the pending follow-up"
+        );
+
+        let matching_tool_result = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "Run test command",
+                        "tool_calls": [{
+                            "id": "call1",
+                            "type": "function",
+                            "function": {
+                                "name": "runCmd",
+                                "arguments": "{\"cmd\":\"echo test\"}"
+                            }
+                        }]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": "call1",
+                        "content": "test"
+                    }
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-matching-tool-result".to_string(),
+            streaming: false,
+        };
+
+        let matching_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::NextResponse,
+                &matching_tool_result,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("matching tool result should receive the scripted follow-up");
+        let matching_content = matching_response.payload["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("scripted follow-up content");
+        assert_eq!(matching_content, "Test completed successfully");
+    }
+
+    #[test]
+    fn agent_edit_tool_result_can_advance_to_follow_up_response() {
+        let mut log = TestLog::new("agent_edit_tool_result_can_advance_to_follow_up_response");
+        let scenario = parse_scenario(
+            r#"
+name: agent_edit_follow_up
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "Create a marker file"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Creating the marker file."
+  - agentEdits:
+      path: ".fs_test_marker"
+      linesAdded: 1
+      linesRemoved: 0
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Done."
+"#,
+        );
+        let mut session = make_session(None);
+        let prompt = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {"role": "user", "content": "Create a marker file"}
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-agent-edit-prompt".to_string(),
+            streaming: false,
+        };
+
+        let first = session
+            .find_response_for_user_input(
+                &scenario,
+                &prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("prompt should produce an agentEdits tool call");
+        let _ = writeln!(log.file, "first_payload={}", first.payload);
+        let tool_call_id = first.payload["choices"][0]["message"]["tool_calls"][0]["id"]
+            .as_str()
+            .expect("agentEdits should produce a tool call id")
+            .to_string();
+        let tool_result = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAI,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "assistant",
+                        "content": "Creating the marker file.",
+                        "tool_calls": [{
+                            "id": tool_call_id.clone(),
+                            "type": "function",
+                            "function": {
+                                "name": "edit_file",
+                                "arguments": "{}"
+                            }
+                        }]
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": tool_call_id,
+                        "content": "Edited .fs_test_marker"
+                    }
+                ]
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-agent-edit-result".to_string(),
+            streaming: false,
+        };
+
+        let follow_up = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::NextResponse,
+                &tool_result,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("agentEdits tool result should advance by cursor fallback");
+        let payload = serde_json::to_string(&follow_up.payload).expect("serialize follow-up");
+        let _ = writeln!(log.file, "follow_up_payload={payload}");
+        assert!(
+            payload.contains("Done."),
+            "tool-result follow-up should return the next llmResponse"
         );
     }
 

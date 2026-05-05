@@ -194,10 +194,11 @@ impl AgentLauncher {
         let mut cmd = Command::new(AgentType::OpenCode.binary_name());
         cmd.arg("acp")
             .arg("--print-logs")
-            .env("OPENCODE_CONFIG", &config_path)
-            .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
             .env("HOME", &self.working_dir)
             .current_dir(&self.working_dir);
+        for (key, value) in config_gen::opencode_test_env(&config_path) {
+            cmd.env(key, value);
+        }
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -437,11 +438,12 @@ impl AgentLauncher {
         let mut cmd = Command::new(AgentType::OpenCode.binary_name());
         cmd.arg("acp")
             .arg("--print-logs")
-            .env("OPENCODE_CONFIG", &config_path)
             .env("OPENCODE_SESSION_FILE", session_file_path)
-            .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true")
             .env("HOME", &self.working_dir)
             .current_dir(&self.working_dir);
+        for (key, value) in config_gen::opencode_test_env(&config_path) {
+            cmd.env(key, value);
+        }
 
         // Set stdio for ACP communication
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());

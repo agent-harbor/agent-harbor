@@ -42,6 +42,7 @@
 //!                                                                   → TestEvent conversion
 //! ```
 
+use crate::config_gen;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
 use agent_client_protocol::StopReason;
 use ah_config_types::sandbox::SandboxConfig;
@@ -551,6 +552,11 @@ impl RestTaskHarness {
 
         // Build the agent launch command based on spawn mode
         let acp_launch_cmd = self.build_launch_command()?;
+        let model = if config_gen::is_opencode_launch_command(&acp_launch_cmd) {
+            config_gen::OPENCODE_TEST_MODEL_ID.to_string()
+        } else {
+            "test-model".to_string()
+        };
 
         // Build AgentChoice with the ACP launch command
         let agent_choice = AgentChoice {
@@ -558,7 +564,7 @@ impl RestTaskHarness {
                 software: AgentSoftware::Acp,
                 version: "test".to_string(),
             },
-            model: "test-model".to_string(),
+            model,
             count: 1,
             settings: std::collections::HashMap::new(),
             display_name: Some("Test Agent".to_string()),

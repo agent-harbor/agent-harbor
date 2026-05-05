@@ -18,11 +18,77 @@
 //! See the OpenCode.md specification for details on configuration precedence
 //! and ACP mode requirements.
 
+use ah_domain_types::AcpLaunchCommand;
 use anyhow::{Context, Result};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::debug;
+
+/// OpenCode provider ID used by hermetic tests.
+pub const OPENCODE_TEST_PROVIDER_ID: &str = "test-proxy";
+
+/// OpenCode model ID under the test provider.
+pub const OPENCODE_TEST_MODEL_NAME: &str = "test-model";
+
+/// Fully-qualified OpenCode model ID used by ACP `session/set_model`.
+pub const OPENCODE_TEST_MODEL_ID: &str = "test-proxy/test-model";
+
+/// Environment variables that keep OpenCode hermetic in tests.
+pub fn opencode_test_env(config_path: &Path) -> Vec<(String, String)> {
+    vec![
+        (
+            "OPENCODE_CONFIG".to_string(),
+            config_path.to_string_lossy().to_string(),
+        ),
+        (
+            "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "OPENCODE_DISABLE_MODELS_FETCH".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS".to_string(),
+            "true".to_string(),
+        ),
+    ]
+}
+
+/// Build an OpenCode ACP launch command that carries its hermetic test config.
+///
+/// REST test paths can only pass an `AcpLaunchCommand`, so the command uses
+/// `env KEY=value ... opencode-local acp` to propagate config to the external
+/// OpenCode process spawned by the server.
+pub fn opencode_acp_launch_command(config_path: &Path) -> AcpLaunchCommand {
+    let mut args: Vec<String> = opencode_test_env(config_path)
+        .into_iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    args.extend([
+        "opencode-local".to_string(),
+        "acp".to_string(),
+        "--print-logs".to_string(),
+    ]);
+
+    AcpLaunchCommand {
+        binary: PathBuf::from("env"),
+        args,
+    }
+}
+
+/// Return true when a launch command ultimately starts OpenCode.
+pub fn is_opencode_launch_command(command: &AcpLaunchCommand) -> bool {
+    let binary_name = command.binary.file_name().and_then(|name| name.to_str()).unwrap_or("");
+    binary_name.contains("opencode")
+        || command.args.iter().any(|arg| {
+            Path::new(arg)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.contains("opencode"))
+        })
+}
 
 /// Generate an `opencode.jsonc` configuration file pointing to the test proxy
 ///
@@ -64,12 +130,11 @@ pub fn generate_opencode_config(
     let config_filename = format!("opencode-{}.jsonc", session_id);
     let config_path = working_dir.join(config_filename);
 
-    // Build the configuration
-    // See specs/Public/3rd-Party-Agents/OpenCode.md for configuration details
+    // See specs/Public/3rd-Party-Agents/OpenCode.md for configuration details.
     let config = json!({
         "$schema": "https://opencode.ai/config.json",
         "provider": {
-            "test-proxy": {
+            OPENCODE_TEST_PROVIDER_ID: {
                 "name": "Test LLM Proxy",
                 "npm": "@ai-sdk/openai-compatible",
                 "options": {
@@ -77,7 +142,7 @@ pub fn generate_opencode_config(
                     "apiKey": format!("test-session-{}", session_id)
                 },
                 "models": {
-                    "test-model": {
+                    OPENCODE_TEST_MODEL_NAME: {
                         "id": "gpt-4",
                         "tool_call": true,
                         "limit": {
@@ -88,7 +153,8 @@ pub fn generate_opencode_config(
                 }
             }
         },
-        "model": "test-proxy/test-model",
+        "model": OPENCODE_TEST_MODEL_ID,
+        "small_model": OPENCODE_TEST_MODEL_ID,
         "disabled_providers": ["anthropic", "openai", "google"]
     });
 
@@ -258,11 +324,10 @@ pub fn generate_opencode_config_with_options(
         ),
     };
 
-    // Build the configuration with custom options
     let config = json!({
         "$schema": "https://opencode.ai/config.json",
         "provider": {
-            "test-proxy": {
+            OPENCODE_TEST_PROVIDER_ID: {
                 "name": "Test LLM Proxy",
                 "npm": npm_package,
                 "options": {
@@ -270,7 +335,7 @@ pub fn generate_opencode_config_with_options(
                     "apiKey": format!("test-session-{}", options.session_id)
                 },
                 "models": {
-                    "test-model": {
+                    OPENCODE_TEST_MODEL_NAME: {
                         "id": options.model_id,
                         "tool_call": options.tool_call,
                         "limit": {
@@ -281,7 +346,8 @@ pub fn generate_opencode_config_with_options(
                 }
             }
         },
-        "model": "test-proxy/test-model",
+        "model": OPENCODE_TEST_MODEL_ID,
+        "small_model": OPENCODE_TEST_MODEL_ID,
         "disabled_providers": ["anthropic", "openai", "google"]
     });
 
@@ -322,7 +388,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&content)?;
 
         // Verify structure
-        assert_eq!(parsed["model"], "test-proxy/test-model");
+        assert_eq!(parsed["model"], OPENCODE_TEST_MODEL_ID);
+        assert_eq!(parsed["small_model"], OPENCODE_TEST_MODEL_ID);
         assert_eq!(
             parsed["provider"]["test-proxy"]["options"]["baseURL"],
             "http://localhost:18081/v1"
@@ -341,6 +408,21 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    /// Tests OpenCode launch command carries config and hermetic env flags.
+    #[test]
+    fn test_opencode_acp_launch_command_uses_hermetic_config() {
+        let config_path = PathBuf::from("/tmp/opencode-test.jsonc");
+        let command = opencode_acp_launch_command(&config_path);
+
+        assert_eq!(command.binary, PathBuf::from("env"));
+        assert!(command.args.contains(&"OPENCODE_CONFIG=/tmp/opencode-test.jsonc".to_string()));
+        assert!(command.args.contains(&"OPENCODE_DISABLE_PROJECT_CONFIG=true".to_string()));
+        assert!(command.args.contains(&"OPENCODE_DISABLE_MODELS_FETCH=true".to_string()));
+        assert!(command.args.contains(&"OPENCODE_DISABLE_DEFAULT_PLUGINS=true".to_string()));
+        assert!(command.args.windows(2).any(|pair| pair == ["opencode-local", "acp"]));
+        assert!(is_opencode_launch_command(&command));
     }
 
     /// Tests config generation with custom model, limits, and tool settings.

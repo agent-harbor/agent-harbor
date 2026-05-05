@@ -29,7 +29,7 @@ use ah_domain_types::{AgentSoftware, AgentSoftwareBuild};
 use ah_rest_api_contract::{
     AcpLaunchCommand, AgentChoice, CreateTaskRequest, LlmApiStyle, LlmProviderConfig, OutputConfig,
     OutputFlavorConfig, OutputFormatConfig, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
-    SessionEvent as ApiSessionEvent, SessionStatus,
+    SessionEvent as ApiSessionEvent, SessionStatus, SessionToolStatus,
 };
 use ah_rest_client::RestClient;
 use ah_rest_client::auth::AuthConfig;
@@ -438,6 +438,258 @@ fn extract_tool_name(event: &serde_json::Value) -> Option<String> {
     None
 }
 
+fn extract_string_or_bytes(event: &serde_json::Value, field: &str) -> Option<String> {
+    let value = event.get(field)?;
+    if let Some(s) = value.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(arr) = value.as_array() {
+        let bytes: Vec<u8> = arr.iter().filter_map(|b| b.as_u64().map(|n| n as u8)).collect();
+        return String::from_utf8(bytes).ok();
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PublicContractEvent {
+    ToolUse { name: String, execution_id: String },
+    ToolResult { name: String, execution_id: String },
+    FileEdit { path: String },
+    FileRead { path: String },
+    Thought,
+}
+
+fn sse_public_contract_events(events: &[serde_json::Value]) -> Vec<PublicContractEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event_type(event) {
+            "tool_use" => Some(PublicContractEvent::ToolUse {
+                name: extract_tool_name(event).unwrap_or_default(),
+                execution_id: extract_string_or_bytes(event, "tool_execution_id")
+                    .unwrap_or_default(),
+            }),
+            "tool_result" => Some(PublicContractEvent::ToolResult {
+                name: extract_tool_name(event).unwrap_or_default(),
+                execution_id: extract_string_or_bytes(event, "tool_execution_id")
+                    .unwrap_or_default(),
+            }),
+            "file_edit" => Some(PublicContractEvent::FileEdit {
+                path: extract_string_or_bytes(event, "file_path").unwrap_or_default(),
+            }),
+            "file_read" => Some(PublicContractEvent::FileRead {
+                path: extract_string_or_bytes(event, "file_path").unwrap_or_default(),
+            }),
+            "thought" => Some(PublicContractEvent::Thought),
+            _ => None,
+        })
+        .collect()
+}
+
+fn bytes_to_string(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+fn ahr_public_contract_events(events: &[ApiSessionEvent]) -> Vec<PublicContractEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            ApiSessionEvent::ToolUse(tool) => Some(PublicContractEvent::ToolUse {
+                name: bytes_to_string(&tool.tool_name),
+                execution_id: bytes_to_string(&tool.tool_execution_id),
+            }),
+            ApiSessionEvent::ToolResult(tool) => Some(PublicContractEvent::ToolResult {
+                name: bytes_to_string(&tool.tool_name),
+                execution_id: bytes_to_string(&tool.tool_execution_id),
+            }),
+            ApiSessionEvent::FileEdit(file) => Some(PublicContractEvent::FileEdit {
+                path: bytes_to_string(&file.file_path),
+            }),
+            ApiSessionEvent::FileRead(file) => Some(PublicContractEvent::FileRead {
+                path: bytes_to_string(&file.file_path),
+            }),
+            ApiSessionEvent::Thought(_) => Some(PublicContractEvent::Thought),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_ahr_sse_public_contract(
+    test_name: &str,
+    ahr_events: &[ApiSessionEvent],
+    sse_events: &[serde_json::Value],
+) {
+    let ahr_contract = ahr_public_contract_events(ahr_events);
+    let sse_contract = sse_public_contract_events(sse_events);
+
+    assert_eq!(
+        ahr_contract,
+        sse_contract,
+        "[{}] AHR/SSE public event contract mismatch.\nAHR contract: {:?}\nSSE contract: {:?}\n\
+         AHR total events: {}, SSE total events: {}",
+        test_name,
+        ahr_contract,
+        sse_contract,
+        ahr_events.len(),
+        sse_events.len(),
+    );
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use super::*;
+    use ah_rest_api_contract::{
+        SessionFileEditEvent, SessionLogEvent, SessionStatusEvent, SessionThoughtEvent,
+        SessionToolResultEvent, SessionToolUseEvent,
+    };
+
+    fn tool_use(name: &str, execution_id: &str) -> ApiSessionEvent {
+        ApiSessionEvent::ToolUse(SessionToolUseEvent {
+            tool_name: name.as_bytes().to_vec(),
+            tool_args: b"{}".to_vec(),
+            tool_execution_id: execution_id.as_bytes().to_vec(),
+            status: SessionToolStatus::Started,
+            timestamp: 1,
+        })
+    }
+
+    fn tool_result(name: &str, execution_id: &str) -> ApiSessionEvent {
+        ApiSessionEvent::ToolResult(SessionToolResultEvent {
+            tool_name: name.as_bytes().to_vec(),
+            tool_output: b"ok".to_vec(),
+            tool_execution_id: execution_id.as_bytes().to_vec(),
+            status: SessionToolStatus::Completed,
+            exit_code: 0,
+            output_metrics_json: None,
+            pipeline_stages_json: None,
+            timestamp: 2,
+        })
+    }
+
+    fn recorder_only_log(message: &str) -> ApiSessionEvent {
+        ApiSessionEvent::Log(SessionLogEvent {
+            level: ah_rest_api_contract::SessionLogLevel::Info,
+            message: message.as_bytes().to_vec(),
+            tool_execution_id: None,
+            timestamp: 3,
+        })
+    }
+
+    fn file_edit(path: &str) -> ApiSessionEvent {
+        ApiSessionEvent::FileEdit(SessionFileEditEvent {
+            file_path: path.as_bytes().to_vec(),
+            lines_added: 1,
+            lines_removed: 0,
+            description: None,
+            timestamp: 5,
+        })
+    }
+
+    fn thought(content: &str) -> ApiSessionEvent {
+        ApiSessionEvent::Thought(SessionThoughtEvent {
+            thought: content.as_bytes().to_vec(),
+            reasoning: None,
+            timestamp: 6,
+        })
+    }
+
+    fn status(status: SessionStatus) -> ApiSessionEvent {
+        ApiSessionEvent::Status(SessionStatusEvent {
+            status,
+            timestamp: 4,
+        })
+    }
+
+    fn sse_file_edit(path: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "file_edit",
+            "file_path": path,
+        })
+    }
+
+    fn sse_thought(content: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "thought",
+            "content": content,
+        })
+    }
+
+    fn sse_tool_use(name: &str, execution_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_use",
+            "tool_name": name,
+            "tool_execution_id": execution_id,
+        })
+    }
+
+    fn sse_tool_result(name: &str, execution_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "type": "tool_result",
+            "tool_name": name,
+            "tool_execution_id": execution_id,
+        })
+    }
+
+    #[test]
+    fn ahr_sse_contract_allows_extra_recorder_local_events() {
+        let ahr = vec![
+            status(SessionStatus::Running),
+            tool_use("read", "tool-1"),
+            recorder_only_log("recorder-local"),
+            tool_result("read", "tool-1"),
+            status(SessionStatus::Completed),
+        ];
+        let sse = vec![
+            sse_tool_use("read", "tool-1"),
+            sse_tool_result("read", "tool-1"),
+        ];
+
+        assert_ahr_sse_public_contract("unit", &ahr, &sse);
+    }
+
+    #[test]
+    #[should_panic(expected = "AHR/SSE public event contract mismatch")]
+    fn ahr_sse_contract_rejects_reordered_tool_events() {
+        let ahr = vec![tool_use("read", "tool-1"), tool_use("write", "tool-2")];
+        let sse = vec![
+            sse_tool_use("write", "tool-2"),
+            sse_tool_use("read", "tool-1"),
+        ];
+
+        assert_ahr_sse_public_contract("unit", &ahr, &sse);
+    }
+
+    #[test]
+    #[should_panic(expected = "AHR/SSE public event contract mismatch")]
+    fn ahr_sse_contract_rejects_missing_tool_events() {
+        let ahr = vec![
+            recorder_only_log("recorder-local"),
+            tool_use("read", "tool-1"),
+            tool_result("read", "tool-1"),
+        ];
+        let sse = vec![sse_tool_use("read", "tool-1")];
+
+        assert_ahr_sse_public_contract("unit", &ahr, &sse);
+    }
+
+    #[test]
+    #[should_panic(expected = "AHR/SSE public event contract mismatch")]
+    fn ahr_sse_contract_rejects_reordered_file_and_thought_events() {
+        let ahr = vec![file_edit("src/lib.rs"), thought("inspect result")];
+        let sse = vec![sse_thought("inspect result"), sse_file_edit("src/lib.rs")];
+
+        assert_ahr_sse_public_contract("unit", &ahr, &sse);
+    }
+
+    #[test]
+    #[should_panic(expected = "AHR/SSE public event contract mismatch")]
+    fn ahr_sse_contract_rejects_missing_file_events() {
+        let ahr = vec![tool_use("write", "tool-1"), file_edit("src/lib.rs")];
+        let sse = vec![sse_tool_use("write", "tool-1")];
+
+        assert_ahr_sse_public_contract("unit", &ahr, &sse);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Core test logic
 // ---------------------------------------------------------------------------
@@ -667,133 +919,12 @@ async fn run_agent_session_capture(config: AgentTestConfig) -> Result<()> {
         events.len()
     );
 
-    // 5b-1. CONTIGUOUS SUBSEQUENCE MATCH: AHR events must be a contiguous
-    // subsequence of SSE events. Missing events are allowed only at the
-    // HEAD (early status events before AHR writer starts) and TAIL
-    // (shutdown status events after AHR writer is dropped).
-    //
-    // The AHR writer starts recording when the agent process spawns, so
-    // early status transitions (queued → provisioning → running) are NOT
-    // in the AHR. Similarly, final status transitions during shutdown may
-    // arrive after the writer is dropped. Everything in between must match.
-    assert!(
-        ahr_events.len() <= events.len(),
-        "[{}] AHR has MORE events ({}) than SSE ({}); this should never happen",
-        config.name,
-        ahr_events.len(),
-        events.len(),
-    );
-
-    // Extract event types from both streams for comparison
-    let sse_types: Vec<String> = events
-        .iter()
-        .filter_map(|e| e.get("type").and_then(|t| t.as_str()).map(String::from))
-        .collect();
-    let ahr_types: Vec<String> = ahr_events
-        .iter()
-        .map(|e| {
-            let json = serde_json::to_value(e).unwrap_or_default();
-            json.get("type").and_then(|t| t.as_str()).unwrap_or("unknown").to_string()
-        })
-        .collect();
-
-    // Find where AHR events start in the SSE sequence.
-    // The first AHR event type should match somewhere in the SSE sequence.
-    let ahr_start_in_sse = if ahr_types.is_empty() {
-        0
-    } else {
-        sse_types.iter().position(|t| t == &ahr_types[0]).unwrap_or_else(|| {
-            panic!(
-                "[{}] First AHR event type '{}' not found in SSE events. \
-                 AHR types: {:?}, SSE types: {:?}",
-                config.name,
-                ahr_types[0],
-                &ahr_types[..ahr_types.len().min(5)],
-                &sse_types[..sse_types.len().min(10)],
-            )
-        })
-    };
-
-    // HEAD: events before AHR starts should only be status/log/workspace events
-    let head_events: Vec<&str> = sse_types[..ahr_start_in_sse].iter().map(|s| s.as_str()).collect();
-    if !head_events.is_empty() {
-        tracing::info!(
-            "[{}] AHR head ({} SSE events before AHR starts): {:?}",
-            config.name,
-            head_events.len(),
-            head_events
-        );
-        for (i, head_type) in head_events.iter().enumerate() {
-            assert!(
-                *head_type == "status" || *head_type == "log" || *head_type == "workspace",
-                "[{}] Non-status/log/workspace event in AHR head at SSE index {}: '{}'. \
-                 Only startup events should precede the AHR recording. Head: {:?}",
-                config.name,
-                i,
-                head_type,
-                head_events,
-            );
-        }
-    }
-
-    // MIDDLE: AHR events must match SSE events in type and order
-    for (i, ahr_type) in ahr_types.iter().enumerate() {
-        let sse_idx = ahr_start_in_sse + i;
-        assert!(
-            sse_idx < sse_types.len(),
-            "[{}] AHR event {} (type '{}') exceeds SSE range (SSE has {} events, AHR starts at {})",
-            config.name,
-            i,
-            ahr_type,
-            sse_types.len(),
-            ahr_start_in_sse,
-        );
-        assert_eq!(
-            ahr_type,
-            &sse_types[sse_idx],
-            "[{}] AHR/SSE event type mismatch at AHR index {} (SSE index {}): AHR='{}', SSE='{}'.\n\
-             AHR has {} events, SSE has {} events (AHR starts at SSE index {}).",
-            config.name,
-            i,
-            sse_idx,
-            ahr_type,
-            sse_types[sse_idx],
-            ahr_events.len(),
-            events.len(),
-            ahr_start_in_sse,
-        );
-    }
-
-    // TAIL: events after AHR ends should only be status/log events
-    let tail_start = ahr_start_in_sse + ahr_events.len();
-    let tail_events: Vec<&str> = sse_types[tail_start..].iter().map(|s| s.as_str()).collect();
-    if !tail_events.is_empty() {
-        tracing::info!(
-            "[{}] AHR tail ({} SSE events after AHR ends): {:?}",
-            config.name,
-            tail_events.len(),
-            tail_events
-        );
-        for (i, tail_type) in tail_events.iter().enumerate() {
-            assert!(
-                *tail_type == "status" || *tail_type == "log",
-                "[{}] Non-status/log event in AHR tail at SSE index {}: '{}'. \
-                 Only shutdown events should follow the AHR recording. Tail: {:?}",
-                config.name,
-                tail_start + i,
-                tail_type,
-                tail_events,
-            );
-        }
-    }
-
-    tracing::info!(
-        "[{}] AHR subsequence match verified: {} head, {} matching, {} tail",
-        config.name,
-        head_events.len(),
-        ahr_events.len(),
-        tail_events.len()
-    );
+    // 5b-1. PUBLIC CONTRACT MATCH: AHR is the durable recorder stream and may
+    // contain recorder-local lifecycle events that the live SSE API does not
+    // expose. The contract shared by both streams is the ordered sequence of
+    // meaningful public events: tool uses/results, file reads/edits, and thoughts.
+    assert_ahr_sse_public_contract(config.name, &ahr_events, &events);
+    tracing::info!("[{}] AHR/SSE public contract verified", config.name);
 
     // 5c. Verify AHR contains the same tool names as SSE events
     let ahr_tool_use_names: Vec<String> = ahr_events

@@ -454,9 +454,10 @@ impl TestOrchestrator {
         cmd.arg("acp")
             .arg("--print-logs")
             .current_dir(&self.working_dir)
-            .env("HOME", &self.working_dir)
-            .env("OPENCODE_CONFIG", &config_path)
-            .env("OPENCODE_DISABLE_DEFAULT_PLUGINS", "true");
+            .env("HOME", &self.working_dir);
+        for (key, value) in config_gen::opencode_test_env(&config_path) {
+            cmd.env(key, value);
+        }
 
         // Spawn with timeout
         let spawn_future = AgentHandle::spawn(cmd, config_path);
