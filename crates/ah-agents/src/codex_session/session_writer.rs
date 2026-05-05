@@ -591,24 +591,11 @@ impl CodexSessionWriter {
             }
         }
 
-        // Synthesize error outputs for dangling FunctionCall items.
-        // A FunctionCall is "dangling" if no FunctionCallOutput with the same
-        // call_id appears later in the rollout.
-        let dangling_call_ids = Self::find_dangling_function_call_ids(&lines);
-        for call_id in dangling_call_ids {
-            let line = CodexRolloutLine::new(CodexRolloutItem::FunctionCallOutput {
-                payload: CodexFunctionCallOutputPayload {
-                    call_id,
-                    output: "Tool execution was interrupted".to_string(),
-                },
-            });
-            lines.push(line);
-        }
-
         lines
     }
 
     /// Find FunctionCall call_ids that have no matching FunctionCallOutput.
+    #[cfg(test)]
     fn find_dangling_function_call_ids(lines: &[CodexRolloutLine]) -> Vec<String> {
         let mut call_ids: Vec<String> = Vec::new();
         let mut output_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -883,14 +870,11 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
-        // Verify we have the expected number of lines
-        // 1 session_meta + 4 events + 1 synthetic FunctionCallOutput = 6 lines
-        // (Read tool produces a FunctionCall with no output, so synthesis adds one)
-        assert_eq!(
-            lines.len(),
-            6,
-            "Should have 6 lines (1 header + 4 events + 1 synthetic output)"
-        );
+        // Verify we have the expected number of lines:
+        // 1 session_meta + 4 timeline events. FunctionCallOutput records are
+        // parsed when present in existing rollout files, but generation must not
+        // fabricate an interrupted output for a completed ToolExecution.
+        assert_eq!(lines.len(), 5, "Should have 5 lines (1 header + 4 events)");
 
         // Verify types in order:
         // 0: session_meta
@@ -1139,13 +1123,14 @@ mod tests {
         let lines: Vec<&str> = content_str.lines().collect();
         assert_eq!(
             lines.len(),
-            7,
-            "Should have 7 lines after injection (6 from generation + 1 injected)"
+            6,
+            "Should have 6 lines after injection (5 generated lines + 1 injected message)"
         );
 
         // Verify last line is the injected user message
         let last_line: CodexRolloutLine =
-            serde_json::from_str(lines[6]).expect("Failed to parse last line");
+            serde_json::from_str(lines.last().expect("missing injected line"))
+                .expect("Failed to parse last line");
         match &last_line.item {
             CodexRolloutItem::Message { payload } => {
                 assert_eq!(payload.role, "user", "Role should be 'user'");
@@ -1681,9 +1666,9 @@ mod tests {
         assert!(dangling.is_empty());
     }
 
-    /// Test that dangling FunctionCall gets a synthetic error output in session.
+    /// Test that completed FunctionCall generation does not fabricate an error output.
     #[test]
-    fn test_dangling_function_call_synthesizes_error_output() {
+    fn test_completed_function_call_does_not_synthesize_error_output() {
         let writer = CodexSessionWriter::new("0.1.0".to_string());
 
         let metadata =
@@ -1708,26 +1693,23 @@ mod tests {
 
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse");
 
-        // For normal operation, FunctionCall has no built-in output mechanism
-        // in the current code (it only emits FunctionCall, not FunctionCallOutput).
-        // The dangling detection should synthesize an output for it.
-        // Check that the last line is a FunctionCallOutput with error content.
-        let last_line = lines.last().expect("Should have lines");
-        match &last_line.item {
-            CodexRolloutItem::FunctionCallOutput { payload } => {
-                assert_eq!(payload.output, "Tool execution was interrupted");
-            }
-            _ => {
-                // If the last item is not a FunctionCallOutput, that means
-                // the FunctionCall was matched. This is also acceptable.
-            }
-        }
-
-        // Verify no dangling calls in the output
-        let dangling = CodexSessionWriter::find_dangling_function_call_ids(&lines);
+        assert_eq!(
+            lines.len(),
+            2,
+            "completed FunctionCall generation should emit header + function_call only"
+        );
         assert!(
-            dangling.is_empty(),
-            "Should have no dangling calls after synthesis"
+            matches!(&lines[1].item, CodexRolloutItem::FunctionCall { .. }),
+            "completed non-Bash tools should serialize as FunctionCall without fake output"
+        );
+
+        // Verify the compatibility helper can still identify an unmatched
+        // FunctionCall when inspecting existing rollout lines.
+        let dangling = CodexSessionWriter::find_dangling_function_call_ids(&lines);
+        assert_eq!(
+            dangling.len(),
+            1,
+            "generated FunctionCall has no output line"
         );
     }
 

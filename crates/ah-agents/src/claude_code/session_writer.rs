@@ -503,36 +503,8 @@ impl ClaudeCodeSessionWriter {
         entries: impl Iterator<Item = &'a ClaudeSessionEntry>,
     ) -> std::result::Result<Vec<u8>, serde_json::Error> {
         let mut bytes = Vec::new();
-        let mut first_entry_uuid = None;
-        let mut first_entry_timestamp = None;
 
-        // Collect entries so we can peek at the first one
-        let entries: Vec<_> = entries.collect();
-
-        if let Some(first) = entries.first() {
-            first_entry_uuid = Some(first.uuid.clone());
-            first_entry_timestamp = Some(first.timestamp.clone());
-        }
-
-        // Claude Code requires a file-history-snapshot header as the first line.
-        // Without it, the session file may not be recognized on resume.
-        if let (Some(msg_id), Some(ts)) = (first_entry_uuid, first_entry_timestamp) {
-            let snapshot = serde_json::json!({
-                "type": "file-history-snapshot",
-                "messageId": msg_id,
-                "snapshot": {
-                    "messageId": msg_id,
-                    "trackedFileBackups": {},
-                    "timestamp": ts
-                },
-                "isSnapshotUpdate": false
-            });
-            let json = serde_json::to_string(&snapshot)?;
-            bytes.extend_from_slice(json.as_bytes());
-            bytes.push(b'\n');
-        }
-
-        for entry in &entries {
+        for entry in entries {
             let json = serde_json::to_string(entry)?;
             bytes.extend_from_slice(json.as_bytes());
             bytes.push(b'\n');
@@ -563,7 +535,9 @@ impl ClaudeCodeSessionWriter {
                 continue;
             }
 
-            // Skip the file-history-snapshot header line (not a session entry)
+            // Accept existing Claude Code files that include a file-history-snapshot line.
+            // The writer does not generate this pseudo-entry because resume consumers
+            // expect every generated JSONL line to be a conversation entry.
             if line.contains("\"file-history-snapshot\"") {
                 continue;
             }
@@ -1188,23 +1162,14 @@ mod tests {
         let content_str = content.as_str().expect("Content should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
 
-        // First line should be the file-history-snapshot header
+        // Every generated line should be a valid session entry.
         assert!(!lines.is_empty(), "Content should have at least one line");
-        let header: serde_json::Value =
-            serde_json::from_str(lines[0]).expect("First line should be valid JSON");
-        assert_eq!(
-            header.get("type").and_then(|v| v.as_str()),
-            Some("file-history-snapshot"),
-            "First line should be file-history-snapshot header"
-        );
-
-        // Remaining lines should be valid session entries
-        for (i, line) in lines[1..].iter().enumerate() {
+        for (i, line) in lines.iter().enumerate() {
             let parsed: serde_json::Result<ClaudeSessionEntry> = serde_json::from_str(line);
             assert!(
                 parsed.is_ok(),
                 "Line {} should be valid JSON: {}",
-                i + 2,
+                i + 1,
                 line
             );
         }
@@ -1234,12 +1199,7 @@ mod tests {
         // Verify trimmed content
         let trimmed_str = trimmed.as_str().expect("Trimmed content should be valid UTF-8");
         let lines: Vec<&str> = trimmed_str.lines().collect();
-        // +1 for file-history-snapshot header
-        assert_eq!(
-            lines.len(),
-            3,
-            "Should have 3 lines (1 header + 2 entries) after trimming"
-        );
+        assert_eq!(lines.len(), 2, "Should have 2 entries after trimming");
 
         // Verify checksum is valid
         assert!(trimmed.verify_checksum());
@@ -1276,16 +1236,11 @@ mod tests {
         // Parse and verify the injected message
         let content_str = content.as_str().expect("Content should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
-        // +1 for file-history-snapshot header
-        assert_eq!(
-            lines.len(),
-            6,
-            "Should have 6 lines (1 header + 5 entries) after injection"
-        );
+        assert_eq!(lines.len(), 5, "Should have 5 entries after injection");
 
-        // Verify last entry is the injected user message (lines[5] = 6th line)
+        // Verify last entry is the injected user message.
         let last_entry: ClaudeSessionEntry =
-            serde_json::from_str(lines[5]).expect("Failed to parse last entry");
+            serde_json::from_str(lines[4]).expect("Failed to parse last entry");
         assert_eq!(last_entry.entry_type, "user");
         assert_eq!(last_entry.message.role, "user");
         match &last_entry.message.content {
@@ -1297,7 +1252,7 @@ mod tests {
 
         // Verify parent UUID points to previous entry
         let prev_entry: ClaudeSessionEntry =
-            serde_json::from_str(lines[4]).expect("Failed to parse previous entry");
+            serde_json::from_str(lines[3]).expect("Failed to parse previous entry");
         assert_eq!(
             last_entry.parent_uuid,
             Some(prev_entry.uuid.clone()),
@@ -1318,11 +1273,10 @@ mod tests {
 
         let content_str = content.as_str().expect("Content should be valid UTF-8");
         let lines: Vec<&str> = content_str.lines().collect();
-        // +1 for file-history-snapshot header
-        assert_eq!(lines.len(), 2, "Should have 2 lines (1 header + 1 entry)");
+        assert_eq!(lines.len(), 1, "Should have 1 entry");
 
         let entry: ClaudeSessionEntry =
-            serde_json::from_str(lines[1]).expect("Failed to parse entry");
+            serde_json::from_str(lines[0]).expect("Failed to parse entry");
         assert_eq!(entry.entry_type, "assistant");
     }
 
@@ -1685,8 +1639,8 @@ mod tests {
 
         let trimmed_str = trimmed.as_str().expect("Should be valid UTF-8");
         let lines: Vec<&str> = trimmed_str.lines().collect();
-        // Should get 1 header + 1 entry (the minimum of file entries, requested, and timeline)
-        assert_eq!(lines.len(), 2);
+        // Should get the single available entry.
+        assert_eq!(lines.len(), 1);
     }
 
     /// Test trimming file that doesn't exist.
