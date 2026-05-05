@@ -469,6 +469,7 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 # detour-rs = { path = "third_party/detour-rs" }
 
 [patch.crates-io]
+agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
 detours-rs = { git = "https://github.com/blocksense-network/detours-rs.git", rev = "d2551ceb4dc734f3f4fb36e3e6a0a533cdabd014" }
 
 [profile.release]

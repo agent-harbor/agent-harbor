@@ -484,6 +484,7 @@ fn translate_session_update(update: &SessionUpdate) -> Vec<SessionEvent> {
             ]
         }
         SessionUpdate::AvailableCommandsUpdate { .. } => vec![],
+        SessionUpdate::ConfigOptionUpdate(_) => vec![],
         SessionUpdate::CurrentModeUpdate { .. } => vec![],
     }
 }

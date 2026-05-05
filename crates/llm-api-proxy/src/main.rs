@@ -2736,8 +2736,13 @@ async fn handle_openai_responses_websocket(
                         }
                     }
                 } else {
-                    let json = serde_json::to_string(&response.payload).unwrap_or_default();
-                    let _ = socket.send(Message::Text(json.into())).await;
+                    for event in openai_responses_payload_to_ws_events(&response.payload) {
+                        let json = serde_json::to_string(&event).unwrap_or_default();
+                        if let Err(e) = socket.send(Message::Text(json.into())).await {
+                            tracing::warn!("Failed to send WebSocket message: {}", e);
+                            return;
+                        }
+                    }
                 }
             }
             Err(e) => {
@@ -2757,6 +2762,206 @@ async fn handle_openai_responses_websocket(
         // After sending the response, continue listening for more requests.
         // Codex may send multiple turns on the same WebSocket connection.
     }
+}
+
+fn openai_responses_payload_to_ws_events(payload: &serde_json::Value) -> Vec<serde_json::Value> {
+    let response_id = payload
+        .get("id")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("resp-{}", uuid::Uuid::new_v4()));
+    let created = serde_json::json!({
+        "type": "response.created",
+        "response": {
+            "id": response_id,
+            "status": "in_progress"
+        }
+    });
+
+    let mut events = vec![created];
+    let mut completed_output = Vec::new();
+
+    if let Some(output_items) = payload.get("output").and_then(|value| value.as_array()) {
+        for (output_index, item) in output_items.iter().enumerate() {
+            let normalized = normalize_openai_responses_output_item(item);
+
+            if normalized.get("type").and_then(|value| value.as_str()) == Some("message") {
+                let item_id = normalized
+                    .get("id")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let text_parts = normalized
+                    .get("content")
+                    .and_then(|value| value.as_array())
+                    .map(|content| {
+                        content
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(content_index, part)| {
+                                (part.get("type").and_then(|value| value.as_str())
+                                    == Some("output_text"))
+                                .then(|| {
+                                    part.get("text")
+                                        .and_then(|value| value.as_str())
+                                        .map(|text| (content_index, text.to_string()))
+                                })
+                                .flatten()
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .filter(|parts| !parts.is_empty())
+                    .unwrap_or_else(|| vec![(0, String::new())]);
+
+                events.push(serde_json::json!({
+                    "type": "response.output_item.added",
+                    "output_index": output_index,
+                    "item": {
+                        "id": item_id,
+                        "type": "message",
+                        "role": normalized
+                            .get("role")
+                            .and_then(|value| value.as_str())
+                            .unwrap_or("assistant"),
+                        "status": "in_progress",
+                        "content": []
+                    }
+                }));
+                for (content_index, text) in text_parts {
+                    events.push(serde_json::json!({
+                        "type": "response.content_part.added",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "part": {
+                            "type": "output_text",
+                            "text": ""
+                        }
+                    }));
+                    if !text.is_empty() {
+                        events.push(serde_json::json!({
+                            "type": "response.output_text.delta",
+                            "item_id": item_id,
+                            "output_index": output_index,
+                            "content_index": content_index,
+                            "delta": text
+                        }));
+                    }
+                    events.push(serde_json::json!({
+                        "type": "response.output_text.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "text": text
+                    }));
+                    events.push(serde_json::json!({
+                        "type": "response.content_part.done",
+                        "item_id": item_id,
+                        "output_index": output_index,
+                        "content_index": content_index,
+                        "part": {
+                            "type": "output_text",
+                            "text": text
+                        }
+                    }));
+                }
+            }
+
+            events.push(serde_json::json!({
+                "type": "response.output_item.done",
+                "output_index": output_index,
+                "item": normalized.clone()
+            }));
+            completed_output.push(normalized);
+        }
+    }
+
+    events.push(serde_json::json!({
+        "type": "response.completed",
+        "response": {
+            "id": response_id,
+            "status": payload
+                .get("status")
+                .and_then(|value| value.as_str())
+                .unwrap_or("completed"),
+            "output": completed_output,
+            "usage": normalize_openai_responses_usage(payload.get("usage"))
+        }
+    }));
+    events
+}
+
+fn normalize_openai_responses_output_item(item: &serde_json::Value) -> serde_json::Value {
+    let mut normalized = item.as_object().cloned().unwrap_or_else(serde_json::Map::new);
+    normalized
+        .entry("id".to_string())
+        .or_insert_with(|| serde_json::json!(format!("msg_{}", uuid::Uuid::new_v4().simple())));
+    normalized
+        .entry("type".to_string())
+        .or_insert_with(|| serde_json::json!("message"));
+    normalized
+        .entry("role".to_string())
+        .or_insert_with(|| serde_json::json!("assistant"));
+    normalized
+        .entry("status".to_string())
+        .or_insert_with(|| serde_json::json!("completed"));
+
+    if normalized
+        .get("content")
+        .and_then(|value| value.as_array())
+        .is_none_or(|content| content.is_empty())
+    {
+        normalized.insert(
+            "content".to_string(),
+            serde_json::json!([{ "type": "output_text", "text": "" }]),
+        );
+    }
+
+    serde_json::Value::Object(normalized)
+}
+
+fn normalize_openai_responses_usage(usage: Option<&serde_json::Value>) -> serde_json::Value {
+    let input_tokens = usage
+        .and_then(|usage| {
+            usage
+                .get("input_tokens")
+                .or_else(|| usage.get("prompt_tokens"))
+                .and_then(|value| value.as_i64())
+        })
+        .unwrap_or(0);
+    let output_tokens = usage
+        .and_then(|usage| {
+            usage
+                .get("output_tokens")
+                .or_else(|| usage.get("completion_tokens"))
+                .and_then(|value| value.as_i64())
+        })
+        .unwrap_or(0);
+    let total_tokens = usage
+        .and_then(|usage| usage.get("total_tokens").and_then(|value| value.as_i64()))
+        .unwrap_or(input_tokens + output_tokens);
+
+    serde_json::json!({
+        "input_tokens": input_tokens,
+        "input_tokens_details": {
+            "cached_tokens": usage
+                .and_then(|usage| usage
+                    .get("input_tokens_details")
+                    .and_then(|details| details.get("cached_tokens"))
+                    .and_then(|value| value.as_i64()))
+                .unwrap_or(0)
+        },
+        "output_tokens": output_tokens,
+        "output_tokens_details": {
+            "reasoning_tokens": usage
+                .and_then(|usage| usage
+                    .get("output_tokens_details")
+                    .and_then(|details| details.get("reasoning_tokens"))
+                    .and_then(|value| value.as_i64()))
+                .unwrap_or(0)
+        },
+        "total_tokens": total_tokens
+    })
 }
 
 /// Handle OpenAI responses streaming endpoint with deterministic events
@@ -3955,6 +4160,147 @@ timeline:
             "final response should not request another tool"
         );
         assert_eq!(third.completed_output_len, 1);
+    }
+
+    #[test]
+    fn openai_responses_websocket_converts_non_streaming_payload_to_typed_events() {
+        let payload = serde_json::json!({
+            "id": "resp-session-load",
+            "object": "response",
+            "created": 1,
+            "model": "gpt-4",
+            "status": "completed",
+            "output": [{
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "output_text",
+                        "text": "Session loaded "
+                    },
+                    {
+                        "type": "refusal",
+                        "refusal": ""
+                    },
+                    {
+                        "type": "output_text",
+                        "text": "successfully"
+                    }
+                ]
+            }, {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "run_shell_command",
+                "arguments": "{\"command\":\"true\"}",
+                "status": "completed"
+            }],
+            "usage": {
+                "prompt_tokens": 2,
+                "completion_tokens": 3,
+                "total_tokens": 5
+            }
+        });
+
+        let events = openai_responses_payload_to_ws_events(&payload);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.get("type").and_then(|value| value.as_str()).is_some()),
+            "every WebSocket frame must be a typed Responses event"
+        );
+
+        assert_eq!(
+            events
+                .first()
+                .and_then(|event| event.get("type"))
+                .and_then(|value| value.as_str()),
+            Some("response.created")
+        );
+        let text_done = events
+            .iter()
+            .filter(|event| {
+                event.get("type").and_then(|value| value.as_str())
+                    == Some("response.output_text.done")
+            })
+            .map(|event| {
+                (
+                    event
+                        .get("content_index")
+                        .and_then(|value| value.as_u64())
+                        .expect("text done event should include content_index"),
+                    event
+                        .get("text")
+                        .and_then(|value| value.as_str())
+                        .expect("text done event should include text")
+                        .to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            text_done,
+            vec![
+                (0, "Session loaded ".to_string()),
+                (2, "successfully".to_string())
+            ],
+            "non-streaming message text parts must be preserved as typed text events"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.get("type").and_then(|value| value.as_str())
+                    == Some("response.output_item.done")
+                    && event
+                        .get("item")
+                        .and_then(|item| item.get("type"))
+                        .and_then(|value| value.as_str())
+                        == Some("message")
+            }),
+            "non-streaming output items must be normalized into parseable message items"
+        );
+        assert!(
+            events.iter().any(|event| {
+                event.get("type").and_then(|value| value.as_str())
+                    == Some("response.output_item.done")
+                    && event
+                        .get("item")
+                        .and_then(|item| item.get("type"))
+                        .and_then(|value| value.as_str())
+                        == Some("function_call")
+                    && event
+                        .get("item")
+                        .and_then(|item| item.get("arguments"))
+                        .and_then(|value| value.as_str())
+                        == Some("{\"command\":\"true\"}")
+            }),
+            "non-streaming function_call output items must pass through as typed item events"
+        );
+
+        let completed = events.last().expect("completed event should be last");
+        assert_eq!(
+            completed.get("type").and_then(|value| value.as_str()),
+            Some("response.completed")
+        );
+        let completed_output = completed
+            .get("response")
+            .and_then(|response| response.get("output"))
+            .and_then(|output| output.as_array())
+            .expect("completed event should include output array");
+        assert_eq!(completed_output.len(), 2);
+        let usage = completed
+            .get("response")
+            .and_then(|response| response.get("usage"))
+            .expect("completed event should include Responses API usage fields");
+        assert_eq!(
+            usage.get("input_tokens").and_then(|value| value.as_i64()),
+            Some(2)
+        );
+        assert_eq!(
+            usage.get("output_tokens").and_then(|value| value.as_i64()),
+            Some(3)
+        );
+        assert_eq!(
+            usage.get("total_tokens").and_then(|value| value.as_i64()),
+            Some(5)
+        );
     }
 
     #[test]

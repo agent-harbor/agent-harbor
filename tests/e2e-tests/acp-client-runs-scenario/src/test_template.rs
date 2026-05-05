@@ -223,6 +223,10 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
             let session_id = session_response.session_id.clone();
             info!("Session created: {}", session_id.0);
 
+            set_default_session_model(agent_type, &connection, &session_id)
+                .await
+                .context("Failed to set default session model")?;
+
             // 9. Execute scenario - extract and send the initial prompt from the scenario
             // The scenario's effective_initial_prompt() method returns the first user input
             // from the timeline, which is what the proxy expects to receive
@@ -274,6 +278,40 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
 
     // Return the test result
     test_result
+}
+
+/// Select the agent's default model for ACP sessions that require explicit
+/// model selection before the first prompt.
+async fn set_default_session_model(
+    agent_type: AgentType,
+    connection: &impl acp::Agent,
+    session_id: &acp::SessionId,
+) -> Result<()> {
+    let Some(model_id) = agent_type.default_session_model_id() else {
+        return Ok(());
+    };
+
+    info!(
+        "Setting default session model for {:?}: {}",
+        agent_type, model_id
+    );
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        connection.set_session_model(acp::SetSessionModelRequest {
+            session_id: session_id.clone(),
+            model_id: acp::ModelId::from(model_id),
+            meta: None,
+        }),
+    )
+    .await
+    .context("session/set_model timed out after 30s")?
+    .with_context(|| format!("session/set_model failed for {:?}", agent_type))?;
+
+    info!(
+        "Default session model set for {:?}: {}",
+        agent_type, model_id
+    );
+    Ok(())
 }
 
 /// Authenticate an agent based on its type

@@ -294,6 +294,15 @@ impl AgentType {
         }
     }
 
+    /// Model that should be selected via ACP `session/set_model` before the
+    /// first prompt, when the agent requires an explicit session model.
+    pub fn default_session_model_id(&self) -> Option<&'static str> {
+        match self {
+            AgentType::Codex => Some("gpt-5.2-codex"),
+            _ => None,
+        }
+    }
+
     /// Check if this agent type is currently testable
     ///
     /// Some agents have known critical bugs that prevent them from being tested
@@ -882,6 +891,19 @@ mod tests {
             !AgentType::MockAgent.capabilities().requires_auth,
             "MockAgent doesn't require auth"
         );
+    }
+
+    /// Verifies only agents that need explicit ACP model selection declare it.
+    #[test]
+    fn test_default_session_model_id() {
+        assert_eq!(
+            AgentType::Codex.default_session_model_id(),
+            Some("gpt-5.2-codex")
+        );
+        assert_eq!(AgentType::OpenCode.default_session_model_id(), None);
+        assert_eq!(AgentType::ClaudeCode.default_session_model_id(), None);
+        assert_eq!(AgentType::Goose.default_session_model_id(), None);
+        assert_eq!(AgentType::MockAgent.default_session_model_id(), None);
     }
 
     /// Ensures capabilities API style matches preferred_api_style method.

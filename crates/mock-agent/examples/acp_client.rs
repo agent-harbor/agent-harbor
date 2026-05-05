@@ -170,6 +170,9 @@ impl acp::Client for LoggingClient {
             acp::SessionUpdate::CurrentModeUpdate { current_mode_id } => {
                 format!("mode -> {}", current_mode_id.0.as_ref())
             }
+            acp::SessionUpdate::ConfigOptionUpdate(update) => {
+                format!("config options: {}", update.config_options.len())
+            }
             acp::SessionUpdate::AvailableCommandsUpdate { .. } => "commands update".into(),
         };
         println!("[session/update] {}", rendered);

@@ -29,6 +29,9 @@ minimum_pre_commit_version: '3.0.0'
 
 default_stages: [pre-commit]
 
+# Vendored third-party sources keep their upstream formatting and licensing.
+exclude: ^vendor/
+
 repos:
   - repo: local
     hooks:
