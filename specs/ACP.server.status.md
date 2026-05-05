@@ -347,6 +347,7 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - `ah acp` dropped the legacy `--stdio` flag, added bounded UDS wait/backoff for `daemonize=auto|never`, and exposes IO-parameterized forwarders so WS/UDS/REST bridges can be fuzzed in-process.
 - REST bridge request handling was factored onto a trait so unit tests can inject mock REST clients; prompt/pause/resume/cancel/list flows now round-trip without a live server.
 - `daemonize=auto` now spawns a detached access-point child process (hidden `--daemon-child`) that binds the UDS with 0600 perms, `setsid`/stdio-null detaches from the parent, enforces idle shutdown, and forwards to the configured upstream (REST bridge or WebSocket). A simulated ssh `-L` forward test covers UDS tunneling.
+- 2026-05-05 regression fix: the `acp-client-runs-scenario` harness now invokes the production CLI as `ah acp server --endpoint <uds> --uds --daemonize <mode>` instead of the retired top-level `ah acp --endpoint <uds>` shape. A focused argv regression test guards this command layout.
 
 #### Outstanding Tasks
 
@@ -386,6 +387,8 @@ Each WebSocket connection records the negotiated capabilities and a set of sessi
 - `cargo test -p ah-rest-server stdio_guard_prevents_double_binding` locks stdio to a single transport instance.
 - `cargo test -p ah-rest-server uds_transport_advertises_stdio` ensures capability advertisement includes stdio when `uds_path` is set.
 - `cargo test -p ah-cli auto_daemonizes_when_socket_missing` covers `daemonize=auto` spawning the UDS daemon (in-proc test shim), and `ssh_style_port_forward_simulation` exercises UDS access over a simulated `ssh -L` TCP tunnel.
+- `CARGO_INCREMENTAL=0 just test-rust-package acp-client-runs-scenario test_daemon_mode_command_args_use_server_subcommand --no-capture` guards against reintroducing top-level `--endpoint` for `ah acp`.
+- `CARGO_INCREMENTAL=0 just test-rust-package acp-client-runs-scenario e2e_acp_client_single e2e_acp_client_session_persistence e2e_acp_client_multi_concurrent --no-capture` verifies the live managed-daemon client flows use the current CLI shape.
 
 ---
 

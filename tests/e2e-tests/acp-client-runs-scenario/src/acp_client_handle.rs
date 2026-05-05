@@ -20,7 +20,7 @@
 //!     ├─► AccessPointHandle (managed daemon)
 //!     │   └─► UDS socket /tmp/test-daemon.sock
 //!     │
-//!     └─► AcpClientHandle (ah acp --daemonize never)
+//!     └─► AcpClientHandle (ah acp server --daemonize never)
 //!         ├─► stdin: Test writes ACP JSON-RPC
 //!         └─► stdout: Test reads ACP JSON-RPC
 //! ```
@@ -151,8 +151,8 @@ pub enum DaemonizeMode {
     Auto,
     /// Never spawn daemon, fail if not running
     Never,
-    /// Always spawn a new daemon
-    Always,
+    /// Disable auto-spawning and inline fallback.
+    Disabled,
 }
 
 impl std::fmt::Display for DaemonizeMode {
@@ -160,7 +160,7 @@ impl std::fmt::Display for DaemonizeMode {
         match self {
             Self::Auto => write!(f, "auto"),
             Self::Never => write!(f, "never"),
-            Self::Always => write!(f, "always"),
+            Self::Disabled => write!(f, "disabled"),
         }
     }
 }
@@ -203,9 +203,9 @@ impl AcpClientBuilder {
         self
     }
 
-    /// Convenience: Set daemonize mode to Always
-    pub fn daemonize_always(mut self) -> Self {
-        self.daemonize = DaemonizeMode::Always;
+    /// Convenience: Set daemonize mode to Disabled.
+    pub fn daemonize_disabled(mut self) -> Self {
+        self.daemonize = DaemonizeMode::Disabled;
         self
     }
 
@@ -298,6 +298,52 @@ impl AcpClientBuilder {
         self.acp_agent_cmd.is_some() || self.remote_server.is_some()
     }
 
+    /// Build the `ah` CLI arguments for this client.
+    ///
+    /// Daemon/REST tunnel mode uses the production `ah acp server ...` shape.
+    /// Keeping this construction centralized prevents regressions to the old
+    /// `ah acp --endpoint ...` form, where `--endpoint` was a top-level ACP
+    /// option rather than an option of the `server` subcommand.
+    pub fn command_args(&self) -> Result<Vec<String>> {
+        if let Some(agent_cmd) = &self.acp_agent_cmd {
+            if self.remote_server.is_some() {
+                bail!("remote_server is not supported with acp_agent_cmd bridge mode");
+            }
+
+            let mut args = vec![
+                "acp".to_string(),
+                "client".to_string(),
+                "--acp-agent-cmd".to_string(),
+                agent_cmd.clone(),
+            ];
+
+            if let Some(mode) = &self.working_copy_mode {
+                args.extend(["--working-copy".to_string(), mode.clone()]);
+            }
+
+            return Ok(args);
+        }
+
+        let mut args = vec!["acp".to_string(), "server".to_string()];
+
+        if let Some(remote) = &self.remote_server {
+            args.extend(["--remote-server".to_string(), remote.clone()]);
+        }
+
+        if let Some(endpoint) = &self.endpoint {
+            args.extend([
+                "--endpoint".to_string(),
+                endpoint.display().to_string(),
+                "--uds".to_string(),
+            ]);
+        } else if self.remote_server.is_none() {
+            bail!("endpoint must be specified for daemon mode");
+        }
+
+        args.extend(["--daemonize".to_string(), self.daemonize.to_string()]);
+        Ok(args)
+    }
+
     /// Spawn the `ah acp` client process.
     ///
     /// This method supports two modes:
@@ -308,47 +354,14 @@ impl AcpClientBuilder {
     /// 2. **Bridge Mode**: Requires `acp_agent_cmd` or `remote_server` to be set.
     ///    Spawns `ah acp` as a bridge to the upstream agent or server.
     pub async fn spawn(self) -> Result<AcpClientHandle> {
-        // Check bridge mode before moving any fields
         let is_bridge_mode = self.is_bridge_mode();
-
-        // Build command arguments based on mode
-        let mut args = vec!["acp".to_string()];
-
-        // Determine the mode and build arguments accordingly
-        let endpoint = if is_bridge_mode {
-            // Bridge mode - endpoint is optional, agent command is primary
-            if let Some(ref remote) = self.remote_server {
-                args.extend(["--remote-server".to_string(), remote.clone()]);
-            }
-
-            if let Some(ref agent_cmd) = self.acp_agent_cmd {
-                args.extend(["--acp-agent-cmd".to_string(), agent_cmd.clone()]);
-            }
-
-            if let Some(ref mode) = self.working_copy_mode {
-                args.extend(["--working-copy-mode".to_string(), mode.clone()]);
-            }
-
-            // Use endpoint if set, otherwise generate a temporary one
-            self.endpoint.clone().unwrap_or_else(|| {
-                std::env::temp_dir().join(format!(
-                    "ah-acp-bridge-{}.sock",
-                    uuid::Uuid::new_v4().as_simple()
-                ))
-            })
-        } else {
-            // Daemon mode - endpoint is required
-            self.endpoint
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("endpoint must be specified for daemon mode"))?
-        };
-
-        args.extend([
-            "--endpoint".to_string(),
-            endpoint.display().to_string(),
-            "--daemonize".to_string(),
-            self.daemonize.to_string(),
-        ]);
+        let args = self.command_args()?;
+        let endpoint = self.endpoint.clone().unwrap_or_else(|| {
+            std::env::temp_dir().join(format!(
+                "ah-acp-bridge-{}.sock",
+                uuid::Uuid::new_v4().as_simple()
+            ))
+        });
 
         info!(
             endpoint = %endpoint.display(),
@@ -664,7 +677,33 @@ mod tests {
     fn test_daemonize_mode_display() {
         assert_eq!(DaemonizeMode::Auto.to_string(), "auto");
         assert_eq!(DaemonizeMode::Never.to_string(), "never");
-        assert_eq!(DaemonizeMode::Always.to_string(), "always");
+        assert_eq!(DaemonizeMode::Disabled.to_string(), "disabled");
+    }
+
+    /// Verifies daemon mode uses the current ACP server subcommand shape.
+    #[test]
+    fn test_daemon_mode_command_args_use_server_subcommand() {
+        let builder = AcpClientBuilder::new().endpoint("/tmp/test.sock").daemonize_never();
+
+        let args = builder.command_args().expect("command args");
+
+        assert_eq!(
+            args,
+            vec![
+                "acp",
+                "server",
+                "--endpoint",
+                "/tmp/test.sock",
+                "--uds",
+                "--daemonize",
+                "never"
+            ]
+        );
+        assert_ne!(
+            args.get(1).map(String::as_str),
+            Some("--endpoint"),
+            "--endpoint must remain scoped under `ah acp server`"
+        );
     }
 
     /// Tests bridge mode detection.

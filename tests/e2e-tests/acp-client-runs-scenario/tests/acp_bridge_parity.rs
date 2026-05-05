@@ -100,9 +100,9 @@ fn test_builder_daemonize_modes() {
     let builder = AcpClientBuilder::new().endpoint("/tmp/test.sock").daemonize_never();
     assert_eq!(builder.daemonize, DaemonizeMode::Never);
 
-    // Always mode
-    let builder = AcpClientBuilder::new().endpoint("/tmp/test.sock").daemonize_always();
-    assert_eq!(builder.daemonize, DaemonizeMode::Always);
+    // Disabled mode
+    let builder = AcpClientBuilder::new().endpoint("/tmp/test.sock").daemonize_disabled();
+    assert_eq!(builder.daemonize, DaemonizeMode::Disabled);
 
     // Via enum
     let builder = AcpClientBuilder::new()
