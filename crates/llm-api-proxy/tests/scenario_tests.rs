@@ -2678,7 +2678,7 @@ timeline:
     assert_eq!(text, "First command completed");
 }
 
-/// Tests out-of-order user inputs still match scenario responses.
+/// Tests out-of-order user inputs do not consume future scenario responses.
 #[tokio::test]
 async fn test_out_of_order_user_inputs() {
     use std::io::Write;
@@ -2750,7 +2750,7 @@ expect:
     let content = response2.payload["choices"][0]["message"]["content"].as_str().unwrap();
     assert_eq!(content, "First response");
 
-    // Test 3: Send second command again - should still not match since we already consumed the first userInputs
+    // Test 3: Send second command again - it should now match the second pending userInputs
     let request3 = llm_api_proxy::proxy::ProxyRequest {
         client_format: llm_api_proxy::converters::ApiFormat::OpenAI,
         mode: llm_api_proxy::proxy::ProxyMode::Scenario,
@@ -2762,7 +2762,7 @@ expect:
 
     let response3 = player.play_request(&request3).await.unwrap();
     assert_eq!(response3.status, 200);
-    // Should be minimal response since the first userInputs block was already consumed
+    // The second userInputs block is now pending, so this request should receive its response
 }
 
 // ============================================================================

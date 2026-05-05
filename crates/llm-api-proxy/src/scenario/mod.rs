@@ -1392,8 +1392,11 @@ impl ScenarioSession {
         }
         .max(self.current_event_index.min(scenario.timeline.len()));
 
-        // Scan timeline from the appropriate starting point to find matching userInput.
-        // Only match events that haven't been consumed yet (at or after current_event_index).
+        // Match only the first pending visible userInputs block. A userInputs
+        // event represents the next expected human input, with alternatives
+        // expressed as multiple entries inside that same block. Scanning past a
+        // non-matching pending block would allow out-of-order prompts to consume
+        // future scenario responses and skip required earlier input.
         for (idx, tagged) in scenario.timeline.iter().enumerate().skip(start_index) {
             if !self.event_visible(tagged) {
                 continue;
@@ -1407,11 +1410,17 @@ impl ScenarioSession {
                         streaming,
                     );
                 }
+                return Err(Error::Scenario {
+                    message: format!(
+                        "Pending userInput did not match request content: {}",
+                        user_content
+                    ),
+                });
             }
         }
 
         Err(Error::Scenario {
-            message: format!("No matching userInput found for content: {}", user_content),
+            message: format!("No pending userInput found for content: {}", user_content),
         })
     }
 
@@ -5757,6 +5766,86 @@ timeline:
             .as_str()
             .expect("scripted response content");
         assert_eq!(matching_content, "Hello from the scenario.");
+    }
+
+    #[test]
+    fn later_user_input_does_not_match_before_pending_user_input() {
+        let mut log = TestLog::new("later_user_input_does_not_match_before_pending_user_input");
+        let scenario = parse_scenario(
+            r#"
+name: ordered_prompts
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "first command"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "First response"
+  - userInputs:
+      - relativeTime: 100
+        input: "second command"
+  - llmResponse:
+      - assistant:
+          - relativeTime: 150
+            content: "Second response"
+"#,
+        );
+        let mut session = make_session(None);
+
+        let early_later_prompt = openai_chat_user_request("second command", false);
+        let early_later_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &early_later_prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("out-of-order prompt should receive a minimal response");
+        let _ = writeln!(
+            log.file,
+            "early_later_payload={}",
+            early_later_response.payload
+        );
+        assert!(
+            early_later_response.payload["choices"][0]["message"]["content"].is_null(),
+            "out-of-order prompt must not consume the later scripted response"
+        );
+        assert_eq!(
+            session.current_event_index, 0,
+            "out-of-order prompt must leave the first userInputs block pending"
+        );
+
+        let first_prompt = openai_chat_user_request("first command", false);
+        let first_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &first_prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("first prompt should still receive its scripted response");
+        assert_eq!(
+            first_response.payload["choices"][0]["message"]["content"],
+            "First response"
+        );
+
+        let second_prompt = openai_chat_user_request("second command", false);
+        let second_response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &second_prompt,
+                crate::converters::ApiFormat::OpenAI,
+                false,
+            )
+            .expect("second prompt should match after the first prompt is consumed");
+        assert_eq!(
+            second_response.payload["choices"][0]["message"]["content"],
+            "Second response"
+        );
     }
 
     #[test]
