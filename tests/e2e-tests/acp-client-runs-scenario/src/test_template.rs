@@ -278,10 +278,19 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                     prompt_response.stop_reason
                 );
 
+                let expected_tools = {
+                    let ctx = context.lock().await;
+                    assert_prompt_response_matches_turn(
+                        agent_type,
+                        turn,
+                        prompt_response.stop_reason,
+                    )?;
+                    expected_tool_uses_for_turn(&ctx.scenario, turn.timeline_index)
+                };
+                wait_for_scenario_tool_terminal_statuses(&context, &expected_tools, update_start)
+                    .await;
+
                 let ctx = context.lock().await;
-                assert_prompt_response_matches_turn(agent_type, turn, prompt_response.stop_reason)?;
-                let expected_tools =
-                    expected_tool_uses_for_turn(&ctx.scenario, turn.timeline_index);
                 assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, update_start)?;
                 assert_scenario_file_effects_for_expected(&ctx, &expected_tools)
                     .context("Scenario file-effect assertions failed")?;
@@ -600,6 +609,63 @@ fn assert_scenario_tool_execution_for_expected(
     }
 
     Ok(())
+}
+
+async fn wait_for_scenario_tool_terminal_statuses(
+    context: &Arc<Mutex<TestContext>>,
+    expected_tools: &[ExpectedToolUse],
+    update_start: usize,
+) {
+    if expected_tools.is_empty() {
+        return;
+    }
+
+    let started_at = std::time::Instant::now();
+    let timeout = Duration::from_secs(3);
+
+    loop {
+        {
+            let ctx = context.lock().await;
+            if expected_tool_terminal_statuses_observed(&ctx, expected_tools, update_start) {
+                return;
+            }
+        }
+
+        if started_at.elapsed() >= timeout {
+            return;
+        }
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn expected_tool_terminal_statuses_observed(
+    ctx: &TestContext,
+    expected_tools: &[ExpectedToolUse],
+    update_start: usize,
+) -> bool {
+    let observed_updates = ctx.tool_call_updates.iter().skip(update_start).collect::<Vec<_>>();
+
+    for expected in expected_tools {
+        let Some(tool_call_id) = expected.tool_call_id.as_deref() else {
+            continue;
+        };
+
+        let expected_terminal_status = if expected_status_is_failure(&expected.status) {
+            agent_client_protocol_schema::ToolCallStatus::Failed
+        } else {
+            agent_client_protocol_schema::ToolCallStatus::Completed
+        };
+
+        let has_terminal_status = observed_updates.iter().any(|update| {
+            update.tool_call_id == tool_call_id && update.status == Some(expected_terminal_status)
+        });
+        if !has_terminal_status && !expected_file_tool_state_matches(ctx, expected) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn expected_file_tool_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
@@ -1036,6 +1102,82 @@ mod tests {
     }
 
     #[test]
+    fn test_terminal_tool_output_without_status_is_not_completion() {
+        let scenario = run_command_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("terminal.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update_optional(
+            "terminal-ls-1",
+            Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+            false,
+            false,
+        ));
+        ctx.tool_call_updates
+            .push(tool_update_optional("terminal-ls-1", None, true, true));
+
+        let expected_tools = expected_tool_uses(&ctx.scenario);
+        assert!(
+            !expected_tool_terminal_statuses_observed(&ctx, &expected_tools, 0),
+            "a no-status terminal output update must not satisfy the terminal status contract"
+        );
+
+        let err = assert_scenario_tool_execution(&ctx)
+            .expect_err("terminal command without Completed status should fail");
+        write_test_log(
+            "terminal_tool_output_without_status_is_not_completion",
+            &format!("{err:#}"),
+        );
+        assert!(
+            err.to_string().contains("to reach Completed"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_late_terminal_tool_completed_update() {
+        let scenario = run_command_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("terminal.yaml").with_working_directory(temp_dir.path());
+        let context = Arc::new(Mutex::new(TestContext::new(scenario, config)));
+        {
+            let mut ctx = context.lock().await;
+            ctx.tool_call_updates.push(tool_update_optional(
+                "terminal-ls-1",
+                Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+                false,
+                false,
+            ));
+            ctx.tool_call_updates
+                .push(tool_update_optional("terminal-ls-1", None, true, true));
+        }
+
+        let expected_tools = {
+            let ctx = context.lock().await;
+            expected_tool_uses(&ctx.scenario)
+        };
+
+        let context_for_update = context.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            context_for_update.lock().await.tool_call_updates.push(tool_update(
+                "terminal-ls-1",
+                agent_client_protocol_schema::ToolCallStatus::Completed,
+            ));
+        });
+
+        wait_for_scenario_tool_terminal_statuses(&context, &expected_tools, 0).await;
+
+        let ctx = context.lock().await;
+        assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, 0)
+            .expect("late Completed update should satisfy the terminal status contract");
+        write_test_log(
+            "wait_for_late_terminal_tool_completed_update",
+            "waited for delayed terminal ToolCallUpdate status=Completed",
+        );
+    }
+
+    #[test]
     fn test_scenario_file_effects_require_edit_to_modify_file() {
         let scenario = edit_scenario();
         let temp_dir = tempfile::TempDir::new().expect("create temp dir");
@@ -1304,20 +1446,54 @@ timeline:
         .expect("parse edit scenario")
     }
 
+    fn run_command_scenario() -> Scenario {
+        serde_yaml::from_str(
+            r#"
+name: terminal_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "list files"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: terminal-ls-1
+      args:
+        command: "ls -la"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+"#,
+        )
+        .expect("parse terminal scenario")
+    }
+
     fn tool_update(
         id: &str,
         status: agent_client_protocol_schema::ToolCallStatus,
     ) -> crate::ToolCallUpdateRecord {
+        tool_update_optional(id, Some(status), false, false)
+    }
+
+    fn tool_update_optional(
+        id: &str,
+        status: Option<agent_client_protocol_schema::ToolCallStatus>,
+        has_content: bool,
+        has_raw_output: bool,
+    ) -> crate::ToolCallUpdateRecord {
         crate::ToolCallUpdateRecord {
             session_id: "session".to_string(),
             tool_call_id: id.to_string(),
-            status: Some(status),
+            status,
             title: Some("editFile".to_string()),
             kind: None,
-            has_content: false,
+            has_content,
             has_locations: false,
             has_raw_input: false,
-            has_raw_output: false,
+            has_raw_output,
             timestamp: std::time::Instant::now(),
         }
     }
