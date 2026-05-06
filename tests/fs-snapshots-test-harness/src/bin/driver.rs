@@ -76,6 +76,8 @@ fn main() -> Result<()> {
 const PRELOAD_ENV: &str = "DYLD_INSERT_LIBRARIES";
 #[cfg(target_os = "linux")]
 const PRELOAD_ENV: &str = "LD_PRELOAD";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_shim_smoke() -> Result<()> {
@@ -96,10 +98,12 @@ fn run_provider_matrix(provider: String) -> Result<()> {
     let provider = provider.to_lowercase();
 
     if provider == "agentfs" {
-        match agentfs::requested_transport() {
+        match provider_matrix_transport() {
             Transport::Interpose => {
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
+                    env::set_var(agentfs::ENV_TRANSPORT, "interpose");
+
                     // Check if the interpose shim is already configured by the test harness.
                     // When launched from the test with the preload env var already set,
                     // the shim is active and AGENTFS_INTERPOSE_SOCKET should be configured.
@@ -202,6 +206,68 @@ fn run_provider_matrix(provider: String) -> Result<()> {
     }
 
     scenarios::provider_matrix(&provider)
+}
+
+fn provider_matrix_transport() -> Transport {
+    provider_matrix_transport_from_context(
+        agentfs::requested_transport(),
+        std::env::var_os(agentfs::ENV_TRANSPORT).is_some(),
+        interpose_socket_configured(),
+        preload_configured(),
+        interpose_preloaded_marker_configured(),
+    )
+}
+
+fn provider_matrix_transport_from_context(
+    requested: Transport,
+    explicit_transport: bool,
+    interpose_socket_configured: bool,
+    preload_configured: bool,
+    preloaded_marker_configured: bool,
+) -> Transport {
+    if !explicit_transport
+        && matches!(requested, Transport::FSKit)
+        && interpose_socket_configured
+        && (preload_configured || preloaded_marker_configured)
+    {
+        info!(
+            requested = requested.name(),
+            "preserving active AgentFS interpose context for provider matrix"
+        );
+        Transport::Interpose
+    } else {
+        requested
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interpose_socket_configured() -> bool {
+    std::env::var_os("AGENTFS_INTERPOSE_SOCKET").is_some()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn interpose_socket_configured() -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn preload_configured() -> bool {
+    std::env::var_os(PRELOAD_ENV).is_some()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn preload_configured() -> bool {
+    false
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn interpose_preloaded_marker_configured() -> bool {
+    std::env::var_os(ENV_INTERPOSE_PRELOADED).is_some()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn interpose_preloaded_marker_configured() -> bool {
+    false
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -390,6 +456,47 @@ fn log_fuse_status(backstore: &BackstoreSpec, status: &AgentfsFuseStatusData) {
             backstore = backstore.label(),
             last_error = err,
             "AgentFS daemon reported last_error"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_matrix_transport_preserves_active_interpose_context_when_default_is_fskit() {
+        assert_eq!(
+            provider_matrix_transport_from_context(Transport::FSKit, false, true, true, false),
+            Transport::Interpose
+        );
+    }
+
+    #[test]
+    fn provider_matrix_transport_preserves_interpose_when_preload_env_is_hidden() {
+        assert_eq!(
+            provider_matrix_transport_from_context(Transport::FSKit, false, true, false, true),
+            Transport::Interpose
+        );
+    }
+
+    #[test]
+    fn provider_matrix_transport_respects_explicit_fskit_request() {
+        assert_eq!(
+            provider_matrix_transport_from_context(Transport::FSKit, true, true, true, true),
+            Transport::FSKit
+        );
+    }
+
+    #[test]
+    fn provider_matrix_transport_uses_requested_transport_without_interpose_context() {
+        assert_eq!(
+            provider_matrix_transport_from_context(Transport::FSKit, false, false, true, true),
+            Transport::FSKit
+        );
+        assert_eq!(
+            provider_matrix_transport_from_context(Transport::Fuse, false, true, true, true),
+            Transport::Fuse
         );
     }
 }

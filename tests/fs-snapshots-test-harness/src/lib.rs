@@ -35,6 +35,24 @@ pub fn btrfs_is_root() -> bool {
     btrfs::is_root()
 }
 
+/// Prove that enabled harness provider features also enable the matching
+/// provider exports in `ah-fs-snapshots`.
+///
+/// This is intentionally side-effect free: constructing these providers does
+/// not require ZFS/Btrfs tools or privileged filesystems, but it does require
+/// the dependency feature graph to expose the concrete provider types.
+pub fn assert_enabled_provider_feature_exports() {
+    #[cfg(feature = "zfs")]
+    {
+        let _ = ah_fs_snapshots::ZfsProvider::new();
+    }
+
+    #[cfg(feature = "btrfs")]
+    {
+        let _ = ah_fs_snapshots::BtrfsProvider::new();
+    }
+}
+
 /// Helpers for locating artefacts produced by the harness build.
 pub mod paths {
     use std::env;

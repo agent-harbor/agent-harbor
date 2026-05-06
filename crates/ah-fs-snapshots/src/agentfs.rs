@@ -65,6 +65,8 @@ const META_MOUNT_ROOT: &str = "agentfs.mount.root";
 /// Metadata key for the workspace path inside the FUSE mount.
 #[allow(dead_code)] // Reserved for future use
 const META_WORKSPACE_PATH: &str = "agentfs.workspace.path";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const ENV_INTERPOSE_PRELOADED: &str = "AGENTFS_INTERPOSE_PRELOADED";
 
 /// Compute the VFS-relative path for a workspace directory.
 ///
@@ -91,6 +93,17 @@ fn compute_vfs_relative_path(workspace_path: &std::path::Path) -> Option<String>
     // Convert to VFS absolute path (starts with /)
     let vfs_path = std::path::Path::new("/").join(relative);
     Some(vfs_path.to_string_lossy().into_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn interpose_preload_configured() -> bool {
+    std::env::var_os(ENV_INTERPOSE_PRELOADED).is_some()
+        || std::env::var_os("DYLD_INSERT_LIBRARIES").is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn interpose_preload_configured() -> bool {
+    std::env::var_os(ENV_INTERPOSE_PRELOADED).is_some() || std::env::var_os("LD_PRELOAD").is_some()
 }
 
 /// AgentFS operation mode.
@@ -630,7 +643,12 @@ impl FsSnapshotProvider for AgentFsProvider {
                             socket = %socket.display(),
                             "Connecting to existing AgentFS daemon via AGENTFS_INTERPOSE_SOCKET"
                         );
-                        match runtime::AgentFsHarness::connect_to_socket(&socket, repo, None) {
+                        let harness_result = if interpose_preload_configured() {
+                            runtime::AgentFsHarness::connect_to_active_socket(&socket, repo, None)
+                        } else {
+                            runtime::AgentFsHarness::connect_to_socket(&socket, repo, None)
+                        };
+                        match harness_result {
                             Ok(h) => Some(h),
                             Err(e) => {
                                 tracing::warn!(
@@ -1560,9 +1578,10 @@ impl FsSnapshotProvider for AgentFsProvider {
                     #[cfg(target_os = "macos")]
                     MacOsSession::FSKit(fskit_session) => {
                         if fskit_session.owns_mount {
-                            // FSKit cleanup (owned mount): try to save the device to the
-                            // resource pool for reuse, otherwise tear down.
-                            let saved_to_pool = self.try_save_fskit_to_pool(&fskit_session);
+                            // FSKit cleanup (owned mount): tear down unless the
+                            // mounted-resource pool has an active acquire path.
+                            let saved_to_pool = Self::preserve_owned_fskit_mounts_in_pool()
+                                && self.try_save_fskit_to_pool(&fskit_session);
 
                             if !saved_to_pool {
                                 // Could not save to pool — tear down the in-process mount.
@@ -1572,32 +1591,25 @@ impl FsSnapshotProvider for AgentFsProvider {
                                     mount_point = %fskit_session.mount_point.display(),
                                     "Tearing down FSKit mount during cleanup"
                                 );
-                                if let Some(fskit_mode) = fskit_session.fskit_mode {
-                                    let rt = tokio::runtime::Handle::try_current()
-                                        .map(|handle| {
-                                            // We're already inside a tokio runtime; use block_in_place
-                                            // to avoid nesting Runtime::block_on calls.
-                                            handle.block_on(fskit_mode.teardown())
-                                        })
-                                        .unwrap_or_else(|_| {
-                                            // No runtime available; create a temporary one for teardown.
-                                            let rt = tokio::runtime::Runtime::new().expect(
-                                                "Failed to create tokio runtime for FSKit teardown",
-                                            );
-                                            rt.block_on(fskit_mode.teardown())
-                                        });
-                                    if let Err(err) = rt {
-                                        tracing::warn!(
-                                            error = %err,
-                                            "FSKit teardown failed during cleanup (non-fatal)"
-                                        );
-                                    } else {
-                                        tracing::debug!(
-                                            mount_point = %fskit_session.mount_point.display(),
-                                            "Successfully tore down FSKit mount during cleanup"
-                                        );
-                                    }
-                                }
+                                let Some(fskit_mode) = fskit_session.fskit_mode else {
+                                    return Err(Error::provider(
+                                        "owned FSKit session missing FSKitMode for teardown",
+                                    ));
+                                };
+
+                                Self::block_on_owned_future("FSKit teardown", async move {
+                                    fskit_mode.teardown().await
+                                })?
+                                .map_err(|err| {
+                                    Error::provider(format!(
+                                        "FSKit teardown failed during cleanup: {err}"
+                                    ))
+                                })?;
+
+                                tracing::debug!(
+                                    mount_point = %fskit_session.mount_point.display(),
+                                    "Successfully tore down FSKit mount during cleanup"
+                                );
                             }
                         } else {
                             // Reused mount: only delete the branch, don't tear down the mount.
@@ -1936,6 +1948,68 @@ impl AgentFsProvider {
         }
     }
 
+    /// Run an owned async operation from synchronous AgentFS provider code.
+    ///
+    /// `prepare_writable_workspace` and `cleanup` are synchronous trait methods,
+    /// while the AgentFS transport setup/teardown APIs are async. Calling
+    /// `Runtime::block_on` from a thread that is already inside Tokio can panic,
+    /// so active-runtime callers are bridged through a short-lived thread with
+    /// its own runtime.
+    #[cfg(target_os = "macos")]
+    fn block_on_owned_future<F, T>(operation: &'static str, future: F) -> Result<T>
+    where
+        F: std::future::Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        fn new_runtime(operation: &'static str) -> Result<tokio::runtime::Runtime> {
+            tokio::runtime::Runtime::new().map_err(|err| {
+                Error::provider(format!(
+                    "Failed to create tokio runtime for {operation}: {err}"
+                ))
+            })
+        }
+
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let thread = std::thread::Builder::new()
+                .name(format!("agentfs-{operation}"))
+                .spawn(move || {
+                    let rt = new_runtime(operation)?;
+                    Ok(rt.block_on(future))
+                })
+                .map_err(|err| {
+                    Error::provider(format!(
+                        "Failed to spawn tokio bridge thread for {operation}: {err}"
+                    ))
+                })?;
+
+            thread.join().map_err(|panic| {
+                let message = panic
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown panic payload");
+                Error::provider(format!(
+                    "Tokio bridge thread panicked during {operation}: {message}"
+                ))
+            })?
+        } else {
+            let rt = new_runtime(operation)?;
+            Ok(rt.block_on(future))
+        }
+    }
+
+    /// Whether owned FSKit mounts may be retained in the resource pool.
+    ///
+    /// The pool currently has metadata primitives for mounted FSKit resources,
+    /// but `prepare_fskit_workspace` does not acquire those entries. Keeping a
+    /// live owned mount during cleanup therefore leaks mounted filesystems
+    /// without providing reuse. Keep this disabled until acquisition and stale
+    /// cleanup are implemented end to end.
+    #[cfg(target_os = "macos")]
+    fn preserve_owned_fskit_mounts_in_pool() -> bool {
+        false
+    }
+
     /// Execute a closure with access to the resource pool.
     ///
     /// This is the safe way to access the resource pool since it lives inside
@@ -1996,37 +2070,22 @@ impl AgentFsProvider {
                 );
                 (existing_mount, None, false)
             } else {
-                // No existing mount found — create a new one.
-                // FSKitMode::setup() is async, so we need a tokio runtime to drive it.
-                //
-                // When called from within a tokio runtime (e.g., from an async CLI handler),
-                // we use `block_in_place` to safely block the current thread without panicking.
-                // When no runtime is active, we create a new one.
+                // No existing mount found — create a new one. FSKitMode::setup()
+                // is async, so we drive it from a helper that is safe both in
+                // synchronous callers and when cleanup is invoked inside Tokio.
                 let fskit_mode = agentfs::FSKitMode::new();
                 let config = agentfs::ModeConfig::default()
                     .with_base_dir(repo.to_path_buf())
                     .with_sparse_device_size_mb(self.sparse_device_size_mb)
                     .with_bump_allocator(self.use_bump_allocator);
 
-                let setup_result = match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => {
-                        // We're inside a tokio runtime. `handle.block_on()` would panic here,
-                        // so we use `block_in_place` which moves this blocking call off the
-                        // async worker thread pool, allowing the future to be polled safely.
-                        tokio::task::block_in_place(|| handle.block_on(fskit_mode.setup(&config)))
-                    }
-                    Err(_) => {
-                        // No active runtime - create a temporary one to drive the async setup.
-                        let rt = tokio::runtime::Runtime::new().map_err(|e| {
-                            Error::provider(format!(
-                                "Failed to create tokio runtime for FSKit setup: {}",
-                                e
-                            ))
-                        })?;
-                        rt.block_on(fskit_mode.setup(&config))
-                    }
-                }
-                .map_err(|e| Error::provider(format!("FSKit setup failed: {}", e)))?;
+                let (fskit_mode, setup_result) =
+                    Self::block_on_owned_future("FSKit setup", async move {
+                        let setup_result = fskit_mode.setup(&config).await;
+                        (fskit_mode, setup_result)
+                    })?;
+                let setup_result = setup_result
+                    .map_err(|e| Error::provider(format!("FSKit setup failed: {e}")))?;
 
                 (setup_result.working_dir, Some(fskit_mode), true)
             };
@@ -3403,6 +3462,20 @@ mod runtime {
             Self::connect_to_socket_impl(socket_path, repo, runtime_dir, true)
         }
 
+        /// Connect to a daemon already used by the active interpose shim.
+        ///
+        /// Preloaded harness subprocesses connect from the shim constructor before
+        /// Rust code runs. For those processes, forcing another reconnect is unsafe
+        /// because the shim stream is process-global and may be in use by sibling
+        /// matrix worker threads.
+        pub fn connect_to_active_socket(
+            socket_path: &Path,
+            repo: &Path,
+            runtime_dir: Option<&Path>,
+        ) -> Result<Self> {
+            Self::connect_to_socket_impl(socket_path, repo, runtime_dir, false)
+        }
+
         /// Internal implementation that controls whether to activate env vars.
         fn connect_to_socket_impl(
             socket_path: &Path,
@@ -3442,8 +3515,17 @@ mod runtime {
 
             // Only set environment variables and trigger reconnect when requested.
             // During the retry loop in start(), we skip this to avoid activating
-            // the interpose shim before the daemon is fully ready.
-            if activate_env {
+            // the interpose shim before the daemon is fully ready. If the process
+            // was already launched with the same interpose context, avoid a
+            // redundant reconnect: the shim connection is process-global and
+            // concurrent reconnects can temporarily clear it for sibling threads.
+            let socket_runtime_already_active = interpose_socket_runtime_matches(
+                previous_socket.as_ref(),
+                previous_runtime_dir.as_ref(),
+                socket_path,
+                runtime_dir_set.as_deref(),
+            );
+            if activate_env && !socket_runtime_already_active {
                 if let Some(dir) = runtime_dir_set.as_ref() {
                     std::env::set_var("AGENTFS_INTERPOSE_RUNTIME_DIR", dir);
                 }
@@ -3455,6 +3537,16 @@ mod runtime {
                     socket = %socket_path.display(),
                     runtime_dir = ?runtime_dir_set,
                     "Configured AgentFS interpose env for existing daemon"
+                );
+            } else if activate_env {
+                if !os_env_path_matches(previous_exe.as_ref(), &current_exe) {
+                    std::env::set_var("AGENTFS_INTERPOSE_EXE", &current_exe);
+                }
+                tracing::debug!(
+                    target: "ah::sandbox::agentfs",
+                    socket = %socket_path.display(),
+                    runtime_dir = ?runtime_dir_set,
+                    "AgentFS interpose env already targets this daemon; keeping existing shim connection"
                 );
             }
 
@@ -3543,6 +3635,36 @@ mod runtime {
         Ok(lock)
     }
 
+    fn interpose_socket_runtime_matches(
+        current_socket: Option<&OsString>,
+        current_runtime_dir: Option<&OsString>,
+        expected_socket: &Path,
+        expected_runtime_dir: Option<&Path>,
+    ) -> bool {
+        os_env_path_matches(current_socket, expected_socket)
+            && match expected_runtime_dir {
+                Some(expected) => os_env_path_matches(current_runtime_dir, expected),
+                None => current_runtime_dir.is_none(),
+            }
+    }
+
+    fn os_env_path_matches(current: Option<&OsString>, expected: &Path) -> bool {
+        current
+            .map(|value| paths_equivalent(Path::new(value), expected))
+            .unwrap_or(false)
+    }
+
+    fn paths_equivalent(left: &Path, right: &Path) -> bool {
+        if left == right {
+            return true;
+        }
+
+        match (left.canonicalize(), right.canonicalize()) {
+            (Ok(left), Ok(right)) => left == right,
+            _ => false,
+        }
+    }
+
     fn trigger_interpose_reconnect() {
         unsafe {
             tracing::debug!("AgentFsHarness: attempting to trigger interpose reconnect");
@@ -3574,5 +3696,83 @@ mod runtime {
             path.display(),
             timeout
         ))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn interpose_socket_runtime_matches_existing_active_context() {
+            let socket = PathBuf::from("/tmp/agentfs.sock");
+            let runtime = PathBuf::from("/tmp/agentfs-runtime");
+            let socket_env = socket.clone().into_os_string();
+            let runtime_env = runtime.clone().into_os_string();
+
+            assert!(interpose_socket_runtime_matches(
+                Some(&socket_env),
+                Some(&runtime_env),
+                &socket,
+                Some(&runtime),
+            ));
+        }
+
+        #[test]
+        fn interpose_socket_runtime_stays_active_when_exe_is_missing() {
+            let socket = PathBuf::from("/tmp/agentfs.sock");
+            let runtime = PathBuf::from("/tmp/agentfs-runtime");
+            let socket_env = socket.clone().into_os_string();
+            let runtime_env = runtime.clone().into_os_string();
+
+            assert!(interpose_socket_runtime_matches(
+                Some(&socket_env),
+                Some(&runtime_env),
+                &socket,
+                Some(&runtime),
+            ));
+        }
+
+        #[test]
+        fn path_matching_accepts_canonical_equivalent_paths() {
+            let current_dir = std::env::current_dir().expect("current directory should resolve");
+            let Some(name) = current_dir.file_name() else {
+                return;
+            };
+            let equivalent = current_dir.join("..").join(name);
+
+            assert!(paths_equivalent(&current_dir, &equivalent));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn owned_fskit_mounts_are_not_preserved_without_pool_acquire_path() {
+        assert!(
+            !AgentFsProvider::preserve_owned_fskit_mounts_in_pool(),
+            "owned FSKit cleanup must tear mounts down until pool acquisition is implemented"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn owned_future_bridge_runs_inside_multi_thread_tokio_runtime() {
+        let value = AgentFsProvider::block_on_owned_future("test future", async { 42usize })
+            .expect("owned future should run inside a multi-thread Tokio runtime");
+
+        assert_eq!(value, 42);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn owned_future_bridge_runs_inside_current_thread_tokio_runtime() {
+        let value = AgentFsProvider::block_on_owned_future("test future", async { 42usize })
+            .expect("owned future should run inside a current-thread Tokio runtime");
+
+        assert_eq!(value, 42);
     }
 }

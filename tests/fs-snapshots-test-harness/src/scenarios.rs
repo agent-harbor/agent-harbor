@@ -57,10 +57,22 @@ use crate::{btrfs_available, btrfs_is_root};
 use ah_fs_snapshots::BtrfsProvider;
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-use ah_fs_snapshots::AgentFsProvider;
+use ah_fs_snapshots::{AgentFsMode, AgentFsProvider};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::agentfs;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn agentfs_mode_for_transport(transport: agentfs::Transport) -> AgentFsMode {
+    match transport {
+        agentfs::Transport::Fuse => AgentFsMode::Fuse,
+        agentfs::Transport::Interpose => AgentFsMode::Interpose,
+        agentfs::Transport::FSKit => AgentFsMode::FSKit,
+        // WinFSP is handled by a dedicated Windows code path rather than the
+        // AgentFsProvider mode enum used by Unix transports.
+        agentfs::Transport::WinFsp => AgentFsMode::Auto,
+    }
+}
 
 struct MatrixOutcome {
     creation_time: Duration,
@@ -258,8 +270,8 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                 // Check if we're running in FUSE mode (transport=fuse)
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 {
-                    let transport = std::env::var(agentfs::ENV_TRANSPORT).unwrap_or_default();
-                    if transport == "fuse" {
+                    let transport = agentfs::requested_transport();
+                    if matches!(transport, agentfs::Transport::Fuse) {
                         // FUSE mode: repo must be inside the FUSE mount point
                         agentfs_provider_matrix_fuse()
                     } else {
@@ -270,28 +282,44 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                         {
                             // Check if we have the repo root from the daemon (set by the test harness).
                             // If so, create temp directories inside the workspace.
-                            let temp_dir = if let Ok(repo_root) =
-                                std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
-                            {
-                                let workspace_tmp = std::path::Path::new(&repo_root).join("tmp");
-                                // Ensure the tmp directory exists (this happens inside the workspace)
-                                std::fs::create_dir_all(&workspace_tmp)
-                                    .context("failed to create workspace tmp directory")?;
-                                tempfile::Builder::new()
-                                    .prefix("agentfs-matrix-")
-                                    .tempdir_in(&workspace_tmp)
-                                    .context(
-                                        "failed to create AgentFS matrix repository in workspace",
-                                    )?
-                            } else {
-                                // Fallback to system temp (this will fail under interpose mode but
-                                // might work in standalone scenarios without the shim active)
-                                tempfile::tempdir()
-                                    .context("failed to create AgentFS matrix repository")?
+                            let temp_dir = match transport {
+                                agentfs::Transport::Interpose => {
+                                    if let Ok(repo_root) =
+                                        std::env::var("AGENTFS_INTERPOSE_REPO_ROOT")
+                                    {
+                                        let workspace_tmp =
+                                            std::path::Path::new(&repo_root).join("tmp");
+                                        // Ensure the tmp directory exists inside the interposed workspace.
+                                        std::fs::create_dir_all(&workspace_tmp)
+                                            .context("failed to create workspace tmp directory")?;
+                                        tempfile::Builder::new()
+                                            .prefix("agentfs-matrix-")
+                                            .tempdir_in(&workspace_tmp)
+                                            .context(
+                                                "failed to create AgentFS matrix repository in workspace",
+                                            )?
+                                    } else {
+                                        // Fallback to system temp (this will fail under interpose mode but
+                                        // might work in standalone scenarios without the shim active).
+                                        tempfile::tempdir()
+                                            .context("failed to create AgentFS matrix repository")?
+                                    }
+                                }
+                                agentfs::Transport::FSKit | agentfs::Transport::WinFsp => {
+                                    tempfile::tempdir()
+                                        .context("failed to create AgentFS matrix repository")?
+                                }
+                                agentfs::Transport::Fuse => unreachable!("handled above"),
                             };
                             populate_test_repo(temp_dir.path())?;
 
-                            let provider = AgentFsProvider::new();
+                            let provider_mode = agentfs_mode_for_transport(transport);
+                            tracing::info!(
+                                transport = ?transport,
+                                mode = ?provider_mode,
+                                "AgentFS provider matrix selected transport mode"
+                            );
+                            let provider = AgentFsProvider::with_mode(provider_mode);
 
                             // Run full matrix test. Scoped export is now automatic via META_EXPORT_SCOPE
                             // metadata set in snapshot_now, which tells mount_readonly to export only
@@ -306,7 +334,8 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
 
                             // FSKit transport involves disk image creation + kernel mount,
                             // which is inherently slower than interpose (IPC to existing daemon).
-                            let creation_budget = if transport == "fskit" {
+                            let creation_budget = if matches!(transport, agentfs::Transport::FSKit)
+                            {
                                 Duration::from_secs(10)
                             } else {
                                 Duration::from_secs(5)
@@ -324,18 +353,18 @@ pub fn provider_matrix(provider: &str) -> Result<()> {
                                 outcome.repo_path.as_path(),
                                 WorkingCopyMode::CowOverlay,
                                 3,
-                                AgentFsProvider::new,
+                                move || AgentFsProvider::with_mode(provider_mode),
                             )?;
                             run_error_handling_test(
                                 "AgentFS",
                                 WorkingCopyMode::CowOverlay,
-                                AgentFsProvider::new,
+                                move || AgentFsProvider::with_mode(provider_mode),
                             )?;
                             run_branch_reuse_error_test(
                                 "AgentFS",
                                 outcome.repo_path.as_path(),
                                 WorkingCopyMode::CowOverlay,
-                                AgentFsProvider::new,
+                                move || AgentFsProvider::with_mode(provider_mode),
                             )?;
 
                             // Prevent TempDir's Drop from calling remove_dir_all through the
@@ -1572,4 +1601,26 @@ where
         provider_name
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn agentfs_transport_selection_uses_explicit_provider_modes() {
+        assert_eq!(
+            agentfs_mode_for_transport(agentfs::Transport::Interpose),
+            AgentFsMode::Interpose
+        );
+        assert_eq!(
+            agentfs_mode_for_transport(agentfs::Transport::Fuse),
+            AgentFsMode::Fuse
+        );
+        assert_eq!(
+            agentfs_mode_for_transport(agentfs::Transport::FSKit),
+            AgentFsMode::FSKit
+        );
+    }
 }

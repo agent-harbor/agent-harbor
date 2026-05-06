@@ -33,7 +33,7 @@ fn agentfs_prepare_snapshot_and_cleanup_cycle() -> Result<()> {
     )?;
     std::fs::write(temp_repo.path().join("config.toml"), "key = \"value\"")?;
 
-    let provider = AgentFsProvider::new();
+    let provider = AgentFsProvider::with_mode(AgentFsMode::Interpose);
 
     let workspace =
         match provider.prepare_writable_workspace(temp_repo.path(), WorkingCopyMode::Isolated) {

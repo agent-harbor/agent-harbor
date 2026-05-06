@@ -19,7 +19,7 @@ use fs_snapshots_test_harness::{zfs_available, zfs_is_root};
 #[cfg(target_os = "macos")]
 fn configure_agentfs_env(
     command: &mut StdCommand,
-    _driver_path: &std::path::Path,
+    driver_path: &std::path::Path,
 ) -> tempfile::TempDir {
     use ah_fs_snapshots_daemon::client::DaemonClient;
     use tracing::{info, warn};
@@ -60,6 +60,11 @@ fn configure_agentfs_env(
         );
     }
 
+    command.env(
+        "AGENTFS_INTERPOSE_EXE",
+        driver_path.canonicalize().unwrap_or_else(|_| driver_path.to_path_buf()),
+    );
+    command.env("AGENTFS_INTERPOSE_PRELOADED", "1");
     // Return a temp dir for compatibility, but it's not used for socket setup anymore
     tempfile::Builder::new()
         .prefix("agentfs-driver-")

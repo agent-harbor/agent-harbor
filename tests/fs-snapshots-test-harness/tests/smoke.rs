@@ -66,12 +66,34 @@ fn configure_agentfs_env(
         );
     }
 
-    command.env("AGENTFS_INTERPOSE_EXE", driver_path);
+    command.env(
+        "AGENTFS_INTERPOSE_EXE",
+        driver_path.canonicalize().unwrap_or_else(|_| driver_path.to_path_buf()),
+    );
+    command.env("AGENTFS_INTERPOSE_PRELOADED", "1");
     // Return a temp dir for compatibility, but it's not used for socket setup anymore
     tempfile::Builder::new()
         .prefix("agentfs-test-")
         .tempdir()
         .expect("failed to create temporary directory")
+}
+
+#[cfg(target_os = "macos")]
+fn agentharbor_fskit_mount_count() -> anyhow::Result<usize> {
+    let output = StdCommand::new("mount")
+        .output()
+        .context("failed to enumerate mounted filesystems")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "mount command exited with status {:?}",
+        output.status.code()
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(stdout
+        .lines()
+        .filter(|line| line.contains("AgentHarborFS") && line.contains("fskit"))
+        .count())
 }
 
 /// Verifies interpose shim is located and preload env var is set.
@@ -485,33 +507,19 @@ fn validate_agentfs_matrix_result(
         );
     }
 
-    // The interpose shim runs inside the subprocess and may crash during
-    // process exit (e.g. fdopendir returns fake DIR* pointers that SIGSEGV
-    // when libc's atexit handlers try to closedir). Check for the success
-    // message first — if the test completed successfully, a crash during
-    // cleanup is not a test failure.
-    let completed_successfully = result.stdout.contains("provider matrix completed successfully");
-
-    if completed_successfully {
-        // Test logic passed. Warn if the process didn't exit cleanly.
-        if result.status.as_ref().is_none_or(|s| !s.success()) {
-            tracing::warn!(
-                "AgentFS {label} provider-matrix completed successfully but process \
-                 exited with status {:?} (likely shim cleanup crash, not a test failure)",
-                result.status.as_ref().and_then(|s| s.code()),
-            );
-        }
-        return Ok(());
-    }
-
-    // Test did not complete — require a clean exit status for diagnosis.
-    let status = result
-        .status
-        .ok_or_else(|| anyhow::anyhow!("subprocess did not produce an exit status"))?;
+    let status = result.status.ok_or_else(|| {
+        anyhow::anyhow!(
+            "AgentFS {label} provider-matrix subprocess did not produce an exit status.\n\
+                 STDOUT:\n{}\n\
+                 STDERR:\n{}",
+            result.stdout,
+            result.stderr
+        )
+    })?;
 
     if !status.success() {
         anyhow::bail!(
-            "AgentFS {label} provider-matrix failed with exit code {:?}.\n\
+            "AgentFS {label} provider-matrix failed with status {status} (code {:?}).\n\
              STDOUT:\n{}\n\
              STDERR:\n{}",
             status.code(),
@@ -520,10 +528,81 @@ fn validate_agentfs_matrix_result(
         );
     }
 
+    let completed_successfully = result.stdout.contains("provider matrix completed successfully");
+    if completed_successfully {
+        return Ok(());
+    }
+
     anyhow::bail!(
         "expected matrix success message in {label} stdout, got:\n{}",
         result.stdout
     )
+}
+
+#[cfg(target_os = "macos")]
+#[cfg(test)]
+mod agentfs_matrix_result_validation_tests {
+    use super::*;
+    use std::os::unix::process::ExitStatusExt;
+
+    fn subprocess_result(
+        status: Option<std::process::ExitStatus>,
+    ) -> fs_snapshots_test_harness::SubprocessResult {
+        fs_snapshots_test_harness::SubprocessResult {
+            status,
+            stdout: "AgentFS provider matrix completed successfully".to_string(),
+            stderr: String::new(),
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn validate_agentfs_matrix_result_accepts_clean_success_with_marker() {
+        validate_agentfs_matrix_result(
+            subprocess_result(Some(std::process::ExitStatus::from_raw(0))),
+            "interpose",
+        )
+        .expect("clean exit with success marker should pass");
+    }
+
+    #[test]
+    fn validate_agentfs_matrix_result_rejects_success_marker_without_exit_status() {
+        let err = validate_agentfs_matrix_result(subprocess_result(None), "interpose")
+            .expect_err("missing exit status must fail even when stdout contains success marker");
+
+        assert!(
+            err.to_string().contains("did not produce an exit status"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_agentfs_matrix_result_rejects_success_marker_after_nonzero_exit() {
+        let err = validate_agentfs_matrix_result(
+            subprocess_result(Some(std::process::ExitStatus::from_raw(1 << 8))),
+            "interpose",
+        )
+        .expect_err("non-zero exit must fail even when stdout contains success marker");
+
+        assert!(
+            err.to_string().contains("failed with status"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_agentfs_matrix_result_rejects_success_marker_after_signal_exit() {
+        let err = validate_agentfs_matrix_result(
+            subprocess_result(Some(std::process::ExitStatus::from_raw(11))),
+            "interpose",
+        )
+        .expect_err("signal exit must fail even when stdout contains success marker");
+
+        assert!(
+            err.to_string().contains("code None"),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 /// Tests AgentFS interpose provider against the full provider-matrix suite on macOS.
@@ -633,13 +712,21 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     // NOT loaded — FSKit must operate with native syscalls.
     command.env_remove("DYLD_INSERT_LIBRARIES");
 
+    let mount_count_before = agentharbor_fskit_mount_count()?;
     let result = run_subprocess_with_timeout(
         command,
         Duration::from_secs(180),
         "AgentFS FSKit provider-matrix",
     )?;
+    let validation = validate_agentfs_matrix_result(result, "FSKit");
+    let mount_count_after = agentharbor_fskit_mount_count()?;
 
-    validate_agentfs_matrix_result(result, "FSKit")
+    assert_eq!(
+        mount_count_after, mount_count_before,
+        "AgentFS FSKit provider matrix leaked mounted filesystems: before={mount_count_before}, after={mount_count_after}"
+    );
+
+    validation
 }
 
 /// Verifies AgentFS FUSE provider matrix exits successfully on Linux.

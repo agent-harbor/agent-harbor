@@ -316,6 +316,46 @@ pub(crate) mod fskit_impl {
         Ok(())
     }
 
+    fn push_unique_candidate(candidates: &mut Vec<String>, candidate: String) {
+        if !candidates.iter().any(|existing| existing == &candidate) {
+            candidates.push(candidate);
+        }
+    }
+
+    /// Return mount table path spellings that can identify this mount point.
+    ///
+    /// macOS commonly canonicalizes `/var` to `/private/var` in `mount` output.
+    /// Tests and callers often create temporary mount points via `std::env::temp_dir()`,
+    /// which returns `/var/folders/...`, so checking only the original spelling
+    /// can miss a successfully mounted filesystem.
+    pub(super) fn mount_visibility_candidates(mount_point: &std::path::Path) -> Vec<String> {
+        let mut candidates = Vec::new();
+        let raw = mount_point.to_string_lossy().into_owned();
+        push_unique_candidate(&mut candidates, raw.clone());
+
+        if let Ok(canonical) = std::fs::canonicalize(mount_point) {
+            push_unique_candidate(&mut candidates, canonical.to_string_lossy().into_owned());
+        }
+
+        if let Some(path_under_var) = raw.strip_prefix("/var/") {
+            push_unique_candidate(&mut candidates, format!("/private/var/{path_under_var}"));
+        }
+
+        candidates
+    }
+
+    pub(super) async fn mount_table_contains_any(
+        mount_candidates: &[String],
+    ) -> Result<bool, AgentFsError> {
+        let output = Command::new("mount")
+            .output()
+            .await
+            .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mount: {}", e)))?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Ok(mount_candidates.iter().any(|candidate| stdout.contains(candidate)))
+    }
+
     /// Verify that a filesystem is mounted at the given mount point.
     ///
     /// Polls `mount` output for the mount point path, retrying up to
@@ -323,60 +363,82 @@ pub(crate) mod fskit_impl {
     /// attempts. This is necessary because `mount -F` may return before
     /// the mount is actually visible.
     async fn verify_mount(mount_point: &std::path::Path) -> Result<(), AgentFsError> {
-        let mount_str = mount_point.to_str().unwrap();
-
+        let mount_candidates = mount_visibility_candidates(mount_point);
         for attempt in 1..=MOUNT_VERIFY_RETRIES {
-            let output = Command::new("mount")
-                .output()
-                .await
-                .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mount: {}", e)))?;
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains(mount_str) {
+            if mount_table_contains_any(&mount_candidates).await? {
                 info!(
-                    "Mount verified at {} (attempt {}/{})",
-                    mount_str, attempt, MOUNT_VERIFY_RETRIES
+                    candidates = ?mount_candidates,
+                    "Mount verified (attempt {}/{})",
+                    attempt,
+                    MOUNT_VERIFY_RETRIES
                 );
                 return Ok(());
             }
 
             debug!(
-                "Mount not yet visible at {} (attempt {}/{})",
-                mount_str, attempt, MOUNT_VERIFY_RETRIES
+                candidates = ?mount_candidates,
+                "Mount not yet visible (attempt {}/{})",
+                attempt,
+                MOUNT_VERIFY_RETRIES
             );
             sleep(MOUNT_VERIFY_DELAY).await;
         }
 
         Err(AgentFsError::MountFailed(format!(
-            "Mount at {} not visible after {} retries ({:?} total wait)",
-            mount_str,
+            "Mount at any of {:?} not visible after {} retries ({:?} total wait)",
+            mount_candidates,
             MOUNT_VERIFY_RETRIES,
             MOUNT_VERIFY_DELAY * MOUNT_VERIFY_RETRIES,
         )))
     }
 
+    async fn run_umount(target: &str, force: bool) -> Result<std::process::Output, std::io::Error> {
+        let mut command = Command::new("umount");
+        if force {
+            command.arg("-f");
+        }
+        command.arg(target).output().await
+    }
+
     /// Unmount a filesystem, falling back to force unmount on failure.
     async fn unmount(mount_point: &std::path::Path) {
-        debug!("Unmounting: {}", mount_point.display());
+        let mount_candidates = mount_visibility_candidates(mount_point);
+        debug!(candidates = ?mount_candidates, "Unmounting FSKit mount");
 
-        let result = Command::new("umount").arg(mount_point).output().await;
+        for candidate in &mount_candidates {
+            match run_umount(candidate, false).await {
+                Ok(output) if output.status.success() => {
+                    debug!("Unmounted {} successfully", candidate);
+                    return;
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    debug!("umount failed for {}: {}", candidate, stderr.trim());
+                }
+                Err(e) => {
+                    warn!("Failed to run umount for {}: {}", candidate, e);
+                }
+            }
+        }
 
-        match result {
-            Ok(output) if output.status.success() => {
-                debug!("Unmounted {} successfully", mount_point.display());
-            }
-            Ok(output) => {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                warn!(
-                    "umount failed for {}, trying force: {}",
-                    mount_point.display(),
-                    stderr.trim()
-                );
-                // Force unmount as fallback
-                let _ = Command::new("umount").args(["-f"]).arg(mount_point).output().await;
-            }
-            Err(e) => {
-                warn!("Failed to run umount for {}: {}", mount_point.display(), e);
+        warn!(
+            candidates = ?mount_candidates,
+            "umount failed for all candidates, trying force"
+        );
+
+        for candidate in &mount_candidates {
+            match run_umount(candidate, true).await {
+                Ok(output) if output.status.success() => {
+                    debug!("Force-unmounted {} successfully", candidate);
+                    return;
+                }
+                Ok(output) => {
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    warn!("force umount failed for {}: {}", candidate, stderr.trim());
+                }
+                Err(e) => {
+                    warn!("Failed to run force umount for {}: {}", candidate, e);
+                }
             }
         }
     }
@@ -557,6 +619,7 @@ pub(crate) mod fskit_impl {
             // Step 7: Verify the mount is visible in the mount table.
             // mount -F may report success/failure unreliably, so we always verify.
             if let Err(e) = verify_mount(&mount_point).await {
+                unmount(&mount_point).await;
                 detach_device(&device_path).await;
                 return Err(e);
             }
@@ -874,8 +937,17 @@ mod tests {
             } else {
                 // Extension is active - setup may succeed or fail for other reasons.
                 // If it succeeded, clean up.
-                if result.is_ok() {
-                    let _ = mode.teardown().await;
+                if let Ok(setup) = result {
+                    let mount_candidates =
+                        fskit_impl::mount_visibility_candidates(&setup.working_dir);
+                    mode.teardown().await.expect("FSKit teardown should succeed");
+                    let still_mounted = fskit_impl::mount_table_contains_any(&mount_candidates)
+                        .await
+                        .expect("mount table should be readable after FSKit teardown");
+                    assert!(
+                        !still_mounted,
+                        "FSKit teardown left a visible mount at one of {mount_candidates:?}"
+                    );
                 }
             }
         }
@@ -938,6 +1010,28 @@ mod tests {
         // On non-macOS, should always be false
         #[cfg(not(target_os = "macos"))]
         assert!(!supports_fskit());
+    }
+
+    /// Verifies mount visibility checks accept macOS's canonical `/private/var`
+    /// spelling for temporary paths created below `/var/folders`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn test_mount_visibility_candidates_include_private_var_alias() {
+        let mount_point = Path::new("/var/folders/test/agentfs-fskit-test/mount");
+        let candidates = fskit_impl::mount_visibility_candidates(mount_point);
+
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate == "/var/folders/test/agentfs-fskit-test/mount"),
+            "expected original mount path in candidates, got {candidates:?}"
+        );
+        assert!(
+            candidates
+                .iter()
+                .any(|candidate| candidate == "/private/var/folders/test/agentfs-fskit-test/mount"),
+            "expected canonical /private/var alias in candidates, got {candidates:?}"
+        );
     }
 
     // =========================================================================

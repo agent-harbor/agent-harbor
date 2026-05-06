@@ -16,8 +16,8 @@ path = "src/bin/driver.rs"
 [features]
 default = ["git"]
 git = []
-zfs = []
-btrfs = []
+zfs = ["ah-fs-snapshots/zfs"]
+btrfs = ["ah-fs-snapshots/btrfs"]
 
 [dependencies]
 ah-fs-snapshots-daemon = { workspace = true }
