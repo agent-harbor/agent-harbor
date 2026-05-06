@@ -78,10 +78,11 @@ windows-sandbox-e2e = { max-threads = 1 }
 # On Windows, concurrent server starts under high parallel load can cause
 # stdout pipe buffering issues (server doesn't report its port in time).
 browser-credentials-e2e = { max-threads = 1 }
-# ah-mux terminal backend tests spawn real terminal multiplexer servers/GUI
-# processes plus control subprocesses. Serialize this family across nextest's
-# process-per-test scheduling so one backend lifecycle test runs at a time.
-ah-mux-terminal-sessions = { max-threads = 1 }
+# PTY and terminal backend tests allocate scarce host PTY devices and often spawn
+# terminal multiplexer/GUI control processes. Serialize this whole family across
+# nextest's process-per-test scheduling so the full suite cannot exhaust macOS
+# /dev/pty devices or per-user process slots.
+pty-terminal-sessions = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -116,20 +117,16 @@ test-group = 'agentfs-daemon'
 #   - e2e_access_point_* (direct access-point mode tests - M31)
 #   - e2e_acp_client_* (ah acp client tests - M32)
 #   - e2e_full_stack_* (full Agent Harbor + LLM Proxy integration tests - M33)
-#   - matrix_* (matrix tests that run across multiple agents - M1, M2, etc.)
-#   - *via_local_harness, *local_task_harness*, *_combined_* (LocalTaskHarness tests
-#     that share the same task-manager socket path and must run serially)
-#   - e2e_acp_* (ACP event capture tests)
 #   - e2e_m[4678]_* (real agent integration milestone tests M4/M6/M7/M8)
 #   - e2e_all_agents_* (combined real agent tests)
 #   - rest_workspace_modes binary (REST workspace mode tests - all tests in this binary)
-#   - e2e_session_file_*, e2e_mock_agent_session_* (session writer tests using LocalTaskHarness)
-#   - e2e_expected_events_*, e2e_proxy_chain_expected_events_* (expected events integration tests)
+# PTY/local-harness matrix, native-TUI, session-recording, and sandboxed-matrix
+# suites also spawn ACP/proxy infrastructure, but they are assigned to
+# pty-terminal-sessions so they cannot run concurrently with terminal tests in a
+# separate serial group.
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
-| test(acp_session_joining)
-| test(acp_full_relay)
 | package(acp-client-runs-scenario) & test(/^e2e_live_/)
 | package(acp-client-runs-scenario) & test(/^e2e_translation_/)
 | package(acp-client-runs-scenario) & test(/^e2e_codex_/)
@@ -138,21 +135,10 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
 | package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
 | package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
-| package(acp-client-runs-scenario) & test(/e2e_acp_/)
 | package(acp-client-runs-scenario) & test(/^e2e_m[4678]_/)
 | package(acp-client-runs-scenario) & test(/^e2e_all_agents_/)
-| package(acp-client-runs-scenario) & test(/e2e_session_file_/)
-| package(acp-client-runs-scenario) & test(/e2e_mock_agent_session_/)
-| package(acp-client-runs-scenario) & test(/^matrix_/)
-| package(acp-client-runs-scenario) & test(/via_local_harness/)
-| package(acp-client-runs-scenario) & test(/local_task_harness/)
-| package(acp-client-runs-scenario) & test(/_combined_/)
 | package(acp-client-runs-scenario) & binary(rest_workspace_modes)
-| package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
-| package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
 | package(acp-client-runs-scenario) & test(/^test_real_agents_/)
-| package(acp-client-runs-scenario) & binary(/native_tui/)
-| package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)
 '''
 test-group = 'access-point-daemons'
 
@@ -193,7 +179,7 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 [[profile.default.overrides]]
 # Command trace shim E2E tests are process-heavy and can exceed the default
 # 60-second timeout under workspace-wide contention.
-filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
 test-group = 'command-trace-e2e'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
@@ -233,20 +219,6 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 # to start under heavy parallel load.
 filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
 test-group = 'browser-credentials-e2e'
-
-[[profile.default.overrides]]
-# ah-mux backend lifecycle tests create real tmux/Zellij/Screen sessions and
-# Kitty/iTerm2/WezTerm GUI control processes. The in-crate serial annotations
-# only coordinate individual test binaries; this group coordinates the whole
-# backend family under workspace-wide nextest scheduling.
-filter = '''
-package(ah-mux) & (
-  test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
-  | binary(integration_tests) & test(/^tests::(gui|pty)::/)
-)
-'''
-test-group = 'ah-mux-terminal-sessions'
-slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.scripts]]
 filter = 'all()'
@@ -289,8 +261,6 @@ test-group = 'agentfs-daemon'
 filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
-| test(acp_session_joining)
-| test(acp_full_relay)
 | package(acp-client-runs-scenario) & test(/^e2e_live_/)
 | package(acp-client-runs-scenario) & test(/^e2e_translation_/)
 | package(acp-client-runs-scenario) & test(/^e2e_codex_/)
@@ -299,26 +269,15 @@ test(access_point_merges_models_with_prefixes)
 | package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
 | package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
 | package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
-| package(acp-client-runs-scenario) & test(/e2e_acp_/)
 | package(acp-client-runs-scenario) & test(/^e2e_m[4678]_/)
 | package(acp-client-runs-scenario) & test(/^e2e_all_agents_/)
-| package(acp-client-runs-scenario) & test(/e2e_session_file_/)
-| package(acp-client-runs-scenario) & test(/e2e_mock_agent_session_/)
-| package(acp-client-runs-scenario) & test(/^matrix_/)
-| package(acp-client-runs-scenario) & test(/via_local_harness/)
-| package(acp-client-runs-scenario) & test(/local_task_harness/)
-| package(acp-client-runs-scenario) & test(/_combined_/)
 | package(acp-client-runs-scenario) & binary(rest_workspace_modes)
-| package(acp-client-runs-scenario) & test(/e2e_expected_events_/)
-| package(acp-client-runs-scenario) & test(/e2e_proxy_chain_expected_events_/)
 | package(acp-client-runs-scenario) & test(/^test_real_agents_/)
-| package(acp-client-runs-scenario) & binary(/native_tui/)
-| package(acp-client-runs-scenario) & binary(/sandboxed_matrix/)
 '''
 test-group = 'access-point-daemons'
 
 [[profile.single.overrides]]
-filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke)'
+filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
 test-group = 'command-trace-e2e'
 
 [[profile.single.overrides]]
@@ -345,6 +304,54 @@ filter = 'package(ah-harness-vm) | package(ah-vm) & (test(test_lima_) | test(tes
 test-group = 'vm-tests'
 # Increased timeout for VM tests in single profile (360s total)
 slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
+[[profile.single.overrides]]
+# Keep the single profile's resource grouping in sync with the default profile
+# even though profile.single already runs with test-threads=1.
+filter = '''
+package(ah-mux) & (
+  test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
+  | binary(integration_tests) & test(/^tests::(gui|pty)::/)
+)
+| package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
+| package(ah-core) & test(/local_task_manager::tests::tmux_/)
+| package(ah-tui) & (
+  binary(/^(dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration)$/)
+  | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
+)
+| package(ah-cli) & (
+  binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower)$/)
+  | test(integration_test_agent_start_with_screenshots)
+  | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
+)
+| package(ah-agents) & (
+  test(/terminal_executor::tests::/)
+  | test(/terminal_interceptor::tests::/)
+  | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
+)
+| package(launcher-commands-e2e)
+| package(mock-agent) & binary(acp_integration)
+| package(acp-client-runs-scenario) & (
+  binary(/native_tui/)
+  | binary(/sandboxed_matrix/)
+  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui)$/)
+  | test(/^matrix_/)
+  | test(/via_local_harness/)
+  | test(/local_task_harness/)
+  | test(/_combined_/)
+  | test(/native_tui/)
+  | test(/e2e_acp_/)
+  | test(/e2e_session_file_/)
+  | test(/e2e_mock_agent_session_/)
+  | test(/e2e_expected_events_/)
+  | test(/e2e_proxy_chain_expected_events_/)
+)
+| package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
+| package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+'''
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
 # Real agent tests run 4 agents sequentially (~5-10s each) plus 5s shutdown_timeout.
@@ -386,3 +393,53 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 [[profile.default.overrides]]
 filter = 'package(ah-sandbox-windows-e2e-tests)'
 test-group = 'windows-sandbox-e2e'
+
+[[profile.default.overrides]]
+# PTY and terminal-session tests allocate scarce host PTY devices and often
+# spawn terminal multiplexer/GUI control processes. The in-crate serial
+# annotations only coordinate individual test binaries; this group coordinates
+# all known PTY-heavy tests under workspace-wide nextest scheduling.
+filter = '''
+package(ah-mux) & (
+  test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
+  | binary(integration_tests) & test(/^tests::(gui|pty)::/)
+)
+| package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)
+| package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test))
+| package(ah-core) & test(/local_task_manager::tests::tmux_/)
+| package(ah-tui) & (
+  binary(/^(dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration)$/)
+  | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
+)
+| package(ah-cli) & (
+  binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower)$/)
+  | test(integration_test_agent_start_with_screenshots)
+  | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
+)
+| package(ah-agents) & (
+  test(/terminal_executor::tests::/)
+  | test(/terminal_interceptor::tests::/)
+  | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
+)
+| package(launcher-commands-e2e)
+| package(mock-agent) & binary(acp_integration)
+| package(acp-client-runs-scenario) & (
+  binary(/native_tui/)
+  | binary(/sandboxed_matrix/)
+  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui)$/)
+  | test(/^matrix_/)
+  | test(/via_local_harness/)
+  | test(/local_task_harness/)
+  | test(/_combined_/)
+  | test(/native_tui/)
+  | test(/e2e_acp_/)
+  | test(/e2e_session_file_/)
+  | test(/e2e_mock_agent_session_/)
+  | test(/e2e_expected_events_/)
+  | test(/e2e_proxy_chain_expected_events_/)
+)
+| package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
+| package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+'''
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

@@ -1,0 +1,739 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Regression tests for workspace-wide nextest resource controls.
+//!
+//! These tests intentionally validate `.config/nextest.toml` instead of one
+//! individual PTY code path. The failure mode this guards against was full-suite
+//! scheduling pressure: many otherwise-correct PTY and terminal-multiplexer tests
+//! ran concurrently until macOS returned ENXIO from openpty/fork.
+
+use std::collections::BTreeSet;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const PTY_GROUP: &str = "pty-terminal-sessions";
+const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
+    "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
+const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
+    "binary(sandbox_integration_tests) & test(/^(",
+    "test_backward_compatibility_no_sandbox|",
+    "test_sandboxed_terminal_network_isolation|",
+    "test_terminal_executor_sandbox_enforcement|",
+    "test_sandboxed_terminal_with_network_enabled",
+    ")$/)"
+);
+
+const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
+    "package(ah-mux)",
+    "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+    "binary(integration_tests) & test(/^tests::(gui|pty)::/)",
+    "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",
+    "package(tui-testing)",
+    "test(/^integration_tests::/)",
+    "binary(region_monitoring_test)",
+    "package(ah-core) & test(/local_task_manager::tests::tmux_/)",
+    "package(ah-tui)",
+    "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+    "test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)",
+    "package(ah-cli)",
+    "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower",
+    "test(integration_test_agent_start_with_screenshots)",
+    "test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)",
+    "package(ah-agents)",
+    "test(/terminal_executor::tests::/)",
+    "test(/terminal_interceptor::tests::/)",
+    AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER,
+    "package(launcher-commands-e2e)",
+    "package(mock-agent) & binary(acp_integration)",
+    "package(acp-client-runs-scenario)",
+    "binary(/native_tui/)",
+    "binary(/sandboxed_matrix/)",
+    "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+    "test(/^matrix_/)",
+    "test(/via_local_harness/)",
+    "test(/local_task_harness/)",
+    "test(/_combined_/)",
+    "test(/native_tui/)",
+    "test(/e2e_acp_/)",
+    "test(/e2e_session_file_/)",
+    "test(/e2e_mock_agent_session_/)",
+    "test(/e2e_expected_events_/)",
+    "test(/e2e_proxy_chain_expected_events_/)",
+    "package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
+    "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
+];
+
+const ACCESS_POINT_MASKING_FRAGMENTS: &[&str] = &[
+    "test(acp_session_joining)",
+    "test(acp_full_relay)",
+    "test(/e2e_acp_/)",
+    "test(/e2e_session_file_/)",
+    "test(/e2e_mock_agent_session_/)",
+    "test(/^matrix_/)",
+    "test(/via_local_harness/)",
+    "test(/local_task_harness/)",
+    "test(/_combined_/)",
+    "test(/e2e_expected_events_/)",
+    "test(/e2e_proxy_chain_expected_events_/)",
+    "binary(/native_tui/)",
+    "binary(/sandboxed_matrix/)",
+];
+
+const PTY_SOURCE_MARKERS: &[&str] = &[
+    "TestedTerminalProgram::new(",
+    "expectrl::session::Session",
+    "Command::new(\"tmux\")",
+    "std::process::Command::new(\"tmux\")",
+    "native_pty_system()",
+    ".openpty(",
+    "openpty(",
+    "create_pty_pair(",
+    "PassthroughRecorder::start(",
+    "PassthroughRecorder::from_pty_master(",
+    "NativeTuiHarnessBuilder",
+    ".arg(\"--passthrough\")",
+];
+
+const TERMINAL_EXECUTOR_CREATE_TERMINAL_MARKERS: &[&str] =
+    &["TerminalCommandExecutor", ".create_terminal("];
+
+#[derive(Debug)]
+struct CoveredPtySource {
+    path: &'static str,
+    filter_fragments: &'static [&'static str],
+}
+
+const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
+    CoveredPtySource {
+        path: "crates/ah-command-trace-e2e-tests/tests/passthrough_recorder.rs",
+        filter_fragments: &["package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)"],
+    },
+    CoveredPtySource {
+        path: "crates/tui-testing/src/integration_tests.rs",
+        filter_fragments: &["package(tui-testing)", "test(/^integration_tests::/)"],
+    },
+    CoveredPtySource {
+        path: "crates/tui-testing/tests/region_monitoring_test.rs",
+        filter_fragments: &["package(tui-testing)", "binary(region_monitoring_test)"],
+    },
+    CoveredPtySource {
+        path: "crates/ah-recorder/src/passthrough_recorder.rs",
+        filter_fragments: &[
+            "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-recorder/src/pty_utils.rs",
+        filter_fragments: &[
+            "package(ah-recorder) & test(/^(passthrough_recorder|pty_utils)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/src/iterm2.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/src/kitty.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/src/screen.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/src/tmux.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/src/wezterm.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/src/zellij.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-mux/tests/integration_tests.rs",
+        filter_fragments: &[
+            "package(ah-mux)",
+            "binary(integration_tests) & test(/^tests::(gui|pty)::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-core/src/local_task_manager.rs",
+        filter_fragments: &[
+            "package(ah-core)",
+            "test(/local_task_manager::tests::tmux_/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/mock-agent/tests/acp_integration.rs",
+        filter_fragments: &["package(mock-agent) & binary(acp_integration)"],
+    },
+    CoveredPtySource {
+        path: "crates/ah-tui/tests/dashboard_integration_tests.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-tui/tests/pty_input_integration_tests.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-tui/tests/scenario_render.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-tui/tests/snapshot_indicator_integration.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-tui/src/view_model/session_viewer_model.rs",
+        filter_fragments: &[
+            "package(ah-tui)",
+            "test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-cli/tests/passthrough_recorder_multi_follower.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-cli/src/task.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "test(integration_test_agent_start_with_screenshots)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-cli/src/tui.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-agents/src/terminal_executor.rs",
+        filter_fragments: &["package(ah-agents)", "test(/terminal_executor::tests::/)"],
+    },
+    CoveredPtySource {
+        path: "crates/ah-agents/src/terminal_interceptor.rs",
+        filter_fragments: &[
+            "package(ah-agents)",
+            "test(/terminal_interceptor::tests::/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-agents/tests/sandbox_integration_tests.rs",
+        filter_fragments: &[
+            "package(ah-agents)",
+            AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER,
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/src/native_tui_harness.rs",
+        filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/cross_client_resume.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/sandboxed_matrix_fs_isolation.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "binary(/sandboxed_matrix/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_native_tui.rs",
+        filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_harness_tests.rs",
+        filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/native_tui_parity.rs",
+        filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/opencode_native_tui.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/unified-e2e/tests/recording_replay_e2e.rs",
+        filter_fragments: &[
+            "package(unified-e2e)",
+            "binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/unified-e2e/tests/full_e2e.rs",
+        filter_fragments: &[
+            "package(unified-e2e)",
+            "binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/unified-e2e/tests/ultimate_e2e.rs",
+        filter_fragments: &[
+            "package(unified-e2e)",
+            "binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
+        ],
+    },
+];
+
+#[test]
+fn e2e_pty_terminal_nextest_group_semantics_resolve_command_trace_passthrough_recorder() {
+    let root = workspace_root();
+
+    for profile in ["default", "single"] {
+        let output_result = run_nextest_test_group_semantics_check(
+            &root,
+            profile,
+            "ah-command-trace-e2e-tests",
+            "passthrough_recorder",
+            COMMAND_TRACE_PASSTHROUGH_SELECTOR,
+        );
+        let log = write_nextest_semantics_log(&root, profile, &output_result);
+        let output = output_result.unwrap_or_else(|err| {
+            panic_with_log(
+                &format!(
+                    "failed to execute cargo nextest show-config for profile {profile}: {err}; \
+                     nextest must be installed and runnable"
+                ),
+                &log,
+            )
+        });
+
+        if !output.status.success() {
+            panic_with_log(
+                &format!(
+                    "cargo nextest show-config failed for profile {profile}; nextest must be \
+                     installed and the selector must resolve"
+                ),
+                &log,
+            );
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_output_contains(
+            &stdout,
+            "group: pty-terminal-sessions (max threads = 1)",
+            profile,
+            &log,
+        );
+        assert_output_contains(
+            &stdout,
+            &format!("override for {profile} profile"),
+            profile,
+            &log,
+        );
+        assert_output_contains(&stdout, COMMAND_TRACE_PASSTHROUGH_SELECTOR, profile, &log);
+        assert_output_contains(
+            &stdout,
+            "ah-command-trace-e2e-tests::passthrough_recorder:",
+            profile,
+            &log,
+        );
+        for test_name in [
+            "passthrough_piped_backlog_and_live",
+            "passthrough_pty_backlog_and_resize",
+            "passthrough_slow_follower_no_drop",
+        ] {
+            assert_output_contains(&stdout, test_name, profile, &log);
+        }
+    }
+}
+
+#[test]
+fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(PTY_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer);
+    assert_eq!(
+        max_threads,
+        Some(1),
+        "{PTY_GROUP} must serialize PTY/terminal-heavy tests"
+    );
+
+    for profile in ["default", "single"] {
+        let filter = filter_for_group(&config, profile, PTY_GROUP);
+        assert!(
+            !filter.is_empty(),
+            "profile.{profile} must assign tests to {PTY_GROUP}"
+        );
+
+        for fragment in REQUIRED_FILTER_FRAGMENTS {
+            assert!(
+                filter.contains(fragment),
+                "profile.{profile} {PTY_GROUP} filter is missing required fragment:\n\
+                 {fragment}\n\nCurrent filter:\n{filter}"
+            );
+        }
+
+        let access_point_filter = filter_for_group(&config, profile, "access-point-daemons");
+        for fragment in ACCESS_POINT_MASKING_FRAGMENTS {
+            assert!(
+                !access_point_filter.contains(fragment),
+                "profile.{profile} access-point-daemons filter masks PTY-heavy selector \
+                 before {PTY_GROUP} can assign it:\n{fragment}\n\nCurrent access-point filter:\n\
+                 {access_point_filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn detected_pty_test_sources_are_accounted_for_by_resource_group() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+    let default_filter = filter_for_group(&config, "default", PTY_GROUP);
+
+    let discovered = discover_pty_test_sources(&root);
+    let covered: BTreeSet<&'static str> = COVERED_PTY_SOURCES.iter().map(|s| s.path).collect();
+    let unaccounted: Vec<_> = discovered
+        .iter()
+        .filter(|path| !covered.contains(path.as_str()))
+        .cloned()
+        .collect();
+
+    assert!(
+        unaccounted.is_empty(),
+        "found PTY/terminal-heavy test sources that are not listed in \
+         COVERED_PTY_SOURCES and therefore may be missing nextest resource control:\n{}",
+        unaccounted.join("\n")
+    );
+
+    for source in COVERED_PTY_SOURCES {
+        assert!(
+            root.join(source.path).exists(),
+            "covered PTY source no longer exists: {}",
+            source.path
+        );
+        for fragment in source.filter_fragments {
+            assert!(
+                default_filter.contains(fragment),
+                "covered PTY source {} is missing selector fragment in {PTY_GROUP}:\n\
+                 {fragment}\n\nCurrent filter:\n{default_filter}",
+                source.path
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_command_executor_create_terminal_usage_is_detected_as_pty_backed() {
+    let root = workspace_root();
+    let discovered = discover_pty_test_sources(&root);
+
+    for source in [
+        "crates/ah-agents/src/terminal_executor.rs",
+        "crates/ah-agents/tests/sandbox_integration_tests.rs",
+    ] {
+        assert!(
+            discovered.contains(source),
+            "TerminalCommandExecutor::create_terminal usage in {source} must be \
+             detected as PTY-backed because it starts PassthroughRecorder"
+        );
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("cargo-test-catalog must live under crates/")
+        .to_path_buf()
+}
+
+fn read_nextest_config(root: &Path) -> toml::Value {
+    let path = root.join(".config/nextest.toml");
+    let contents = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    toml::from_str(&contents)
+        .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()))
+}
+
+fn run_nextest_test_group_semantics_check(
+    root: &Path,
+    profile: &str,
+    package: &str,
+    test_target: &str,
+    selector: &str,
+) -> io::Result<Output> {
+    let manifest_path = root.join("Cargo.toml");
+
+    Command::new("cargo")
+        .current_dir(root)
+        .env("CARGO_INCREMENTAL", "0")
+        .args([
+            "nextest",
+            "show-config",
+            "test-groups",
+            "--cargo-quiet",
+            "--no-pager",
+            "--groups",
+            PTY_GROUP,
+            "--manifest-path",
+        ])
+        .arg(&manifest_path)
+        .args([
+            "-P",
+            profile,
+            "-p",
+            package,
+            "--test",
+            test_target,
+            "-E",
+            selector,
+        ])
+        .output()
+}
+
+fn write_nextest_semantics_log(root: &Path, profile: &str, output: &io::Result<Output>) -> PathBuf {
+    let log = nextest_semantics_log_path(root, profile);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .open(&log)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", log.display()));
+
+    writeln!(
+        file,
+        "command: cargo nextest show-config test-groups --cargo-quiet --no-pager --groups \
+         {PTY_GROUP} --manifest-path <workspace>/Cargo.toml -P {profile} \
+         -p ah-command-trace-e2e-tests --test passthrough_recorder -E \
+         {COMMAND_TRACE_PASSTHROUGH_SELECTOR:?}"
+    )
+    .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+
+    match output {
+        Ok(output) => {
+            writeln!(file, "status: {}", output.status)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(b"\n--- stdout ---\n")
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(&output.stdout)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(b"\n--- stderr ---\n")
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+            file.write_all(&output.stderr)
+                .unwrap_or_else(|err| panic!("failed to write {}: {err}", log.display()));
+        }
+        Err(err) => {
+            writeln!(file, "failed to execute command: {err}").unwrap_or_else(|write_err| {
+                panic!("failed to write {}: {write_err}", log.display())
+            });
+        }
+    }
+
+    log
+}
+
+fn nextest_semantics_log_path(root: &Path, profile: &str) -> PathBuf {
+    let dir = target_dir(root).join("test-logs").join("nextest-resource-config");
+    fs::create_dir_all(&dir)
+        .unwrap_or_else(|err| panic!("failed to create {}: {err}", dir.display()));
+    dir.join(format!(
+        "e2e-command-trace-passthrough-{profile}-{}.log",
+        std::process::id()
+    ))
+}
+
+fn target_dir(root: &Path) -> PathBuf {
+    match std::env::var_os("CARGO_TARGET_DIR") {
+        Some(dir) if !dir.is_empty() => {
+            let dir = PathBuf::from(dir);
+            if dir.is_absolute() {
+                dir
+            } else {
+                root.join(dir)
+            }
+        }
+        _ => root.join("target"),
+    }
+}
+
+fn assert_output_contains(stdout: &str, needle: &str, profile: &str, log: &Path) {
+    if !stdout.contains(needle) {
+        panic_with_log(
+            &format!(
+                "profile {profile} nextest semantics output did not contain required fragment: \
+                 {needle}"
+            ),
+            log,
+        );
+    }
+}
+
+fn panic_with_log(prefix: &str, log: &Path) -> ! {
+    let size = fs::metadata(log).map(|metadata| metadata.len()).unwrap_or(0);
+    panic!("{prefix}; log={} ({size} bytes)", log.display());
+}
+
+fn filter_for_group(config: &toml::Value, profile: &str, group: &str) -> String {
+    let overrides = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get(profile))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("overrides"))
+        .and_then(toml::Value::as_array)
+        .unwrap_or_else(|| panic!("profile.{profile}.overrides missing from nextest config"));
+
+    overrides
+        .iter()
+        .filter_map(toml::Value::as_table)
+        .filter(|override_table| {
+            override_table.get("test-group").and_then(toml::Value::as_str) == Some(group)
+        })
+        .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn discover_pty_test_sources(root: &Path) -> BTreeSet<String> {
+    let mut files = Vec::new();
+    for dir in ["crates", "tests"] {
+        collect_rust_files(&root.join(dir), &mut files);
+    }
+
+    files
+        .into_iter()
+        .filter_map(|path| {
+            let relative = normalize_path(path.strip_prefix(root).expect("file under workspace"));
+            if relative == "crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs" {
+                return None;
+            }
+            if known_terminal_backend_source(&relative) {
+                return Some(relative);
+            }
+
+            let source = fs::read_to_string(&path).ok()?;
+            let searchable = searchable_test_source(&relative, &source)?;
+            let uses_known_pty_marker =
+                PTY_SOURCE_MARKERS.iter().any(|marker| searchable.contains(marker));
+
+            (uses_terminal_executor_create_terminal(searchable) || uses_known_pty_marker)
+                .then_some(relative)
+        })
+        .collect()
+}
+
+fn collect_rust_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let entries =
+        fs::read_dir(dir).unwrap_or_else(|err| panic!("failed to read {}: {err}", dir.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|err| panic!("failed to read dir entry: {err}"));
+        let path = entry.path();
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if matches!(
+                file_name,
+                ".git" | "target" | "vendor" | "third_party" | "node_modules"
+            ) {
+                continue;
+            }
+            collect_rust_files(&path, files);
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+}
+
+fn searchable_test_source<'a>(relative: &str, source: &'a str) -> Option<&'a str> {
+    if relative.contains("/tests/") {
+        return Some(source);
+    }
+    if let Some(index) = source.find("#[cfg(test)]") {
+        return Some(&source[index..]);
+    }
+    if relative.ends_with("/src/integration_tests.rs") || relative.ends_with("/src/tests.rs") {
+        return Some(source);
+    }
+    None
+}
+
+fn known_terminal_backend_source(relative: &str) -> bool {
+    matches!(
+        relative,
+        "crates/ah-mux/src/iterm2.rs"
+            | "crates/ah-mux/src/kitty.rs"
+            | "crates/ah-mux/src/screen.rs"
+            | "crates/ah-mux/src/tmux.rs"
+            | "crates/ah-mux/src/wezterm.rs"
+            | "crates/ah-mux/src/zellij.rs"
+            | "crates/ah-mux/tests/integration_tests.rs"
+    )
+}
+
+fn uses_terminal_executor_create_terminal(source: &str) -> bool {
+    TERMINAL_EXECUTOR_CREATE_TERMINAL_MARKERS
+        .iter()
+        .all(|marker| source.contains(marker))
+}
+
+fn normalize_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
