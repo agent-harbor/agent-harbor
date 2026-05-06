@@ -114,6 +114,77 @@ fn sse_data_line_count(body: &str) -> usize {
     body.lines().filter(|l| l.starts_with("data: ")).count()
 }
 
+fn json_event_contains_marker(event: &serde_json::Value, marker: &str) -> bool {
+    match event {
+        serde_json::Value::String(value) => value.contains(marker),
+        serde_json::Value::Array(values) => {
+            bytes_field_to_string(event)
+                .map(|value| value.contains(marker))
+                .unwrap_or(false)
+                || values.iter().any(|value| json_event_contains_marker(value, marker))
+        }
+        serde_json::Value::Object(fields) => fields.iter().any(|(key, value)| {
+            (matches!(key.as_str(), "message" | "content")
+                && bytes_field_to_string(value)
+                    .map(|value| value.contains(marker))
+                    .unwrap_or(false))
+                || json_event_contains_marker(value, marker)
+        }),
+        _ => false,
+    }
+}
+
+async fn read_history_summary(
+    http: &reqwest::Client,
+    api_url: &str,
+    session_id: &str,
+) -> Option<(usize, bool)> {
+    let resp = http
+        .get(format!(
+            "{}/sessions/{}/events/history?limit=200",
+            api_url, session_id
+        ))
+        .send()
+        .await
+        .ok()?;
+
+    if !resp.status().is_success() {
+        return None;
+    }
+
+    let body = resp.json::<serde_json::Value>().await.ok()?;
+    let events = body["events"].as_array()?;
+    let total = body["total_count"].as_u64().unwrap_or(events.len() as u64) as usize;
+    let contains_marker = events
+        .iter()
+        .any(|event| json_event_contains_marker(event, "DEVELOPMENT_COMPLETE"));
+    Some((total, contains_marker))
+}
+
+async fn read_sse_events_for_sessions(
+    http: &reqwest::Client,
+    api_url: &str,
+    session_ids: &[String],
+) -> HashMap<String, String> {
+    let mut handles = Vec::with_capacity(session_ids.len());
+    for sid in session_ids {
+        let http = http.clone();
+        let sid = sid.clone();
+        let events_url = format!("{}/sessions/{}/events", api_url, sid);
+        handles.push(tokio::spawn(async move {
+            let body = read_sse_events(&http, &events_url).await;
+            (sid, body)
+        }));
+    }
+
+    let mut bodies = HashMap::with_capacity(session_ids.len());
+    for handle in handles {
+        let (sid, body) = handle.await.expect("SSE reader task should not panic");
+        bodies.insert(sid, body);
+    }
+    bodies
+}
+
 fn session_poll_signature(session_ids: &[String], event_counts: &HashMap<String, usize>) -> String {
     let mut ids = session_ids.to_vec();
     ids.sort();
@@ -388,16 +459,38 @@ async fn test_recording_replay_pipeline() {
         .as_str()
         .expect("Response must include task_id")
         .to_string();
-    info!("Phase 1: Task created: id={}", task_id);
+    let initial_session_ids: Vec<String> = resp_body["session_ids"]
+        .as_array()
+        .expect("Response must include session_ids")
+        .iter()
+        .filter_map(|value| value.as_str().map(str::to_string))
+        .collect();
+    assert!(
+        !initial_session_ids.is_empty(),
+        "Task response should include at least the startup session"
+    );
+    let startup_session_id = initial_session_ids[0].clone();
+    info!(
+        "Phase 1: Task created: id={}, startup_session={}, initial_sessions={}",
+        task_id,
+        startup_session_id,
+        initial_session_ids.len()
+    );
 
-    // Poll for sessions and DEVELOPMENT_COMPLETE.
-    tokio::time::sleep(Duration::from_secs(5)).await;
+    // Poll for session discovery and completion. The startup session receives
+    // sub-agent fan-out, so its history is enough to detect DEVELOPMENT_COMPLETE
+    // without repeatedly opening SSE streams for every child session.
 
     const MIN_EXPECTED_SESSIONS: usize = 5;
     const SESSION_QUIET_PERIOD: Duration = Duration::from_millis(1500);
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut found_development_complete = false;
     let mut session_ids: Vec<String> = Vec::new();
+    for sid in initial_session_ids {
+        if !session_ids.iter().any(|seen| seen == &sid) {
+            session_ids.push(sid);
+        }
+    }
     let mut session_event_counts: HashMap<String, usize> = HashMap::new();
     let mut last_poll_signature: Option<String> = None;
     let mut stable_since: Option<Instant> = None;
@@ -418,15 +511,16 @@ async fn test_recording_replay_pipeline() {
             }
         }
 
-        for sid in &session_ids {
-            let body =
-                read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
-            if !body.is_empty() {
-                session_event_counts.insert(sid.clone(), sse_data_line_count(&body));
-                if sse_contains_marker(&body, "DEVELOPMENT_COMPLETE") {
-                    info!("Phase 1: Found DEVELOPMENT_COMPLETE in session {}", sid);
-                    found_development_complete = true;
-                }
+        if let Some((count, contains_marker)) =
+            read_history_summary(&http, &api_url, &startup_session_id).await
+        {
+            session_event_counts.insert(startup_session_id.clone(), count);
+            if contains_marker && !found_development_complete {
+                info!(
+                    "Phase 1: Found DEVELOPMENT_COMPLETE in startup session {}",
+                    startup_session_id
+                );
+                found_development_complete = true;
             }
         }
 
@@ -479,9 +573,10 @@ async fn test_recording_replay_pipeline() {
 
     // Record the SSE event counts for each session before shutdown.
     let mut recorded_counts: HashMap<String, usize> = HashMap::new();
+    let live_sse_bodies = read_sse_events_for_sessions(&http, &api_url, &session_ids).await;
     for sid in &session_ids {
-        let body = read_sse_events(&http, &format!("{}/sessions/{}/events", api_url, sid)).await;
-        let count = sse_data_line_count(&body);
+        let body = live_sse_bodies.get(sid).map(String::as_str).unwrap_or("");
+        let count = sse_data_line_count(body);
         recorded_counts.insert(sid.clone(), count);
         info!("Phase 1: session {} has {} SSE data lines", sid, count);
     }
@@ -687,10 +782,10 @@ async fn test_recording_replay_pipeline() {
 
     // Replay events for each session and compare counts.
     let mut replay_success_count = 0;
+    let replayed_sse_bodies = read_sse_events_for_sessions(&http, &api_url2, &session_ids).await;
     for sid in &session_ids {
-        let replayed_body =
-            read_sse_events(&http, &format!("{}/sessions/{}/events", api_url2, sid)).await;
-        let replayed_count = sse_data_line_count(&replayed_body);
+        let replayed_body = replayed_sse_bodies.get(sid).map(String::as_str).unwrap_or("");
+        let replayed_count = sse_data_line_count(replayed_body);
 
         let recorded_count = recorded_counts.get(sid).copied().unwrap_or(0);
 
