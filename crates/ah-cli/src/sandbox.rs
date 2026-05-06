@@ -36,6 +36,65 @@ use ssz::Decode;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+struct SandboxPreparedWorkspace {
+    workspace: PreparedWorkspace,
+    cleanup_provider: Option<Box<dyn FsSnapshotProvider>>,
+}
+
+impl SandboxPreparedWorkspace {
+    fn without_provider(workspace: PreparedWorkspace) -> Self {
+        Self {
+            workspace,
+            cleanup_provider: None,
+        }
+    }
+
+    fn with_provider(
+        workspace: PreparedWorkspace,
+        provider: impl FsSnapshotProvider + 'static,
+    ) -> Self {
+        Self {
+            workspace,
+            cleanup_provider: Some(Box::new(provider)),
+        }
+    }
+
+    fn into_workspace(self) -> PreparedWorkspace {
+        self.workspace
+    }
+
+    fn cleanup(&mut self, workspace_path: &Path) {
+        if self.workspace.provider == SnapshotProviderKind::Disable {
+            return;
+        }
+
+        if let Some(provider) = self.cleanup_provider.take() {
+            if let Err(err) = provider.cleanup(&self.workspace.cleanup_token) {
+                tracing::warn!(
+                    cleanup_token = self.workspace.cleanup_token,
+                    error = %err,
+                    "Failed to cleanup sandbox workspace"
+                );
+            }
+            return;
+        }
+
+        cleanup_prepared_workspace(
+            workspace_path,
+            self.workspace.provider.clone(),
+            &self.workspace.cleanup_token,
+        );
+    }
+}
+
+impl std::ops::Deref for SandboxPreparedWorkspace {
+    type Target = PreparedWorkspace;
+
+    fn deref(&self) -> &Self::Target {
+        &self.workspace
+    }
+}
+
 /// Filesystem provider argument for internal use
 #[derive(Clone, Debug)]
 enum FsProviderArg {
@@ -589,7 +648,7 @@ impl SandboxRunArgs {
         let workspace_path =
             std::env::current_dir().context("Failed to get current working directory")?;
 
-        let prepared_workspace = prepare_workspace_with_fallback(
+        let mut prepared_workspace = prepare_workspace_with_fallback_owned(
             &workspace_path,
             fs_snapshots,
             agentfs_socket.as_deref(),
@@ -636,8 +695,9 @@ impl SandboxRunArgs {
             tracing::warn!("No filesystem snapshot provider available; using in-place workspace");
         }
 
+        #[allow(unused)]
         let cleanup_token = prepared_workspace.cleanup_token.clone();
-        let provider_kind = prepared_workspace.provider;
+        let provider_kind = prepared_workspace.provider.clone();
         #[allow(unused)]
         let mut env_vars: Vec<(String, String)> = std::env::vars().collect();
         #[allow(unused)]
@@ -898,7 +958,7 @@ impl SandboxRunArgs {
                     tracing::info!("Sandbox command completed successfully");
                 });
 
-            cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+            prepared_workspace.cleanup(&workspace_path);
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -1411,7 +1471,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+            prepared_workspace.cleanup(&workspace_path);
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -1464,7 +1524,7 @@ impl SandboxRunArgs {
                 "Command execution finished"
             );
 
-            cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+            prepared_workspace.cleanup(&workspace_path);
 
             tracing::info!(
                 target: "ah::sandbox::phases",
@@ -1486,7 +1546,7 @@ impl SandboxRunArgs {
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         let result: Result<()> = {
-            cleanup_prepared_workspace(&workspace_path, provider_kind, &cleanup_token);
+            prepared_workspace.cleanup(&workspace_path);
             Err(anyhow::anyhow!(
                 "Sandbox functionality is only available on Linux, macOS, and Windows"
             ))
@@ -1524,17 +1584,35 @@ pub async fn prepare_workspace_with_fallback(
     agentfs_socket: Option<&std::path::Path>,
     branch_id: Option<&str>,
 ) -> Result<PreparedWorkspace> {
+    Ok(prepare_workspace_with_fallback_owned(
+        workspace_path,
+        fs_snapshots,
+        agentfs_socket,
+        branch_id,
+    )
+    .await?
+    .into_workspace())
+}
+
+async fn prepare_workspace_with_fallback_owned(
+    workspace_path: &std::path::Path,
+    fs_snapshots: FsSnapshotsType,
+    agentfs_socket: Option<&std::path::Path>,
+    branch_id: Option<&str>,
+) -> Result<SandboxPreparedWorkspace> {
     let fs_provider = convert_fs_snapshots_type(fs_snapshots);
     // Handle explicit provider selection or auto-detection
     match fs_provider {
         FsProviderArg::Disable => {
             tracing::info!("Filesystem snapshots disabled by user request");
-            return Ok(PreparedWorkspace {
-                exec_path: workspace_path.to_path_buf(),
-                working_copy: WorkingCopyMode::InPlace,
-                provider: SnapshotProviderKind::Disable,
-                cleanup_token: ah_fs_snapshots::generate_unique_id(),
-            });
+            return Ok(SandboxPreparedWorkspace::without_provider(
+                PreparedWorkspace {
+                    exec_path: workspace_path.to_path_buf(),
+                    working_copy: WorkingCopyMode::InPlace,
+                    provider: SnapshotProviderKind::Disable,
+                    cleanup_token: ah_fs_snapshots::generate_unique_id(),
+                },
+            ));
         }
         FsProviderArg::Agentfs => {
             // F16: Enhanced telemetry for AgentFS provider selection
@@ -1643,7 +1721,7 @@ pub async fn prepare_workspace_with_fallback(
                             },
                             "Successfully prepared AgentFS workspace with existing control endpoint"
                         );
-                        return Ok(workspace);
+                        return Ok(SandboxPreparedWorkspace::with_provider(workspace, provider));
                     }
                     Err(e) => {
                         tracing::warn!(
@@ -1713,7 +1791,9 @@ pub async fn prepare_workspace_with_fallback(
                                 branch_reused = branch_id.is_some(),
                                 "Successfully prepared AgentFS sandbox workspace"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             return Err(anyhow::anyhow!("AgentFS provider failed: {err}"));
@@ -1761,7 +1841,7 @@ pub async fn prepare_workspace_with_fallback(
                             exec_path = %workspace.exec_path.display(),
                             "Successfully prepared AgentFS FUSE workspace"
                         );
-                        return Ok(workspace);
+                        return Ok(SandboxPreparedWorkspace::with_provider(workspace, provider));
                     }
                     Err(err) => {
                         tracing::error!(
@@ -1814,7 +1894,9 @@ pub async fn prepare_workspace_with_fallback(
                                 exec_path = %workspace.exec_path.display(),
                                 "Successfully prepared AgentFS interpose workspace"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             tracing::error!(
@@ -1873,7 +1955,9 @@ pub async fn prepare_workspace_with_fallback(
                                 exec_path = %workspace.exec_path.display(),
                                 "Successfully prepared AgentFS FSKit workspace"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             tracing::error!(
@@ -1936,7 +2020,9 @@ pub async fn prepare_workspace_with_fallback(
                                 branch_reused = branch_id.is_some(),
                                 "Successfully prepared ZFS workspace"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             return Err(anyhow::anyhow!(
@@ -1994,7 +2080,9 @@ pub async fn prepare_workspace_with_fallback(
                                 branch_reused = branch_id.is_some(),
                                 "Successfully prepared Btrfs workspace"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             return Err(anyhow::anyhow!(
@@ -2050,7 +2138,7 @@ pub async fn prepare_workspace_with_fallback(
                             branch_reused = branch_id.is_some(),
                             "Successfully prepared Git workspace"
                         );
-                        return Ok(workspace);
+                        return Ok(SandboxPreparedWorkspace::with_provider(workspace, provider));
                     }
                     Err(err) => {
                         return Err(anyhow::anyhow!(
@@ -2105,7 +2193,9 @@ pub async fn prepare_workspace_with_fallback(
                                 agentfs_socket = ?agentfs_socket,
                                 "Successfully auto-selected AgentFS provider for sandbox"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             tracing::debug!(
@@ -2134,7 +2224,9 @@ pub async fn prepare_workspace_with_fallback(
                                 mode = ?workspace.working_copy,
                                 "Successfully prepared ZFS workspace (auto-selected)"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             tracing::debug!("ZFS provider failed: {}", err);
@@ -2159,7 +2251,9 @@ pub async fn prepare_workspace_with_fallback(
                                 mode = ?workspace.working_copy,
                                 "Successfully prepared Btrfs workspace (auto-selected)"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             tracing::debug!("Btrfs provider failed: {}", err);
@@ -2183,7 +2277,9 @@ pub async fn prepare_workspace_with_fallback(
                                 mode = ?workspace.working_copy,
                                 "Successfully prepared Git workspace (auto-selected)"
                             );
-                            return Ok(workspace);
+                            return Ok(SandboxPreparedWorkspace::with_provider(
+                                workspace, provider,
+                            ));
                         }
                         Err(err) => {
                             tracing::debug!("Git provider failed: {}", err);
@@ -2197,12 +2293,14 @@ pub async fn prepare_workspace_with_fallback(
     tracing::warn!(
         "No filesystem snapshot providers available; falling back to in-place workspace"
     );
-    Ok(PreparedWorkspace {
-        exec_path: workspace_path.to_path_buf(),
-        working_copy: WorkingCopyMode::InPlace,
-        provider: SnapshotProviderKind::Disable,
-        cleanup_token: ah_fs_snapshots::generate_unique_id(),
-    })
+    Ok(SandboxPreparedWorkspace::without_provider(
+        PreparedWorkspace {
+            exec_path: workspace_path.to_path_buf(),
+            working_copy: WorkingCopyMode::InPlace,
+            provider: SnapshotProviderKind::Disable,
+            cleanup_token: ah_fs_snapshots::generate_unique_id(),
+        },
+    ))
 }
 
 /// Create a sandbox instance configured from CLI parameters
@@ -4043,7 +4141,110 @@ fn find_agentfs_mount_root(start_path: &Path) -> Option<PathBuf> {
 mod tests {
     #![allow(clippy::disallowed_methods)] // tests use println!/eprintln! for diagnostics
     use super::*;
+    use ah_fs_snapshots::{ProviderCapabilities, SnapshotInfo, SnapshotRef};
     use ci_skip_tracker::skip_void;
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct RecordingProvider {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Drop for RecordingProvider {
+        fn drop(&mut self) {
+            self.events.lock().unwrap().push("drop");
+        }
+    }
+
+    impl FsSnapshotProvider for RecordingProvider {
+        fn kind(&self) -> SnapshotProviderKind {
+            SnapshotProviderKind::AgentFs
+        }
+
+        fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
+            ProviderCapabilities {
+                kind: SnapshotProviderKind::AgentFs,
+                score: 100,
+                supports_cow_overlay: true,
+                notes: Vec::new(),
+                metadata: HashMap::new(),
+            }
+        }
+
+        fn prepare_writable_workspace(
+            &self,
+            repo: &Path,
+            mode: WorkingCopyMode,
+        ) -> ah_fs_snapshots::Result<PreparedWorkspace> {
+            Ok(PreparedWorkspace {
+                exec_path: repo.to_path_buf(),
+                working_copy: mode,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "recording-token".to_string(),
+            })
+        }
+
+        fn snapshot_now(
+            &self,
+            _ws: &PreparedWorkspace,
+            _label: Option<&str>,
+        ) -> ah_fs_snapshots::Result<SnapshotRef> {
+            unimplemented!("not needed by sandbox lifetime regression test")
+        }
+
+        fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots::Result<PathBuf> {
+            unimplemented!("not needed by sandbox lifetime regression test")
+        }
+
+        fn branch_from_snapshot(
+            &self,
+            _snap: &SnapshotRef,
+            _mode: WorkingCopyMode,
+        ) -> ah_fs_snapshots::Result<PreparedWorkspace> {
+            unimplemented!("not needed by sandbox lifetime regression test")
+        }
+
+        fn list_snapshots(&self, _directory: &Path) -> ah_fs_snapshots::Result<Vec<SnapshotInfo>> {
+            unimplemented!("not needed by sandbox lifetime regression test")
+        }
+
+        fn cleanup(&self, token: &str) -> ah_fs_snapshots::Result<()> {
+            assert_eq!(token, "recording-token");
+            self.events.lock().unwrap().push("cleanup");
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn prepared_sandbox_workspace_keeps_provider_alive_until_cleanup() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let provider = RecordingProvider {
+            events: Arc::clone(&events),
+        };
+        let mut prepared = SandboxPreparedWorkspace::with_provider(
+            PreparedWorkspace {
+                exec_path: PathBuf::from("/tmp/agentfs-fskit/mount/branches/test"),
+                working_copy: WorkingCopyMode::CowOverlay,
+                provider: SnapshotProviderKind::AgentFs,
+                cleanup_token: "recording-token".to_string(),
+            },
+            provider,
+        );
+
+        let command_workdir = prepared.exec_path.clone();
+        assert_eq!(
+            command_workdir,
+            PathBuf::from("/tmp/agentfs-fskit/mount/branches/test")
+        );
+        assert!(
+            events.lock().unwrap().is_empty(),
+            "provider must remain alive while the command workdir is still being used"
+        );
+
+        prepared.cleanup(Path::new("/source/repo"));
+        assert_eq!(&*events.lock().unwrap(), &["cleanup", "drop"]);
+    }
 
     /// Tests parse_bool_flag handles yes/no, true/false, 1/0 values.
     #[test]
