@@ -1413,6 +1413,64 @@ mod tests {
         format!("{prefix}-{timestamp}")
     }
 
+    struct TmuxSessionGuard {
+        socket: String,
+        session_name: String,
+    }
+
+    impl TmuxSessionGuard {
+        fn new(session_name: &str) -> Self {
+            Self {
+                socket: resolve_tmux_socket(),
+                session_name: session_name.to_string(),
+            }
+        }
+
+        fn kill(&self) {
+            #[cfg(not(windows))]
+            {
+                let _ = tmux_command_output_with_timeout_on_socket(
+                    &self.socket,
+                    &["kill-session", "-t", &self.session_name],
+                );
+            }
+
+            #[cfg(windows)]
+            {
+                let _ = Command::new("tmux")
+                    .args(["-L", &self.socket, "kill-session", "-t", &self.session_name])
+                    .output();
+            }
+        }
+
+        fn exists(&self) -> bool {
+            #[cfg(not(windows))]
+            {
+                tmux_command_status_success(
+                    &self.socket,
+                    &["has-session", "-t", &self.session_name],
+                )
+            }
+
+            #[cfg(windows)]
+            {
+                Command::new("tmux")
+                    .args(["-L", &self.socket, "has-session", "-t", &self.session_name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|status| status.success())
+                    .unwrap_or(false)
+            }
+        }
+    }
+
+    impl Drop for TmuxSessionGuard {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
     struct TestLog {
         file: std::fs::File,
         path: std::path::PathBuf,
@@ -2717,9 +2775,10 @@ mod tests {
             .unwrap()
             .as_millis();
         let session_name = format!("test-ss-exist-{}", ts);
+        let session_guard = TmuxSessionGuard::new(&session_name);
 
         // Pre-create the session on the isolated test socket.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        session_guard.kill();
         let create = tmux_command()
             .args(["new-session", "-d", "-s", &session_name])
             .output()
@@ -2759,9 +2818,20 @@ mod tests {
             "start_session must not create a duplicate session"
         );
 
-        // Clean up.
-        let _ = tmux_command().args(["kill-session", "-t", &session_name]).output();
+        // Clean up before joining to unblock an in-flight attach, then clean
+        // again after the worker returns. Under workspace-wide load the worker
+        // may not check for the pre-created session until after this first kill,
+        // then create the session itself; the guard catches that late-create
+        // path so repeated default-profile runs do not accumulate tmux servers.
+        session_guard.kill();
         let _ = handle.join();
+        session_guard.kill();
+        assert!(
+            !session_guard.exists(),
+            "test must not leave tmux session {} on socket {}",
+            session_name,
+            session_guard.socket
+        );
     }
 
     /// Verifies that the initial command is sent to the session when creating

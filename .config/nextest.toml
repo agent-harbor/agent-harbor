@@ -78,6 +78,10 @@ windows-sandbox-e2e = { max-threads = 1 }
 # On Windows, concurrent server starts under high parallel load can cause
 # stdout pipe buffering issues (server doesn't report its port in time).
 browser-credentials-e2e = { max-threads = 1 }
+# ah-mux terminal backend tests spawn real terminal multiplexer servers/GUI
+# processes plus control subprocesses. Serialize this family across nextest's
+# process-per-test scheduling so one backend lifecycle test runs at a time.
+ah-mux-terminal-sessions = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -229,6 +233,20 @@ slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 # to start under heavy parallel load.
 filter = 'package(browser-credentials-migration) & binary(e2e_migration)'
 test-group = 'browser-credentials-e2e'
+
+[[profile.default.overrides]]
+# ah-mux backend lifecycle tests create real tmux/Zellij/Screen sessions and
+# Kitty/iTerm2/WezTerm GUI control processes. The in-crate serial annotations
+# only coordinate individual test binaries; this group coordinates the whole
+# backend family under workspace-wide nextest scheduling.
+filter = '''
+package(ah-mux) & (
+  test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
+  | binary(integration_tests) & test(/^tests::(gui|pty)::/)
+)
+'''
+test-group = 'ah-mux-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.single.scripts]]
 filter = 'all()'
