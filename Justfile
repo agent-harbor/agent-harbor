@@ -5174,23 +5174,31 @@ build-ai-agents-darwin:
     fi; \
     echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
     echo "Building ai-coding-agents package..."; \
-    NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link 2>/dev/null); \
-    if [ -z "$NIX_OUT" ]; then \
+    if ! NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link); then \
         echo "Error: nix build .#ai-coding-agents failed"; \
+        exit 1; \
+    elif [ -z "$NIX_OUT" ]; then \
+        echo "Error: nix build .#ai-coding-agents produced no output path"; \
         exit 1; \
     fi; \
     echo "Nix output: $NIX_OUT"; \
     TARGET_DIR="target/$TRIPLE/release"; \
     mkdir -p "$TARGET_DIR"; \
+    MISSING_BINS=""; \
     for BIN in codex codex-acp claude-code-acp; do \
         if [ -f "$NIX_OUT/bin/$BIN" ]; then \
             cp -f "$NIX_OUT/bin/$BIN" "$TARGET_DIR/$BIN"; \
             chmod +wx "$TARGET_DIR/$BIN"; \
             echo "  Copied $BIN -> $TARGET_DIR/$BIN"; \
         else \
-            echo "Warning: $NIX_OUT/bin/$BIN not found, skipping"; \
+            echo "Error: required AI agent binary not found: $NIX_OUT/bin/$BIN"; \
+            MISSING_BINS="$MISSING_BINS $BIN"; \
         fi; \
     done; \
+    if [ -n "$MISSING_BINS" ]; then \
+        echo "Error: ai-coding-agents is missing required binaries:$MISSING_BINS"; \
+        exit 1; \
+    fi; \
     echo "Fixing /nix/store dylib references..."; \
     for BIN in codex codex-acp claude-code-acp; do \
         if [ -f "$TARGET_DIR/$BIN" ]; then \

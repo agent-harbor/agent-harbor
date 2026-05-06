@@ -732,21 +732,33 @@
       # development workflows directly from the Agent Harbor installation.
       #
       # Included tools:
-      #   - codex (from codex-rs): OpenAI's Codex CLI for AI-assisted coding
+      #   - codex: OpenAI's Codex CLI for AI-assisted coding
       #   - codex-acp: Codex with Agent Client Protocol support
       #   - claude-code-acp: Claude Code with Agent Client Protocol support
       #
-      # These binaries are sourced from flake inputs:
-      #   - inputs'.codex.packages.codex-rs
-      #   - inputs'.nix-ai-tools.packages.codex-acp
-      #   - inputs'.nix-ai-tools.packages.claude-code-acp
+      # These binaries are sourced from nix-ai-tools, which provides maintained
+      # packages and binary cache coverage for Darwin deploys.
       # ==========================================================================
+      claude-code-acp-bin = inputs'.nix-ai-tools.packages.claude-code-acp;
+      claude-code-acp-alias = pkgs.runCommand "claude-code-acp-bin-alias" { } ''
+        mkdir -p "$out/bin"
+        if [ -x "${claude-code-acp-bin}/bin/claude-code-acp" ]; then
+          ln -s "${claude-code-acp-bin}/bin/claude-code-acp" "$out/bin/claude-code-acp"
+        elif [ -x "${claude-code-acp-bin}/bin/claude-agent-acp" ]; then
+          ln -s "${claude-code-acp-bin}/bin/claude-agent-acp" "$out/bin/claude-code-acp"
+        else
+          echo "missing claude-code-acp or claude-agent-acp in ${claude-code-acp-bin}/bin" >&2
+          exit 1
+        fi
+      '';
+
       ai-coding-agents = pkgs.symlinkJoin {
         name = "ai-coding-agents";
         paths = [
-          inputs'.codex.packages.codex-rs
+          inputs'.nix-ai-tools.packages.codex
           inputs'.nix-ai-tools.packages.codex-acp
-          inputs'.nix-ai-tools.packages.claude-code-acp
+          claude-code-acp-bin
+          claude-code-acp-alias
         ];
         meta = with pkgs.lib; {
           description = "AI coding assistants bundled with Agent Harbor (codex, codex-acp, claude-code-acp)";
@@ -1199,6 +1211,15 @@
       # (e.g., ubuntu-vms.nix) without causing infinite recursion through config.packages
       legacyPackages = {
         ah-followerd = ah-followerd-binary;
+      };
+
+      checks = {
+        ai-coding-agents-binaries = pkgs.runCommand "ai-coding-agents-binaries-check" { } ''
+          for bin in codex codex-acp claude-code-acp; do
+            test -x "${ai-coding-agents}/bin/$bin"
+          done
+          touch "$out"
+        '';
       };
 
       packages = {
