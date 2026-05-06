@@ -248,7 +248,7 @@ impl KittyMultiplexer {
         self.parse_window_id_from_output(output)
     }
 
-    /// Get the currently focused tab window ID
+    /// Get the focused window ID in the currently focused tab.
     pub fn get_focused_tab_window_id(&self) -> Result<String, MuxError> {
         let output = self.run_kitty_command(&["ls"])?;
 
@@ -257,15 +257,28 @@ impl KittyMultiplexer {
             MuxError::CommandFailed(format!("Failed to parse kitty @ ls JSON: {}", e))
         })?;
 
-        // The structure is: array of OS windows -> tabs -> windows
-        // We are interested of the focused tab
+        // The structure is: array of OS windows -> tabs -> windows.
+        // Return the focused window within the focused tab. Tab IDs and
+        // window IDs can diverge once a long-lived kitty server has created
+        // multiple tabs, while the Multiplexer API tracks windows/panes.
         if let Some(os_windows) = json.as_array() {
             for os_window in os_windows {
                 if let Some(tabs) = os_window.get("tabs").and_then(|t| t.as_array()) {
                     for tab in tabs {
                         if tab.get("is_focused").and_then(|f| f.as_bool()).unwrap_or(false) {
-                            if let Some(id) = tab.get("id").and_then(|i| i.as_u64()) {
-                                return Ok(id.to_string());
+                            if let Some(windows) = tab.get("windows").and_then(|w| w.as_array()) {
+                                for window in windows {
+                                    if window
+                                        .get("is_focused")
+                                        .and_then(|f| f.as_bool())
+                                        .unwrap_or(false)
+                                    {
+                                        if let Some(id) = window.get("id").and_then(|i| i.as_u64())
+                                        {
+                                            return Ok(id.to_string());
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -274,7 +287,7 @@ impl KittyMultiplexer {
         }
 
         Err(MuxError::CommandFailed(
-            "Could not find focused window in kitty @ ls output".to_string(),
+            "Could not find focused tab window in kitty @ ls output".to_string(),
         ))
     }
     /// Get the currently focused window ID
@@ -894,7 +907,6 @@ impl Multiplexer for KittyMultiplexer {
 impl TestMultiplexer for KittyMultiplexer {
     fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
         use std::process::Command;
-        use std::thread;
         use std::time::Duration;
 
         // Check if kitty is available
@@ -945,11 +957,28 @@ impl TestMultiplexer for KittyMultiplexer {
             Err(_) => return None,
         };
 
-        // Give Kitty time to start and create socket
-        thread::sleep(Duration::from_secs(2));
+        let startup_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let socket_ready = loop {
+            if std::path::Path::new(&socket_path).exists() {
+                let mut command = Command::new("kitty");
+                command.args(["@", "--to", &format!("unix:{socket_path}"), "ls"]);
+                if command_output_with_timeout(command, None, Duration::from_secs(1))
+                    .map(|output| output.status.success())
+                    .unwrap_or(false)
+                {
+                    break true;
+                }
+            }
+            if child.try_wait().ok().flatten().is_some() {
+                break false;
+            }
+            if std::time::Instant::now() >= startup_deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
 
-        // Verify socket was created
-        if std::path::Path::new(&socket_path).exists() {
+        if socket_ready {
             let session_id = format!("{}::{}", name, socket_path);
             let env_vars = vec![(
                 "KITTY_LISTEN_ON".to_string(),
@@ -974,16 +1003,16 @@ impl TestMultiplexer for KittyMultiplexer {
 
         let socket_path = parts[1];
 
-        // Try to close all kitty windows via the socket
-        let _ = std::process::Command::new("kitty")
-            .args([
-                "@",
-                "--to",
-                &format!("unix:{}", socket_path),
-                "close-window",
-                "--all",
-            ])
-            .output();
+        // Try to close all kitty windows via the socket.
+        let mut close_command = std::process::Command::new("kitty");
+        close_command.args([
+            "@",
+            "--to",
+            &format!("unix:{}", socket_path),
+            "close-window",
+            "--all",
+        ]);
+        let _ = command_output_with_timeout(close_command, None, kitty_command_timeout());
 
         // Give it a moment to close
         std::thread::sleep(std::time::Duration::from_millis(500));
@@ -1162,6 +1191,32 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
     }
 
+    fn test_kitty_socket_ready(socket_path: &str, timeout: Duration) -> bool {
+        let mut command = std::process::Command::new("kitty");
+        command.args(["@", "--to", &format!("unix:{socket_path}"), "ls"]);
+        match command_output_with_timeout(command, None, timeout) {
+            Ok(output) => {
+                if !output.status.success() {
+                    tracing::debug!(
+                        socket = socket_path,
+                        status = ?output.status,
+                        stderr = %String::from_utf8_lossy(&output.stderr).trim(),
+                        "Kitty test socket readiness probe failed"
+                    );
+                }
+                output.status.success()
+            }
+            Err(error) => {
+                tracing::debug!(
+                    socket = socket_path,
+                    error = %error,
+                    "Kitty test socket readiness probe did not complete"
+                );
+                false
+            }
+        }
+    }
+
     fn start_test_kitty() -> Result<(), Box<dyn std::error::Error>> {
         // Kitty requires a GUI session to start (even in hidden mode) on Linux.
         // Skip remote-control tests when no display server is available.
@@ -1201,6 +1256,10 @@ mod tests {
 
         // Try to start Kitty in hidden mode with custom config directory
         tracing::debug!(socket=?socket_path, config=?config_file, "Attempting to start Kitty");
+        let stdout_log = format!("{config_dir}/stdout.log");
+        let stderr_log = format!("{config_dir}/stderr.log");
+        let stdout_file = std::fs::File::create(&stdout_log)?;
+        let stderr_file = std::fs::File::create(&stderr_log)?;
         let mut child = match std::process::Command::new("kitty")
             .args([
                 "--listen-on",
@@ -1210,6 +1269,8 @@ mod tests {
                 &config_file,
             ])
             .env("KITTY_CONFIG_DIRECTORY", config_dir)
+            .stdout(std::process::Stdio::from(stdout_file))
+            .stderr(std::process::Stdio::from(stderr_file))
             .spawn()
         {
             Ok(child) => {
@@ -1222,34 +1283,41 @@ mod tests {
             }
         };
 
-        // Give Kitty time to start up
-        std::thread::sleep(Duration::from_secs(2));
-
-        // Check if Kitty is still running (it should be running indefinitely)
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                tracing::error!(status=?status, "Kitty exited unexpectedly");
-                return Err(format!("Kitty exited immediately with status: {}", status).into());
-            }
-            Ok(None) => {
-                tracing::debug!("Kitty still running after initial wait; checking socket");
-                // Kitty is still running, check if socket was created
-                if !std::path::Path::new(&socket_path).exists() {
-                    tracing::debug!(socket=?socket_path, "Socket not found yet");
-                    // Wait a bit more and check again
-                    std::thread::sleep(Duration::from_secs(3));
-                    if !std::path::Path::new(&socket_path).exists() {
-                        tracing::error!(socket=?socket_path, "Socket not created after extended wait");
-                        let _ = child.kill();
-                        return Err("Kitty started but failed to create socket".into());
+        let startup_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    tracing::error!(status=?status, "Kitty exited unexpectedly");
+                    return Err(format!("Kitty exited immediately with status: {}", status).into());
+                }
+                Ok(None) => {
+                    if std::path::Path::new(&socket_path).exists()
+                        && test_kitty_socket_ready(&socket_path, Duration::from_secs(1))
+                    {
+                        tracing::debug!(socket=?socket_path, "Socket ready; Kitty setup successful");
+                        break;
                     }
                 }
-                tracing::debug!(socket=?socket_path, "Socket found; Kitty setup successful");
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(format!("Failed to check Kitty status: {}", e).into());
+                }
             }
-            Err(e) => {
+
+            if std::time::Instant::now() >= startup_deadline {
+                tracing::error!(socket=?socket_path, "Kitty remote-control socket was not created");
                 let _ = child.kill();
-                return Err(format!("Failed to check Kitty status: {}", e).into());
+                let _ = child.wait();
+                let stdout = std::fs::read_to_string(&stdout_log).unwrap_or_default();
+                let stderr = std::fs::read_to_string(&stderr_log).unwrap_or_default();
+                return Err(format!(
+                    "Kitty started but failed to create a responsive remote-control socket at {socket_path}; stdout: {}; stderr: {}",
+                    stdout.trim(),
+                    stderr.trim()
+                )
+                .into());
             }
+            std::thread::sleep(Duration::from_millis(100));
         }
 
         *TEST_KITTY_SOCKET.lock().unwrap() = Some(socket_path);
@@ -1260,13 +1328,42 @@ mod tests {
     /// Stop the test Kitty instance
     #[cfg(all(test, not(windows)))]
     fn stop_test_kitty() {
+        let socket_path = TEST_KITTY_SOCKET.lock().unwrap().take();
+
+        if let Some(socket_path) = &socket_path {
+            let mut close_command = std::process::Command::new("kitty");
+            close_command.args([
+                "@",
+                "--to",
+                &format!("unix:{socket_path}"),
+                "close-window",
+                "--all",
+            ]);
+            let _ = command_output_with_timeout(close_command, None, Duration::from_secs(2));
+        }
+
         let mut kitty_guard = TEST_KITTY.lock().unwrap();
         if let Some(mut child) = kitty_guard.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if std::time::Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    Ok(None) | Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                }
+            }
         }
+
         // Clean up the worktree-scoped socket and config directory.
-        if let Some(socket_path) = TEST_KITTY_SOCKET.lock().unwrap().take() {
+        if let Some(socket_path) = socket_path {
+            kill_stale_test_kitty(&socket_path);
             let _ = std::fs::remove_file(&socket_path);
         }
         let config_dir = format!("/tmp/kitty-test-config-{}", worktree_test_suffix());

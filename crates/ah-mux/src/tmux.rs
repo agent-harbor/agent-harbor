@@ -6,6 +6,8 @@
 //! Implements the Multiplexer trait for tmux using its command-line interface.
 //! Based on the tmux integration guide in specs/Public/Terminal-Multiplexers/tmux.md
 
+#[cfg(not(windows))]
+use crate::utils::{TimedCommandError, command_output_with_timeout};
 use ah_mux_core::TestMultiplexer;
 use ah_mux_core::*;
 use std::process::{Command, Stdio};
@@ -109,6 +111,13 @@ pub fn tmux_command() -> Command {
 /// to inspect the attachment count. Returns `false` if the socket doesn't
 /// exist, the session doesn't exist, or tmux is not installed.
 pub fn is_session_attached(socket: &str, session_name: &str) -> bool {
+    #[cfg(not(windows))]
+    let output = {
+        let args = ["list-sessions", "-F", "#{session_name}:#{session_attached}"];
+        tmux_command_output_with_timeout_on_socket(socket, &args)
+    };
+
+    #[cfg(windows)]
     let output = Command::new("tmux")
         .args([
             "-L",
@@ -146,6 +155,12 @@ pub fn is_session_attached(socket: &str, session_name: &str) -> bool {
 /// least one session is present on the server. Returns `false` if the socket
 /// doesn't exist, the server has no sessions, or tmux is not installed.
 pub fn has_session_on_socket(socket: &str) -> bool {
+    #[cfg(not(windows))]
+    {
+        tmux_command_status_success(socket, &["has-session"])
+    }
+
+    #[cfg(windows)]
     Command::new("tmux")
         .args(["-L", socket, "has-session"])
         .stdout(Stdio::null())
@@ -214,8 +229,34 @@ fn redact_tmux_args(args: &[&str]) -> Vec<String> {
 /// See: <https://github.com/tmux/tmux/blob/master/imsg.h> (`MAX_IMSGSIZE`)
 const TMUX_ENV_INLINE_LIMIT: usize = 1536;
 
-#[cfg(windows)]
 const TMUX_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn tmux_command_timeout() -> Duration {
+    std::env::var("AH_TMUX_COMMAND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(TMUX_COMMAND_TIMEOUT)
+}
+
+#[cfg(not(windows))]
+fn tmux_command_output_with_timeout_on_socket(
+    socket: &str,
+    args: &[&str],
+) -> Result<std::process::Output, TimedCommandError> {
+    let mut command = Command::new("tmux");
+    command.args(["-L", socket]);
+    command.args(args);
+    command_output_with_timeout(command, None, tmux_command_timeout())
+}
+
+#[cfg(not(windows))]
+fn tmux_command_status_success(socket: &str, args: &[&str]) -> bool {
+    tmux_command_output_with_timeout_on_socket(socket, args)
+        .map(|output| output.status.success())
+        .unwrap_or(false)
+}
 
 fn tmux_working_dir_arg(path: &std::path::Path) -> String {
     #[cfg(windows)]
@@ -381,20 +422,32 @@ impl Default for TmuxMultiplexer {
 }
 
 impl TmuxMultiplexer {
-    fn wait_for_session_ready(socket: &str, session_name: &str, attempts: usize, delay_ms: u64) {
+    fn wait_for_session_ready(
+        socket: &str,
+        session_name: &str,
+        attempts: usize,
+        delay_ms: u64,
+    ) -> bool {
         for _ in 0..attempts {
-            let mut cmd = Command::new("tmux");
-            cmd.args(["-L", socket]);
-            if cmd
-                .args(["has-session", "-t", session_name])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-            {
-                break;
+            #[cfg(not(windows))]
+            let ready = tmux_command_status_success(socket, &["has-session", "-t", session_name]);
+
+            #[cfg(windows)]
+            let ready = {
+                let mut cmd = Command::new("tmux");
+                cmd.args(["-L", socket]);
+                cmd.args(["has-session", "-t", session_name])
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            };
+
+            if ready {
+                return true;
             }
             std::thread::sleep(Duration::from_millis(delay_ms));
         }
+        false
     }
 
     pub fn new() -> Result<Self, MuxError> {
@@ -488,9 +541,8 @@ impl TmuxMultiplexer {
 
             if !socket_name.is_empty() && is_socket {
                 // Try to list sessions on this socket to see if server is alive
-                let test_output = std::process::Command::new("tmux")
-                    .args(["-L", socket_name, "list-sessions"])
-                    .output();
+                let test_output =
+                    tmux_command_output_with_timeout_on_socket(socket_name, &["list-sessions"]);
 
                 match test_output {
                     Ok(output) if output.status.success() => {
@@ -534,10 +586,10 @@ impl TmuxMultiplexer {
         let args_redacted = redact_tmux_args(args);
         debug!(args = ?args_redacted, socket = %self.socket, "Executing tmux command");
 
-        let mut cmd = Command::new("tmux");
-        cmd.args(["-L", self.socket.as_str()]);
         #[cfg(windows)]
         {
+            let mut cmd = Command::new("tmux");
+            cmd.args(["-L", self.socket.as_str()]);
             let unique = format!(
                 "{}-{}",
                 std::process::id(),
@@ -619,15 +671,44 @@ impl TmuxMultiplexer {
 
         #[cfg(not(windows))]
         {
-            let output = cmd.args(args).output().map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    error!("tmux command not found");
-                    MuxError::NotAvailable("tmux")
-                } else {
-                    error!(error = %e, "Failed to execute tmux command");
-                    MuxError::Io(e)
-                }
-            })?;
+            let output = tmux_command_output_with_timeout_on_socket(&self.socket, args).map_err(
+                |error| {
+                    if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
+                        error!("tmux command not found");
+                        MuxError::NotAvailable("tmux")
+                    } else {
+                        match error {
+                            TimedCommandError::Timeout {
+                                timeout, output, ..
+                            } => {
+                                let stdout = String::from_utf8_lossy(&output.stdout);
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                error!(
+                                    args = ?args_redacted,
+                                    timeout_seconds = timeout.as_secs_f64(),
+                                    stdout = %stdout.trim(),
+                                    stderr = %stderr.trim(),
+                                    "tmux command timed out"
+                                );
+                                MuxError::CommandFailed(format!(
+                                    "tmux {} timed out after {:?}; stdout: {}; stderr: {}",
+                                    args_redacted.join(" "),
+                                    timeout,
+                                    stdout.trim(),
+                                    stderr.trim()
+                                ))
+                            }
+                            other => {
+                                error!(error = %other, "Failed to execute tmux command");
+                                MuxError::CommandFailed(format!(
+                                    "Failed to execute tmux command: {}",
+                                    other
+                                ))
+                            }
+                        }
+                    }
+                },
+            )?;
 
             if output.status.success() {
                 let result = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -1073,14 +1154,22 @@ impl Multiplexer for TmuxMultiplexer {
 
         // ── Check whether the target session already exists ─────────
         let has_session = {
-            let mut cmd = Command::new("tmux");
-            cmd.args(["-L", &self.socket]);
-            cmd.args(["has-session", "-t", session_name])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
+            #[cfg(not(windows))]
+            {
+                tmux_command_status_success(&self.socket, &["has-session", "-t", session_name])
+            }
+
+            #[cfg(windows)]
+            {
+                let mut cmd = Command::new("tmux");
+                cmd.args(["-L", &self.socket]);
+                cmd.args(["has-session", "-t", session_name])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            }
         };
 
         // ── Case 3: session does not exist – create it ──────────────
@@ -1103,6 +1192,11 @@ impl Multiplexer for TmuxMultiplexer {
                 } else {
                     return Err(error);
                 }
+            }
+            if !Self::wait_for_session_ready(&self.socket, session_name, 50, 100) {
+                return Err(MuxError::CommandFailed(format!(
+                    "tmux session '{session_name}' was created but did not become ready"
+                )));
             }
 
             // If an initial command was provided, send it to the session's
@@ -1180,7 +1274,16 @@ impl TestMultiplexer for TmuxMultiplexer {
         use std::time::Duration;
 
         // Check if tmux is available
+        #[cfg(not(windows))]
+        let version_check = {
+            let mut command = Command::new("tmux");
+            command.arg("-V");
+            command_output_with_timeout(command, None, tmux_command_timeout()).ok()?
+        };
+
+        #[cfg(windows)]
         let version_check = Command::new("tmux").arg("-V").output().ok()?;
+
         if !version_check.status.success() {
             return None;
         }
@@ -1198,6 +1301,11 @@ impl TestMultiplexer for TmuxMultiplexer {
 
         // Kill any existing session with this name on the TEST socket only.
         // Using -L ensures we never accidentally kill sessions on the default server.
+        #[cfg(not(windows))]
+        let _ =
+            tmux_command_output_with_timeout_on_socket(&socket_name, &["kill-session", "-t", name]);
+
+        #[cfg(windows)]
         let _ = Command::new("tmux")
             .args(["-L", &socket_name, "kill-session", "-t", name])
             .output();
@@ -1206,6 +1314,14 @@ impl TestMultiplexer for TmuxMultiplexer {
         thread::sleep(Duration::from_millis(100));
 
         // Create a new detached session using a custom socket
+        #[cfg(not(windows))]
+        let create_output = tmux_command_output_with_timeout_on_socket(
+            &socket_name,
+            &["new-session", "-d", "-s", name],
+        )
+        .ok()?;
+
+        #[cfg(windows)]
         let create_output = Command::new("tmux")
             .args(["-L", &socket_name, "new-session", "-d", "-s", name])
             .output()
@@ -1224,6 +1340,12 @@ impl TestMultiplexer for TmuxMultiplexer {
         thread::sleep(Duration::from_millis(200));
 
         // Verify the session exists (using the same socket)
+        #[cfg(not(windows))]
+        let verify_output =
+            tmux_command_output_with_timeout_on_socket(&socket_name, &["has-session", "-t", name])
+                .ok()?;
+
+        #[cfg(windows)]
         let verify_output = Command::new("tmux")
             .args(["-L", &socket_name, "has-session", "-t", name])
             .output()
@@ -1244,6 +1366,7 @@ impl TestMultiplexer for TmuxMultiplexer {
     }
 
     fn stop_session(session_id: &str) {
+        #[cfg(windows)]
         use std::process::Command;
 
         // Determine the socket name: prefer TMUX_TEST_SOCKET env var (set by
@@ -1254,6 +1377,13 @@ impl TestMultiplexer for TmuxMultiplexer {
         let socket_name =
             std::env::var("TMUX_TEST_SOCKET").unwrap_or_else(|_| format!("test-{}", session_id));
 
+        #[cfg(not(windows))]
+        let _ = tmux_command_output_with_timeout_on_socket(
+            &socket_name,
+            &["kill-session", "-t", session_id],
+        );
+
+        #[cfg(windows)]
         let _ = Command::new("tmux")
             .args(["-L", &socket_name, "kill-session", "-t", session_id])
             .output();

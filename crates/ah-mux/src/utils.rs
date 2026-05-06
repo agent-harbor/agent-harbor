@@ -3,9 +3,10 @@
 
 //! Shared utilities for terminal multiplexer implementations
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::Duration;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 use tracing::{debug, instrument};
 use wait_timeout::ChildExt;
 
@@ -42,6 +43,43 @@ fn kill_child_group(child: &mut Child) {
 #[cfg(not(unix))]
 fn kill_child_group(child: &mut Child) {
     let _ = child.kill();
+}
+
+fn pipe_reader(pipe: impl Read + Send + 'static) -> Receiver<Result<Vec<u8>, std::io::Error>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = pipe;
+        let mut output = Vec::new();
+        let result = reader.read_to_end(&mut output).map(|_| output);
+        let _ = sender.send(result);
+    });
+    receiver
+}
+
+fn receive_pipe_output(
+    receiver: Receiver<Result<Vec<u8>, std::io::Error>>,
+    command: &str,
+    stream: &str,
+    timeout: Duration,
+) -> Result<Vec<u8>, TimedCommandError> {
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|error| {
+            let message = match error {
+                RecvTimeoutError::Timeout => {
+                    format!("{stream} reader did not finish before drain timeout")
+                }
+                RecvTimeoutError::Disconnected => format!("{stream} reader disconnected"),
+            };
+            TimedCommandError::Wait {
+                command: command.to_string(),
+                source: std::io::Error::other(message),
+            }
+        })?
+        .map_err(|source| TimedCommandError::Wait {
+            command: command.to_string(),
+            source,
+        })
 }
 
 /// Wrap a command with PATH and optional environment variables for execution in bash
@@ -235,6 +273,7 @@ pub(crate) fn command_output_with_timeout(
     timeout: Duration,
 ) -> Result<Output, TimedCommandError> {
     let command_display = sanitize_command_for_logging(&command);
+    let deadline = Instant::now() + timeout;
 
     if stdin.is_some() {
         command.stdin(Stdio::piped());
@@ -249,6 +288,17 @@ pub(crate) fn command_output_with_timeout(
         source,
     })?;
 
+    let stdout = child.stdout.take().ok_or_else(|| TimedCommandError::Wait {
+        command: command_display.clone(),
+        source: std::io::Error::other("child stdout was not piped"),
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| TimedCommandError::Wait {
+        command: command_display.clone(),
+        source: std::io::Error::other("child stderr was not piped"),
+    })?;
+    let stdout_reader = pipe_reader(stdout);
+    let stderr_reader = pipe_reader(stderr);
+
     if let Some(input) = stdin {
         let write_result = child
             .stdin
@@ -261,6 +311,18 @@ pub(crate) fn command_output_with_timeout(
         if let Err(source) = write_result {
             kill_child_group(&mut child);
             let _ = child.wait();
+            let _ = receive_pipe_output(
+                stdout_reader,
+                &command_display,
+                "stdout",
+                Duration::from_secs(1),
+            );
+            let _ = receive_pipe_output(
+                stderr_reader,
+                &command_display,
+                "stderr",
+                Duration::from_secs(1),
+            );
             return Err(TimedCommandError::Stdin {
                 command: command_display,
                 source,
@@ -268,26 +330,68 @@ pub(crate) fn command_output_with_timeout(
         }
     }
 
-    match child.wait_timeout(timeout).map_err(|source| TimedCommandError::Wait {
+    let wait_result = child.wait_timeout(timeout).map_err(|source| TimedCommandError::Wait {
         command: command_display.clone(),
         source,
-    })? {
-        Some(_) => child.wait_with_output().map_err(|source| TimedCommandError::Wait {
-            command: command_display,
+    })?;
+
+    let timed_out = wait_result.is_none();
+    let status = if let Some(status) = wait_result {
+        status
+    } else {
+        kill_child_group(&mut child);
+        child.wait().map_err(|source| TimedCommandError::Wait {
+            command: command_display.clone(),
             source,
-        }),
-        None => {
+        })?
+    };
+
+    // If the direct child exits while a background descendant still has the
+    // inherited pipe handles open, `read_to_end` would otherwise wait forever.
+    // Give normal reader threads the remaining command budget, then terminate
+    // the process group and collect once the descendants release the pipes.
+    let drain_timeout = if timed_out {
+        Duration::from_secs(1)
+    } else {
+        deadline
+            .checked_duration_since(Instant::now())
+            .unwrap_or_else(|| Duration::from_secs(1))
+    };
+    let stdout = match receive_pipe_output(stdout_reader, &command_display, "stdout", drain_timeout)
+    {
+        Ok(output) => output,
+        Err(error) => {
             kill_child_group(&mut child);
-            let output = child.wait_with_output().map_err(|source| TimedCommandError::Wait {
-                command: command_display.clone(),
-                source,
-            })?;
-            Err(TimedCommandError::Timeout {
-                command: command_display,
-                timeout,
-                output,
-            })
+            return Err(error);
         }
+    };
+    let stderr = match receive_pipe_output(
+        stderr_reader,
+        &command_display,
+        "stderr",
+        Duration::from_secs(1),
+    ) {
+        Ok(output) => output,
+        Err(error) => {
+            kill_child_group(&mut child);
+            return Err(error);
+        }
+    };
+
+    let output = Output {
+        status,
+        stdout,
+        stderr,
+    };
+
+    if timed_out {
+        Err(TimedCommandError::Timeout {
+            command: command_display,
+            timeout,
+            output,
+        })
+    } else {
+        Ok(output)
     }
 }
 
@@ -498,6 +602,97 @@ mod tests {
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("started"),
             "partial stdout should be preserved after timeout; {}",
+            log_status(&log_path)
+        );
+    }
+
+    /// Verifies that descendants holding inherited stdout handles cannot make
+    /// the helper block after the direct child has already exited.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_command_output_with_timeout_kills_pipe_holding_descendant() {
+        let log_path = unique_test_log_path("command-output-pipe-descendant");
+        std::fs::write(
+            &log_path,
+            "starting pipe-holding descendant regression test\n",
+        )
+        .expect("write test log");
+
+        let mut command = Command::new("sh");
+        command.args(["-c", "printf started; sleep 5 &"]);
+
+        let started = Instant::now();
+        let result = command_output_with_timeout(command, None, Duration::from_millis(250));
+        let elapsed = started.elapsed();
+
+        std::fs::write(
+            &log_path,
+            format!("elapsed={elapsed:?}\nresult={result:?}\n"),
+        )
+        .expect("write descendant diagnostics");
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "pipe-holding descendant kept the helper blocked ({elapsed:?}); {}",
+            log_status(&log_path)
+        );
+        assert!(
+            result.is_err(),
+            "helper should report an incomplete pipe drain after killing descendants; {}",
+            log_status(&log_path)
+        );
+    }
+
+    /// Verifies that the timeout helper drains output while the child runs.
+    ///
+    /// Waiting for process exit before reading stdout can deadlock when a
+    /// terminal-control command prints enough JSON to fill the OS pipe buffer.
+    #[test]
+    #[cfg(not(windows))]
+    fn test_command_output_with_timeout_drains_large_stdout() {
+        let log_path = unique_test_log_path("command-output-large-stdout");
+        std::fs::write(&log_path, "starting large stdout regression test\n")
+            .expect("write test log");
+
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "dd if=/dev/zero bs=1024 count=256 2>/dev/null; printf done >&2",
+        ]);
+
+        let output = command_output_with_timeout(command, None, Duration::from_secs(2))
+            .unwrap_or_else(|error| {
+                panic!(
+                    "large stdout command failed: {error}; {}",
+                    log_status(&log_path)
+                )
+            });
+
+        std::fs::write(
+            &log_path,
+            format!(
+                "stdout_len={}\nstderr={}\n",
+                output.stdout.len(),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+        .expect("write large stdout diagnostics");
+
+        assert!(
+            output.status.success(),
+            "command should succeed; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            output.stdout.len(),
+            256 * 1024,
+            "large stdout should be captured completely; {}",
+            log_status(&log_path)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "done",
+            "stderr should be captured while stdout is drained; {}",
             log_status(&log_path)
         );
     }

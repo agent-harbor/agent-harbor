@@ -7,13 +7,61 @@
 //! management and can optionally consume KDL layout files for defining
 //! complex pane arrangements.
 
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use ah_mux_core::*;
 use tracing::{debug, error, info, instrument, warn};
 
 use crate::MuxError;
+use crate::utils::{TimedCommandError, command_output_with_timeout};
+
+const ZELLIJ_COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+const ZELLIJ_SESSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const ZELLIJ_SESSION_READY_TIMEOUT: Duration = Duration::from_secs(6);
+const ZELLIJ_SESSION_READY_INTERVAL: Duration = Duration::from_millis(150);
+#[cfg(test)]
+const ZELLIJ_LAYOUT_DUMP_TIMEOUT: Duration = Duration::from_secs(8);
+
+fn zellij_command_timeout() -> Duration {
+    std::env::var("AH_ZELLIJ_COMMAND_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+        .unwrap_or(ZELLIJ_COMMAND_TIMEOUT)
+}
+
+fn zellij_output_with_timeout(
+    command: Command,
+    operation: &str,
+    timeout: Duration,
+) -> Result<Output, MuxError> {
+    command_output_with_timeout(command, None, timeout).map_err(|error| {
+        if error.io_kind() == Some(std::io::ErrorKind::NotFound) {
+            return MuxError::NotAvailable("zellij");
+        }
+
+        match error {
+            TimedCommandError::Timeout {
+                timeout, output, ..
+            } => MuxError::CommandFailed(format!(
+                "zellij {operation} timed out after {timeout:?}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            )),
+            TimedCommandError::Spawn { .. }
+            | TimedCommandError::Stdin { .. }
+            | TimedCommandError::Wait { .. } => {
+                MuxError::Other(format!("failed to run zellij {operation}: {error}"))
+            }
+        }
+    })
+}
+
+fn zellij_output(command: Command, operation: &str) -> Result<Output, MuxError> {
+    zellij_output_with_timeout(command, operation, zellij_command_timeout())
+}
 
 /// Helper to derive a Zellij session name from an opaque pane identifier.
 ///
@@ -53,11 +101,15 @@ pub fn resolve_zellij_socket_dir() -> Option<String> {
         );
         // Use a short per-process temp directory so parallel nextest shards don't
         // collide. Path must stay short — Unix domain sockets are limited to 108 bytes.
-        let dir = format!("/tmp/zt-nx-{}", std::process::id());
+        let dir = nextest_zellij_socket_dir();
         let _ = std::fs::create_dir_all(&dir);
         return Some(dir);
     }
     None
+}
+
+fn nextest_zellij_socket_dir() -> String {
+    format!("/tmp/zt-nx-{}", std::process::id())
 }
 
 /// Create a `Command` for zellij that targets an isolated socket directory
@@ -87,14 +139,16 @@ impl ZellijMultiplexer {
     pub fn new() -> Result<Self, MuxError> {
         debug!("Initializing Zellij multiplexer");
 
-        let output = zellij_command().arg("--version").output().map_err(|e| {
+        let mut command = zellij_command();
+        command.arg("--version");
+        let output = zellij_output(command, "--version").map_err(|error| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_new",
-                error = %e,
+                error = %error,
                 "Failed to run zellij --version"
             );
-            MuxError::Other(format!("Failed to run zellij --version: {}", e))
+            error
         })?;
 
         if !output.status.success() {
@@ -113,7 +167,7 @@ impl ZellijMultiplexer {
     )]
     fn ensure_session(&self, session_name: &str) -> Result<(), MuxError> {
         if self.session_exists(session_name) {
-            return Ok(());
+            return self.wait_for_session_ready(session_name);
         }
 
         // If ZELLIJ_SESSION_NAME indicates we're inside this session, trust that
@@ -134,8 +188,9 @@ impl ZellijMultiplexer {
         // session without requiring a controlling terminal or PTY. This command
         // returns immediately after creating the session.
         // See: https://zellij.dev/documentation/cli-actions#attach
-        let result =
-            zellij_command().args(["attach", "--create-background", session_name]).output();
+        let mut command = zellij_command();
+        command.args(["attach", "--create-background", session_name]);
+        let result = zellij_output(command, "attach --create-background");
 
         match result {
             Ok(output) if output.status.success() => {
@@ -153,36 +208,22 @@ impl ZellijMultiplexer {
                     session_name, stderr
                 )));
             }
-            Err(e) => {
+            Err(error) => {
                 error!(
                     component = "ah-mux",
                     operation = "zellij_ensure_session",
-                    error = %e,
+                    error = %error,
                     "Failed to start zellij session"
                 );
-                return Err(MuxError::Other(format!(
-                    "Failed to start zellij session: {}",
-                    e
-                )));
+                return Err(error);
             }
         }
 
-        // Give the server time to initialise (zellij can be slow to start)
-        for _ in 0..10 {
-            std::thread::sleep(Duration::from_millis(300));
-            if self.session_exists(session_name) {
-                return Ok(());
-            }
-        }
-
-        Err(MuxError::CommandFailed(format!(
-            "zellij session creation failed for '{}': session not found after creation",
-            session_name
-        )))
+        self.wait_for_session_ready(session_name)
     }
 
     fn session_exists(&self, session_name: &str) -> bool {
-        match self.list_windows(Some(session_name)) {
+        match self.list_windows_with_timeout(Some(session_name), ZELLIJ_SESSION_PROBE_TIMEOUT) {
             Ok(windows) => windows.iter().any(|window| window == session_name),
             Err(error) => {
                 warn!(
@@ -194,6 +235,78 @@ impl ZellijMultiplexer {
                 false
             }
         }
+    }
+
+    fn wait_for_session_ready(&self, session_name: &str) -> Result<(), MuxError> {
+        let deadline = Instant::now() + ZELLIJ_SESSION_READY_TIMEOUT;
+        let mut last_error = "session not listed".to_string();
+
+        while Instant::now() < deadline {
+            match self.list_windows_with_timeout(Some(session_name), ZELLIJ_SESSION_PROBE_TIMEOUT) {
+                Ok(windows) if windows.iter().any(|window| window == session_name) => return Ok(()),
+                Ok(windows) => {
+                    last_error = format!("session not listed in {:?}", windows);
+                }
+                Err(error) => {
+                    last_error = error.to_string();
+                }
+            }
+
+            std::thread::sleep(ZELLIJ_SESSION_READY_INTERVAL);
+        }
+
+        Err(MuxError::CommandFailed(format!(
+            "zellij session '{}' was not ready before action timeout: {}",
+            session_name, last_error
+        )))
+    }
+
+    fn list_windows_with_timeout(
+        &self,
+        title_substr: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<WindowId>, MuxError> {
+        let mut command = zellij_command();
+        command.args(["list-sessions", "--short"]);
+        let output = zellij_output_with_timeout(command, "list-sessions --short", timeout)?;
+
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = format!("{}{}", stdout, stderr);
+
+            // `zellij list-sessions` exits non-zero when there are no sessions.
+            // Treat that as "no windows" instead of an error.
+            if combined.contains("No active zellij sessions found")
+                || combined.contains("No active sessions found")
+                || combined.contains("No sessions found")
+            {
+                return Ok(Vec::new());
+            }
+
+            return Err(MuxError::CommandFailed(format!(
+                "zellij list-sessions failed (stdout: {stdout}, stderr: {stderr})",
+            )));
+        }
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut sessions = Vec::new();
+
+        for line in stdout.lines() {
+            let session_name = line.trim();
+            if session_name.is_empty() {
+                continue;
+            }
+            if let Some(substr) = title_substr {
+                if session_name.contains(substr) {
+                    sessions.push(session_name.to_string());
+                }
+            } else {
+                sessions.push(session_name.to_string());
+            }
+        }
+
+        Ok(sessions)
     }
 }
 
@@ -209,9 +322,9 @@ impl Multiplexer for ZellijMultiplexer {
     fn is_available(&self) -> bool {
         debug!("Checking if Zellij is available");
 
-        let available = zellij_command()
-            .arg("--version")
-            .output()
+        let mut command = zellij_command();
+        command.arg("--version");
+        let available = zellij_output(command, "--version")
             .map(|output| output.status.success())
             .unwrap_or(false);
 
@@ -222,7 +335,9 @@ impl Multiplexer for ZellijMultiplexer {
     fn version(&self) -> Option<String> {
         // Run zellij --version to get version
         // Output is like "zellij 0.43.1"
-        zellij_command().arg("--version").output().ok().and_then(|output| {
+        let mut command = zellij_command();
+        command.arg("--version");
+        zellij_output(command, "--version").ok().and_then(|output| {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 // Extract version number after "zellij "
@@ -291,14 +406,14 @@ impl Multiplexer for ZellijMultiplexer {
                 cmd.arg("--name").arg(title);
             }
 
-            let output = cmd.output().map_err(|e| {
+            let output = zellij_output(cmd, "action new-tab").map_err(|error| {
                 error!(
                     component = "ah-mux",
                     operation = "zellij_open_window",
-                    error = %e,
+                    error = %error,
                     "Failed to run zellij action new-tab"
                 );
-                MuxError::Other(format!("Failed to run zellij action new-tab: {}", e))
+                error
             })?;
 
             if !output.status.success() {
@@ -335,14 +450,14 @@ impl Multiplexer for ZellijMultiplexer {
             cmd.arg("--cwd").arg(cwd);
         }
 
-        let output = cmd.output().map_err(|e| {
+        let output = zellij_output(cmd, "start session").map_err(|error| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_open_window",
-                error = %e,
+                error = %error,
                 "Failed to start zellij session"
             );
-            MuxError::Other(format!("Failed to start zellij session: {}", e))
+            error
         })?;
 
         if !output.status.success() {
@@ -380,11 +495,15 @@ impl Multiplexer for ZellijMultiplexer {
     ) -> Result<PaneId, MuxError> {
         // Use `zellij run` to create a new pane within the appropriate session.
         let session_name_env = std::env::var("ZELLIJ_SESSION_NAME").ok();
+        let target_session = window.map(String::as_str).or(session_name_env.as_deref());
+
+        if let Some(session_name) = target_session {
+            self.ensure_session(session_name)?;
+        }
+
         let mut cmd = zellij_command();
-        if let Some(session) = window {
-            cmd.arg("--session").arg(session);
-        } else if let Some(name) = session_name_env.as_deref() {
-            cmd.arg("--session").arg(name);
+        if let Some(session_name) = target_session {
+            cmd.arg("--session").arg(session_name);
         }
         cmd.arg("run");
 
@@ -418,14 +537,14 @@ impl Multiplexer for ZellijMultiplexer {
             cmd.arg("--").arg("sh");
         }
 
-        let output = cmd.output().map_err(|e| {
+        let output = zellij_output(cmd, "run").map_err(|error| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_split_pane",
-                error = %e,
+                error = %error,
                 "Failed to run zellij command"
             );
-            MuxError::Other(format!("Failed to run zellij command: {}", e))
+            error
         })?;
 
         if !output.status.success() {
@@ -481,18 +600,14 @@ impl Multiplexer for ZellijMultiplexer {
         let full_cmd = format!("sh -lc {}", cmd);
         write_chars_cmd.arg(full_cmd);
 
-        let output = write_chars_cmd.output().map_err(|e| {
+        let output = zellij_output(write_chars_cmd, "action write-chars").map_err(|error| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_run_command",
-                error = %e,
+                error = %error,
                 "Failed to execute zellij action write-chars command"
             );
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MuxError::NotAvailable("zellij")
-            } else {
-                MuxError::Io(e)
-            }
+            error
         })?;
 
         if !output.status.success() {
@@ -518,18 +633,14 @@ impl Multiplexer for ZellijMultiplexer {
             }
         }
 
-        let output = write_enter_cmd.output().map_err(|e| {
+        let output = zellij_output(write_enter_cmd, "action write").map_err(|error| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_run_command",
-                error = %e,
+                error = %error,
                 "Failed to execute zellij action write enter command"
             );
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MuxError::NotAvailable("zellij")
-            } else {
-                MuxError::Io(e)
-            }
+            error
         })?;
 
         if !output.status.success() {
@@ -556,26 +667,22 @@ impl Multiplexer for ZellijMultiplexer {
 
         self.ensure_session(session_name)?;
 
-        let output = zellij_command()
+        let mut command = zellij_command();
+        command
             .arg("--session")
             .arg(session_name)
             .arg("action")
             .arg("write-chars")
-            .arg(text)
-            .output()
-            .map_err(|e| {
-                error!(
-                    component = "ah-mux",
-                    operation = "zellij_send_text",
-                    error = %e,
-                    "Failed to send text to zellij"
-                );
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    MuxError::NotAvailable("zellij")
-                } else {
-                    MuxError::Io(e)
-                }
-            })?;
+            .arg(text);
+        let output = zellij_output(command, "action write-chars").map_err(|error| {
+            error!(
+                component = "ah-mux",
+                operation = "zellij_send_text",
+                error = %error,
+                "Failed to send text to zellij"
+            );
+            error
+        })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -594,18 +701,16 @@ impl Multiplexer for ZellijMultiplexer {
     )]
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
         // Attach to the given session and bring it to the foreground.
-        let output = zellij_command().arg("attach").arg(window).output().map_err(|e| {
+        let mut command = zellij_command();
+        command.arg("attach").arg(window);
+        let output = zellij_output(command, "attach").map_err(|error| {
             error!(
                 component = "ah-mux",
                 operation = "zellij_focus_window",
-                error = %e,
+                error = %error,
                 "Failed to run zellij attach"
             );
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MuxError::NotAvailable("zellij")
-            } else {
-                MuxError::Io(e)
-            }
+            error
         })?;
 
         if !output.status.success() {
@@ -634,57 +739,7 @@ impl Multiplexer for ZellijMultiplexer {
         fields(component = "ah-mux", operation = "zellij_list_windows", title_substr = ?title_substr)
     )]
     fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-        let output = zellij_command().args(["list-sessions", "--short"]).output().map_err(|e| {
-            error!(
-                component = "ah-mux",
-                operation = "zellij_list_windows",
-                error = %e,
-                "Failed to run zellij list-sessions"
-            );
-            if e.kind() == std::io::ErrorKind::NotFound {
-                MuxError::NotAvailable("zellij")
-            } else {
-                MuxError::Io(e)
-            }
-        })?;
-
-        if !output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let combined = format!("{}{}", stdout, stderr);
-
-            // `zellij list-sessions` exits non-zero when there are no sessions.
-            // Treat that as "no windows" instead of an error.
-            if combined.contains("No active zellij sessions found")
-                || combined.contains("No active sessions found")
-                || combined.contains("No sessions found")
-            {
-                return Ok(Vec::new());
-            }
-
-            return Err(MuxError::CommandFailed(format!(
-                "zellij list-sessions failed (stdout: {stdout}, stderr: {stderr})",
-            )));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut sessions = Vec::new();
-
-        for line in stdout.lines() {
-            let session_name = line.trim();
-            if session_name.is_empty() {
-                continue;
-            }
-            if let Some(substr) = title_substr {
-                if session_name.contains(substr) {
-                    sessions.push(session_name.to_string());
-                }
-            } else {
-                sessions.push(session_name.to_string());
-            }
-        }
-
-        Ok(sessions)
+        self.list_windows_with_timeout(title_substr, zellij_command_timeout())
     }
 
     #[instrument(
@@ -912,20 +967,25 @@ impl TestMultiplexer for ZellijMultiplexer {
             cmd
         };
 
-        // Check if zellij is available
-        let version_check = zellij_test_cmd().arg("--version").output().ok()?;
+        // Check if zellij is available.
+        let mut version_command = zellij_test_cmd();
+        version_command.arg("--version");
+        let version_check = zellij_output(version_command, "--version").ok()?;
         if !version_check.status.success() {
             return None;
         }
 
-        // Kill any existing session with this name (idempotent cleanup)
-        let _ = zellij_test_cmd().args(["kill-session", name]).output();
+        // Kill any existing session with this name (idempotent cleanup).
+        let mut kill_command = zellij_test_cmd();
+        kill_command.args(["kill-session", name]);
+        let _ = zellij_output(kill_command, "kill-session");
         thread::sleep(Duration::from_millis(200));
 
         // Create a detached background session — no PTY required.
         // https://zellij.dev/documentation/cli-actions#attach
-        let create_result =
-            zellij_test_cmd().args(["attach", "--create-background", name]).output();
+        let mut create_command = zellij_test_cmd();
+        create_command.args(["attach", "--create-background", name]);
+        let create_result = zellij_output(create_command, "attach --create-background");
 
         match create_result {
             Ok(output) if output.status.success() => {
@@ -950,7 +1010,9 @@ impl TestMultiplexer for ZellijMultiplexer {
         thread::sleep(Duration::from_secs(1));
 
         // Verify the session is actually listed
-        let list_output = zellij_test_cmd().args(["list-sessions"]).output().ok()?;
+        let mut list_command = zellij_test_cmd();
+        list_command.args(["list-sessions"]);
+        let list_output = zellij_output(list_command, "list-sessions").ok()?;
         let stdout = String::from_utf8_lossy(&list_output.stdout);
         if !stdout.contains(name) {
             tracing::warn!(
@@ -976,10 +1038,14 @@ impl TestMultiplexer for ZellijMultiplexer {
     fn stop_session(session_id: &str) {
         // Use zellij_command() which respects ZELLIJ_TEST_SOCKET_DIR if set,
         // ensuring we target the isolated test server.
-        let _ = zellij_command().args(["kill-session", session_id]).output();
+        let mut kill_command = zellij_command();
+        kill_command.args(["kill-session", session_id]);
+        let _ = zellij_output(kill_command, "kill-session");
 
         // Clean up any lingering state
-        let _ = zellij_command().args(["delete-session", session_id, "--force"]).output();
+        let mut delete_command = zellij_command();
+        delete_command.args(["delete-session", session_id, "--force"]);
+        let _ = zellij_output(delete_command, "delete-session --force");
 
         // Clean up the isolated socket directory if it exists.
         if let Ok(dir) = std::env::var("ZELLIJ_TEST_SOCKET_DIR") {
@@ -994,6 +1060,7 @@ impl TestMultiplexer for ZellijMultiplexer {
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use ci_skip_tracker::{skip_in_ci, skip_void};
+    use std::ffi::OsString;
     use std::{env, thread, time::Duration};
 
     use super::*;
@@ -1015,6 +1082,35 @@ mod tests {
         });
     }
 
+    struct EnvVarGuard {
+        key: &'static str,
+        original: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = env::var_os(key);
+            env::set_var(key, value);
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = env::var_os(key);
+            env::remove_var(key);
+            Self { key, original }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            if let Some(value) = &self.original {
+                env::set_var(self.key, value);
+            } else {
+                env::remove_var(self.key);
+            }
+        }
+    }
+
     /// Set up an isolated Zellij socket directory for a test and return its path.
     ///
     /// Sets `ZELLIJ_TEST_SOCKET_DIR` in the current process so that all
@@ -1033,6 +1129,8 @@ mod tests {
     fn cleanup_test_socket_dir() {
         if let Ok(dir) = std::env::var("ZELLIJ_TEST_SOCKET_DIR") {
             let _ = std::fs::remove_dir_all(&dir);
+        } else if std::env::var("NEXTEST").is_ok() {
+            let _ = std::fs::remove_dir_all(nextest_zellij_socket_dir());
         }
         std::env::remove_var("ZELLIJ_TEST_SOCKET_DIR");
     }
@@ -1049,13 +1147,13 @@ mod tests {
             return None;
         }
 
-        use std::process::Stdio;
-
         // Set up isolation BEFORE any zellij commands
         setup_test_socket_dir(name);
 
         // 1) Check if zellij is runnable at all
-        let version_output = zellij_command().arg("--version").output().ok()?;
+        let mut version_command = zellij_command();
+        version_command.arg("--version");
+        let version_output = zellij_output(version_command, "--version").ok()?;
         debug!(
             "zellij --version: status={:?}, stdout={}, stderr={}",
             version_output.status,
@@ -1068,34 +1166,28 @@ mod tests {
             return None;
         }
 
-        // 2) Start a detached Zellij session by redirecting stdin/stdout/stderr
-        // This prevents Zellij from trying to interact with a terminal
-        let start_output = zellij_command()
-            .args(["--session", name])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        // 2) Start a detached background session. This is the same
+        // no-controlling-terminal creation path used by production
+        // auto-create operations, and avoids racing an interactive Zellij
+        // client that was spawned without a PTY.
+        let mut start_command = zellij_command();
+        start_command.args(["attach", "--create-background", name]);
+        let start_output = zellij_output(start_command, "attach --create-background");
 
         match start_output {
-            Ok(mut child) => {
-                // Give the session a moment to initialize
-                thread::sleep(Duration::from_millis(1000));
-
-                // Check if the process is still running (it should be detached)
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        debug!("zellij process exited with status: {:?}", status);
-                        // Process exited, but session might still exist
-                    }
-                    Ok(None) => {
-                        debug!("zellij process is still running");
-                        // Process is still running, good
-                    }
-                    Err(e) => {
-                        error!("Error checking zellij process: {}", e);
-                    }
-                }
+            Ok(output) if output.status.success() => {
+                debug!("zellij background session '{}' created", name);
+            }
+            Ok(output) => {
+                error!(
+                    "zellij attach --create-background '{}' failed: status={:?}, stdout={}, stderr={}",
+                    name,
+                    output.status,
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr),
+                );
+                cleanup_test_socket_dir();
+                return None;
             }
             Err(e) => {
                 error!("Failed to start zellij session '{}': {}", name, e);
@@ -1109,7 +1201,14 @@ mod tests {
         for attempt in 1..=5 {
             thread::sleep(Duration::from_millis(300));
 
-            let ls_output = zellij_command().arg("list-sessions").output().ok()?;
+            let mut list_command = zellij_command();
+            list_command.arg("list-sessions");
+            let ls_output = zellij_output_with_timeout(
+                list_command,
+                "list-sessions",
+                ZELLIJ_SESSION_PROBE_TIMEOUT,
+            )
+            .ok()?;
             debug!(
                 "zellij list-sessions (attempt {}): status={:?}, stdout={}, stderr={}",
                 attempt,
@@ -1150,14 +1249,42 @@ mod tests {
 
     /// Helper to count panes in a Zellij session using dump-layout
     fn count_panes_in_session(session_name: &str) -> Option<usize> {
-        let output = zellij_command()
-            .args(["--session", session_name, "action", "dump-layout"])
-            .output()
-            .ok()?;
+        let deadline = Instant::now() + ZELLIJ_SESSION_READY_TIMEOUT;
+        let mut output = None;
 
-        if !output.status.success() {
-            return None;
+        while Instant::now() < deadline {
+            let mut command = zellij_command();
+            command.args(["--session", session_name, "action", "dump-layout"]);
+            match zellij_output_with_timeout(
+                command,
+                "action dump-layout",
+                ZELLIJ_LAYOUT_DUMP_TIMEOUT,
+            ) {
+                Ok(candidate) if candidate.status.success() => {
+                    output = Some(candidate);
+                    break;
+                }
+                Ok(candidate) => {
+                    debug!(
+                        session_name,
+                        status = ?candidate.status.code(),
+                        stderr = %String::from_utf8_lossy(&candidate.stderr),
+                        "zellij dump-layout did not succeed while counting panes"
+                    );
+                }
+                Err(error) => {
+                    debug!(
+                        session_name,
+                        error = %error,
+                        "zellij dump-layout failed while counting panes"
+                    );
+                }
+            }
+
+            thread::sleep(ZELLIJ_SESSION_READY_INTERVAL);
         }
+
+        let output = output?;
 
         let layout_str = String::from_utf8_lossy(&output.stdout);
         // Count occurrences of "pane" in the KDL layout output
@@ -1168,7 +1295,9 @@ mod tests {
 
     /// Helper to kill the Zellij session and clean up the isolated socket dir.
     fn kill_zellij_session(name: &str) {
-        let _ = zellij_command().args(["delete-session", name, "--force"]).output();
+        let mut command = zellij_command();
+        command.args(["delete-session", name, "--force"]);
+        let _ = zellij_output(command, "delete-session --force");
         cleanup_test_socket_dir();
     }
 
@@ -1222,6 +1351,73 @@ mod tests {
         assert_eq!(
             pane_to_session_name(&"plain-session".to_string()),
             "plain-session"
+        );
+    }
+
+    /// Verifies readiness accepts an exactly listed session and does not use
+    /// the slower `dump-layout` action probe as a lifecycle gate.
+    #[test]
+    #[serial_test::file_serial]
+    fn test_wait_for_session_ready_uses_session_listing_only() {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let session_name = "ready-listed-session";
+        let temp_dir =
+            std::env::temp_dir().join(format!("ah-mux-fake-zellij-{}", std::process::id()));
+        let fake_zellij = temp_dir.join("zellij");
+        let invocation_log = temp_dir.join("invocations.log");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&temp_dir).expect("create fake zellij dir");
+
+        let mut script = std::fs::File::create(&fake_zellij).expect("create fake zellij");
+        writeln!(
+            script,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_ZELLIJ_LOG"
+case "$*" in
+  "list-sessions --short")
+    printf '%s\n' "{session_name}"
+    exit 0
+    ;;
+  "--session {session_name} action dump-layout")
+    sleep 5
+    exit 99
+    ;;
+  *)
+    printf 'unexpected fake zellij invocation: %s\n' "$*" >&2
+    exit 64
+    ;;
+esac"#
+        )
+        .expect("write fake zellij");
+        let mut permissions =
+            std::fs::metadata(&fake_zellij).expect("fake zellij metadata").permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&fake_zellij, permissions).expect("chmod fake zellij");
+
+        let old_path = env::var_os("PATH").unwrap_or_default();
+        let fake_path = format!("{}:{}", temp_dir.display(), old_path.to_string_lossy());
+        let _path_guard = EnvVarGuard::set("PATH", fake_path);
+        let _log_guard = EnvVarGuard::set("FAKE_ZELLIJ_LOG", invocation_log.as_os_str());
+        let _socket_guard = EnvVarGuard::remove("ZELLIJ_TEST_SOCKET_DIR");
+        let _nextest_guard = EnvVarGuard::remove("NEXTEST");
+
+        let result = ZellijMultiplexer.wait_for_session_ready(session_name);
+        let invocations =
+            std::fs::read_to_string(&invocation_log).expect("read fake zellij invocation log");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+
+        assert!(
+            result.is_ok(),
+            "listed session should be considered ready, got: {:?}; invocations: {}",
+            result,
+            invocations
+        );
+        assert!(
+            !invocations.contains("dump-layout"),
+            "readiness must not call dump-layout; invocations: {}",
+            invocations
         );
     }
 
@@ -1476,10 +1672,11 @@ mod tests {
             &cmd_opts,
             None,
         );
-        assert!(result.is_ok());
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+
+        assert!(result.is_ok());
     }
 
     /// Verifies horizontal pane splitting creates side-by-side panes.
@@ -1515,10 +1712,56 @@ mod tests {
             &cmd_opts,
             None,
         );
-        assert!(result.is_ok());
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+
+        assert!(result.is_ok());
+    }
+
+    /// Verifies split_pane creates and waits for a missing target session.
+    #[test]
+    #[serial_test::file_serial]
+    fn test_split_pane_auto_creates_target_session() {
+        init_tracing();
+
+        // Skip in CI: zellij has limitations in CI
+        skip_in_ci!("zellij not available in CI environment");
+
+        let session_name = format!("test-split-auto-create-{}", std::process::id());
+        setup_test_socket_dir(&session_name);
+        env::remove_var("ZELLIJ_SESSION_NAME");
+
+        let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
+        let cmd_opts = CommandOptions {
+            cwd: None,
+            env: None,
+        };
+
+        let result = mux.split_pane(
+            Some(&session_name),
+            None,
+            SplitDirection::Horizontal,
+            None,
+            &cmd_opts,
+            Some("echo split-auto-create"),
+        );
+        let listed_sessions = mux.list_windows(Some(&session_name));
+
+        kill_zellij_session(&session_name);
+
+        assert!(
+            result.is_ok(),
+            "split_pane should auto-create a missing target session, got: {:?}",
+            result
+        );
+        let listed_sessions = listed_sessions.expect("created session should be listable");
+        assert!(
+            listed_sessions.iter().any(|session| session == &session_name),
+            "created session '{}' not found in {:?}",
+            session_name,
+            listed_sessions
+        );
     }
 
     /// Verifies split_pane changes working directory correctly.
@@ -1555,10 +1798,11 @@ mod tests {
             &cmd_opts,
             None,
         );
-        assert!(result.is_ok());
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+
+        assert!(result.is_ok());
     }
 
     /// Verifies split_pane with initial command execution.
@@ -1674,10 +1918,11 @@ mod tests {
             &cmd_opts,
             Some("echo 'test' | cat > /dev/null"),
         );
-        assert!(result.is_ok());
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+
+        assert!(result.is_ok());
     }
 
     /// Verifies basic command execution in a pane.
@@ -1811,6 +2056,11 @@ mod tests {
             let pane_id = format!("{}.0", session_name);
             let result = mux.run_command(&pane_id, "echo 'test'", &cmd_opts);
             info!("result: {:?}", result);
+            let listed_sessions = mux.list_windows(Some(&session_name));
+
+            // Clean up the auto-created session before assertions so failures
+            // do not leave isolated Zellij servers behind.
+            kill_zellij_session(&session_name);
 
             // The session should be auto-created and the command should succeed.
             assert!(
@@ -1818,9 +2068,13 @@ mod tests {
                 "Expected success after auto-creating session, got: {:?}",
                 result
             );
-
-            // Clean up the auto-created session
-            kill_zellij_session(&session_name);
+            let listed_sessions = listed_sessions.expect("created session should be listable");
+            assert!(
+                listed_sessions.iter().any(|session| session == &session_name),
+                "created session '{}' not found in {:?}",
+                session_name,
+                listed_sessions
+            );
         }
     }
 
@@ -1874,10 +2128,11 @@ mod tests {
 
         let pane_id = format!("zellij-pane-{}", session);
         let result = mux.send_text(&pane_id, "ls\n");
-        assert!(result.is_ok());
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+
+        assert!(result.is_ok());
     }
 
     /// Verifies text sending handles special characters correctly.
@@ -1943,6 +2198,11 @@ mod tests {
             let pane_id = format!("{}.0", session_name);
             let result = mux.send_text(&pane_id, "echo 'test'");
             info!("result: {:?}", result);
+            let listed_sessions = mux.list_windows(Some(&session_name));
+
+            // Clean up the auto-created session before assertions so failures
+            // do not leave isolated Zellij servers behind.
+            kill_zellij_session(&session_name);
 
             // The session should be auto-created and the send_text should succeed.
             assert!(
@@ -1950,9 +2210,13 @@ mod tests {
                 "Expected success after auto-creating session, got: {:?}",
                 result
             );
-
-            // Clean up the auto-created session
-            kill_zellij_session(&session_name);
+            let listed_sessions = listed_sessions.expect("created session should be listable");
+            assert!(
+                listed_sessions.iter().any(|session| session == &session_name),
+                "created session '{}' not found in {:?}",
+                session_name,
+                listed_sessions
+            );
         }
     }
 
@@ -2354,9 +2618,8 @@ mod tests {
         let mux = ZellijMultiplexer::new().expect("Failed to create ZellijMultiplexer");
 
         // Get initial pane count
-        let initial_pane_count =
-            count_panes_in_session(&session).expect("Failed to get initial pane count");
-        debug!("Initial pane count: {}", initial_pane_count);
+        let initial_pane_count = count_panes_in_session(&session);
+        debug!("Initial pane count: {:?}", initial_pane_count);
 
         // Run a command using run_command (the new implementation)
         let cmd_opts = CommandOptions {
@@ -2365,16 +2628,30 @@ mod tests {
         };
         let pane_id = format!("zellij-pane-{}", session);
 
-        mux.run_command(&pane_id, "echo 'test command execution'", &cmd_opts)
-            .expect("Failed to run command");
+        let run_result = initial_pane_count
+            .map(|_| mux.run_command(&pane_id, "echo 'test command execution'", &cmd_opts));
 
         // Give a moment for any potential pane creation to complete
-        thread::sleep(Duration::from_millis(500));
+        if matches!(run_result, Some(Ok(()))) {
+            thread::sleep(Duration::from_millis(500));
+        }
 
         // Get pane count after running command
-        let after_pane_count =
-            count_panes_in_session(&session).expect("Failed to get pane count after command");
-        debug!("Pane count after run_command: {}", after_pane_count);
+        let after_pane_count = if matches!(run_result, Some(Ok(()))) {
+            count_panes_in_session(&session)
+        } else {
+            None
+        };
+        debug!("Pane count after run_command: {:?}", after_pane_count);
+
+        env::remove_var("ZELLIJ_SESSION_NAME");
+        kill_zellij_session(&session);
+
+        let initial_pane_count = initial_pane_count.expect("Failed to get initial pane count");
+        run_result
+            .expect("run_command should be attempted after initial pane count")
+            .expect("Failed to run command");
+        let after_pane_count = after_pane_count.expect("Failed to get pane count after command");
 
         // Verify that no new panes were created
         assert_eq!(
@@ -2382,9 +2659,6 @@ mod tests {
             "run_command should not create new panes. Initial: {}, After: {}",
             initial_pane_count, after_pane_count
         );
-
-        env::remove_var("ZELLIJ_SESSION_NAME");
-        kill_zellij_session(&session);
     }
 
     /// Verifies split_pane creates new panes.
@@ -2414,21 +2688,22 @@ mod tests {
             env: None,
         };
 
-        mux.split_pane(
+        let result = mux.split_pane(
             Some(&session),
             None,
             SplitDirection::Vertical,
             None,
             &cmd_opts,
             Some("echo 'split pane test'"),
-        )
-        .expect("Failed to split pane");
+        );
 
         // We will not verify that a new pane was created
         // because zellij does not support pane counting
 
         env::remove_var("ZELLIJ_SESSION_NAME");
         kill_zellij_session(&session);
+
+        result.expect("Failed to split pane");
     }
 
     // -- Multiplexer::start_session tests ------------------------------------
@@ -2486,7 +2761,13 @@ mod tests {
         let mut found = false;
         for _ in 0..40 {
             thread::sleep(Duration::from_millis(200));
-            let ls = zellij_command().arg("list-sessions").output();
+            let mut list_command = zellij_command();
+            list_command.arg("list-sessions");
+            let ls = zellij_output_with_timeout(
+                list_command,
+                "list-sessions",
+                ZELLIJ_SESSION_PROBE_TIMEOUT,
+            );
             if let Ok(output) = ls {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if stdout.contains(&session_name) {
@@ -2539,9 +2820,9 @@ mod tests {
         // Count how many sessions match our name.
         let count_sessions = || -> usize {
             let name = session_name.clone();
-            zellij_command()
-                .arg("list-sessions")
-                .output()
+            let mut list_command = zellij_command();
+            list_command.arg("list-sessions");
+            zellij_output_with_timeout(list_command, "list-sessions", ZELLIJ_SESSION_PROBE_TIMEOUT)
                 .map(|o| {
                     String::from_utf8_lossy(&o.stdout).lines().filter(|l| l.contains(&name)).count()
                 })
@@ -2680,14 +2961,15 @@ mod tests {
         );
 
         // Verify that session 2 was NOT created (proving early return).
-        let has_session_2 = zellij_command()
-            .arg("list-sessions")
-            .output()
-            .map(|o| {
-                let stdout = String::from_utf8_lossy(&o.stdout);
-                stdout.contains(&session_name_2)
-            })
-            .unwrap_or(false);
+        let mut list_command = zellij_command();
+        list_command.arg("list-sessions");
+        let has_session_2 =
+            zellij_output_with_timeout(list_command, "list-sessions", ZELLIJ_SESSION_PROBE_TIMEOUT)
+                .map(|o| {
+                    let stdout = String::from_utf8_lossy(&o.stdout);
+                    stdout.contains(&session_name_2)
+                })
+                .unwrap_or(false);
 
         // Clean up.
         kill_zellij_session(&session_name_1);
