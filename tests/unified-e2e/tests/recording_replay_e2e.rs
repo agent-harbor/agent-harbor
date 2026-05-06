@@ -38,7 +38,9 @@ use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use tracing::{debug, info};
 use unified_e2e::process_orchestrator::ProxyHandle;
-use unified_e2e::test_prereqs::{ensure_mock_agent_binary, find_loop_driver_script};
+use unified_e2e::test_prereqs::{
+    ensure_ah_binary_for_e2e, ensure_mock_agent_binary, find_loop_driver_script,
+};
 
 // =============================================================================
 // Prerequisite helpers (same as ultimate_e2e)
@@ -50,6 +52,19 @@ fn fixture_dir() -> PathBuf {
 
 fn find_multi_phase_scenario() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scenarios/multi-phase-loop.yaml")
+}
+
+fn ensure_recording_replay_ah_binary() -> PathBuf {
+    let ah_binary =
+        ensure_ah_binary_for_e2e().expect("ah binary should be available or buildable from source");
+    let resolved_ah = ah_core::agent_executor::ah_full_path()
+        .expect("ah_full_path should resolve the configured AH_BIN");
+    assert_eq!(
+        PathBuf::from(&resolved_ah),
+        ah_binary,
+        "E2E harness must resolve the real ah binary before starting the loop driver"
+    );
+    ah_binary
 }
 
 // =============================================================================
@@ -257,6 +272,7 @@ async fn test_recording_replay_pipeline() {
 
     let mock_agent_binary = ensure_mock_agent_binary()
         .expect("mock-agent binary should be available or buildable from source");
+    let _ah_binary = ensure_recording_replay_ah_binary();
     let loop_driver_path =
         find_loop_driver_script().expect("loop-driver script should be built for E2E tests");
 
@@ -288,19 +304,6 @@ async fn test_recording_replay_pipeline() {
     let ah_log_file = dump_dir.join("ah-components.log");
     std::env::set_var("AH_LOG_FILE", &ah_log_file);
     std::env::set_var("AH_FLEETCTL__MOCK_EXEC", "false");
-
-    // Prepend target/debug to PATH for local binaries.
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-        let target_debug = repo_root.join("target/debug");
-        if target_debug.join("ah").exists() {
-            let current_path = std::env::var("PATH").unwrap_or_default();
-            std::env::set_var(
-                "PATH",
-                format!("{}:{}", target_debug.display(), current_path),
-            );
-        }
-    }
 
     // Start the LLM API Proxy.
     let mut proxy = ProxyHandle::start_with_log_dir(&scenario_path, &dump_dir)
@@ -976,6 +979,7 @@ async fn test_extended_pipeline_recording() {
 
     let mock_agent_binary = ensure_mock_agent_binary()
         .expect("mock-agent binary should be available or buildable from source");
+    let _ah_binary = ensure_recording_replay_ah_binary();
     let loop_driver_path =
         find_loop_driver_script().expect("loop-driver script should be built for E2E tests");
 

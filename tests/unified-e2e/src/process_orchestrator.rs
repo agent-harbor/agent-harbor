@@ -11,7 +11,7 @@
 //!   LLM provider URL pointing at the proxy), the proxy subprocess, and a seeded
 //!   workspace copied from a fixture directory.
 
-use crate::test_prereqs::ensure_workspace_binary;
+use crate::test_prereqs::{ensure_ah_binary_for_e2e, ensure_workspace_binary};
 use ah_rest_server::fleet_assignment::DynamicHostRegistry;
 use ah_semantic_index::{DocType, DocumentMeta, SemanticIndex, SqliteSemanticIndex};
 use anyhow::{Context, Result};
@@ -279,25 +279,11 @@ impl UltimateTestOrchestrator {
         // commands are dispatched via `bash -lc` on each follower.
         std::env::set_var("AH_FLEETCTL__MOCK_EXEC", "false");
 
-        // Put the locally-built binaries at the front of PATH so that
-        // `ah agent followers run` (invoked inside PTY subprocesses) uses
-        // the build with `workspace_dir` support for per-follower CWD isolation.
-        // Both `ah` and `mock-agent` must come from the local build.
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        if let Some(repo_root) = manifest_dir.parent().and_then(|p| p.parent()) {
-            let target_debug = repo_root.join("target/debug");
-            if target_debug.join("ah").exists() {
-                let current_path = std::env::var("PATH").unwrap_or_default();
-                std::env::set_var(
-                    "PATH",
-                    format!("{}:{}", target_debug.display(), current_path),
-                );
-                info!(
-                    "Prepended {} to PATH for local binaries",
-                    target_debug.display()
-                );
-            }
-        }
+        // Put the locally-built `ah` at the front of PATH and expose it via
+        // AH_BIN so nested executor code never resolves the integration-test
+        // binary as if it were the CLI.
+        let ah_binary = ensure_ah_binary_for_e2e().context("failed to configure ah binary")?;
+        info!("Configured AH_BIN for local binary {}", ah_binary.display());
 
         // 1. Start LLM API Proxy (stderr → proxy.log in dump dir)
         let mut proxy = ProxyHandle::start_with_log_dir(scenario_path, &dump_dir).await?;
