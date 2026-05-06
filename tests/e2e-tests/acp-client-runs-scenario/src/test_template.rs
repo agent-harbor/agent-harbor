@@ -287,7 +287,7 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                     )?;
                     expected_tool_uses_for_turn(&ctx.scenario, turn.timeline_index)
                 };
-                wait_for_scenario_tool_terminal_statuses(&context, &expected_tools, update_start)
+                wait_for_scenario_tool_completion_statuses(&context, &expected_tools, update_start)
                     .await;
 
                 let ctx = context.lock().await;
@@ -546,10 +546,7 @@ fn assert_scenario_tool_execution_for_expected(
     let observed_updates = ctx.tool_call_updates.iter().skip(update_start).collect::<Vec<_>>();
 
     anyhow::ensure!(
-        !observed_updates.is_empty()
-            || expected_tools
-                .iter()
-                .any(|expected| expected_file_tool_state_matches(ctx, expected)),
+        !observed_updates.is_empty(),
         "Scenario expected {} tool call(s), but the agent emitted no ACP tool call updates",
         expected_tools.len()
     );
@@ -581,9 +578,6 @@ fn assert_scenario_tool_execution_for_expected(
             .copied()
             .filter(|update| update.tool_call_id == tool_call_id)
             .collect::<Vec<_>>();
-        if updates.is_empty() && expected_file_tool_state_matches(ctx, expected) {
-            continue;
-        }
         anyhow::ensure!(
             !updates.is_empty(),
             "Expected scenario tool `{}` with toolCallId `{}` was not executed by the agent",
@@ -591,19 +585,18 @@ fn assert_scenario_tool_execution_for_expected(
             tool_call_id
         );
 
-        let expected_terminal_status = if expected_status_is_failure(&expected.status) {
+        let expected_completion_status = if expected_status_is_failure(&expected.status) {
             agent_client_protocol_schema::ToolCallStatus::Failed
         } else {
             agent_client_protocol_schema::ToolCallStatus::Completed
         };
 
         anyhow::ensure!(
-            updates.iter().any(|update| update.status == Some(expected_terminal_status))
-                || expected_file_tool_state_matches(ctx, expected),
+            updates.iter().any(|update| update.status == Some(expected_completion_status)),
             "Expected scenario tool `{}` with toolCallId `{}` to reach {:?}; observed statuses: {:?}",
             expected.tool_name,
             tool_call_id,
-            expected_terminal_status,
+            expected_completion_status,
             updates.iter().map(|update| update.status).collect::<Vec<_>>()
         );
     }
@@ -611,35 +604,49 @@ fn assert_scenario_tool_execution_for_expected(
     Ok(())
 }
 
-async fn wait_for_scenario_tool_terminal_statuses(
+async fn wait_for_scenario_tool_completion_statuses(
     context: &Arc<Mutex<TestContext>>,
     expected_tools: &[ExpectedToolUse],
     update_start: usize,
-) {
+) -> bool {
+    wait_for_scenario_tool_completion_statuses_with_timeout(
+        context,
+        expected_tools,
+        update_start,
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+async fn wait_for_scenario_tool_completion_statuses_with_timeout(
+    context: &Arc<Mutex<TestContext>>,
+    expected_tools: &[ExpectedToolUse],
+    update_start: usize,
+    timeout: Duration,
+) -> bool {
     if expected_tools.is_empty() {
-        return;
+        return true;
     }
 
     let started_at = std::time::Instant::now();
-    let timeout = Duration::from_secs(3);
 
     loop {
         {
             let ctx = context.lock().await;
-            if expected_tool_terminal_statuses_observed(&ctx, expected_tools, update_start) {
-                return;
+            if expected_tool_completion_statuses_observed(&ctx, expected_tools, update_start) {
+                return true;
             }
         }
 
         if started_at.elapsed() >= timeout {
-            return;
+            return false;
         }
 
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
-fn expected_tool_terminal_statuses_observed(
+fn expected_tool_completion_statuses_observed(
     ctx: &TestContext,
     expected_tools: &[ExpectedToolUse],
     update_start: usize,
@@ -651,71 +658,21 @@ fn expected_tool_terminal_statuses_observed(
             continue;
         };
 
-        let expected_terminal_status = if expected_status_is_failure(&expected.status) {
+        let expected_completion_status = if expected_status_is_failure(&expected.status) {
             agent_client_protocol_schema::ToolCallStatus::Failed
         } else {
             agent_client_protocol_schema::ToolCallStatus::Completed
         };
 
-        let has_terminal_status = observed_updates.iter().any(|update| {
-            update.tool_call_id == tool_call_id && update.status == Some(expected_terminal_status)
+        let has_completion_status = observed_updates.iter().any(|update| {
+            update.tool_call_id == tool_call_id && update.status == Some(expected_completion_status)
         });
-        if !has_terminal_status && !expected_file_tool_state_matches(ctx, expected) {
+        if !has_completion_status {
             return false;
         }
     }
 
     true
-}
-
-fn expected_file_tool_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
-    if expected_status_is_failure(&expected.status) {
-        return false;
-    }
-
-    match normalize_tool_name(&expected.tool_name).as_str() {
-        "readfile" | "read" => expected_file_read_observed(ctx, expected),
-        "writefile" | "write" => expected_write_file_state_matches(ctx, expected),
-        "editfile" | "edit" => expected_edit_file_state_matches(ctx, expected),
-        _ => false,
-    }
-}
-
-fn expected_file_read_observed(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
-    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
-        return false;
-    };
-    let full_path = ctx.config.working_directory.join(path);
-    ctx.file_operations
-        .iter()
-        .any(|operation| operation.operation == "read" && operation.path == full_path)
-}
-
-fn expected_write_file_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
-    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
-        return false;
-    };
-    let Some(content) = first_string_arg(&expected.args, &["text", "content"]) else {
-        return false;
-    };
-    let full_path = ctx.config.working_directory.join(path);
-    std::fs::read_to_string(full_path).is_ok_and(|actual| actual == content)
-}
-
-fn expected_edit_file_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
-    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
-        return false;
-    };
-    let Some(old_string) = first_string_arg(&expected.args, &["old_string", "old_str"]) else {
-        return false;
-    };
-    let Some(new_string) = first_string_arg(&expected.args, &["new_string", "new_str"]) else {
-        return false;
-    };
-    let full_path = ctx.config.working_directory.join(path);
-    std::fs::read_to_string(full_path).is_ok_and(|actual| {
-        actual.contains(new_string) && (old_string == new_string || !actual.contains(old_string))
-    })
 }
 
 fn expected_status_is_failure(status: &str) -> bool {
@@ -1118,7 +1075,7 @@ mod tests {
 
         let expected_tools = expected_tool_uses(&ctx.scenario);
         assert!(
-            !expected_tool_terminal_statuses_observed(&ctx, &expected_tools, 0),
+            !expected_tool_completion_statuses_observed(&ctx, &expected_tools, 0),
             "a no-status terminal output update must not satisfy the terminal status contract"
         );
 
@@ -1166,7 +1123,16 @@ mod tests {
             ));
         });
 
-        wait_for_scenario_tool_terminal_statuses(&context, &expected_tools, 0).await;
+        assert!(
+            wait_for_scenario_tool_completion_statuses_with_timeout(
+                &context,
+                &expected_tools,
+                0,
+                Duration::from_millis(250),
+            )
+            .await,
+            "late terminal Completed update should be observed before timeout"
+        );
 
         let ctx = context.lock().await;
         assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, 0)
@@ -1174,6 +1140,105 @@ mod tests {
         write_test_log(
             "wait_for_late_terminal_tool_completed_update",
             "waited for delayed terminal ToolCallUpdate status=Completed",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_late_read_file_tool_completed_update() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let context = Arc::new(Mutex::new(TestContext::new(scenario, config)));
+        {
+            let mut ctx = context.lock().await;
+            ctx.tool_call_updates.push(tool_update_optional(
+                "read-config-1",
+                Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+                false,
+                false,
+            ));
+            ctx.tool_call_updates
+                .push(tool_update_optional("read-config-1", None, false, false));
+        }
+
+        let expected_tools = {
+            let ctx = context.lock().await;
+            expected_tool_uses(&ctx.scenario)
+        };
+
+        let context_for_update = context.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            context_for_update.lock().await.tool_call_updates.push(tool_update(
+                "read-config-1",
+                agent_client_protocol_schema::ToolCallStatus::Completed,
+            ));
+        });
+
+        assert!(
+            wait_for_scenario_tool_completion_statuses_with_timeout(
+                &context,
+                &expected_tools,
+                0,
+                Duration::from_millis(250),
+            )
+            .await,
+            "late readFile Completed update should be observed before timeout"
+        );
+
+        let ctx = context.lock().await;
+        assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, 0)
+            .expect("late readFile Completed update should satisfy the tool status contract");
+        write_test_log(
+            "wait_for_late_read_file_tool_completed_update",
+            "waited for delayed readFile ToolCallUpdate status=Completed",
+        );
+    }
+
+    #[tokio::test]
+    async fn test_wait_for_read_file_tool_completion_times_out_without_completed_update() {
+        let scenario = read_file_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("read.yaml").with_working_directory(temp_dir.path());
+        let context = Arc::new(Mutex::new(TestContext::new(scenario, config)));
+        {
+            let mut ctx = context.lock().await;
+            ctx.tool_call_updates.push(tool_update_optional(
+                "read-config-1",
+                Some(agent_client_protocol_schema::ToolCallStatus::InProgress),
+                false,
+                false,
+            ));
+            ctx.tool_call_updates
+                .push(tool_update_optional("read-config-1", None, false, false));
+        }
+
+        let expected_tools = {
+            let ctx = context.lock().await;
+            expected_tool_uses(&ctx.scenario)
+        };
+
+        assert!(
+            !wait_for_scenario_tool_completion_statuses_with_timeout(
+                &context,
+                &expected_tools,
+                0,
+                Duration::from_millis(80),
+            )
+            .await,
+            "missing readFile Completed update should time out"
+        );
+
+        let ctx = context.lock().await;
+        let err = assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, 0)
+            .expect_err("readFile command without Completed status should fail");
+        write_test_log(
+            "wait_for_read_file_tool_completion_times_out_without_completed_update",
+            &format!("{err:#}"),
+        );
+        assert!(
+            err.to_string().contains("to reach Completed"),
+            "unexpected error: {err:#}"
         );
     }
 
@@ -1199,7 +1264,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scenario_tool_execution_accepts_file_effect_without_update() {
+    fn test_scenario_tool_execution_rejects_file_effect_without_completed_update() {
         let scenario = edit_scenario();
         let temp_dir = tempfile::TempDir::new().expect("create temp dir");
         let file_path = temp_dir.path().join("hello.py");
@@ -1207,11 +1272,15 @@ mod tests {
         let config = TestConfig::new("edit.yaml").with_working_directory(temp_dir.path());
         let ctx = TestContext::new(scenario, config);
 
-        assert_scenario_tool_execution(&ctx)
-            .expect("file-side-effect proof should satisfy file tool execution");
+        let err = assert_scenario_tool_execution(&ctx)
+            .expect_err("file side effect without Completed status should fail");
         write_test_log(
-            "scenario_tool_execution_accepts_file_effect_without_update",
-            "file tools may be proven by their side effect when the agent omits terminal ToolCallUpdate events",
+            "scenario_tool_execution_rejects_file_effect_without_completed_update",
+            &format!("{err:#}"),
+        );
+        assert!(
+            err.to_string().contains("no ACP tool call updates"),
+            "unexpected error: {err:#}"
         );
     }
 
@@ -1444,6 +1513,31 @@ timeline:
 "#,
         )
         .expect("parse edit scenario")
+    }
+
+    fn read_file_scenario() -> Scenario {
+        serde_yaml::from_str(
+            r#"
+name: read_file_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "read config"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: read-config-1
+      args:
+        file_path: "config.json"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+"#,
+        )
+        .expect("parse read file scenario")
     }
 
     fn run_command_scenario() -> Scenario {
