@@ -532,11 +532,22 @@ impl CodexSessionWriter {
                                 payload: CodexFunctionCallPayload {
                                     name: tool_name.clone(),
                                     arguments,
-                                    call_id,
+                                    call_id: call_id.clone(),
                                 },
                             },
                         );
                         lines.push(line);
+
+                        let output_line = CodexRolloutLine::with_timestamp(
+                            event.started_at,
+                            CodexRolloutItem::FunctionCallOutput {
+                                payload: CodexFunctionCallOutputPayload {
+                                    call_id,
+                                    output: result.content.clone(),
+                                },
+                            },
+                        );
+                        lines.push(output_line);
                     }
                 }
 
@@ -871,10 +882,9 @@ mod tests {
         let lines = writer.parse_jsonl(&content.bytes).expect("Failed to parse session file");
 
         // Verify we have the expected number of lines:
-        // 1 session_meta + 4 timeline events. FunctionCallOutput records are
-        // parsed when present in existing rollout files, but generation must not
-        // fabricate an interrupted output for a completed ToolExecution.
-        assert_eq!(lines.len(), 5, "Should have 5 lines (1 header + 4 events)");
+        // 1 session_meta + 4 timeline events + 1 FunctionCallOutput paired
+        // with the non-Bash ToolExecution.
+        assert_eq!(lines.len(), 6, "Should have 6 lines");
 
         // Verify types in order:
         // 0: session_meta
@@ -901,10 +911,16 @@ mod tests {
             "Line 3 should be FunctionCall"
         );
 
-        // 4: message (agent message)
+        // 4: function_call_output (Read tool result)
         assert!(
-            matches!(&lines[4].item, CodexRolloutItem::Message { .. }),
-            "Line 4 should be Message"
+            matches!(&lines[4].item, CodexRolloutItem::FunctionCallOutput { .. }),
+            "Line 4 should be FunctionCallOutput"
+        );
+
+        // 5: message (agent message)
+        assert!(
+            matches!(&lines[5].item, CodexRolloutItem::Message { .. }),
+            "Line 5 should be Message"
         );
     }
 
@@ -1123,8 +1139,8 @@ mod tests {
         let lines: Vec<&str> = content_str.lines().collect();
         assert_eq!(
             lines.len(),
-            6,
-            "Should have 6 lines after injection (5 generated lines + 1 injected message)"
+            7,
+            "Should have 7 lines after injection (6 generated lines + 1 injected message)"
         );
 
         // Verify last line is the injected user message
@@ -1695,21 +1711,26 @@ mod tests {
 
         assert_eq!(
             lines.len(),
-            2,
-            "completed FunctionCall generation should emit header + function_call only"
+            3,
+            "completed FunctionCall generation should emit header + function_call + output"
         );
         assert!(
             matches!(&lines[1].item, CodexRolloutItem::FunctionCall { .. }),
-            "completed non-Bash tools should serialize as FunctionCall without fake output"
+            "completed non-Bash tools should serialize as FunctionCall"
         );
+        match &lines[2].item {
+            CodexRolloutItem::FunctionCallOutput { payload } => {
+                assert_eq!(payload.output, "file contents");
+            }
+            other => panic!("Expected FunctionCallOutput item, got {:?}", other),
+        }
 
         // Verify the compatibility helper can still identify an unmatched
         // FunctionCall when inspecting existing rollout lines.
         let dangling = CodexSessionWriter::find_dangling_function_call_ids(&lines);
-        assert_eq!(
-            dangling.len(),
-            1,
-            "generated FunctionCall has no output line"
+        assert!(
+            dangling.is_empty(),
+            "generated FunctionCall has an output line"
         );
     }
 

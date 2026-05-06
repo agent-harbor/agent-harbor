@@ -11,7 +11,7 @@
 //! 1. **session_meta header format** - Validates meta.id, meta.cwd, meta.originator,
 //!    cli_version, git state structure
 //! 2. **RolloutItem sequence and types** - Verifies session_meta, message,
-//!    local_shell_call, function_call, event_msg type discriminators
+//!    local_shell_call, function_call, function_call_output, event_msg type discriminators
 //! 3. **ResponseItem variants** - Tests Message, LocalShellCall, FunctionCall payloads
 //! 4. **Tool calls and outputs** - Validates Bash->LocalShellCall mapping, other tools->FunctionCall
 //! 5. **Storage path pattern** - Confirms ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
@@ -58,6 +58,7 @@
 //! - `message`: User or assistant messages with content blocks
 //! - `local_shell_call`: Shell command executions (mapped from Bash tool)
 //! - `function_call`: Generic function/tool calls
+//! - `function_call_output`: Generic function/tool call results paired by call_id
 //! - `event_msg`: Informational events
 //!
 //! # References
@@ -417,7 +418,7 @@ fn e2e_codex_session_meta_timestamp_matches_session() {
 ///
 /// The sequence should be:
 /// 1. session_meta (always first)
-/// 2. message/local_shell_call/function_call items in order
+/// 2. message/local_shell_call/function_call/function_call_output items in order
 ///
 /// Note: File modifications are NOT represented in Codex rollout format.
 #[test]
@@ -446,17 +447,6 @@ fn e2e_codex_rollout_item_sequence_and_types() {
         types.push(type_str.to_string());
     }
 
-    // Expected sequence based on our timeline:
-    // 0: session_meta (header)
-    // 1: message (agent message)
-    // 2: local_shell_call (Bash tool)
-    // 3: message (thinking)
-    // 4: function_call (Read tool)
-    // 5: local_shell_call (bash tool with error)
-    // 6: (file modification - SKIPPED in Codex format)
-    // 7: local_shell_call (terminal command)
-    // 8: message (final agent message)
-
     // Session meta must be first
     assert_eq!(types[0], "session_meta", "First line must be session_meta");
 
@@ -467,6 +457,7 @@ fn e2e_codex_rollout_item_sequence_and_types() {
         "local_shell_call",
         "message",
         "function_call",
+        "function_call_output",
         "local_shell_call",
         // FileModification is SKIPPED in Codex format
         "local_shell_call", // Terminal command
@@ -484,6 +475,43 @@ fn e2e_codex_rollout_item_sequence_and_types() {
     for (i, (actual, expected)) in types.iter().zip(expected_types.iter()).enumerate() {
         assert_eq!(actual, *expected, "Line {} type mismatch", i);
     }
+
+    // Expected sequence based on our timeline:
+    // 0: session_meta (header)
+    // 1: message (agent message)
+    // 2: local_shell_call (Bash tool)
+    // 3: message (thinking)
+    // 4: function_call (Read tool)
+    // 5: function_call_output (Read tool result)
+    // 6: local_shell_call (bash tool with error)
+    // 7: local_shell_call (terminal command; file modification is skipped)
+    // 8: message (final agent message)
+    let rollout_lines: Vec<CodexRolloutLine> = lines
+        .iter()
+        .map(|line| serde_json::from_str(line).expect("Each line should deserialize"))
+        .collect();
+
+    let read_call = match &rollout_lines[4].item {
+        CodexRolloutItem::FunctionCall { payload } => payload,
+        other => panic!("Line 4 should be Read FunctionCall, got: {:?}", other),
+    };
+    let read_output = match &rollout_lines[5].item {
+        CodexRolloutItem::FunctionCallOutput { payload } => payload,
+        other => panic!("Line 5 should be Read FunctionCallOutput, got: {:?}", other),
+    };
+
+    assert_eq!(
+        read_call.name, "Read",
+        "Line 4 should be the Read tool call"
+    );
+    assert_eq!(
+        read_output.call_id, read_call.call_id,
+        "Read function_call_output must be paired with the Read function_call"
+    );
+    assert_eq!(
+        read_output.output, "fn main() {\n    println!(\"Hello, Codex!\");\n}",
+        "Read function_call_output should preserve the recorded tool result"
+    );
 
     tracing::info!("RolloutItem sequence validated: {:?}", types);
 }
@@ -716,9 +744,10 @@ fn e2e_codex_local_shell_call_failed_status() {
     let content_str = content.as_str().unwrap();
     let lines: Vec<&str> = content_str.lines().collect();
 
-    // Line 5 (index 5) should be the failed cargo build command
+    // Line 6 (index 6) should be the failed cargo build command. The preceding
+    // Read function call is paired with a function_call_output line.
     let failed_line: CodexRolloutLine =
-        serde_json::from_str(lines[5]).expect("Failed to parse failed shell call line");
+        serde_json::from_str(lines[6]).expect("Failed to parse failed shell call line");
 
     match &failed_line.item {
         CodexRolloutItem::LocalShellCall { payload } => {
@@ -824,11 +853,15 @@ fn e2e_codex_bash_to_local_shell_call_mapping() {
         "Bash tool should be mapped to LocalShellCall"
     );
 
-    // Lines 2 and 3 should be function_call for non-Bash tools
+    // Non-Bash tools should be function_call entries paired with outputs.
     let edit_line: CodexRolloutLine =
         serde_json::from_str(lines[2]).expect("Failed to parse Edit tool line");
+    let edit_output_line: CodexRolloutLine =
+        serde_json::from_str(lines[3]).expect("Failed to parse Edit output line");
     let glob_line: CodexRolloutLine =
-        serde_json::from_str(lines[3]).expect("Failed to parse Glob tool line");
+        serde_json::from_str(lines[4]).expect("Failed to parse Glob tool line");
+    let glob_output_line: CodexRolloutLine =
+        serde_json::from_str(lines[5]).expect("Failed to parse Glob output line");
 
     match &edit_line.item {
         CodexRolloutItem::FunctionCall { payload } => {
@@ -843,6 +876,21 @@ fn e2e_codex_bash_to_local_shell_call_mapping() {
         }
         other => panic!("Glob should be FunctionCall, got: {:?}", other),
     }
+
+    assert!(
+        matches!(
+            edit_output_line.item,
+            CodexRolloutItem::FunctionCallOutput { .. }
+        ),
+        "Edit should be followed by FunctionCallOutput"
+    );
+    assert!(
+        matches!(
+            glob_output_line.item,
+            CodexRolloutItem::FunctionCallOutput { .. }
+        ),
+        "Glob should be followed by FunctionCallOutput"
+    );
 
     tracing::info!(
         "Tool mapping validated: Bash->LocalShellCall, Edit->FunctionCall, Glob->FunctionCall"
@@ -877,18 +925,22 @@ fn e2e_codex_tool_output_preservation() {
         _ => panic!("Expected LocalShellCall"),
     }
 
-    // FunctionCall does NOT have output field in Codex format
-    // (output is typically in a subsequent response)
+    // FunctionCall output is preserved in the paired function_call_output item.
     let edit_line: CodexRolloutLine = serde_json::from_str(lines[2]).unwrap();
+    let edit_output_line: CodexRolloutLine = serde_json::from_str(lines[3]).unwrap();
     match &edit_line.item {
         CodexRolloutItem::FunctionCall { payload } => {
-            // FunctionCall only has name, arguments, call_id
-            // No output field in Codex FunctionCall
             assert!(!payload.name.is_empty());
             assert!(!payload.arguments.is_empty());
             assert!(!payload.call_id.is_empty());
         }
         _ => panic!("Expected FunctionCall"),
+    }
+    match &edit_output_line.item {
+        CodexRolloutItem::FunctionCallOutput { payload } => {
+            assert_eq!(payload.output, "Edit applied");
+        }
+        _ => panic!("Expected FunctionCallOutput"),
     }
 }
 
@@ -907,9 +959,10 @@ fn e2e_codex_terminal_command_to_local_shell_call() {
     let content_str = content.as_str().unwrap();
     let lines: Vec<&str> = content_str.lines().collect();
 
-    // Line 6 should be local_shell_call for "git status" terminal command
+    // Line 7 should be local_shell_call for "git status" terminal command.
+    // The Read function call now includes a paired function_call_output line.
     let terminal_line: CodexRolloutLine =
-        serde_json::from_str(lines[6]).expect("Failed to parse terminal command line");
+        serde_json::from_str(lines[7]).expect("Failed to parse terminal command line");
 
     match &terminal_line.item {
         CodexRolloutItem::LocalShellCall { payload } => {
@@ -1390,6 +1443,16 @@ fn e2e_codex_jsonl_round_trip() {
                 CodexRolloutItem::FunctionCall { payload: p2 },
             ) => {
                 assert_eq!(p1.name, p2.name, "FunctionCall name mismatch at line {}", i);
+            }
+            (
+                CodexRolloutItem::FunctionCallOutput { payload: p1 },
+                CodexRolloutItem::FunctionCallOutput { payload: p2 },
+            ) => {
+                assert_eq!(
+                    p1.output, p2.output,
+                    "FunctionCallOutput output mismatch at line {}",
+                    i
+                );
             }
             (
                 CodexRolloutItem::EventMsg { payload: p1 },

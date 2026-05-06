@@ -140,13 +140,19 @@ impl CodexSessionWatcher {
                 tool_use_event.raw_json = Some(json_line.to_string());
                 events.push(tool_use_event);
 
-                // If there's output, also emit a ToolResult event
-                if let Some(output) = &payload.output {
+                // Terminal `local_shell_call` entries are complete once their
+                // status is terminal. Codex may omit `output` for successful
+                // file edits or quiet shell commands, but consumers still need
+                // the matching ToolResult to close the tool call.
+                if payload.output.is_some()
+                    || payload.status == "completed"
+                    || payload.status == "failed"
+                {
                     let tool_result_event_id = format!("codex-{}", Uuid::new_v4());
                     let is_error = payload.status == "failed";
                     let tool_result = SessionEntryType::ToolResult {
                         tool_id: payload.call_id.clone(),
-                        content: output.clone(),
+                        content: payload.output.clone().unwrap_or_default(),
                         is_error,
                     };
 
@@ -545,6 +551,14 @@ mod tests {
         )
     }
 
+    /// Helper to create a completed Codex local_shell_call entry without output.
+    fn make_completed_shell_call_no_output(command: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2025-01-15T12:00:02.000Z","type":"local_shell_call","payload":{{"call_id":"call_quiet123","status":"completed","action":{{"command":"{}","cwd":"/workspace"}}}}}}"#,
+            command
+        )
+    }
+
     /// Helper to create a Codex local_shell_call entry with failed status.
     fn make_shell_call_failed(command: &str, error_output: &str) -> String {
         format!(
@@ -737,6 +751,55 @@ mod tests {
                 assert_eq!(args.get("status").unwrap(), "in_progress");
             }
             _ => panic!("Expected ToolUse, got {:?}", events[0].entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_completed_shell_call_without_output_emits_tool_result() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_completed_shell_call_no_output("python3 -c 'pass'");
+
+        let events = watcher.parse_entry(200, &json).expect("Should parse");
+
+        assert_eq!(
+            events.len(),
+            2,
+            "completed LocalShellCall without output should close with ToolResult"
+        );
+
+        match &events[0].entry_type {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                assert_eq!(tool_name, "Bash");
+                assert_eq!(tool_id, &Some("call_quiet123".to_string()));
+                assert_eq!(args.get("status").unwrap(), "completed");
+            }
+            _ => panic!(
+                "Expected ToolUse as first event, got {:?}",
+                events[0].entry_type
+            ),
+        }
+
+        match &events[1].entry_type {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_id, "call_quiet123");
+                assert!(
+                    content.is_empty(),
+                    "quiet completed calls should preserve empty output"
+                );
+                assert!(!is_error, "completed status should not be an error");
+            }
+            _ => panic!(
+                "Expected ToolResult as second event, got {:?}",
+                events[1].entry_type
+            ),
         }
     }
 
