@@ -8,33 +8,148 @@
 //! region monitoring API to detect snapshot counter changes and verify that `▶`
 //! indicators appear at the expected gutter positions.
 
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 use tui_testing::TestedTerminalProgram;
 
-/// Resolve the path to the `mock-session-viewer` binary.
-fn mock_viewer_binary() -> String {
-    let target_dir = std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
-        let crate_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let workspace_root = crate_dir
-            .parent()
-            .and_then(|p| p.parent())
-            .expect("failed to locate workspace root from CARGO_MANIFEST_DIR");
-        workspace_root.join("target").to_string_lossy().to_string()
-    });
-    format!("{}/debug/mock-session-viewer", target_dir)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WorkspaceBinary {
+    package: &'static str,
+    bin: &'static str,
 }
 
-/// Check whether the mock-session-viewer binary exists; panic with a helpful
-/// message if not.
-fn require_binary() -> String {
-    let path = mock_viewer_binary();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BinaryResolutionPlan {
+    UsePath(PathBuf),
+    BuildWorkspace(WorkspaceBinary),
+}
+
+const MOCK_SESSION_VIEWER: WorkspaceBinary = WorkspaceBinary {
+    package: "mock-session-viewer",
+    bin: "mock-session-viewer",
+};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .find(|path| path.join("Justfile").exists() && path.join("Cargo.toml").exists())
+        .expect("tui-testing must live under the workspace root")
+        .to_path_buf()
+}
+
+fn target_dir_from_env(cargo_target_dir: Option<OsString>, workspace_root: &Path) -> PathBuf {
+    cargo_target_dir
+        .map(PathBuf::from)
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                workspace_root.join(path)
+            }
+        })
+        .unwrap_or_else(|| workspace_root.join("target"))
+}
+
+fn target_dir() -> PathBuf {
+    target_dir_from_env(std::env::var_os("CARGO_TARGET_DIR"), &workspace_root())
+}
+
+fn executable_file_name(name: &str) -> String {
+    if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_string()
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o111 != 0
+    }
+
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn target_binary_path(binary: WorkspaceBinary) -> PathBuf {
+    target_dir().join("debug").join(executable_file_name(binary.bin))
+}
+
+fn find_target_binary(binary: WorkspaceBinary) -> Option<PathBuf> {
+    let path = target_binary_path(binary);
+    is_executable_file(&path).then_some(path)
+}
+
+fn resolution_plan<F>(target_lookup: F) -> BinaryResolutionPlan
+where
+    F: FnOnce(WorkspaceBinary) -> Option<PathBuf>,
+{
+    target_lookup(MOCK_SESSION_VIEWER)
+        .map(BinaryResolutionPlan::UsePath)
+        .unwrap_or(BinaryResolutionPlan::BuildWorkspace(MOCK_SESSION_VIEWER))
+}
+
+/// Resolve the path to the `mock-session-viewer` binary.
+///
+/// Package-scoped `cargo nextest run -p tui-testing` does not build sibling
+/// workspace packages. Build this repo-owned test helper on demand so these
+/// tests remain self-contained when run outside the full-suite prebuild path.
+fn mock_viewer_binary() -> PathBuf {
+    match resolution_plan(find_target_binary) {
+        BinaryResolutionPlan::UsePath(path) => path,
+        BinaryResolutionPlan::BuildWorkspace(binary) => {
+            build_workspace_binary(binary);
+            let path = target_binary_path(binary);
+            assert!(
+                is_executable_file(&path),
+                "cargo build completed but required binary `{}` was not found at {}",
+                binary.bin,
+                path.display()
+            );
+            path
+        }
+    }
+}
+
+fn build_workspace_binary(binary: WorkspaceBinary) {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let args = ["build", "-p", binary.package, "--bin", binary.bin];
+    let output = Command::new(&cargo)
+        .args(args)
+        .current_dir(workspace_root())
+        .output()
+        .unwrap_or_else(|err| {
+            panic!(
+                "failed to run `{} {}` for required test binary `{}`: {err}",
+                PathBuf::from(&cargo).display(),
+                args.join(" "),
+                binary.bin
+            )
+        });
+
     assert!(
-        std::path::Path::new(&path).exists(),
-        "mock-session-viewer binary not found at {}. \
-         Build it with `cargo build -p mock-session-viewer` first.",
-        path,
+        output.status.success(),
+        "failed to build required test binary `{}` with `{} {}` (status: {})\nstdout:\n{}\nstderr:\n{}",
+        binary.bin,
+        PathBuf::from(&cargo).display(),
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
-    path
 }
 
 /// Create a pre-configured builder for the mock session viewer.
@@ -42,13 +157,41 @@ fn require_binary() -> String {
 /// Sets `AH_TUI_MINIMAL_TERMINAL=1` so the program avoids kitty keyboard
 /// enhancement flags that basic PTYs (expectrl) don't support.
 fn viewer_builder(width: u16, height: u16, snapshot_interval_ms: u64) -> TestedTerminalProgram {
-    let bin = require_binary();
-    TestedTerminalProgram::new(&bin)
+    let bin = mock_viewer_binary();
+    TestedTerminalProgram::new(bin.to_string_lossy().as_ref())
         .width(width)
         .height(height)
         .arg("--snapshot-interval")
         .arg(snapshot_interval_ms.to_string())
         .env("AH_TUI_MINIMAL_TERMINAL", "1")
+}
+
+#[test]
+fn missing_mock_viewer_binary_plans_workspace_build() {
+    assert_eq!(
+        resolution_plan(|_| None),
+        BinaryResolutionPlan::BuildWorkspace(MOCK_SESSION_VIEWER),
+        "package-scoped tui-testing runs must build the repo-owned mock viewer instead of requiring a manual prebuild"
+    );
+}
+
+#[test]
+fn existing_mock_viewer_binary_is_reused() {
+    let target_path = PathBuf::from("/workspace/target/debug/mock-session-viewer");
+
+    assert_eq!(
+        resolution_plan(|_| Some(target_path.clone())),
+        BinaryResolutionPlan::UsePath(target_path),
+        "an already-built mock viewer should be reused to keep full-suite runs fast"
+    );
+}
+
+#[test]
+fn relative_cargo_target_dir_is_resolved_from_workspace_root() {
+    assert_eq!(
+        target_dir_from_env(Some(OsString::from("target-alt")), Path::new("/workspace")),
+        PathBuf::from("/workspace/target-alt")
+    );
 }
 
 /// Verify that `wait_for_text` detects the initial "Snapshots: 0" status bar
