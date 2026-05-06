@@ -9,9 +9,11 @@
 //! indicators appear at the expected gutter positions.
 
 use std::ffi::OsString;
+use std::fs::File;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tui_testing::TestedTerminalProgram;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,26 @@ fn viewer_builder(width: u16, height: u16, snapshot_interval_ms: u64) -> TestedT
         .env("AH_TUI_MINIMAL_TERMINAL", "1")
 }
 
+fn create_test_log(test_name: &str) -> (File, PathBuf) {
+    let mut dir = std::env::temp_dir();
+    let user = std::env::var("USER").unwrap_or_else(|_| "unknown".to_string());
+    dir.push(format!("tui_testing_logs_{user}"));
+    std::fs::create_dir_all(&dir).expect("create tui-testing log directory");
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after UNIX_EPOCH")
+        .as_nanos();
+    dir.push(format!(
+        "{}_{}_{}.log",
+        test_name,
+        std::process::id(),
+        unique
+    ));
+    let file = File::create(&dir).expect("create test log file");
+    (file, dir)
+}
+
 #[test]
 fn missing_mock_viewer_binary_plans_workspace_build() {
     assert_eq!(
@@ -220,6 +242,59 @@ async fn initial_render_shows_snapshot_counter() {
     // Clean exit
     runner.send_control('c').await.ok();
     tokio::time::sleep(Duration::from_millis(500)).await;
+}
+
+/// Regression coverage for live TUI snapshot tests: after a PTY has rendered
+/// once, the child may stay alive and produce no output while the test waits
+/// for a later state transition. The drain path must return on idle instead
+/// of performing a second EOF probe that can block until the nextest timeout.
+#[tokio::test]
+async fn drain_output_returns_after_idle_while_child_remains_alive() -> anyhow::Result<()> {
+    let (mut log, log_path) =
+        create_test_log("drain_output_returns_after_idle_while_child_remains_alive");
+
+    let mut runner = TestedTerminalProgram::new("/bin/sh")
+        .arg("-c")
+        .arg("printf ready; sleep 5")
+        .width(40)
+        .height(8)
+        .spawn()
+        .await?;
+
+    runner.wait_for_text("ready", Duration::from_secs(5)).await?;
+
+    let started = std::time::Instant::now();
+    let drained = tokio::time::timeout(Duration::from_secs(1), runner.drain_output(50))
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!(
+                "drain_output did not return while child was idle; test log available at {}",
+                log_path.display()
+            )
+        })??;
+    let elapsed = started.elapsed();
+
+    writeln!(
+        log,
+        "drained={drained}, elapsed_ms={}, child_alive={}",
+        elapsed.as_millis(),
+        runner.child_is_alive()
+    )?;
+
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "drain_output should return after its idle window, elapsed {:?}; test log available at {}",
+        elapsed,
+        log_path.display()
+    );
+    assert!(
+        runner.child_is_alive(),
+        "child should still be alive during the idle drain; test log available at {}",
+        log_path.display()
+    );
+
+    runner.send_control('c').await.ok();
+    Ok(())
 }
 
 /// Verify that `wait_for_region_change` detects the status bar updating from

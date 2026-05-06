@@ -1507,32 +1507,16 @@ impl TestHarness {
         let mut dialog_dismissed = false;
         let mut pty_closed = false;
         loop {
-            let bytes = match tokio::time::timeout(
-                Duration::from_millis(200),
-                self.recorder.read_and_parse(),
-            )
-            .await
-            {
-                Ok(Ok(n)) => n,
-                Ok(Err(_)) => {
+            let bytes = match self.recorder.drain_output(50).await {
+                Ok(n) => n,
+                Err(err) => {
+                    eprintln!("wait_for_status_bar: PTY read failed: {err:#}");
                     pty_closed = true;
                     0
                 }
-                Err(_) => 0,
             };
-            if bytes == 0 {
-                // Check if PTY is actually closed (EOF/error on direct read)
-                match tokio::time::timeout(
-                    Duration::from_millis(100),
-                    self.recorder.read_and_parse(),
-                )
-                .await
-                {
-                    Ok(Err(_)) | Ok(Ok(0)) => {
-                        pty_closed = true;
-                    }
-                    _ => {}
-                }
+            if bytes == 0 && !self.recorder.child_is_alive() {
+                pty_closed = true;
             }
             let screen = self.recorder.screen_text();
 
@@ -1703,9 +1687,7 @@ impl TestHarness {
     async fn pump_output_for(&mut self, duration: Duration) {
         let deadline = Instant::now() + duration;
         while Instant::now() < deadline {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(100), self.recorder.read_and_parse())
-                    .await;
+            let _ = self.recorder.drain_output(25).await;
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
@@ -1725,12 +1707,12 @@ impl TestHarness {
         insta::assert_snapshot!(name, normalized);
     }
 
-    /// Poll for snapshot counter changes until the PTY closes or timeout.
+    /// Poll for snapshot counter changes until the requested count is stable,
+    /// the PTY closes, or the timeout expires.
     ///
     /// This is resilient to agents exiting quickly: it captures golden
     /// screenshots each time the snapshot counter increments, and if the
-    /// PTY closes (I/O error or repeated zero-byte reads), it checks the
-    /// last known screen state.
+    /// PTY closes, it checks the last known screen state.
     ///
     /// Returns `(max_snapshot_count, last_screen, pty_closed)`.
     async fn poll_for_snapshots(
@@ -1746,65 +1728,27 @@ impl TestHarness {
         let mut last_screen = self.recorder.screen_text();
         let mut pty_closed = false;
         let mut reached_stop_count_at: Option<Instant> = None;
-        // Track consecutive zero-byte drains to detect PTY closure.
-        let mut consecutive_empty_drains: usize = 0;
-        const MAX_EMPTY_DRAINS_BEFORE_CLOSED: usize = 240; // ~120s at 500ms drain
 
         let agent_name = self.agent_name.clone();
 
         loop {
-            let bytes = match tokio::time::timeout(
-                Duration::from_millis(200),
-                self.recorder.read_and_parse(),
-            )
-            .await
-            {
-                Ok(Ok(n)) => n,
-                Ok(Err(_)) => {
+            let bytes = match self.recorder.drain_output(50).await {
+                Ok(n) => n,
+                Err(err) => {
+                    eprintln!("PTY read failed while polling snapshots: {err:#}");
                     pty_closed = true;
                     0
                 }
-                Err(_) => 0,
             };
 
-            if bytes == 0 {
-                consecutive_empty_drains += 1;
-                // Also try a direct read to check for I/O errors (EOF)
-                match tokio::time::timeout(
-                    Duration::from_millis(100),
-                    self.recorder.read_and_parse(),
-                )
-                .await
-                {
-                    Ok(Err(_)) | Ok(Ok(0)) => {
-                        // I/O error or EOF -- PTY is definitely closed
-                        pty_closed = true;
-                        let screen = self.recorder.screen_text();
-                        if !screen.is_empty() {
-                            last_screen = screen;
-                        }
-                        eprintln!("PTY closed detected via read error/EOF");
-                        break;
-                    }
-                    Ok(Ok(_n)) => {
-                        // Got some data after all -- reset counter
-                        consecutive_empty_drains = 0;
-                    }
-                    Err(_) => {
-                        // Timeout -- no data available yet, that's normal
-                    }
+            if bytes == 0 && !self.recorder.child_is_alive() {
+                pty_closed = true;
+                let screen = self.recorder.screen_text();
+                if !screen.is_empty() {
+                    last_screen = screen;
                 }
-
-                if consecutive_empty_drains >= MAX_EMPTY_DRAINS_BEFORE_CLOSED {
-                    eprintln!(
-                        "No PTY output for {} consecutive drains, assuming closed",
-                        consecutive_empty_drains
-                    );
-                    pty_closed = true;
-                    break;
-                }
-            } else {
-                consecutive_empty_drains = 0;
+                eprintln!("PTY child exited while polling snapshots");
+                break;
             }
 
             let screen = self.recorder.screen_text();
@@ -3171,7 +3115,7 @@ fn claude_config() -> AgentTestConfig {
         capture_initial_screen: false,
         capture_after_screens: false,
         capture_after_screen_counts: None,
-        stop_after_expected_snapshots: false,
+        stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 2_000,
         initial_recorder_input: Some(InitialRecorderInput::ChildPty {
             text: CLAUDE_SNAPSHOT_TEST_PROMPT,
@@ -3725,7 +3669,7 @@ fn qwen_tui_config() -> AgentTestConfig {
         capture_initial_screen: false,
         capture_after_screens: false,
         capture_after_screen_counts: None,
-        stop_after_expected_snapshots: false,
+        stop_after_expected_snapshots: true,
         settle_after_expected_snapshots_ms: 10_000,
         initial_recorder_input: None,
         shim_trace_validation: Some(ShimTraceValidation::ToolResult),
@@ -5203,22 +5147,24 @@ async fn snapshot_indicator_gutter_line_correspondence() -> anyhow::Result<()> {
         );
     }
 
-    // Poll for at least one snapshot. Use the resilient polling approach
-    // that handles PTY closure gracefully.
+    // Poll until the regular Claude milestone count is visible. Claude's
+    // interactive TUI intentionally stays open at the prompt after the mocked
+    // scenario completes, so the test must not wait for process exit.
+    let expected_min_snapshots = claude_config().expected_min_snapshots;
     let (max_count, last_screen, _pty_closed) = h
         .poll_for_snapshots(
             Duration::from_secs(90),
-            None,
+            Some(expected_min_snapshots),
             Duration::from_secs(2),
             false,
             None,
         )
         .await;
 
-    if max_count == 0 {
+    if max_count < expected_min_snapshots {
         h.shutdown().await;
         anyhow::bail!(
-            "No snapshots were recorded during the Claude gutter correspondence session.\nLast screen:\n{}",
+            "Expected at least {expected_min_snapshots} snapshots during the Claude gutter correspondence session, observed {max_count}.\nLast screen:\n{}",
             screen_prefix(&last_screen, 2000)
         );
     }

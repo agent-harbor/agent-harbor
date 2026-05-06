@@ -117,6 +117,10 @@ impl TuiTestRunner {
         bail!("tui-testing runner is currently supported only on Unix platforms")
     }
 
+    pub fn child_is_alive(&mut self) -> bool {
+        false
+    }
+
     pub async fn drain_output(&mut self, _idle_ms: u64) -> Result<usize> {
         bail!("tui-testing runner is currently supported only on Unix platforms")
     }

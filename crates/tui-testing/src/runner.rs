@@ -455,6 +455,13 @@ impl TuiTestRunner {
         Ok(n)
     }
 
+    /// Return whether the spawned child process is still alive.
+    pub fn child_is_alive(&mut self) -> bool {
+        use expectrl::process::Healthcheck;
+
+        self.session.is_alive().unwrap_or(false)
+    }
+
     /// Drain all currently-buffered PTY output into the vt100 parser.
     ///
     /// A single [`read_and_parse`] call reads at most one kernel buffer chunk
