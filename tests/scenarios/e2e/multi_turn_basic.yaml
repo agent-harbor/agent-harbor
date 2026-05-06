@@ -8,6 +8,8 @@ acp:
   capabilities:
     loadSession: true
 timeline:
+  - sessionStart:
+      sessionId: 'e2e-multi-turn-1'
   # Turn 1: Create a file
   - userInputs:
       - relativeTime: 0
@@ -15,12 +17,6 @@ timeline:
         expectedResponse:
           sessionId: 'e2e-multi-turn-1'
           stopReason: end_turn
-  - sessionStart:
-      sessionId: 'e2e-multi-turn-1'
-  - llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: 'I will create the file test.txt for you.'
   - agentToolUse:
       toolName: writeFile
       toolCallId: write-test-1
@@ -41,10 +37,6 @@ timeline:
         expectedResponse:
           sessionId: 'e2e-multi-turn-1'
           stopReason: end_turn
-  - llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: 'Let me read the file for you.'
   - agentFileReads:
       files:
         - path: 'test.txt'

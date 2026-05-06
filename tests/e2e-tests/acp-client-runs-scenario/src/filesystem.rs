@@ -6,10 +6,10 @@
 //! Implements file read/write operations for the test harness, with support for
 //! validation against scenario expectations.
 
-use ah_scenario_format::{FileReadSpec, TimelineEvent};
+use ah_scenario_format::{AgentEditsData, FileReadSpec, TimelineEvent};
 use anyhow::{Context, Result, bail};
 use serde_yaml::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
@@ -48,30 +48,61 @@ impl FilesystemManager {
     /// storing the expected content for each file path. When the agent requests
     /// to read a file, the manager will return the corresponding expected content.
     pub fn register_expected_files(&mut self, timeline: &[TimelineEvent]) {
+        let mut scenario_written_files = HashSet::new();
+
         for event in timeline {
-            if let TimelineEvent::AgentFileReads {
-                agent_file_reads, ..
-            } = event
-            {
-                for file_spec in &agent_file_reads.files {
-                    let path = match self.resolve_path(Path::new(&file_spec.path)) {
-                        Ok(path) => path,
-                        Err(e) => {
-                            warn!(
-                                "Failed to resolve expected file path '{}': {}",
-                                file_spec.path, e
+            match event {
+                TimelineEvent::AgentFileReads {
+                    agent_file_reads, ..
+                } => {
+                    for file_spec in &agent_file_reads.files {
+                        let path = match self.resolve_path(Path::new(&file_spec.path)) {
+                            Ok(path) => path,
+                            Err(e) => {
+                                warn!(
+                                    "Failed to resolve expected file path '{}': {}",
+                                    file_spec.path, e
+                                );
+                                continue;
+                            }
+                        };
+                        if scenario_written_files.contains(&path) {
+                            debug!(
+                                "Skipping materialized read fixture for scenario-written file: {}",
+                                path.display()
                             );
                             continue;
                         }
-                    };
-                    let content = self.extract_expected_content(file_spec);
-                    debug!(
-                        "Registering expected file: {} ({} bytes)",
-                        path.display(),
-                        content.len()
-                    );
-                    self.expected_files.insert(path, content);
+
+                        let content = self.extract_expected_content(file_spec);
+                        debug!(
+                            "Registering expected file: {} ({} bytes)",
+                            path.display(),
+                            content.len()
+                        );
+                        self.expected_files.insert(path, content);
+                    }
                 }
+                TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                    if !tool_status_is_failure(agent_tool_use.status.as_deref()) {
+                        if let Some(path) = scenario_file_write_path(
+                            &agent_tool_use.tool_name,
+                            &agent_tool_use.args,
+                        ) {
+                            if let Ok(full_path) = self.resolve_path(Path::new(path)) {
+                                scenario_written_files.insert(full_path);
+                            }
+                        }
+                    }
+                }
+                TimelineEvent::AgentEdits { agent_edits, .. } => {
+                    for path in agent_edit_paths(agent_edits) {
+                        if let Ok(full_path) = self.resolve_path(Path::new(path)) {
+                            scenario_written_files.insert(full_path);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -288,6 +319,43 @@ impl FilesystemManager {
     }
 }
 
+fn tool_status_is_failure(status: Option<&str>) -> bool {
+    matches!(
+        status.unwrap_or("ok").to_ascii_lowercase().as_str(),
+        "error" | "failed" | "failure"
+    )
+}
+
+fn scenario_file_write_path<'a>(
+    tool_name: &str,
+    args: &'a HashMap<String, serde_yaml::Value>,
+) -> Option<&'a str> {
+    let normalized = normalize_tool_name(tool_name);
+    let path_keys: &[&str] = match normalized.as_str() {
+        "writefile" | "write" | "editfile" | "edit" => &["path", "file_path"],
+        _ => return None,
+    };
+
+    path_keys.iter().find_map(|key| args.get(*key)?.as_str())
+}
+
+fn agent_edit_paths(agent_edits: &AgentEditsData) -> Vec<&str> {
+    match agent_edits {
+        AgentEditsData::Extended(edits) => {
+            edits.files.iter().map(|file| file.path.as_str()).collect()
+        }
+        AgentEditsData::Simple(edit) => vec![edit.path.as_str()],
+    }
+}
+
+fn normalize_tool_name(tool_name: &str) -> String {
+    tool_name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +389,51 @@ timeline:
 
         let materialized = tokio::fs::read_to_string(temp_dir.path().join("config.json")).await?;
         assert_eq!(materialized, r#"{"key": "value"}"#);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_materialize_expected_files_skips_files_created_by_prior_tool() -> Result<()> {
+        let temp_dir = tempfile::TempDir::new()?;
+        let scenario: ah_scenario_format::Scenario = serde_yaml::from_str(
+            r#"
+name: materialize_expected_files_does_not_mask_tool_writes
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "create file"
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: write-test
+      args:
+        file_path: "test.txt"
+        content: "Hello World"
+      status: ok
+  - userInputs:
+      - relativeTime: 1000
+        input: "read file"
+  - agentFileReads:
+      files:
+        - path: "test.txt"
+          expectedContent: "Hello World"
+        - path: "seeded.txt"
+          expectedContent: "Seeded"
+"#,
+        )?;
+        let plain_events: Vec<TimelineEvent> =
+            scenario.timeline.iter().map(|t| t.event.clone()).collect();
+        let mut fs_mgr = FilesystemManager::new(temp_dir.path());
+
+        fs_mgr.register_expected_files(&plain_events);
+        fs_mgr.materialize_expected_files().await?;
+
+        assert!(
+            !temp_dir.path().join("test.txt").exists(),
+            "read fixtures must not pre-create files the scenario writes first"
+        );
+        let materialized = tokio::fs::read_to_string(temp_dir.path().join("seeded.txt")).await?;
+        assert_eq!(materialized, "Seeded");
 
         Ok(())
     }

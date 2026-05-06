@@ -51,12 +51,6 @@ timeline:
           sessionId: 'e2e-mode-session-001'
           stopReason: end_turn
 
-  # Agent responds with code (operating in code mode)
-  - llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: 'I will create a fibonacci function for you.'
-
   - agentToolUse:
       toolName: writeFile
       toolCallId: write-fib-1

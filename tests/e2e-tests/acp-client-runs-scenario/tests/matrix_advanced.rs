@@ -22,7 +22,7 @@
 //!
 //! The matrix tests run the same scenario file against multiple agent types,
 //! automatically handling:
-//! - Agent availability checks (skip if not installed)
+//! - Agent availability checks (fail if a configured agent is unavailable)
 //! - Agent-specific configuration (auth requirements, API styles, etc.)
 //! - Result aggregation (passed, failed, skipped)
 //!
@@ -57,10 +57,11 @@
 //! with either spec-compliant behavior or documented quirks.
 
 use acp_client_runs_scenario::{
-    agent_types::AgentType, matrix_runner::run_matrix_test, test_template::run_agent_scenario_test,
+    agent_types::AgentType,
+    matrix_runner::{ensure_matrix_results_all_passed, run_matrix_test},
+    test_template::run_agent_scenario_test,
 };
 use anyhow::Result;
-use ci_skip_tracker::skip_in_ci_result;
 use std::path::PathBuf;
 use tracing::info;
 
@@ -141,15 +142,15 @@ fn scenarios_dir() -> PathBuf {
 ///
 /// # Expected Behavior
 ///
-/// - **If no agents available**: Test passes but reports all skipped
-/// - **If some agents available**: Test passes if those agents pass, reports others as skipped
+/// - **If any configured agent is unavailable**: Test fails and reports the skip
+/// - **If all configured agents are available**: Test passes only when they pass
 /// - **If agent fails**: Test fails and reports which agent(s) failed
 ///
 /// # Test Assertions
 ///
 /// The test asserts:
 /// 1. All agents were processed (passed + failed + skipped == total agents)
-/// 2. At least one agent passed OR all were skipped (graceful degradation)
+/// 2. Every configured agent passed
 /// 3. Individual agent failures are reported clearly
 /// Tests file edit operations using Edit tool across all agents.
 #[tokio::test(flavor = "multi_thread")]
@@ -165,9 +166,7 @@ async fn matrix_file_edits() -> Result<()> {
     );
     info!("Scenario file: {}", scenario_file.display());
 
-    // Define agent matrix - test across all supported agent types
-    // The matrix runner will automatically skip agents that aren't available
-    //
+    // Define agent matrix - test across all supported agent types.
     // Note: Goose is excluded from tests with tool calls because the proxy's
     // handling of Goose tool calls is incomplete and causes hangs.
     let agents: Vec<AgentType> = vec![AgentType::OpenCode, AgentType::Codex, AgentType::ClaudeCode];
@@ -180,7 +179,7 @@ async fn matrix_file_edits() -> Result<()> {
 
     // Run the matrix test
     // For each agent, the test function will:
-    // 1. Check availability (skip if not found)
+    // 1. Check availability (record a skip if not found; strict assertion fails below)
     // 2. Spawn proxy and agent
     // 3. Run scenario test
     // 4. Cleanup processes
@@ -231,37 +230,7 @@ async fn matrix_file_edits() -> Result<()> {
         }
     }
 
-    // Verify we processed all agents
-    assert_eq!(
-        results.total_count(),
-        agents.len(),
-        "Should have processed all {} agents",
-        agents.len()
-    );
-
-    // Test passes if either:
-    // 1. At least one agent passed (some agents available and working)
-    // 2. All agents were skipped (no agents available - graceful degradation)
-    //
-    // The intention is that if no agents are available, the test should pass
-    // but log that all were skipped. This is important for CI environments
-    // where agents might not be installed.
-    if results.has_failures() {
-        // If there are failures, fail the test
-        anyhow::bail!(
-            "Matrix test failed: {} agent(s) failed, {} passed, {} skipped",
-            results.failed.len(),
-            results.passed.len(),
-            results.skipped.len()
-        );
-    }
-
-    // Test passes if we either have passes or all were skipped
-    assert!(
-        results.has_passes() || (!results.has_passes() && results.skipped.len() == agents.len()),
-        "Expected at least one agent to pass, or all agents to be skipped. Got: {}",
-        results.summary()
-    );
+    ensure_matrix_results_all_passed(&results, &agents)?;
 
     info!("Matrix test completed successfully!");
     Ok(())
@@ -303,8 +272,8 @@ async fn matrix_file_edits() -> Result<()> {
 ///
 /// # Expected Behavior
 ///
-/// - **If no agents available**: Test passes but reports all skipped
-/// - **If some agents available**: Test passes if those agents pass, reports others as skipped
+/// - **If any configured agent is unavailable**: Test fails and reports the skip
+/// - **If all configured agents are available**: Test passes only when they pass
 /// - **If agent fails**: Test fails and reports which agent(s) failed
 /// Tests permission request flow across all agents.
 #[tokio::test(flavor = "multi_thread")]
@@ -373,29 +342,7 @@ async fn matrix_permissions() -> Result<()> {
         }
     }
 
-    // Verify we processed all agents
-    assert_eq!(
-        results.total_count(),
-        agents.len(),
-        "Should have processed all {} agents",
-        agents.len()
-    );
-
-    // Test passes if either we have passes or all were skipped
-    if results.has_failures() {
-        anyhow::bail!(
-            "Matrix test failed: {} agent(s) failed, {} passed, {} skipped",
-            results.failed.len(),
-            results.passed.len(),
-            results.skipped.len()
-        );
-    }
-
-    assert!(
-        results.has_passes() || (!results.has_passes() && results.skipped.len() == agents.len()),
-        "Expected at least one agent to pass, or all agents to be skipped. Got: {}",
-        results.summary()
-    );
+    ensure_matrix_results_all_passed(&results, &agents)?;
 
     info!("Matrix test completed successfully!");
     Ok(())
@@ -436,13 +383,12 @@ async fn matrix_permissions() -> Result<()> {
 ///
 /// # Expected Behavior
 ///
-/// - **If no agents available**: Test passes but reports all skipped
-/// - **If some agents available**: Test passes if those agents pass, reports others as skipped
+/// - **If any configured agent is unavailable**: Test fails and reports the skip
+/// - **If all configured agents are available**: Test passes only when they pass
 /// - **If agent fails**: Test fails and reports which agent(s) failed
 /// Tests session cancellation with agent-aware stop reasons.
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_cancellation() -> Result<()> {
-    skip_in_ci_result!("Cancellation scenario hangs under CI resource constraints");
     init_logging();
     info!("Test: matrix_cancellation");
     // Get scenario file for cancellation operations
@@ -504,29 +450,7 @@ async fn matrix_cancellation() -> Result<()> {
         }
     }
 
-    // Verify we processed all agents
-    assert_eq!(
-        results.total_count(),
-        agents.len(),
-        "Should have processed all {} agents",
-        agents.len()
-    );
-
-    // Test passes if either we have passes or all were skipped
-    if results.has_failures() {
-        anyhow::bail!(
-            "Matrix test failed: {} agent(s) failed, {} passed, {} skipped",
-            results.failed.len(),
-            results.passed.len(),
-            results.skipped.len()
-        );
-    }
-
-    assert!(
-        results.has_passes() || (!results.has_passes() && results.skipped.len() == agents.len()),
-        "Expected at least one agent to pass, or all agents to be skipped. Got: {}",
-        results.summary()
-    );
+    ensure_matrix_results_all_passed(&results, &agents)?;
 
     info!("Matrix test completed successfully!");
     Ok(())
@@ -568,8 +492,8 @@ async fn matrix_cancellation() -> Result<()> {
 ///
 /// # Expected Behavior
 ///
-/// - **If no agents available**: Test passes but reports all skipped
-/// - **If some agents available**: Test passes if those agents pass, reports others as skipped
+/// - **If any configured agent is unavailable**: Test fails and reports the skip
+/// - **If all configured agents are available**: Test passes only when they pass
 /// - **If agent fails**: Test fails and reports which agent(s) failed
 /// Tests mode change via session/set_mode across all agents.
 #[tokio::test(flavor = "multi_thread")]
@@ -635,29 +559,7 @@ async fn matrix_mode_change() -> Result<()> {
         }
     }
 
-    // Verify we processed all agents
-    assert_eq!(
-        results.total_count(),
-        agents.len(),
-        "Should have processed all {} agents",
-        agents.len()
-    );
-
-    // Test passes if either we have passes or all were skipped
-    if results.has_failures() {
-        anyhow::bail!(
-            "Matrix test failed: {} agent(s) failed, {} passed, {} skipped",
-            results.failed.len(),
-            results.passed.len(),
-            results.skipped.len()
-        );
-    }
-
-    assert!(
-        results.has_passes() || (!results.has_passes() && results.skipped.len() == agents.len()),
-        "Expected at least one agent to pass, or all agents to be skipped. Got: {}",
-        results.summary()
-    );
+    ensure_matrix_results_all_passed(&results, &agents)?;
 
     info!("Matrix test completed successfully!");
     Ok(())

@@ -176,12 +176,11 @@ CARGO_BUILD_JOBS := if os_family() == "windows" { "-j 1" } else { "" }
 # Use --build-jobs to serialise compilation while keeping tests concurrent.
 NEXTEST_BUILD_JOBS := if os_family() == "windows" { "--build-jobs 1" } else { "" }
 
-# Reduce debug info on Windows to lower LLVM memory usage.
-# Full debug info (level 2) causes rustc to OOM on large crates like
-# acp-client-runs-scenario and ah-tui. Disabling debug info entirely
-# (level 0) prevents OOM while still allowing tests to run.
-# On other platforms, use the default (level 2).
-CARGO_DEBUG_ENV := if os_family() == "windows" { "CARGO_PROFILE_DEV_DEBUG=0" } else { "CARGO_PROFILE_DEV_DEBUG=2" }
+# Reduce debug info in test builds to lower linker memory and disk usage.
+# Full debug info (level 2) makes large test binaries several GiB larger and
+# exhausts disk on full-suite runs. Tests do not depend on DWARF debug info, so
+# default to level 0 while allowing developers to override it when debugging.
+CARGO_DEBUG_ENV := env('AH_CARGO_DEBUG_ENV', 'CARGO_PROFILE_DEV_DEBUG=0')
 
 CARGO_BUILD_RUST_TEST_BINARIES_PLATFORM := if os_family() == "windows" { CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS } else { CARGO_BUILD_RUST_TEST_BINARIES }
 RUST_TEST_EXCLUDES_PLATFORM := if os_family() == "windows" { RUST_TEST_EXCLUDES_WINDOWS } else if os() == "macos" { RUST_TEST_EXCLUDES_MACOS } else { RUST_TEST_EXCLUDES_LINUX }
@@ -1046,7 +1045,7 @@ test-rust-single *args: clean-ci-skipped-tests build-rust-test-binaries
 
 # Run tests for a single package (avoids `--workspace` enumeration overhead).
 test-rust-package pkg *args: clean-ci-skipped-tests
-    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" cargo nextest run -p {{pkg}} --profile single {{args}}'
+    "{{root-dir}}/scripts/run-test-suite.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p {{pkg}} --profile single {{args}}'
 
 # Run TUI in-process harness tests (fast, parallelizable)
 # Exercises the render→hit-test→click cycle via DashboardTestHarness

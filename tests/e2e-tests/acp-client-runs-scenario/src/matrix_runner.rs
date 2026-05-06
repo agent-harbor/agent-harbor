@@ -11,8 +11,9 @@
 //!
 //! The matrix runner follows a test matrix pattern:
 //! - Each test scenario can run against multiple agent types
-//! - Agents that don't support required features are automatically skipped
-//! - Results are aggregated across all agents (passed, failed, skipped)
+//! - Unavailable or incompatible agents are recorded as skips
+//! - Results are aggregated across all agents (passed, failed, skipped) so
+//!   callers can decide whether skips are acceptable for that matrix
 //!
 //! # Example
 //!
@@ -30,15 +31,15 @@
 //!     Ok(())
 //! }).await;
 //!
-//! // Check results
-//! assert!(!results.passed.is_empty(), "Some agents should pass");
+//! // Strict matrix tests can require every configured agent to pass.
+//! acp_client_runs_scenario::matrix_runner::ensure_matrix_results_all_passed(&results, &agents)?;
 //! # Ok(())
 //! # }
 //! ```
 
 use crate::agent_launcher::AgentLauncher;
 use crate::agent_types::AgentType;
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 use tracing::{debug, info, warn};
@@ -240,6 +241,49 @@ where
     results
 }
 
+/// Assert that every configured matrix agent executed and passed.
+///
+/// Matrix tests use explicit agent lists. A missing binary or scenario
+/// incompatibility for one of those configured agents is a test failure, not a
+/// successful reduced matrix.
+pub fn ensure_matrix_results_all_passed(
+    results: &MatrixTestResults,
+    agents: &[AgentType],
+) -> Result<()> {
+    ensure!(
+        results.total_count() == agents.len(),
+        "matrix processed {} agent(s), expected {}",
+        results.total_count(),
+        agents.len()
+    );
+
+    if results.has_failures() {
+        bail!(
+            "matrix test failed: {} agent(s) failed, {} passed, {} skipped: {:?}",
+            results.failed.len(),
+            results.passed.len(),
+            results.skipped.len(),
+            results.failed
+        );
+    }
+
+    if results.has_skips() {
+        bail!(
+            "matrix test skipped {} configured agent(s): {:?}",
+            results.skipped.len(),
+            results.skipped
+        );
+    }
+
+    ensure!(
+        results.passed.len() == agents.len(),
+        "matrix should pass every configured agent; got {}",
+        results.summary()
+    );
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -293,6 +337,33 @@ mod tests {
         assert_eq!(results.skipped.len(), 2);
         assert!(results.has_skips());
         assert_eq!(results.skipped[0].1, SkipReason::AgentNotAvailable);
+    }
+
+    /// Verifies strict matrix assertions reject reduced coverage from skips.
+    #[test]
+    fn test_ensure_matrix_results_all_passed_rejects_skips() {
+        let agents = [AgentType::OpenCode, AgentType::Codex];
+        let mut results = MatrixTestResults::new();
+        results.record_pass(AgentType::OpenCode);
+        results.record_skip(AgentType::Codex, SkipReason::AgentNotAvailable);
+
+        let err = ensure_matrix_results_all_passed(&results, &agents)
+            .expect_err("configured agent skips must fail strict matrix assertions");
+        assert!(
+            err.to_string().contains("skipped"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Verifies strict matrix assertions accept complete coverage.
+    #[test]
+    fn test_ensure_matrix_results_all_passed_accepts_complete_matrix() {
+        let agents = [AgentType::OpenCode, AgentType::Codex];
+        let mut results = MatrixTestResults::new();
+        results.record_pass(AgentType::OpenCode);
+        results.record_pass(AgentType::Codex);
+
+        ensure_matrix_results_all_passed(&results, &agents).expect("all configured agents passed");
     }
 
     /// Tests summary() includes passed, failed, and skipped counts.

@@ -60,7 +60,7 @@ timeline:
       toolName: runCmd
       toolCallId: delete-temp-1
       args:
-        command: 'rm -rf temp/*.tmp'
+        command: 'mkdir -p temp && find temp -maxdepth 1 -type f -name "*.tmp" -delete'
         description: 'Delete temporary files'
       result: 'Successfully deleted 5 temporary files'
       status: ok

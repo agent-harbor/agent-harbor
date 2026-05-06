@@ -17,10 +17,6 @@ timeline:
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
-  - llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: 'I will create a preferences file with your favorite color.'
   - agentToolUse:
       toolName: writeFile
       toolCallId: write-prefs-1
@@ -41,10 +37,6 @@ timeline:
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
-  - llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: 'I will create a math file with the answer.'
   - agentToolUse:
       toolName: writeFile
       toolCallId: write-math-1
@@ -65,10 +57,6 @@ timeline:
         expectedResponse:
           sessionId: 'e2e-multi-turn-context'
           stopReason: end_turn
-  - llmResponse:
-      - assistant:
-          - relativeTime: 100
-            content: 'Let me check the preferences file.'
   - agentFileReads:
       files:
         - path: 'preferences.txt'

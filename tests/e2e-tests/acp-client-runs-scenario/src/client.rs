@@ -153,6 +153,34 @@ impl acp::Client for TestAcpClient {
             );
         }
 
+        // Track initial tool call events. Some ACP agents report file tools as
+        // a ToolCall plus direct fs/read_text_file or fs/write_text_file client
+        // requests without a terminal ToolCallUpdate.
+        if let agent_client_protocol_schema::SessionUpdate::ToolCall(call) = &args.update {
+            debug!(
+                "Tool call detected: session_id={}, tool_call_id={}, status={:?}",
+                args.session_id, call.id.0, call.status
+            );
+
+            ctx.tool_call_updates.push(crate::ToolCallUpdateRecord {
+                session_id: args.session_id.0.to_string(),
+                tool_call_id: call.id.0.to_string(),
+                status: Some(call.status),
+                title: Some(call.title.clone()),
+                kind: Some(call.kind),
+                has_content: !call.content.is_empty(),
+                has_locations: !call.locations.is_empty(),
+                has_raw_input: call.raw_input.is_some(),
+                has_raw_output: call.raw_output.is_some(),
+                timestamp: std::time::Instant::now(),
+            });
+
+            debug!(
+                "Recorded tool call event (total: {})",
+                ctx.tool_call_updates.len()
+            );
+        }
+
         // Track tool call update events
         if let agent_client_protocol_schema::SessionUpdate::ToolCallUpdate(update) = &args.update {
             debug!(
@@ -345,7 +373,7 @@ impl acp::Client for TestAcpClient {
             args.limit
         );
 
-        let ctx = self.context.lock().await;
+        let mut ctx = self.context.lock().await;
 
         // Read file using the filesystem manager
         // The manager will use scenario expectations if available, or read from disk
@@ -359,6 +387,7 @@ impl acp::Client for TestAcpClient {
             })?;
 
         debug!("File read successful: {} bytes", content.len());
+        ctx.record_file_operation("read", &args.path);
 
         Ok(acp::ReadTextFileResponse {
             content,

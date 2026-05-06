@@ -47,7 +47,9 @@ use crate::port_allocator::allocate_port;
 use crate::{TestConfig, TestContext};
 use agent_client_protocol as acp;
 use agent_client_protocol::Agent;
-use ah_scenario_format::{ResponseElement, Scenario, TimelineEvent};
+use ah_scenario_format::{
+    ResponseElement, Scenario, TimelineEvent, extract_prompt_from_input_content,
+};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 use std::path::Path;
@@ -56,7 +58,7 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tracing::info;
+use tracing::{info, warn};
 
 /// Generic test template that works for any agent + scenario combination
 ///
@@ -244,46 +246,46 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                 .context("Failed to set writable session mode")?;
             }
 
-            // 9. Execute scenario - extract and send the initial prompt from the scenario
-            // The scenario's effective_initial_prompt() method returns the first user input
-            // from the timeline, which is what the proxy expects to receive
-            let ctx = context.lock().await;
-            let prompt_text = ctx
-                .scenario
-                .effective_initial_prompt()
-                .unwrap_or_else(|| "Say hello".to_string());
-            drop(ctx); // Release lock before async operation
+            // 9. Execute every user turn from the scenario. A multi-turn
+            // scenario is only meaningful if each `userInputs` block drives an
+            // ACP `session/prompt` request on the same session.
+            let turns = {
+                let ctx = context.lock().await;
+                scenario_turns(&ctx.scenario)
+            };
 
-            info!("Sending prompt from scenario: {}", prompt_text);
-            let prompt_response = tokio::time::timeout(
-                std::time::Duration::from_secs(120),
-                connection.prompt(acp::PromptRequest {
-                    session_id: session_id.clone(),
-                    prompt: vec![acp::ContentBlock::Text(acp::TextContent {
-                        text: prompt_text,
-                        annotations: None,
-                        meta: None,
-                    })],
-                    meta: None,
-                }),
-            )
-            .await
-            .context("Prompt timed out after 120s")?
-            .context("Prompt failed")?;
+            for (turn_idx, turn) in turns.iter().enumerate() {
+                let update_start = {
+                    let ctx = context.lock().await;
+                    ctx.tool_call_updates.len()
+                };
 
-            info!(
-                "Prompt response received: stop_reason={:?}",
-                prompt_response.stop_reason
-            );
+                info!(
+                    "Sending prompt turn {}/{} from scenario: {}",
+                    turn_idx + 1,
+                    turns.len(),
+                    turn.prompt
+                );
 
-            let ctx = context.lock().await;
-            assert_prompt_response_matches_scenario(
-                agent_type,
-                &ctx.scenario,
-                prompt_response.stop_reason,
-            )?;
-            assert_scenario_tool_execution(&ctx)?;
-            assert_scenario_file_effects(&ctx).context("Scenario file-effect assertions failed")?;
+                let prompt_response = send_prompt_turn(&connection, &session_id, turn)
+                    .await
+                    .with_context(|| format!("Prompt turn {} failed", turn_idx + 1))?;
+
+                info!(
+                    "Prompt turn {}/{} response received: stop_reason={:?}",
+                    turn_idx + 1,
+                    turns.len(),
+                    prompt_response.stop_reason
+                );
+
+                let ctx = context.lock().await;
+                assert_prompt_response_matches_turn(agent_type, turn, prompt_response.stop_reason)?;
+                let expected_tools =
+                    expected_tool_uses_for_turn(&ctx.scenario, turn.timeline_index);
+                assert_scenario_tool_execution_for_expected(&ctx, &expected_tools, update_start)?;
+                assert_scenario_file_effects_for_expected(&ctx, &expected_tools)
+                    .context("Scenario file-effect assertions failed")?;
+            }
 
             info!("Test completed successfully for agent {:?}", agent_type);
             Ok::<(), anyhow::Error>(())
@@ -292,6 +294,9 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
 
     // 10. Cleanup
     info!("Cleaning up...");
+    if let Err(err) = agent.kill().await {
+        warn!("Failed to kill agent PID {}: {}", agent.pid(), err);
+    }
     orchestrator.cleanup().await.context("Failed to cleanup orchestrator")?;
 
     // Return the test result
@@ -306,12 +311,62 @@ struct ExpectedToolUse {
     args: std::collections::HashMap<String, serde_yaml::Value>,
 }
 
-fn assert_prompt_response_matches_scenario(
+#[derive(Debug, Clone)]
+struct ScenarioTurn {
+    timeline_index: usize,
+    prompt: String,
+    expected_stop_reason: Option<acp::StopReason>,
+    cancel_session: bool,
+}
+
+async fn send_prompt_turn(
+    connection: &impl acp::Agent,
+    session_id: &acp::SessionId,
+    turn: &ScenarioTurn,
+) -> Result<acp::PromptResponse> {
+    let prompt_request = acp::PromptRequest {
+        session_id: session_id.clone(),
+        prompt: vec![acp::ContentBlock::Text(acp::TextContent {
+            text: turn.prompt.clone(),
+            annotations: None,
+            meta: None,
+        })],
+        meta: None,
+    };
+
+    let prompt_future = connection.prompt(prompt_request);
+    tokio::pin!(prompt_future);
+
+    if turn.cancel_session {
+        tokio::select! {
+            response = &mut prompt_future => {
+                return response.context("Prompt failed before cancellation could be sent");
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+
+        info!("Sending session/cancel for prompt turn: {}", turn.prompt);
+        connection
+            .cancel(acp::CancelNotification {
+                session_id: session_id.clone(),
+                meta: None,
+            })
+            .await
+            .context("session/cancel failed")?;
+    }
+
+    tokio::time::timeout(Duration::from_secs(120), prompt_future)
+        .await
+        .context("Prompt timed out after 120s")?
+        .context("Prompt failed")
+}
+
+fn assert_prompt_response_matches_turn(
     agent_type: AgentType,
-    scenario: &Scenario,
+    turn: &ScenarioTurn,
     actual: acp::StopReason,
 ) -> Result<()> {
-    let Some(expected) = expected_prompt_stop_reason(scenario) else {
+    let Some(expected) = turn.expected_stop_reason else {
         anyhow::ensure!(
             actual == acp::StopReason::EndTurn,
             "Prompt stop reason mismatch for {:?}: expected EndTurn by default, got {:?}",
@@ -324,18 +379,12 @@ fn assert_prompt_response_matches_scenario(
     assert_stop_reason_for_agent(actual, expected, agent_type)
 }
 
+#[cfg(test)]
 fn expected_prompt_stop_reason(scenario: &Scenario) -> Option<acp::StopReason> {
-    let idx = first_prompt_user_inputs_index(scenario)?;
-    let TimelineEvent::UserInputs { user_inputs } = &scenario.timeline[idx].event else {
-        return None;
-    };
-    user_inputs.iter().find_map(|input| {
-        input
-            .expected_response
-            .as_ref()
-            .and_then(|expected| expected.stop_reason.as_deref())
-            .and_then(parse_stop_reason)
-    })
+    scenario_turns(scenario)
+        .into_iter()
+        .next()
+        .and_then(|turn| turn.expected_stop_reason)
 }
 
 fn parse_stop_reason(value: &str) -> Option<acp::StopReason> {
@@ -355,9 +404,30 @@ fn parse_stop_reason(value: &str) -> Option<acp::StopReason> {
     }
 }
 
+#[cfg(test)]
 fn expected_tool_uses(scenario: &Scenario) -> Vec<ExpectedToolUse> {
+    let Some(turn) = scenario_turns(scenario).into_iter().next() else {
+        return Vec::new();
+    };
+    expected_tool_uses_for_turn(scenario, turn.timeline_index)
+}
+
+fn expected_tool_uses_for_scenario(scenario: &Scenario) -> Vec<ExpectedToolUse> {
     let mut tools = Vec::new();
-    let start_idx = first_prompt_user_inputs_index(scenario).map(|idx| idx + 1).unwrap_or(0);
+
+    for tagged in &scenario.timeline {
+        collect_expected_tool_uses_from_event(&tagged.event, &mut tools);
+    }
+
+    tools
+}
+
+fn expected_tool_uses_for_turn(
+    scenario: &Scenario,
+    user_inputs_idx: usize,
+) -> Vec<ExpectedToolUse> {
+    let mut tools = Vec::new();
+    let start_idx = user_inputs_idx.saturating_add(1);
 
     for tagged in scenario.timeline.iter().skip(start_idx) {
         if matches!(&tagged.event, TimelineEvent::UserInputs { .. }) {
@@ -369,30 +439,58 @@ fn expected_tool_uses(scenario: &Scenario) -> Vec<ExpectedToolUse> {
     tools
 }
 
-fn first_prompt_user_inputs_index(scenario: &Scenario) -> Option<usize> {
-    let mut first_any = None;
-    let mut first_after_session_start = None;
-    let mut after_session_start = false;
+fn scenario_turns(scenario: &Scenario) -> Vec<ScenarioTurn> {
+    let mut turns = Vec::new();
 
     for (idx, tagged) in scenario.timeline.iter().enumerate() {
+        let TimelineEvent::UserInputs { user_inputs } = &tagged.event else {
+            continue;
+        };
+
+        for input in user_inputs {
+            let Some(prompt) =
+                extract_prompt_from_input_content(&input.input).filter(|p| !p.trim().is_empty())
+            else {
+                continue;
+            };
+            let expected_stop_reason = input
+                .expected_response
+                .as_ref()
+                .and_then(|expected| expected.stop_reason.as_deref())
+                .and_then(parse_stop_reason);
+            turns.push(ScenarioTurn {
+                timeline_index: idx,
+                prompt,
+                expected_stop_reason,
+                cancel_session: turn_has_cancel_before_next_user_input(scenario, idx),
+            });
+        }
+    }
+
+    if turns.is_empty() {
+        if let Some(prompt) = scenario.effective_initial_prompt() {
+            turns.push(ScenarioTurn {
+                timeline_index: 0,
+                prompt,
+                expected_stop_reason: None,
+                cancel_session: false,
+            });
+        }
+    }
+
+    turns
+}
+
+fn turn_has_cancel_before_next_user_input(scenario: &Scenario, user_inputs_idx: usize) -> bool {
+    for tagged in scenario.timeline.iter().skip(user_inputs_idx + 1) {
         match &tagged.event {
-            TimelineEvent::SessionStart { .. } => {
-                after_session_start = true;
-                first_after_session_start = None;
-            }
-            TimelineEvent::UserInputs { .. } => {
-                if first_any.is_none() {
-                    first_any = Some(idx);
-                }
-                if after_session_start && first_after_session_start.is_none() {
-                    first_after_session_start = Some(idx);
-                }
-            }
+            TimelineEvent::UserInputs { .. } => return false,
+            TimelineEvent::UserCancelSession { .. } => return true,
             _ => {}
         }
     }
 
-    first_after_session_start.or(first_any)
+    false
 }
 
 fn collect_expected_tool_uses_from_event(event: &TimelineEvent, tools: &mut Vec<ExpectedToolUse>) {
@@ -421,14 +519,28 @@ fn collect_expected_tool_uses_from_event(event: &TimelineEvent, tools: &mut Vec<
     }
 }
 
+#[cfg(test)]
 fn assert_scenario_tool_execution(ctx: &TestContext) -> Result<()> {
     let expected_tools = expected_tool_uses(&ctx.scenario);
+    assert_scenario_tool_execution_for_expected(ctx, &expected_tools, 0)
+}
+
+fn assert_scenario_tool_execution_for_expected(
+    ctx: &TestContext,
+    expected_tools: &[ExpectedToolUse],
+    update_start: usize,
+) -> Result<()> {
     if expected_tools.is_empty() {
         return Ok(());
     }
 
+    let observed_updates = ctx.tool_call_updates.iter().skip(update_start).collect::<Vec<_>>();
+
     anyhow::ensure!(
-        !ctx.tool_call_updates.is_empty(),
+        !observed_updates.is_empty()
+            || expected_tools
+                .iter()
+                .any(|expected| expected_file_tool_state_matches(ctx, expected)),
         "Scenario expected {} tool call(s), but the agent emitted no ACP tool call updates",
         expected_tools.len()
     );
@@ -439,7 +551,7 @@ fn assert_scenario_tool_execution(ctx: &TestContext) -> Result<()> {
         .filter_map(|tool| tool.tool_call_id.as_deref())
         .collect();
 
-    for update in &ctx.tool_call_updates {
+    for update in &observed_updates {
         if update.status == Some(agent_client_protocol_schema::ToolCallStatus::Failed)
             && !expected_failure_ids.contains(update.tool_call_id.as_str())
         {
@@ -451,11 +563,18 @@ fn assert_scenario_tool_execution(ctx: &TestContext) -> Result<()> {
         }
     }
 
-    for expected in &expected_tools {
+    for expected in expected_tools {
         let Some(tool_call_id) = expected.tool_call_id.as_deref() else {
             continue;
         };
-        let updates = ctx.tool_call_updates_for(tool_call_id);
+        let updates = observed_updates
+            .iter()
+            .copied()
+            .filter(|update| update.tool_call_id == tool_call_id)
+            .collect::<Vec<_>>();
+        if updates.is_empty() && expected_file_tool_state_matches(ctx, expected) {
+            continue;
+        }
         anyhow::ensure!(
             !updates.is_empty(),
             "Expected scenario tool `{}` with toolCallId `{}` was not executed by the agent",
@@ -470,7 +589,8 @@ fn assert_scenario_tool_execution(ctx: &TestContext) -> Result<()> {
         };
 
         anyhow::ensure!(
-            updates.iter().any(|update| update.status == Some(expected_terminal_status)),
+            updates.iter().any(|update| update.status == Some(expected_terminal_status))
+                || expected_file_tool_state_matches(ctx, expected),
             "Expected scenario tool `{}` with toolCallId `{}` to reach {:?}; observed statuses: {:?}",
             expected.tool_name,
             tool_call_id,
@@ -482,6 +602,56 @@ fn assert_scenario_tool_execution(ctx: &TestContext) -> Result<()> {
     Ok(())
 }
 
+fn expected_file_tool_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
+    if expected_status_is_failure(&expected.status) {
+        return false;
+    }
+
+    match normalize_tool_name(&expected.tool_name).as_str() {
+        "readfile" | "read" => expected_file_read_observed(ctx, expected),
+        "writefile" | "write" => expected_write_file_state_matches(ctx, expected),
+        "editfile" | "edit" => expected_edit_file_state_matches(ctx, expected),
+        _ => false,
+    }
+}
+
+fn expected_file_read_observed(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
+    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+        return false;
+    };
+    let full_path = ctx.config.working_directory.join(path);
+    ctx.file_operations
+        .iter()
+        .any(|operation| operation.operation == "read" && operation.path == full_path)
+}
+
+fn expected_write_file_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
+    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+        return false;
+    };
+    let Some(content) = first_string_arg(&expected.args, &["text", "content"]) else {
+        return false;
+    };
+    let full_path = ctx.config.working_directory.join(path);
+    std::fs::read_to_string(full_path).is_ok_and(|actual| actual == content)
+}
+
+fn expected_edit_file_state_matches(ctx: &TestContext, expected: &ExpectedToolUse) -> bool {
+    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+        return false;
+    };
+    let Some(old_string) = first_string_arg(&expected.args, &["old_string", "old_str"]) else {
+        return false;
+    };
+    let Some(new_string) = first_string_arg(&expected.args, &["new_string", "new_str"]) else {
+        return false;
+    };
+    let full_path = ctx.config.working_directory.join(path);
+    std::fs::read_to_string(full_path).is_ok_and(|actual| {
+        actual.contains(new_string) && (old_string == new_string || !actual.contains(old_string))
+    })
+}
+
 fn expected_status_is_failure(status: &str) -> bool {
     matches!(
         status.to_ascii_lowercase().as_str(),
@@ -489,15 +659,24 @@ fn expected_status_is_failure(status: &str) -> bool {
     )
 }
 
+#[cfg(test)]
 fn assert_scenario_file_effects(ctx: &TestContext) -> Result<()> {
-    for expected in expected_tool_uses(&ctx.scenario) {
+    let expected_tools = expected_tool_uses(&ctx.scenario);
+    assert_scenario_file_effects_for_expected(ctx, &expected_tools)
+}
+
+fn assert_scenario_file_effects_for_expected(
+    ctx: &TestContext,
+    expected_tools: &[ExpectedToolUse],
+) -> Result<()> {
+    for expected in expected_tools {
         if expected_status_is_failure(&expected.status) {
             continue;
         }
 
         match expected.tool_name.as_str() {
-            "writeFile" | "write_file" => assert_write_file_effect(ctx, &expected)?,
-            "editFile" | "edit_file" => assert_edit_file_effect(ctx, &expected)?,
+            "writeFile" | "write_file" => assert_write_file_effect(ctx, expected)?,
+            "editFile" | "edit_file" => assert_edit_file_effect(ctx, expected)?,
             _ => {}
         }
     }
@@ -626,13 +805,48 @@ async fn set_writable_session_mode_if_needed(
 }
 
 fn scenario_requires_writable_workspace(scenario: &Scenario) -> bool {
-    expected_tool_uses(scenario).into_iter().any(|expected| {
-        !expected_status_is_failure(expected.status.as_str())
-            && matches!(
-                expected.tool_name.as_str(),
-                "writeFile" | "write_file" | "editFile" | "edit_file"
-            )
-    })
+    expected_tool_uses_for_scenario(scenario)
+        .iter()
+        .any(expected_tool_requires_writable_workspace)
+}
+
+fn expected_tool_requires_writable_workspace(expected: &ExpectedToolUse) -> bool {
+    !expected_status_is_failure(expected.status.as_str())
+        && tool_can_write_or_execute_in_workspace(&expected.tool_name)
+}
+
+fn tool_can_write_or_execute_in_workspace(tool_name: &str) -> bool {
+    let normalized = normalize_tool_name(tool_name);
+    matches!(
+        normalized.as_str(),
+        "write"
+            | "writefile"
+            | "edit"
+            | "editfile"
+            | "bash"
+            | "shell"
+            | "terminal"
+            | "exec"
+            | "execute"
+            | "command"
+            | "runcmd"
+            | "runcommand"
+            | "executecommand"
+    ) || normalized.ends_with("writefile")
+        || normalized.ends_with("editfile")
+        || normalized.ends_with("bash")
+        || normalized.ends_with("shell")
+        || normalized.ends_with("runcmd")
+        || normalized.ends_with("runcommand")
+        || normalized.ends_with("executecommand")
+}
+
+fn normalize_tool_name(tool_name: &str) -> String {
+    tool_name
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .map(|ch| ch.to_ascii_lowercase())
+        .collect()
 }
 
 /// Authenticate an agent based on its type
@@ -843,6 +1057,23 @@ mod tests {
     }
 
     #[test]
+    fn test_scenario_tool_execution_accepts_file_effect_without_update() {
+        let scenario = edit_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let file_path = temp_dir.path().join("hello.py");
+        std::fs::write(&file_path, "print(\"Hello, Agent!\")").expect("write fixture");
+        let config = TestConfig::new("edit.yaml").with_working_directory(temp_dir.path());
+        let ctx = TestContext::new(scenario, config);
+
+        assert_scenario_tool_execution(&ctx)
+            .expect("file-side-effect proof should satisfy file tool execution");
+        write_test_log(
+            "scenario_tool_execution_accepts_file_effect_without_update",
+            "file tools may be proven by their side effect when the agent omits terminal ToolCallUpdate events",
+        );
+    }
+
+    #[test]
     fn test_scenario_requires_writable_workspace_for_successful_file_edits() {
         let scenario = edit_scenario();
         write_test_log(
@@ -858,6 +1089,100 @@ mod tests {
             agent_tool_use.status = Some("error".to_string());
         }
         assert!(!scenario_requires_writable_workspace(&failing_edit));
+    }
+
+    #[test]
+    fn test_scenario_requires_writable_workspace_for_successful_run_commands_any_turn() {
+        let scenario: Scenario = serde_yaml::from_str(
+            r#"
+name: run_command_second_turn_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "first"
+  - agentToolUse:
+      toolName: readFile
+      toolCallId: first-read
+      args:
+        path: "config.json"
+      status: ok
+  - userInputs:
+      - relativeTime: 1000
+        input: "second"
+  - agentPermissionRequest:
+      sessionId: "session"
+      title: "Run command"
+      message: "Allow command?"
+      options:
+        - id: allow_once
+          label: "Allow Once"
+          kind: allow_once
+      decision:
+        outcome: selected
+        optionId: allow_once
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: second-run
+      args:
+        command: "mkdir -p temp && find temp -maxdepth 1 -type f -delete"
+      status: ok
+"#,
+        )
+        .expect("parse scenario");
+
+        write_test_log(
+            "scenario_requires_writable_workspace_for_successful_run_commands_any_turn",
+            "successful runCmd after a later user turn should require writable mode",
+        );
+        assert!(scenario_requires_writable_workspace(&scenario));
+
+        let mut failing_command = scenario;
+        if let TimelineEvent::AgentToolUse { agent_tool_use, .. } =
+            &mut failing_command.timeline[4].event
+        {
+            agent_tool_use.status = Some("failed".to_string());
+        }
+        assert!(!scenario_requires_writable_workspace(&failing_command));
+    }
+
+    #[test]
+    fn test_workspace_writable_tool_classifier_normalizes_common_variants() {
+        write_test_log(
+            "workspace_writable_tool_classifier_normalizes_common_variants",
+            "classifier should identify write-capable and execution-capable tool names",
+        );
+
+        for tool_name in [
+            "writeFile",
+            "write_file",
+            "Edit",
+            "developer__write_file",
+            "runCmd",
+            "run_cmd",
+            "Bash",
+            "shell",
+            "developer__shell",
+        ] {
+            assert!(
+                tool_can_write_or_execute_in_workspace(tool_name),
+                "{tool_name} should require writable mode"
+            );
+        }
+
+        for tool_name in [
+            "readFile",
+            "read_file",
+            "Read",
+            "grep",
+            "Glob",
+            "listDir",
+            "developer__read_file",
+        ] {
+            assert!(
+                !tool_can_write_or_execute_in_workspace(tool_name),
+                "{tool_name} should not require writable mode"
+            );
+        }
     }
 
     #[test]
@@ -901,6 +1226,55 @@ timeline:
             expected_prompt_stop_reason(&scenario),
             Some(acp::StopReason::EndTurn)
         );
+    }
+
+    #[test]
+    fn test_scenario_turns_extract_all_user_turns() {
+        let scenario: Scenario = serde_yaml::from_str(
+            r#"
+name: multi_turn_contract
+timeline:
+  - sessionStart:
+      sessionId: "session"
+  - userInputs:
+      - relativeTime: 0
+        input: "first"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: first-tool
+      args:
+        command: "pwd"
+      status: ok
+  - userInputs:
+      - relativeTime: 1000
+        input: "second"
+        expectedResponse:
+          stopReason: cancelled
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "working"
+  - userCancelSession: true
+"#,
+        )
+        .expect("parse scenario");
+
+        let turns = scenario_turns(&scenario);
+        write_test_log(
+            "scenario_turns_extract_all_user_turns",
+            &format!("{turns:?}"),
+        );
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0].prompt, "first");
+        assert!(!turns[0].cancel_session);
+        assert_eq!(turns[1].prompt, "second");
+        assert_eq!(
+            turns[1].expected_stop_reason,
+            Some(acp::StopReason::Cancelled)
+        );
+        assert!(turns[1].cancel_session);
     }
 
     fn edit_scenario() -> Scenario {

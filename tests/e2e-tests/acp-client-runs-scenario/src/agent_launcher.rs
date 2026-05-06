@@ -11,6 +11,7 @@
 use crate::agent_handle::AgentHandle;
 use crate::agent_types::AgentType;
 use crate::config_gen;
+use crate::workspace_binaries;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -43,9 +44,21 @@ impl AgentLauncher {
     /// `true` if the agent binary is available, `false` otherwise
     pub fn is_agent_available(&self, agent_type: AgentType) -> bool {
         agent_type.resolve_binary().is_some()
+            || agent_type
+                .binary_names()
+                .iter()
+                .any(|name| workspace_binaries::workspace_binary_spec(name).is_some())
     }
 
     fn resolve_agent_binary(&self, agent_type: AgentType) -> Result<PathBuf> {
+        for name in agent_type.binary_names() {
+            if workspace_binaries::workspace_binary_spec(name).is_some() {
+                return workspace_binaries::resolve_or_build_binary(name).with_context(|| {
+                    format!("resolve workspace agent binary `{name}` for {agent_type:?}")
+                });
+            }
+        }
+
         agent_type.resolve_binary().with_context(|| {
             format!(
                 "Agent binary not available for {:?}; tried: {}",
@@ -634,9 +647,23 @@ mod tests {
             AgentType::Codex,
             AgentType::ClaudeCode,
             AgentType::Goose,
+            AgentType::MockAgent,
         ] {
             let _available = launcher.is_agent_available(agent_type);
             // Don't assert - just verify the check doesn't panic
         }
+    }
+
+    /// Verifies the repo-owned MockAgent binary is treated as available even
+    /// after a package-scoped test build has not produced target/debug/mock-agent.
+    #[test]
+    fn test_mock_agent_available_from_workspace_binary_spec() {
+        let temp_dir = TempDir::new().unwrap();
+        let launcher = AgentLauncher::new(temp_dir.path());
+
+        assert!(
+            launcher.is_agent_available(AgentType::MockAgent),
+            "MockAgent should be available via the workspace binary resolver"
+        );
     }
 }
