@@ -40,21 +40,23 @@
 
 use crate::agent_launcher::AgentLauncher;
 use crate::agent_types::AgentType;
+use crate::assertions_matrix::assert_stop_reason_for_agent;
 use crate::client::TestAcpClient;
 use crate::orchestrator::TestOrchestrator;
 use crate::port_allocator::allocate_port;
 use crate::{TestConfig, TestContext};
 use agent_client_protocol as acp;
 use agent_client_protocol::Agent;
-use ah_scenario_format::Scenario;
+use ah_scenario_format::{ResponseElement, Scenario, TimelineEvent};
 use anyhow::{Context, Result};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-use tracing::{info, warn};
+use tracing::info;
 
 /// Generic test template that works for any agent + scenario combination
 ///
@@ -230,6 +232,17 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
             set_default_session_model(agent_type, &connection, &session_id)
                 .await
                 .context("Failed to set default session model")?;
+            {
+                let ctx = context.lock().await;
+                set_writable_session_mode_if_needed(
+                    agent_type,
+                    &connection,
+                    &session_id,
+                    &ctx.scenario,
+                )
+                .await
+                .context("Failed to set writable session mode")?;
+            }
 
             // 9. Execute scenario - extract and send the initial prompt from the scenario
             // The scenario's effective_initial_prompt() method returns the first user input
@@ -263,13 +276,14 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
                 prompt_response.stop_reason
             );
 
-            // Verify we got a response
-            if prompt_response.stop_reason != acp::StopReason::EndTurn {
-                warn!(
-                    "Unexpected stop reason: {:?}, expected EndTurn",
-                    prompt_response.stop_reason
-                );
-            }
+            let ctx = context.lock().await;
+            assert_prompt_response_matches_scenario(
+                agent_type,
+                &ctx.scenario,
+                prompt_response.stop_reason,
+            )?;
+            assert_scenario_tool_execution(&ctx)?;
+            assert_scenario_file_effects(&ctx).context("Scenario file-effect assertions failed")?;
 
             info!("Test completed successfully for agent {:?}", agent_type);
             Ok::<(), anyhow::Error>(())
@@ -282,6 +296,272 @@ pub async fn run_agent_scenario_test(agent_type: AgentType, scenario_path: &Path
 
     // Return the test result
     test_result
+}
+
+#[derive(Debug, Clone)]
+struct ExpectedToolUse {
+    tool_name: String,
+    tool_call_id: Option<String>,
+    status: String,
+    args: std::collections::HashMap<String, serde_yaml::Value>,
+}
+
+fn assert_prompt_response_matches_scenario(
+    agent_type: AgentType,
+    scenario: &Scenario,
+    actual: acp::StopReason,
+) -> Result<()> {
+    let Some(expected) = expected_prompt_stop_reason(scenario) else {
+        anyhow::ensure!(
+            actual == acp::StopReason::EndTurn,
+            "Prompt stop reason mismatch for {:?}: expected EndTurn by default, got {:?}",
+            agent_type,
+            actual
+        );
+        return Ok(());
+    };
+
+    assert_stop_reason_for_agent(actual, expected, agent_type)
+}
+
+fn expected_prompt_stop_reason(scenario: &Scenario) -> Option<acp::StopReason> {
+    let idx = first_prompt_user_inputs_index(scenario)?;
+    let TimelineEvent::UserInputs { user_inputs } = &scenario.timeline[idx].event else {
+        return None;
+    };
+    user_inputs.iter().find_map(|input| {
+        input
+            .expected_response
+            .as_ref()
+            .and_then(|expected| expected.stop_reason.as_deref())
+            .and_then(parse_stop_reason)
+    })
+}
+
+fn parse_stop_reason(value: &str) -> Option<acp::StopReason> {
+    match value
+        .chars()
+        .filter(|ch| *ch != '_' && *ch != '-')
+        .collect::<String>()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "endturn" => Some(acp::StopReason::EndTurn),
+        "maxtokens" => Some(acp::StopReason::MaxTokens),
+        "maxturnrequests" => Some(acp::StopReason::MaxTurnRequests),
+        "refusal" => Some(acp::StopReason::Refusal),
+        "cancelled" | "canceled" => Some(acp::StopReason::Cancelled),
+        _ => None,
+    }
+}
+
+fn expected_tool_uses(scenario: &Scenario) -> Vec<ExpectedToolUse> {
+    let mut tools = Vec::new();
+    let start_idx = first_prompt_user_inputs_index(scenario).map(|idx| idx + 1).unwrap_or(0);
+
+    for tagged in scenario.timeline.iter().skip(start_idx) {
+        if matches!(&tagged.event, TimelineEvent::UserInputs { .. }) {
+            break;
+        }
+        collect_expected_tool_uses_from_event(&tagged.event, &mut tools);
+    }
+
+    tools
+}
+
+fn first_prompt_user_inputs_index(scenario: &Scenario) -> Option<usize> {
+    let mut first_any = None;
+    let mut first_after_session_start = None;
+    let mut after_session_start = false;
+
+    for (idx, tagged) in scenario.timeline.iter().enumerate() {
+        match &tagged.event {
+            TimelineEvent::SessionStart { .. } => {
+                after_session_start = true;
+                first_after_session_start = None;
+            }
+            TimelineEvent::UserInputs { .. } => {
+                if first_any.is_none() {
+                    first_any = Some(idx);
+                }
+                if after_session_start && first_after_session_start.is_none() {
+                    first_after_session_start = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    first_after_session_start.or(first_any)
+}
+
+fn collect_expected_tool_uses_from_event(event: &TimelineEvent, tools: &mut Vec<ExpectedToolUse>) {
+    match event {
+        TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+            tools.push(ExpectedToolUse {
+                tool_name: agent_tool_use.tool_name.clone(),
+                tool_call_id: agent_tool_use.tool_call_id.clone(),
+                status: agent_tool_use.status.clone().unwrap_or_else(|| "ok".to_string()),
+                args: agent_tool_use.args.clone(),
+            });
+        }
+        TimelineEvent::LlmResponse { llm_response, .. } => {
+            for element in llm_response {
+                if let ResponseElement::AgentToolUse { agent_tool_use } = element {
+                    tools.push(ExpectedToolUse {
+                        tool_name: agent_tool_use.tool_name.clone(),
+                        tool_call_id: agent_tool_use.tool_call_id.clone(),
+                        status: agent_tool_use.status.clone().unwrap_or_else(|| "ok".to_string()),
+                        args: agent_tool_use.args.clone(),
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assert_scenario_tool_execution(ctx: &TestContext) -> Result<()> {
+    let expected_tools = expected_tool_uses(&ctx.scenario);
+    if expected_tools.is_empty() {
+        return Ok(());
+    }
+
+    anyhow::ensure!(
+        !ctx.tool_call_updates.is_empty(),
+        "Scenario expected {} tool call(s), but the agent emitted no ACP tool call updates",
+        expected_tools.len()
+    );
+
+    let expected_failure_ids: HashSet<&str> = expected_tools
+        .iter()
+        .filter(|tool| expected_status_is_failure(&tool.status))
+        .filter_map(|tool| tool.tool_call_id.as_deref())
+        .collect();
+
+    for update in &ctx.tool_call_updates {
+        if update.status == Some(agent_client_protocol_schema::ToolCallStatus::Failed)
+            && !expected_failure_ids.contains(update.tool_call_id.as_str())
+        {
+            anyhow::bail!(
+                "Agent reported failed or unsupported tool execution for tool_call_id={} title={:?}",
+                update.tool_call_id,
+                update.title
+            );
+        }
+    }
+
+    for expected in &expected_tools {
+        let Some(tool_call_id) = expected.tool_call_id.as_deref() else {
+            continue;
+        };
+        let updates = ctx.tool_call_updates_for(tool_call_id);
+        anyhow::ensure!(
+            !updates.is_empty(),
+            "Expected scenario tool `{}` with toolCallId `{}` was not executed by the agent",
+            expected.tool_name,
+            tool_call_id
+        );
+
+        let expected_terminal_status = if expected_status_is_failure(&expected.status) {
+            agent_client_protocol_schema::ToolCallStatus::Failed
+        } else {
+            agent_client_protocol_schema::ToolCallStatus::Completed
+        };
+
+        anyhow::ensure!(
+            updates.iter().any(|update| update.status == Some(expected_terminal_status)),
+            "Expected scenario tool `{}` with toolCallId `{}` to reach {:?}; observed statuses: {:?}",
+            expected.tool_name,
+            tool_call_id,
+            expected_terminal_status,
+            updates.iter().map(|update| update.status).collect::<Vec<_>>()
+        );
+    }
+
+    Ok(())
+}
+
+fn expected_status_is_failure(status: &str) -> bool {
+    matches!(
+        status.to_ascii_lowercase().as_str(),
+        "error" | "failed" | "failure"
+    )
+}
+
+fn assert_scenario_file_effects(ctx: &TestContext) -> Result<()> {
+    for expected in expected_tool_uses(&ctx.scenario) {
+        if expected_status_is_failure(&expected.status) {
+            continue;
+        }
+
+        match expected.tool_name.as_str() {
+            "writeFile" | "write_file" => assert_write_file_effect(ctx, &expected)?,
+            "editFile" | "edit_file" => assert_edit_file_effect(ctx, &expected)?,
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn assert_write_file_effect(ctx: &TestContext, expected: &ExpectedToolUse) -> Result<()> {
+    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+        return Ok(());
+    };
+    let Some(content) = first_string_arg(&expected.args, &["text", "content"]) else {
+        return Ok(());
+    };
+
+    let full_path = ctx.config.working_directory.join(path);
+    let actual = std::fs::read_to_string(&full_path)
+        .with_context(|| format!("Expected writeFile to create {}", full_path.display()))?;
+    anyhow::ensure!(
+        actual == content,
+        "writeFile content mismatch for {}: expected {:?}, got {:?}",
+        full_path.display(),
+        content,
+        actual
+    );
+    Ok(())
+}
+
+fn assert_edit_file_effect(ctx: &TestContext, expected: &ExpectedToolUse) -> Result<()> {
+    let Some(path) = first_string_arg(&expected.args, &["path", "file_path"]) else {
+        return Ok(());
+    };
+    let Some(old_string) = first_string_arg(&expected.args, &["old_string", "old_str"]) else {
+        return Ok(());
+    };
+    let Some(new_string) = first_string_arg(&expected.args, &["new_string", "new_str"]) else {
+        return Ok(());
+    };
+
+    let full_path = ctx.config.working_directory.join(path);
+    let actual = std::fs::read_to_string(&full_path)
+        .with_context(|| format!("Expected editFile to modify {}", full_path.display()))?;
+    anyhow::ensure!(
+        actual.contains(new_string),
+        "editFile did not apply expected replacement in {}: missing new string {:?}; content was {:?}",
+        full_path.display(),
+        new_string,
+        actual
+    );
+    anyhow::ensure!(
+        old_string == new_string || !actual.contains(old_string),
+        "editFile left the old string in {}: {:?}; content was {:?}",
+        full_path.display(),
+        old_string,
+        actual
+    );
+    Ok(())
+}
+
+fn first_string_arg<'a>(
+    args: &'a std::collections::HashMap<String, serde_yaml::Value>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| args.get(*key)?.as_str())
 }
 
 /// Select the agent's default model for ACP sessions that require explicit
@@ -316,6 +596,43 @@ async fn set_default_session_model(
         agent_type, model_id
     );
     Ok(())
+}
+
+async fn set_writable_session_mode_if_needed(
+    agent_type: AgentType,
+    connection: &impl acp::Agent,
+    session_id: &acp::SessionId,
+    scenario: &Scenario,
+) -> Result<()> {
+    if agent_type != AgentType::Codex || !scenario_requires_writable_workspace(scenario) {
+        return Ok(());
+    }
+
+    info!("Setting writable session mode for Codex: auto");
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        connection.set_session_mode(acp::SetSessionModeRequest {
+            session_id: session_id.clone(),
+            mode_id: acp::SessionModeId(Arc::from("auto")),
+            meta: None,
+        }),
+    )
+    .await
+    .context("session/set_mode timed out after 30s")?
+    .context("session/set_mode failed for Codex")?;
+
+    info!("Writable session mode set for Codex: auto");
+    Ok(())
+}
+
+fn scenario_requires_writable_workspace(scenario: &Scenario) -> bool {
+    expected_tool_uses(scenario).into_iter().any(|expected| {
+        !expected_status_is_failure(expected.status.as_str())
+            && matches!(
+                expected.tool_name.as_str(),
+                "writeFile" | "write_file" | "editFile" | "edit_file"
+            )
+    })
 }
 
 /// Authenticate an agent based on its type
@@ -460,5 +777,184 @@ mod tests {
                 "tool_terminal.yaml should have correct initial prompt"
             );
         }
+    }
+
+    #[test]
+    fn test_scenario_tool_execution_requires_expected_tool_completion() {
+        let scenario = edit_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("edit.yaml").with_working_directory(temp_dir.path());
+        let ctx = TestContext::new(scenario, config);
+
+        let err = assert_scenario_tool_execution(&ctx)
+            .expect_err("missing expected tool completion should fail");
+        write_test_log(
+            "scenario_tool_execution_requires_expected_tool_completion",
+            &format!("{err:#}"),
+        );
+        assert!(
+            err.to_string().contains("no ACP tool call updates"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_scenario_tool_execution_rejects_failed_successful_tool() {
+        let scenario = edit_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let config = TestConfig::new("edit.yaml").with_working_directory(temp_dir.path());
+        let mut ctx = TestContext::new(scenario, config);
+        ctx.tool_call_updates.push(tool_update(
+            "edit-hello-1",
+            agent_client_protocol_schema::ToolCallStatus::Failed,
+        ));
+
+        let err = assert_scenario_tool_execution(&ctx)
+            .expect_err("failed execution for expected successful tool should fail");
+        write_test_log(
+            "scenario_tool_execution_rejects_failed_successful_tool",
+            &format!("{err:#}"),
+        );
+        assert!(
+            err.to_string().contains("failed or unsupported tool execution"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_scenario_file_effects_require_edit_to_modify_file() {
+        let scenario = edit_scenario();
+        let temp_dir = tempfile::TempDir::new().expect("create temp dir");
+        let file_path = temp_dir.path().join("hello.py");
+        std::fs::write(&file_path, "print(\"Hello, World!\")").expect("write fixture");
+        let config = TestConfig::new("edit.yaml").with_working_directory(temp_dir.path());
+        let ctx = TestContext::new(scenario, config);
+
+        let err =
+            assert_scenario_file_effects(&ctx).expect_err("missing edit side effect should fail");
+        write_test_log(
+            "scenario_file_effects_require_edit_to_modify_file",
+            &format!("{err:#}"),
+        );
+        assert!(
+            err.to_string().contains("missing new string"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn test_scenario_requires_writable_workspace_for_successful_file_edits() {
+        let scenario = edit_scenario();
+        write_test_log(
+            "scenario_requires_writable_workspace_for_successful_file_edits",
+            "edit_contract should require writable mode",
+        );
+        assert!(scenario_requires_writable_workspace(&scenario));
+
+        let mut failing_edit = edit_scenario();
+        if let TimelineEvent::AgentToolUse { agent_tool_use, .. } =
+            &mut failing_edit.timeline[1].event
+        {
+            agent_tool_use.status = Some("error".to_string());
+        }
+        assert!(!scenario_requires_writable_workspace(&failing_edit));
+    }
+
+    #[test]
+    fn test_expected_tool_uses_stop_at_next_user_turn() {
+        let scenario: Scenario = serde_yaml::from_str(
+            r#"
+name: multi_turn_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "first"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: first-tool
+      args:
+        command: "pwd"
+      status: ok
+  - userInputs:
+      - relativeTime: 1000
+        input: "second"
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: second-tool
+      args:
+        command: "ls"
+      status: ok
+"#,
+        )
+        .expect("parse scenario");
+
+        let tools = expected_tool_uses(&scenario);
+        write_test_log(
+            "expected_tool_uses_stop_at_next_user_turn",
+            &format!("{tools:?}"),
+        );
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].tool_call_id.as_deref(), Some("first-tool"));
+        assert_eq!(
+            expected_prompt_stop_reason(&scenario),
+            Some(acp::StopReason::EndTurn)
+        );
+    }
+
+    fn edit_scenario() -> Scenario {
+        serde_yaml::from_str(
+            r#"
+name: edit_contract
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "edit hello"
+        expectedResponse:
+          stopReason: end_turn
+  - agentToolUse:
+      toolName: editFile
+      toolCallId: edit-hello-1
+      args:
+        file_path: "hello.py"
+        old_string: "Hello, World!"
+        new_string: "Hello, Agent!"
+      status: ok
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: "done"
+"#,
+        )
+        .expect("parse edit scenario")
+    }
+
+    fn tool_update(
+        id: &str,
+        status: agent_client_protocol_schema::ToolCallStatus,
+    ) -> crate::ToolCallUpdateRecord {
+        crate::ToolCallUpdateRecord {
+            session_id: "session".to_string(),
+            tool_call_id: id.to_string(),
+            status: Some(status),
+            title: Some("editFile".to_string()),
+            kind: None,
+            has_content: false,
+            has_locations: false,
+            has_raw_input: false,
+            has_raw_output: false,
+            timestamp: std::time::Instant::now(),
+        }
+    }
+
+    fn write_test_log(name: &str, content: &str) {
+        let log_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("test_template");
+        std::fs::create_dir_all(&log_dir).expect("create test log dir");
+        let log_path = log_dir.join(format!("{}-{}.log", name, uuid::Uuid::new_v4()));
+        std::fs::write(log_path, content).expect("write test log");
     }
 }

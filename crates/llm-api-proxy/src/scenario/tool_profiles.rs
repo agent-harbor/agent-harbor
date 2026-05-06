@@ -121,6 +121,20 @@ impl ToolProfiles {
         scenario_args: &HashMap<String, serde_yaml::Value>,
         scenario_call_id: Option<&str>,
     ) -> Option<super::ToolCall> {
+        if agent == AgentSoftware::Codex {
+            if let Some(call) =
+                self.map_codex_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
+        if agent == AgentSoftware::Claude {
+            if let Some(call) =
+                self.map_claude_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
         if agent == AgentSoftware::Copilot {
             if let Some(call) =
                 self.map_copilot_tool_call(scenario_event_type, scenario_args, scenario_call_id)
@@ -138,6 +152,13 @@ impl ToolProfiles {
         if agent == AgentSoftware::Qwen {
             if let Some(call) =
                 self.map_qwen_tool_call(scenario_event_type, scenario_args, scenario_call_id)
+            {
+                return Some(call);
+            }
+        }
+        if agent == AgentSoftware::Opencode {
+            if let Some(call) =
+                self.map_opencode_tool_call(scenario_event_type, scenario_args, scenario_call_id)
             {
                 return Some(call);
             }
@@ -212,6 +233,209 @@ impl ToolProfiles {
                 name: mapping.name.clone(),
                 args: mapped_args,
             })
+        }
+    }
+
+    fn map_codex_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "exec_command".to_string(),
+                    args: HashMap::from([
+                        (
+                            "cmd".to_string(),
+                            serde_yaml::Value::String(Self::python_write_file_command(
+                                path, content,
+                            )),
+                        ),
+                        ("login".to_string(), serde_yaml::Value::Bool(false)),
+                    ]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let replace_all = scenario_args
+                    .get("replace_all")
+                    .and_then(serde_yaml::Value::as_bool)
+                    .unwrap_or(false);
+                Some(super::ToolCall {
+                    id,
+                    name: "exec_command".to_string(),
+                    args: HashMap::from([
+                        (
+                            "cmd".to_string(),
+                            serde_yaml::Value::String(Self::python_replace_file_command(
+                                path,
+                                old_string,
+                                new_string,
+                                replace_all,
+                            )),
+                        ),
+                        ("login".to_string(), serde_yaml::Value::Bool(false)),
+                    ]),
+                })
+            }
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let command = if let Some(content) =
+                    Self::first_string_arg(scenario_args, &["content", "text"])
+                {
+                    Self::python_write_file_command(path, content)
+                } else {
+                    Self::file_exists_command(path)
+                };
+                Some(super::ToolCall {
+                    id,
+                    name: "exec_command".to_string(),
+                    args: HashMap::from([
+                        ("cmd".to_string(), serde_yaml::Value::String(command)),
+                        ("login".to_string(), serde_yaml::Value::Bool(false)),
+                    ]),
+                })
+            }
+            "runCmd" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let mut args = HashMap::from([(
+                    "cmd".to_string(),
+                    serde_yaml::Value::String(command.to_string()),
+                )]);
+                if let Some(workdir) = Self::first_string_arg(scenario_args, &["workdir", "cwd"]) {
+                    args.insert(
+                        "workdir".to_string(),
+                        serde_yaml::Value::String(workdir.to_string()),
+                    );
+                }
+                if let Some(value) = scenario_args.get("yield_time_ms") {
+                    args.insert("yield_time_ms".to_string(), value.clone());
+                }
+                if let Some(value) = scenario_args.get("max_output_tokens") {
+                    args.insert("max_output_tokens".to_string(), value.clone());
+                }
+
+                Some(super::ToolCall {
+                    id,
+                    name: "exec_command".to_string(),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn map_claude_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "Read".to_string(),
+                    args: HashMap::from([(
+                        "file_path".to_string(),
+                        serde_yaml::Value::String(path.to_string()),
+                    )]),
+                })
+            }
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "Write".to_string(),
+                    args: HashMap::from([
+                        (
+                            "file_path".to_string(),
+                            serde_yaml::Value::String(path.to_string()),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let mut args = HashMap::from([
+                    (
+                        "file_path".to_string(),
+                        serde_yaml::Value::String(path.to_string()),
+                    ),
+                    (
+                        "old_string".to_string(),
+                        serde_yaml::Value::String(old_string.to_string()),
+                    ),
+                    (
+                        "new_string".to_string(),
+                        serde_yaml::Value::String(new_string.to_string()),
+                    ),
+                ]);
+                if let Some(replace_all) = scenario_args.get("replace_all") {
+                    args.insert("replace_all".to_string(), replace_all.clone());
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "Edit".to_string(),
+                    args,
+                })
+            }
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                if let Some(content) = Self::first_string_arg(scenario_args, &["content", "text"]) {
+                    Some(super::ToolCall {
+                        id,
+                        name: "Write".to_string(),
+                        args: HashMap::from([
+                            (
+                                "file_path".to_string(),
+                                serde_yaml::Value::String(path.to_string()),
+                            ),
+                            (
+                                "content".to_string(),
+                                serde_yaml::Value::String(content.to_string()),
+                            ),
+                        ]),
+                    })
+                } else {
+                    Some(super::ToolCall {
+                        id,
+                        name: "Bash".to_string(),
+                        args: HashMap::from([
+                            (
+                                "command".to_string(),
+                                serde_yaml::Value::String(Self::file_exists_command(
+                                    &self.resolve_workspace_relative_path(path),
+                                )),
+                            ),
+                            (
+                                "description".to_string(),
+                                serde_yaml::Value::String("Verify edited file exists".to_string()),
+                            ),
+                        ]),
+                    })
+                }
+            }
+            _ => None,
         }
     }
 
@@ -471,6 +695,142 @@ impl ToolProfiles {
         }
     }
 
+    fn map_opencode_tool_call(
+        &self,
+        scenario_event_type: &str,
+        scenario_args: &HashMap<String, serde_yaml::Value>,
+        scenario_call_id: Option<&str>,
+    ) -> Option<super::ToolCall> {
+        let id = Self::tool_call_id(scenario_call_id);
+
+        match scenario_event_type {
+            "readFile" | "read_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "read".to_string(),
+                    args: HashMap::from([(
+                        "filePath".to_string(),
+                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                    )]),
+                })
+            }
+            "writeFile" | "write_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let content = Self::first_string_arg(scenario_args, &["content", "text"])?;
+                Some(super::ToolCall {
+                    id,
+                    name: "write".to_string(),
+                    args: HashMap::from([
+                        (
+                            "filePath".to_string(),
+                            serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                        ),
+                        (
+                            "content".to_string(),
+                            serde_yaml::Value::String(content.to_string()),
+                        ),
+                    ]),
+                })
+            }
+            "editFile" | "edit_file" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let old_string = Self::first_string_arg(scenario_args, &["old_string", "old_str"])?;
+                let new_string = Self::first_string_arg(scenario_args, &["new_string", "new_str"])?;
+                let mut args = HashMap::from([
+                    (
+                        "filePath".to_string(),
+                        serde_yaml::Value::String(self.resolve_workspace_relative_path(path)),
+                    ),
+                    (
+                        "oldString".to_string(),
+                        serde_yaml::Value::String(old_string.to_string()),
+                    ),
+                    (
+                        "newString".to_string(),
+                        serde_yaml::Value::String(new_string.to_string()),
+                    ),
+                ]);
+                if let Some(replace_all) = scenario_args.get("replace_all") {
+                    args.insert("replaceAll".to_string(), replace_all.clone());
+                }
+                Some(super::ToolCall {
+                    id,
+                    name: "edit".to_string(),
+                    args,
+                })
+            }
+            "agentEdits" => {
+                let path = Self::first_string_arg(scenario_args, &["path", "file_path"])?;
+                let resolved_path = self.resolve_workspace_relative_path(path);
+                if let Some(content) = Self::first_string_arg(scenario_args, &["content", "text"]) {
+                    Some(super::ToolCall {
+                        id,
+                        name: "write".to_string(),
+                        args: HashMap::from([
+                            (
+                                "filePath".to_string(),
+                                serde_yaml::Value::String(resolved_path),
+                            ),
+                            (
+                                "content".to_string(),
+                                serde_yaml::Value::String(content.to_string()),
+                            ),
+                        ]),
+                    })
+                } else {
+                    Some(super::ToolCall {
+                        id,
+                        name: "bash".to_string(),
+                        args: HashMap::from([
+                            (
+                                "command".to_string(),
+                                serde_yaml::Value::String(Self::file_exists_command(
+                                    &resolved_path,
+                                )),
+                            ),
+                            (
+                                "description".to_string(),
+                                serde_yaml::Value::String("Verify edited file exists".to_string()),
+                            ),
+                        ]),
+                    })
+                }
+            }
+            "runCmd" | "run_command" => {
+                let command = Self::first_string_arg(scenario_args, &["command", "cmd"])?;
+                let description = Self::first_string_arg(scenario_args, &["description"])
+                    .unwrap_or("Run command");
+                let mut args = HashMap::from([
+                    (
+                        "command".to_string(),
+                        serde_yaml::Value::String(command.to_string()),
+                    ),
+                    (
+                        "description".to_string(),
+                        serde_yaml::Value::String(description.to_string()),
+                    ),
+                ]);
+                if let Some(timeout) = scenario_args.get("timeout") {
+                    args.insert("timeout".to_string(), timeout.clone());
+                }
+                if let Some(workdir) = Self::first_string_arg(scenario_args, &["workdir", "cwd"]) {
+                    args.insert(
+                        "workdir".to_string(),
+                        serde_yaml::Value::String(workdir.to_string()),
+                    );
+                }
+
+                Some(super::ToolCall {
+                    id,
+                    name: "bash".to_string(),
+                    args,
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_copilot_native_file_path(&self, path: &str) -> String {
         self.resolve_workspace_relative_path(path)
     }
@@ -497,7 +857,9 @@ impl ToolProfiles {
         } else {
             workspace_root
         };
-        Self::lexically_normalize_path(&absolute_root)
+        std::fs::canonicalize(&absolute_root)
+            .map(|path| Self::lexically_normalize_path(&path))
+            .unwrap_or_else(|_| Self::lexically_normalize_path(&absolute_root))
     }
 
     fn join_workspace_relative_path(workspace_root: &Path, relative_path: &str) -> Option<PathBuf> {
@@ -550,6 +912,70 @@ impl ToolProfiles {
         keys: &[&str],
     ) -> Option<&'a str> {
         keys.iter().find_map(|key| args.get(*key)?.as_str())
+    }
+
+    fn python_string_literal(value: &str) -> String {
+        serde_json::to_string(value).expect("serializing a string literal cannot fail")
+    }
+
+    fn shell_single_quote(value: &str) -> String {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    fn python_command(code: String) -> String {
+        format!("python3 -c {}", Self::shell_single_quote(&code))
+    }
+
+    fn python_replace_file_command(
+        path: &str,
+        old_string: &str,
+        new_string: &str,
+        replace_all: bool,
+    ) -> String {
+        let path = Self::python_string_literal(path);
+        let old_string = Self::python_string_literal(old_string);
+        let new_string = Self::python_string_literal(new_string);
+        let count = if replace_all { "-1" } else { "1" };
+
+        Self::python_command(format!(
+            r#"from pathlib import Path
+
+path = Path({path})
+old = {old_string}
+new = {new_string}
+text = path.read_text()
+if old not in text:
+    raise SystemExit(f"old_string not found in {{path}}")
+path.write_text(text.replace(old, new, {count}))
+"#
+        ))
+    }
+
+    fn python_write_file_command(path: &str, content: &str) -> String {
+        let path = Self::python_string_literal(path);
+        let content = Self::python_string_literal(content);
+
+        Self::python_command(format!(
+            r#"from pathlib import Path
+
+path = Path({path})
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text({content})
+"#
+        ))
+    }
+
+    fn file_exists_command(path: &str) -> String {
+        let path = Self::python_string_literal(path);
+
+        Self::python_command(format!(
+            r#"from pathlib import Path
+
+path = Path({path})
+if not path.exists():
+    raise SystemExit(f"expected edited file does not exist: {{path}}")
+"#
+        ))
     }
 
     /// Substitute template variables with scenario args
@@ -649,8 +1075,10 @@ impl ToolProfiles {
                 args_map: [
                     // Codex's exec_command expects `cmd` (not `command`)
                     // and `workdir` (not `cwd`)
+                    ("command".to_string(), "cmd".to_string()),
                     ("cmd".to_string(), "cmd".to_string()),
                     ("cwd".to_string(), "workdir".to_string()),
+                    ("workdir".to_string(), "workdir".to_string()),
                 ]
                 .into_iter()
                 .collect(),
@@ -1854,6 +2282,250 @@ mod tests {
 
     fn string_arg(value: &str) -> serde_yaml::Value {
         serde_yaml::Value::String(value.to_string())
+    }
+
+    #[test]
+    fn test_tool_profiles_codex_run_cmd_uses_exec_command_schema() {
+        let profiles = ToolProfiles::new();
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("command".to_string(), string_arg("ls -la"));
+        shell_args.insert("cwd".to_string(), string_arg("/workspace"));
+        shell_args.insert("description".to_string(), string_arg("List files"));
+        let shell = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "runCmd",
+                &shell_args,
+                Some("codex-terminal-test"),
+            )
+            .expect("runCmd should map for Codex");
+
+        assert_eq!(shell.id, "codex-terminal-test");
+        assert_eq!(shell.name, "exec_command");
+        assert_eq!(shell.args.get("cmd"), Some(&string_arg("ls -la")));
+        assert_eq!(shell.args.get("workdir"), Some(&string_arg("/workspace")));
+        assert!(
+            !shell.args.contains_key("command"),
+            "Codex exec_command rejects canonical scenario key `command`; it requires `cmd`"
+        );
+        assert!(
+            !shell.args.contains_key("cwd"),
+            "Codex exec_command expects `workdir` instead of `cwd`"
+        );
+        assert!(
+            !shell.args.contains_key("description"),
+            "scenario descriptions are not part of Codex exec_command arguments"
+        );
+    }
+
+    #[test]
+    fn test_tool_profiles_codex_edit_file_uses_supported_exec_command() {
+        let profiles = ToolProfiles::new();
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("file_path".to_string(), string_arg("hello.py"));
+        edit_args.insert("old_string".to_string(), string_arg("Hello, World!"));
+        edit_args.insert("new_string".to_string(), string_arg("Hello, Agent!"));
+
+        let edit = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Codex,
+                "editFile",
+                &edit_args,
+                Some("edit-hello-1"),
+            )
+            .expect("editFile should map for Codex");
+
+        assert_eq!(edit.id, "edit-hello-1");
+        assert_eq!(edit.name, "exec_command");
+        let cmd = edit
+            .args
+            .get("cmd")
+            .and_then(serde_yaml::Value::as_str)
+            .expect("Codex editFile should provide exec_command cmd");
+        assert!(cmd.starts_with("python3 -c "));
+        assert!(!cmd.contains("<<"), "Codex commands must not use heredocs");
+        assert!(cmd.contains("path = Path(\"hello.py\")"));
+        assert!(cmd.contains("text.replace(old, new, 1)"));
+        assert!(
+            !edit.args.contains_key("file_path"),
+            "Codex exec_command must not receive scenario-only edit arguments"
+        );
+        assert!(
+            !edit.args.contains_key("old_string"),
+            "Codex exec_command must not receive unsupported edit_file arguments"
+        );
+    }
+
+    #[test]
+    fn test_tool_profiles_agent_edits_do_not_fallback_to_unsupported_edit_file() {
+        let profiles = ToolProfiles::new();
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("path".to_string(), string_arg("hello.py"));
+
+        let codex = profiles
+            .map_tool_call(AgentSoftware::Codex, "agentEdits", &edit_args)
+            .expect("agentEdits should map for Codex");
+        assert_eq!(codex.name, "exec_command");
+        assert_ne!(codex.name, "edit_file");
+
+        let opencode = profiles
+            .map_tool_call(AgentSoftware::Opencode, "agentEdits", &edit_args)
+            .expect("agentEdits should map for OpenCode");
+        assert_eq!(opencode.name, "bash");
+        assert_ne!(opencode.name, "edit_file");
+
+        let claude = profiles
+            .map_tool_call(AgentSoftware::Claude, "agentEdits", &edit_args)
+            .expect("agentEdits should map for Claude");
+        assert_eq!(claude.name, "Bash");
+        assert_ne!(claude.name, "edit_file");
+    }
+
+    #[test]
+    fn test_tool_profiles_claude_file_tools_use_native_claude_schema() {
+        let profiles = ToolProfiles::new();
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("hello.py"));
+        let read = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Claude,
+                "readFile",
+                &read_args,
+                Some("read-hello-1"),
+            )
+            .expect("readFile should map for Claude");
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("file_path".to_string(), string_arg("hello.py"));
+        edit_args.insert("old_string".to_string(), string_arg("Hello, World!"));
+        edit_args.insert("new_string".to_string(), string_arg("Hello, Agent!"));
+        let edit = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Claude,
+                "editFile",
+                &edit_args,
+                Some("edit-hello-1"),
+            )
+            .expect("editFile should map for Claude");
+
+        assert_eq!(read.name, "Read");
+        assert_eq!(read.args.get("file_path"), Some(&string_arg("hello.py")));
+        assert!(!read.args.contains_key("filePath"));
+
+        assert_eq!(edit.name, "Edit");
+        assert_eq!(edit.args.get("file_path"), Some(&string_arg("hello.py")));
+        assert_eq!(
+            edit.args.get("old_string"),
+            Some(&string_arg("Hello, World!"))
+        );
+        assert_eq!(
+            edit.args.get("new_string"),
+            Some(&string_arg("Hello, Agent!"))
+        );
+        assert!(!edit.args.contains_key("oldString"));
+    }
+
+    #[test]
+    fn test_tool_profiles_opencode_file_tools_use_canonical_workspace_paths() {
+        let temp_dir = tempfile::tempdir().expect("create temp workspace");
+        let var_root = PathBuf::from("/var");
+        let private_root = PathBuf::from("/private/var");
+        let workspace_root = if temp_dir.path().starts_with(&private_root) {
+            var_root.join(temp_dir.path().strip_prefix(&private_root).expect("strip /private/var"))
+        } else {
+            temp_dir.path().to_path_buf()
+        };
+        let profiles = ToolProfiles::with_workspace_root(&workspace_root);
+
+        let mut read_args = HashMap::new();
+        read_args.insert("file_path".to_string(), string_arg("hello.py"));
+        let read = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Opencode,
+                "readFile",
+                &read_args,
+                Some("read-hello-1"),
+            )
+            .expect("readFile should map for OpenCode");
+
+        let mut edit_args = HashMap::new();
+        edit_args.insert("file_path".to_string(), string_arg("hello.py"));
+        edit_args.insert("old_string".to_string(), string_arg("Hello, World!"));
+        edit_args.insert("new_string".to_string(), string_arg("Hello, Agent!"));
+        let edit = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Opencode,
+                "editFile",
+                &edit_args,
+                Some("edit-hello-1"),
+            )
+            .expect("editFile should map for OpenCode");
+
+        let expected = std::fs::canonicalize(temp_dir.path())
+            .expect("canonicalize temp workspace")
+            .join("hello.py")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(read.args.get("filePath"), Some(&string_arg(&expected)));
+        assert_eq!(edit.args.get("filePath"), Some(&string_arg(&expected)));
+        assert_eq!(
+            edit.args.get("oldString"),
+            Some(&string_arg("Hello, World!"))
+        );
+        assert_eq!(
+            edit.args.get("newString"),
+            Some(&string_arg("Hello, Agent!"))
+        );
+    }
+
+    #[test]
+    fn test_tool_profiles_opencode_run_cmd_supplies_required_bash_description() {
+        let profiles = ToolProfiles::new();
+
+        let mut shell_args = HashMap::new();
+        shell_args.insert("command".to_string(), string_arg("ls -la"));
+        let shell = profiles
+            .map_tool_call_with_id(
+                AgentSoftware::Opencode,
+                "runCmd",
+                &shell_args,
+                Some("opencode-terminal-test"),
+            )
+            .expect("runCmd should map for OpenCode");
+
+        assert_eq!(shell.id, "opencode-terminal-test");
+        assert_eq!(shell.name, "bash");
+        assert_eq!(shell.args.get("command"), Some(&string_arg("ls -la")));
+        assert_eq!(
+            shell.args.get("description"),
+            Some(&string_arg("Run command"))
+        );
+        assert!(!shell.args.contains_key("cmd"));
+
+        let mut described_args = HashMap::new();
+        described_args.insert("cmd".to_string(), string_arg("pwd"));
+        described_args.insert("description".to_string(), string_arg("Print workspace"));
+        described_args.insert("cwd".to_string(), string_arg("/workspace"));
+        let described = profiles
+            .map_tool_call(AgentSoftware::Opencode, "runCmd", &described_args)
+            .expect("runCmd aliases should map for OpenCode");
+
+        assert_eq!(described.name, "bash");
+        assert_eq!(described.args.get("command"), Some(&string_arg("pwd")));
+        assert_eq!(
+            described.args.get("description"),
+            Some(&string_arg("Print workspace"))
+        );
+        assert_eq!(
+            described.args.get("workdir"),
+            Some(&string_arg("/workspace"))
+        );
+        assert!(!described.args.contains_key("cwd"));
+        assert!(!described.args.contains_key("cmd"));
     }
 
     #[test]

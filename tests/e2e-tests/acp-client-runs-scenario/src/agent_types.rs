@@ -115,7 +115,7 @@ pub enum AgentType {
 
     /// Claude Code agent with ACP support (from nix-ai-tools)
     ///
-    /// Anthropic's Claude Code agent accessed via the claude-code-acp wrapper.
+    /// Anthropic's Claude Code agent accessed via the claude-agent-acp wrapper.
     /// Prefers Anthropic native API style.
     ClaudeCode,
 
@@ -181,7 +181,7 @@ impl TryFrom<AgentType> for AgentSoftware {
 }
 
 impl AgentType {
-    /// Get the binary name for this agent type
+    /// Get the preferred binary name for this agent type
     ///
     /// # Returns
     /// The name of the executable to spawn for this agent type
@@ -192,14 +192,29 @@ impl AgentType {
     ///   instead of the nix-ai-tools goose v1.13.1. The v1.13.1 has a critical ACP
     ///   stdio bug where it ignores all stdin input. See `GooseBehavior` for details.
     pub fn binary_name(&self) -> &'static str {
+        self.binary_names()[0]
+    }
+
+    /// Get accepted executable names for this agent type, in preference order.
+    ///
+    /// Claude Code's nix package is still named `claude-code-acp`, but current
+    /// builds install the executable as `claude-agent-acp`. Keeping the old
+    /// executable as an alias preserves compatibility with older environments
+    /// while making the matrix use the currently installed wrapper.
+    pub fn binary_names(&self) -> &'static [&'static str] {
         match self {
-            AgentType::OpenCode => "opencode-local",
-            AgentType::Codex => "codex-acp",
-            AgentType::ClaudeCode => "claude-code-acp",
+            AgentType::OpenCode => &["opencode-local"],
+            AgentType::Codex => &["codex-acp"],
+            AgentType::ClaudeCode => &["claude-agent-acp", "claude-code-acp"],
             // Use goose-local wrapper which uses vendor v1.19.0 (fixes ACP stdio bug)
-            AgentType::Goose => "goose-local",
-            AgentType::MockAgent => "mock-agent",
+            AgentType::Goose => &["goose-local"],
+            AgentType::MockAgent => &["mock-agent"],
         }
+    }
+
+    /// Resolve this agent's executable from the available binary aliases.
+    pub fn resolve_binary(&self) -> Option<std::path::PathBuf> {
+        self.binary_names().iter().find_map(|binary| which::which(binary).ok())
     }
 
     /// Get the ACP-specific command line arguments for this agent type
@@ -215,7 +230,7 @@ impl AgentType {
         match self {
             AgentType::OpenCode => vec!["acp"],
             AgentType::Codex => vec![], // codex-acp binary launches directly in ACP mode
-            AgentType::ClaudeCode => vec![], // claude-code-acp binary launches directly in ACP mode
+            AgentType::ClaudeCode => vec![], // claude-agent-acp binary launches directly in ACP mode
             AgentType::Goose => vec!["acp"],
             AgentType::MockAgent => vec![], // mock-agent runs in ACP mode by default, needs --scenario
         }
@@ -248,18 +263,26 @@ impl AgentType {
     /// Parses the version from paths like `/nix/store/...-codex-acp-0.10.0/bin/codex-acp`.
     /// Returns `None` if the binary is not found or the version cannot be extracted.
     pub fn detect_agent_version(&self) -> Option<String> {
-        let binary = which::which(self.binary_name()).ok()?;
+        let binary = self.resolve_binary()?;
         let path_str = binary.to_str()?;
         // Extract version from nix store path: .../name-VERSION/bin/...
         // The binary name component in the nix path is "{pname}-{version}"
-        let bin_name = self.binary_name();
-        let needle = format!("{}-", bin_name);
-        let after = path_str.split(&needle).nth(1)?;
-        let version = after.split('/').next()?;
-        if version.is_empty() {
-            None
-        } else {
-            Some(format!("v{}-acp", version))
+        for bin_name in self.version_path_markers() {
+            let needle = format!("{}-", bin_name);
+            if let Some(after) = path_str.split(&needle).nth(1) {
+                let version = after.split('/').next()?;
+                if !version.is_empty() {
+                    return Some(format!("v{}-acp", version));
+                }
+            }
+        }
+        None
+    }
+
+    fn version_path_markers(&self) -> &'static [&'static str] {
+        match self {
+            AgentType::ClaudeCode => &["claude-code-acp", "claude-agent-acp", "claude-code"],
+            _ => self.binary_names(),
         }
     }
 
@@ -534,7 +557,7 @@ impl AgentBehavior for CodexBehavior {
 
 /// Behavior implementation for Claude Code agent
 ///
-/// Claude Code is accessed via the claude-code-acp wrapper from nix-ai-tools.
+/// Claude Code is accessed via the claude-agent-acp wrapper from nix-ai-tools.
 /// It uses Anthropic's native API style.
 pub struct ClaudeCodeBehavior;
 
@@ -674,6 +697,14 @@ mod tests {
     #[test]
     fn test_agent_type_binary_names() {
         assert_eq!(AgentType::OpenCode.binary_name(), "opencode-local");
+        assert_eq!(AgentType::Codex.binary_name(), "codex-acp");
+        assert_eq!(AgentType::ClaudeCode.binary_name(), "claude-agent-acp");
+        assert_eq!(
+            AgentType::ClaudeCode.binary_names(),
+            ["claude-agent-acp", "claude-code-acp"],
+            "ClaudeCode should accept the current wrapper and the legacy executable alias"
+        );
+        assert_eq!(AgentType::Goose.binary_name(), "goose-local");
         assert_eq!(AgentType::MockAgent.binary_name(), "mock-agent");
     }
 

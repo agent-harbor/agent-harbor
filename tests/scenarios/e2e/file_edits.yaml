@@ -21,6 +21,10 @@ timeline:
       files:
         - path: 'hello.py'
           expectedContent: 'print("Hello, World!")'
+  - llmResponse:
+      - assistant:
+          - relativeTime: 100
+            content: 'I will inspect hello.py before editing it.'
   - agentToolUse:
       toolName: readFile
       toolCallId: read-hello-1
@@ -29,6 +33,10 @@ timeline:
       result: 'print("Hello, World!")'
       status: ok
   # Agent uses Edit tool to replace the string
+  - llmResponse:
+      - assistant:
+          - relativeTime: 200
+            content: 'I found the greeting and will update it now.'
   - agentToolUse:
       toolName: editFile
       toolCallId: edit-hello-1

@@ -162,7 +162,11 @@ fn test_agent_type_properties() {
     assert_eq!(AgentType::Codex.proxy_agent_type(), "codex");
 
     // Test Claude Code
-    assert_eq!(AgentType::ClaudeCode.binary_name(), "claude-code-acp");
+    assert_eq!(AgentType::ClaudeCode.binary_name(), "claude-agent-acp");
+    assert_eq!(
+        AgentType::ClaudeCode.binary_names(),
+        ["claude-agent-acp", "claude-code-acp"]
+    );
     assert_eq!(AgentType::ClaudeCode.acp_args(), Vec::<&str>::new());
     assert_eq!(AgentType::ClaudeCode.proxy_agent_type(), "claude-code");
 

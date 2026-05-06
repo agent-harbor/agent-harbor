@@ -718,7 +718,7 @@ impl NativeTuiHarness {
             }
             AgentType::ClaudeCode => {
                 // Claude Code native mode - use native `claude` binary
-                // Note: claude-code-acp is the ACP wrapper, native is just `claude`
+                // Note: claude-agent-acp is the ACP wrapper, native is just `claude`
                 let base_url = format!("http://localhost:{}", self.proxy_port);
                 cmd = CommandBuilder::new("claude");
                 cmd.env("ANTHROPIC_BASE_URL", &base_url);

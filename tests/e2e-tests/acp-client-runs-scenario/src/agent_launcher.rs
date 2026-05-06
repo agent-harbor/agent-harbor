@@ -12,7 +12,7 @@ use crate::agent_handle::AgentHandle;
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use anyhow::{Context, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use tokio::process::Command;
 use tracing::{debug, info};
@@ -42,8 +42,17 @@ impl AgentLauncher {
     /// # Returns
     /// `true` if the agent binary is available, `false` otherwise
     pub fn is_agent_available(&self, agent_type: AgentType) -> bool {
-        let binary_name = agent_type.binary_name();
-        which::which(binary_name).is_ok()
+        agent_type.resolve_binary().is_some()
+    }
+
+    fn resolve_agent_binary(&self, agent_type: AgentType) -> Result<PathBuf> {
+        agent_type.resolve_binary().with_context(|| {
+            format!(
+                "Agent binary not available for {:?}; tried: {}",
+                agent_type,
+                agent_type.binary_names().join(", ")
+            )
+        })
     }
 
     /// Get a list of all available agent types
@@ -156,7 +165,7 @@ impl AgentLauncher {
         );
 
         // Build command with scenario path
-        let mut cmd = Command::new(AgentType::MockAgent.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::MockAgent)?);
         cmd.arg("--scenario").arg(scenario_path);
 
         // Set working directory
@@ -191,7 +200,7 @@ impl AgentLauncher {
         debug!("Generated OpenCode config at: {}", config_path.display());
 
         // Build command with config environment variable
-        let mut cmd = Command::new(AgentType::OpenCode.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::OpenCode)?);
         cmd.arg("acp")
             .arg("--print-logs")
             .env("HOME", &self.working_dir)
@@ -230,7 +239,7 @@ impl AgentLauncher {
         );
 
         // Build command with environment variables
-        let mut cmd = Command::new(AgentType::Codex.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Codex)?);
 
         // codex-acp launches directly in ACP mode (no subcommand needed)
         // Add any args from acp_args()
@@ -276,9 +285,9 @@ impl AgentLauncher {
         );
 
         // Build command with environment variables
-        let mut cmd = Command::new(AgentType::ClaudeCode.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::ClaudeCode)?);
 
-        // claude-code-acp launches directly in ACP mode (no subcommand needed)
+        // claude-agent-acp launches directly in ACP mode (no subcommand needed)
         // Add any args from acp_args()
         for arg in AgentType::ClaudeCode.acp_args() {
             cmd.arg(arg);
@@ -318,7 +327,7 @@ impl AgentLauncher {
         );
 
         // Build command
-        let mut cmd = Command::new(AgentType::Goose.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Goose)?);
 
         // Goose uses 'goose acp' subcommand
         for arg in AgentType::Goose.acp_args() {
@@ -435,7 +444,7 @@ impl AgentLauncher {
 
         // Build command with config environment variable
         // OpenCode session file is passed via OPENCODE_SESSION_FILE env var
-        let mut cmd = Command::new(AgentType::OpenCode.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::OpenCode)?);
         cmd.arg("acp")
             .arg("--print-logs")
             .env("OPENCODE_SESSION_FILE", session_file_path)
@@ -472,7 +481,7 @@ impl AgentLauncher {
         );
 
         // Build command with environment variables and rollout file
-        let mut cmd = Command::new(AgentType::Codex.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Codex)?);
 
         // Add ACP args
         for arg in AgentType::Codex.acp_args() {
@@ -500,7 +509,7 @@ impl AgentLauncher {
     /// Spawn Claude Code agent in resume mode with a session file.
     ///
     /// Claude Code native binary uses `--resume-from <path>` to load session.
-    /// The claude-code-acp wrapper also supports resume via session file placement.
+    /// The claude-agent-acp wrapper also supports resume via session file placement.
     async fn spawn_claude_code_agent_resume(
         &self,
         proxy_port: u16,
@@ -517,7 +526,7 @@ impl AgentLauncher {
         );
 
         // Build command with environment variables
-        let mut cmd = Command::new(AgentType::ClaudeCode.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::ClaudeCode)?);
 
         // Add ACP args
         for arg in AgentType::ClaudeCode.acp_args() {
@@ -559,7 +568,7 @@ impl AgentLauncher {
         );
 
         // Build command
-        let mut cmd = Command::new(AgentType::Goose.binary_name());
+        let mut cmd = Command::new(self.resolve_agent_binary(AgentType::Goose)?);
 
         // Goose uses 'goose acp' subcommand
         for arg in AgentType::Goose.acp_args() {

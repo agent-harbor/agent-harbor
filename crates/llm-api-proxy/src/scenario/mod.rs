@@ -6043,6 +6043,10 @@ timeline:
             .as_str()
             .expect("agentEdits should produce a tool call id")
             .to_string();
+        let tool_name = first.payload["choices"][0]["message"]["tool_calls"][0]["function"]["name"]
+            .as_str()
+            .expect("agentEdits should produce a tool name")
+            .to_string();
         let tool_result = ProxyRequest {
             client_format: crate::converters::ApiFormat::OpenAI,
             mode: crate::proxy::ProxyMode::Scenario,
@@ -6055,7 +6059,7 @@ timeline:
                             "id": tool_call_id.clone(),
                             "type": "function",
                             "function": {
-                                "name": "edit_file",
+                                "name": tool_name,
                                 "arguments": "{}"
                             }
                         }]

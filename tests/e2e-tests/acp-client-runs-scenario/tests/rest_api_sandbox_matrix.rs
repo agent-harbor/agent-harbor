@@ -26,7 +26,7 @@
 //! |---------------------|-------------------|----------------|--------------------------|
 //! | MockAgent (ACP)     | mock-agent        | No             | Replays scenarios        |
 //! | Codex (ACP)         | codex-acp         | Yes            | Via LLM API Proxy        |
-//! | Claude Code (ACP)   | claude-code-acp   | Yes            | Via LLM API Proxy        |
+//! | Claude Code (ACP)   | claude-agent-acp  | Yes            | Via LLM API Proxy        |
 //! | OpenCode (ACP)      | opencode-local acp| Yes            | Via LLM API Proxy        |
 //! | Goose (ACP)         | goose-local acp   | Yes            | Via LLM API Proxy        |
 //! | Claude Code (Native)| claude-code       | Yes            | Direct mode, not ACP     |
@@ -2165,7 +2165,7 @@ async fn test_rest_api_with_mock_agent_matrix() -> Result<()> {
 /// # Requirements
 ///
 /// - `llm-api-proxy` binary available
-/// - At least one real agent binary available (opencode-local, codex-acp, claude-code-acp, goose-local)
+/// - At least one real agent binary available (opencode-local, codex-acp, claude-agent-acp, goose-local)
 ///
 /// Run with:
 /// ```bash

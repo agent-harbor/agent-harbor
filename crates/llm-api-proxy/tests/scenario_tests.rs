@@ -631,11 +631,13 @@ expect:
     assert_eq!(content1[1]["type"], "text");
     assert_eq!(content1[1]["text"], "All done");
     assert_eq!(content1[2]["type"], "tool_use");
-    assert_eq!(content1[2]["name"], "edit_file");
+    assert_eq!(content1[2]["name"], "Bash");
     let input = &content1[2]["input"];
-    assert_eq!(input["path"], "foo.txt");
-    assert_eq!(input["linesAdded"], 2);
-    assert_eq!(input["linesRemoved"], 1);
+    assert!(
+        input["command"].as_str().is_some_and(|command| command.contains("foo.txt")),
+        "agentEdits should map to a valid Claude Bash verification command, got {input:?}"
+    );
+    assert_eq!(input["description"], "Verify edited file exists");
 }
 
 /// Tests FORCE_TOOLS_VALIDATION_FAILURE env var triggers validation failure.

@@ -43,6 +43,7 @@ use crate::agent_launcher::AgentLauncher;
 use crate::agent_types::AgentType;
 use crate::config_gen;
 use crate::proxy_handle::ProxyHandle;
+use crate::workspace_binaries;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,33 +51,12 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-fn resolve_llm_api_proxy_bin() -> PathBuf {
+fn resolve_llm_api_proxy_bin() -> Result<PathBuf> {
     if let Ok(bin) = std::env::var("LLM_API_PROXY_BIN") {
-        return PathBuf::from(bin);
+        return Ok(PathBuf::from(bin));
     }
 
-    let binary_name = if cfg!(windows) {
-        "llm-api-proxy.exe"
-    } else {
-        "llm-api-proxy"
-    };
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    if let Some(repo_root) = manifest_dir.ancestors().find(|p| p.join("Justfile").exists()) {
-        // Prefer the workspace-built binary over whatever happens to be on PATH
-        // (other checkouts may have a different `target/debug/llm-api-proxy` earlier on PATH).
-        let debug_bin = repo_root.join("target").join("debug").join(binary_name);
-        if debug_bin.exists() {
-            return debug_bin;
-        }
-
-        let release_bin = repo_root.join("target").join("release").join(binary_name);
-        if release_bin.exists() {
-            return release_bin;
-        }
-    }
-
-    PathBuf::from("llm-api-proxy")
+    workspace_binaries::resolve_or_build_binary("llm-api-proxy")
 }
 
 /// Default timeout for spawning processes (30 seconds)
@@ -313,7 +293,8 @@ impl TestOrchestrator {
         }
 
         // Build the command
-        let llm_api_proxy_bin = resolve_llm_api_proxy_bin();
+        let llm_api_proxy_bin =
+            resolve_llm_api_proxy_bin().context("Failed to resolve llm-api-proxy binary")?;
         debug!(
             "Using llm-api-proxy binary: {}",
             llm_api_proxy_bin.display()
@@ -325,7 +306,9 @@ impl TestOrchestrator {
             .arg("--scenario-file")
             .arg(scenario_file)
             .arg("--agent-type")
-            .arg(agent_type_str);
+            .arg(agent_type_str)
+            .arg("--scenario-define")
+            .arg(format!("workspace_root={}", self.working_dir.display()));
 
         // Avoid writing git-tracked fixtures during test runs. Developers can override this to
         // a stable, checked-in path (or any other location) by setting LLM_API_PROXY_AGENT_REQUESTS_DIR.
