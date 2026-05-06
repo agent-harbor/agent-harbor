@@ -1200,7 +1200,8 @@ fn e2e_claude_session_writer_trim_session() {
     let session_file = temp_dir.path().join("session.jsonl");
     std::fs::write(&session_file, &full_content.bytes).expect("Failed to write session file");
 
-    // Trim to first 4 entries
+    // Trim to the first 4 observed events:
+    // assistant message, tool pair, assistant message, tool pair.
     let trimmed_content = writer
         .trim_session_file(&session_file, 4, &timeline)
         .expect("Failed to trim session file");
@@ -1210,12 +1211,12 @@ fn e2e_claude_session_writer_trim_session() {
 
     assert_eq!(
         trimmed_entries.len(),
-        4,
-        "Trimmed session should have 4 entries"
+        6,
+        "Trimmed session should preserve complete tool_use/tool_result pairs"
     );
 
-    // Verify trimmed entries match first 4 of full session
-    for i in 0..4 {
+    // Verify trimmed entries match the corresponding prefix of the full session.
+    for i in 0..trimmed_entries.len() {
         assert_eq!(
             trimmed_entries[i].uuid, full_entries[i].uuid,
             "Entry {} UUID should match",

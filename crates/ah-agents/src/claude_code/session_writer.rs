@@ -716,6 +716,40 @@ impl ClaudeCodeSessionWriter {
 
         tool_use_ids.into_iter().filter(|id| !tool_result_ids.contains(id)).collect()
     }
+
+    /// Count JSONL session entries emitted for a timeline event prefix.
+    ///
+    /// Claude Code session entries are not a one-to-one projection of observed events:
+    /// a tool execution is serialized as an assistant `tool_use` entry followed by a
+    /// user `tool_result` entry, while thinking and side-effect events are omitted.
+    /// Trimming by event index must preserve those structural groups.
+    fn entry_count_for_event_boundary(
+        timeline: &ObservedEventTimeline,
+        up_to_event_index: usize,
+    ) -> usize {
+        timeline
+            .events
+            .iter()
+            .take(up_to_event_index)
+            .map(|event| match &event.kind {
+                ObservedEventKind::AgentMessage { is_thinking, .. } => {
+                    if *is_thinking {
+                        0
+                    } else {
+                        1
+                    }
+                }
+                ObservedEventKind::ToolExecution { .. } => 2,
+                ObservedEventKind::FileModification { .. }
+                | ObservedEventKind::TerminalCommand { .. }
+                | ObservedEventKind::UserMessage { .. }
+                | ObservedEventKind::SessionInfo { .. }
+                | ObservedEventKind::SubAgentStart { .. }
+                | ObservedEventKind::SubAgentEnd { .. }
+                | ObservedEventKind::LlmRequest { .. } => 0,
+            })
+            .sum()
+    }
 }
 
 impl AgentSessionWriter for ClaudeCodeSessionWriter {
@@ -776,12 +810,9 @@ impl AgentSessionWriter for ClaudeCodeSessionWriter {
             ))
         })?;
 
-        // Validate that the file has enough entries to match the timeline
-        // We use the minimum of the requested index and available entries
-        let entry_count = std::cmp::min(up_to_event_index, entries.len());
-
-        // Also validate against the timeline if it has fewer events
-        let actual_count = std::cmp::min(entry_count, timeline.len());
+        let expected_entry_count =
+            Self::entry_count_for_event_boundary(timeline, up_to_event_index);
+        let actual_count = std::cmp::min(expected_entry_count, entries.len());
 
         // Trim to the specified event boundary
         let trimmed_entries: Vec<&ClaudeSessionEntry> = entries.iter().take(actual_count).collect();
@@ -1191,7 +1222,8 @@ mod tests {
         let temp_file = temp_dir.path().join("session.jsonl");
         std::fs::write(&temp_file, &full_content.bytes).expect("Failed to write temp file");
 
-        // Trim to first 2 entries
+        // Trim to the first 2 observed events. The second event is a tool
+        // execution, so the boundary keeps its tool_use and tool_result pair.
         let trimmed = writer
             .trim_session_file(&temp_file, 2, &timeline)
             .expect("Failed to trim session file");
@@ -1199,7 +1231,7 @@ mod tests {
         // Verify trimmed content
         let trimmed_str = trimmed.as_str().expect("Trimmed content should be valid UTF-8");
         let lines: Vec<&str> = trimmed_str.lines().collect();
-        assert_eq!(lines.len(), 2, "Should have 2 entries after trimming");
+        assert_eq!(lines.len(), 3, "Should have 3 entries after trimming");
 
         // Verify checksum is valid
         assert!(trimmed.verify_checksum());
