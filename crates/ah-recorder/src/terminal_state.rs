@@ -1138,17 +1138,26 @@ impl TerminalState {
     }
 
     fn is_gemini_tui_tool_name(rest: &str) -> bool {
-        const EXACT_LABELS: &[&str] = &["Shell"];
-        const PREFIX_LABELS: &[&str] = &[
-            "Edit ",
-            "FindFiles ",
-            "ReadFile ",
-            "Shell ",
-            "Shell Command ",
-            "WriteFile ",
+        const TOOL_LABELS: &[&str] = &[
+            "Shell Command",
+            "FindFiles",
+            "ReadFile",
+            "WriteFile",
+            "Shell",
+            "Edit",
         ];
 
-        EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
+        TOOL_LABELS.iter().any(|label| Self::gemini_tui_tool_label_matches(rest, label))
+    }
+
+    fn gemini_tui_tool_label_matches(rest: &str, label: &str) -> bool {
+        let Some(tail) = rest.strip_prefix(label) else {
+            return false;
+        };
+
+        tail.chars()
+            .next()
+            .is_none_or(|ch| ch.is_whitespace() || matches!(ch, ':' | '('))
     }
 
     fn is_active_codex_tui_tool_marker(line: &str) -> bool {
@@ -1258,22 +1267,21 @@ impl TerminalState {
     }
 
     fn canonical_gemini_tui_marker_tool_name(marker_text: &str) -> Option<&'static str> {
-        if marker_text.starts_with("WriteFile ") {
+        if Self::gemini_tui_tool_label_matches(marker_text, "WriteFile") {
             return Some("write");
         }
-        if marker_text.starts_with("Edit ") {
+        if Self::gemini_tui_tool_label_matches(marker_text, "Edit") {
             return Some("edit");
         }
-        if marker_text == "Shell"
-            || marker_text.starts_with("Shell ")
-            || marker_text.starts_with("Shell Command ")
+        if Self::gemini_tui_tool_label_matches(marker_text, "Shell Command")
+            || Self::gemini_tui_tool_label_matches(marker_text, "Shell")
         {
             return Some("shell");
         }
-        if marker_text.starts_with("ReadFile ") {
+        if Self::gemini_tui_tool_label_matches(marker_text, "ReadFile") {
             return Some("read");
         }
-        if marker_text.starts_with("FindFiles ") {
+        if Self::gemini_tui_tool_label_matches(marker_text, "FindFiles") {
             return Some("find");
         }
         None
@@ -3604,11 +3612,29 @@ mod tests {
             "\u{2713} Shell Command printf hello > test.txt"
         ));
         assert!(TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2713} Shell Command: cargo test"
+        ));
+        assert!(
+            TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                "\u{2713} Shell Command: cargo test",
+                "run_shell_command"
+            )
+        );
+        assert!(TerminalState::is_completed_qwen_tui_tool_marker(
             "\u{2502} \u{2713}  Shell printf hello > test.txt"
         ));
         assert!(TerminalState::is_completed_qwen_tui_tool_marker(
             "\u{2502} \u{2713} WriteFile Writing to test.txt"
         ));
+        assert!(TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2502} \u{2713} WriteFile"
+        ));
+        assert!(
+            TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                "\u{2502} \u{2713} WriteFile",
+                "write_file"
+            )
+        );
         assert!(TerminalState::is_completed_qwen_tui_tool_marker(
             "\u{2713} Edit test.txt"
         ));
@@ -3619,6 +3645,18 @@ mod tests {
         assert!(!TerminalState::is_completed_qwen_tui_tool_marker(
             "Done. Created test.txt"
         ));
+        assert!(!TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2713} Shellfish are not a tool marker"
+        ));
+        assert!(!TerminalState::is_completed_qwen_tui_tool_marker(
+            "\u{2713} WriteFileSummary is prose"
+        ));
+        assert!(
+            !TerminalState::completed_gemini_tui_tool_marker_matches_tool_name(
+                "\u{2713} WriteFileSummary is prose",
+                "write_file"
+            )
+        );
     }
 
     /// Verifies Qwen ToolResult snapshots use the same completed-tool anchoring
