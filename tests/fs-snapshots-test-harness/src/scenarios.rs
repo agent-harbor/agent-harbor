@@ -80,6 +80,45 @@ struct MatrixOutcome {
     repo_path: PathBuf,
 }
 
+struct WorkspaceCleanupGuard<'a, P: FsSnapshotProvider + ?Sized> {
+    provider: &'a P,
+    provider_name: String,
+    token: Option<String>,
+}
+
+impl<'a, P: FsSnapshotProvider + ?Sized> WorkspaceCleanupGuard<'a, P> {
+    fn new(provider: &'a P, provider_name: &str, token: String) -> Self {
+        Self {
+            provider,
+            provider_name: provider_name.to_string(),
+            token: Some(token),
+        }
+    }
+
+    fn cleanup(mut self) -> Result<()> {
+        if let Some(token) = self.token.as_deref() {
+            self.provider.cleanup(token)?;
+        }
+        self.token = None;
+        Ok(())
+    }
+}
+
+impl<P: FsSnapshotProvider + ?Sized> Drop for WorkspaceCleanupGuard<'_, P> {
+    fn drop(&mut self) {
+        if let Some(token) = self.token.take() {
+            if let Err(err) = self.provider.cleanup(&token) {
+                tracing::warn!(
+                    provider = %self.provider_name,
+                    cleanup_token = %token,
+                    error = %err,
+                    "Failed to cleanup provider workspace from guard drop"
+                );
+            }
+        }
+    }
+}
+
 pub fn provider_matrix(provider: &str) -> Result<()> {
     match provider {
         "git" => {
@@ -602,6 +641,8 @@ where
     let workspace = provider
         .prepare_writable_workspace(repo_path, workspace_mode)
         .with_context(|| format!("failed to prepare {} writable workspace", provider_name))?;
+    let workspace_cleanup =
+        WorkspaceCleanupGuard::new(provider, provider_name, workspace.cleanup_token.clone());
     let creation_time = creation_start.elapsed();
     tracing::info!(
         "{} matrix workspace: {}",
@@ -706,6 +747,11 @@ where
     if let Some(mode) = branch_mode {
         match provider.branch_from_snapshot(&snapshot, mode) {
             Ok(branch_ws) => {
+                let branch_cleanup = WorkspaceCleanupGuard::new(
+                    provider,
+                    provider_name,
+                    branch_ws.cleanup_token.clone(),
+                );
                 tracing::info!(
                     "{} matrix branch workspace: {}",
                     provider_name,
@@ -739,7 +785,6 @@ where
                     branch_marker_exists = branch_marker.exists(),
                     "checking branch marker"
                 );
-                let branch_cleanup = branch_ws.cleanup_token.clone();
                 let branch_result = (|| -> Result<()> {
                     ensure!(
                         branch_ws.exec_path.join(&marker_name).exists(),
@@ -748,7 +793,7 @@ where
                     Ok(())
                 })();
 
-                provider.cleanup(&branch_cleanup).with_context(|| {
+                branch_cleanup.cleanup().with_context(|| {
                     format!(
                         "failed to cleanup {} matrix branch workspace",
                         provider_name
@@ -772,9 +817,8 @@ where
         );
     }
 
-    let workspace_cleanup = workspace.cleanup_token.clone();
     let cleanup_start = Instant::now();
-    provider.cleanup(&workspace_cleanup).with_context(|| {
+    workspace_cleanup.cleanup().with_context(|| {
         format!(
             "failed to cleanup {} matrix writable workspace",
             provider_name
@@ -880,21 +924,30 @@ where
     for index in 0..concurrency {
         let repo = repo_path.to_path_buf();
         let factory = factory.clone();
+        let provider_label = provider_name.to_string();
         handles.push(thread::spawn(move || -> Result<()> {
             let provider = factory();
             let workspace = provider
                 .prepare_writable_workspace(&repo, mode)
                 .context("concurrency worker failed to prepare workspace")?;
-            let thread_file = workspace.exec_path.join(format!("thread_{index}.txt"));
-            fs::write(&thread_file, format!("content from worker {index}"))
-                .context("failed to write thread file inside workspace")?;
-            ensure!(
-                workspace.exec_path.join("README.md").exists(),
-                "workspace missing README after concurrency preparation"
+            let cleanup = WorkspaceCleanupGuard::new(
+                &provider,
+                &provider_label,
+                workspace.cleanup_token.clone(),
             );
-            provider
-                .cleanup(&workspace.cleanup_token)
-                .context("concurrency worker failed to cleanup workspace")?;
+            let worker_result = (|| -> Result<()> {
+                let thread_file = workspace.exec_path.join(format!("thread_{index}.txt"));
+                fs::write(&thread_file, format!("content from worker {index}"))
+                    .context("failed to write thread file inside workspace")?;
+                ensure!(
+                    workspace.exec_path.join("README.md").exists(),
+                    "workspace missing README after concurrency preparation"
+                );
+                Ok(())
+            })();
+
+            cleanup.cleanup().context("concurrency worker failed to cleanup workspace")?;
+            worker_result?;
             Ok(())
         }));
     }
@@ -1606,6 +1659,106 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_fs_snapshots_traits::{
+        Error, PreparedWorkspace, ProviderCapabilities, SnapshotInfo, SnapshotRef,
+    };
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct RecordingProvider {
+        cleaned: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FsSnapshotProvider for RecordingProvider {
+        fn kind(&self) -> ah_fs_snapshots_traits::SnapshotProviderKind {
+            ah_fs_snapshots_traits::SnapshotProviderKind::Git
+        }
+
+        fn detect_capabilities(&self, _repo: &Path) -> ProviderCapabilities {
+            ProviderCapabilities {
+                kind: self.kind(),
+                score: 1,
+                supports_cow_overlay: false,
+                notes: Vec::new(),
+                metadata: HashMap::new(),
+            }
+        }
+
+        fn prepare_writable_workspace(
+            &self,
+            _repo: &Path,
+            _mode: WorkingCopyMode,
+        ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+            Err(Error::provider("not implemented for recording provider"))
+        }
+
+        fn snapshot_now(
+            &self,
+            _ws: &PreparedWorkspace,
+            _label: Option<&str>,
+        ) -> ah_fs_snapshots_traits::Result<SnapshotRef> {
+            Err(Error::provider("not implemented for recording provider"))
+        }
+
+        fn mount_readonly(&self, _snap: &SnapshotRef) -> ah_fs_snapshots_traits::Result<PathBuf> {
+            Err(Error::provider("not implemented for recording provider"))
+        }
+
+        fn branch_from_snapshot(
+            &self,
+            _snap: &SnapshotRef,
+            _mode: WorkingCopyMode,
+        ) -> ah_fs_snapshots_traits::Result<PreparedWorkspace> {
+            Err(Error::provider("not implemented for recording provider"))
+        }
+
+        fn list_snapshots(
+            &self,
+            _directory: &Path,
+        ) -> ah_fs_snapshots_traits::Result<Vec<SnapshotInfo>> {
+            Err(Error::provider("not implemented for recording provider"))
+        }
+
+        fn cleanup(&self, token: &str) -> ah_fs_snapshots_traits::Result<()> {
+            self.cleaned
+                .lock()
+                .expect("recording provider mutex poisoned")
+                .push(token.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn workspace_cleanup_guard_cleans_on_drop() {
+        let provider = RecordingProvider::default();
+
+        {
+            let _guard =
+                WorkspaceCleanupGuard::new(&provider, "Recording", "workspace-token".to_string());
+        }
+
+        assert_eq!(
+            provider.cleaned.lock().expect("recording provider mutex poisoned").as_slice(),
+            ["workspace-token"]
+        );
+    }
+
+    #[test]
+    fn workspace_cleanup_guard_disarms_after_explicit_cleanup() {
+        let provider = RecordingProvider::default();
+
+        {
+            let guard =
+                WorkspaceCleanupGuard::new(&provider, "Recording", "workspace-token".to_string());
+            guard.cleanup().expect("explicit cleanup should succeed");
+        }
+
+        assert_eq!(
+            provider.cleaned.lock().expect("recording provider mutex poisoned").as_slice(),
+            ["workspace-token"]
+        );
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

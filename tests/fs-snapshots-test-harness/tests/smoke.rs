@@ -79,7 +79,16 @@ fn configure_agentfs_env(
 }
 
 #[cfg(target_os = "macos")]
-fn agentharbor_fskit_mount_count() -> anyhow::Result<usize> {
+fn parse_agentfs_fskit_mounts(mount_output: &str) -> Vec<String> {
+    mount_output
+        .lines()
+        .filter(|line| line.contains("AgentHarborFS") && line.contains("agentfs-fskit"))
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn agentfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
     let output = StdCommand::new("mount")
         .output()
         .context("failed to enumerate mounted filesystems")?;
@@ -90,10 +99,19 @@ fn agentharbor_fskit_mount_count() -> anyhow::Result<usize> {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Ok(stdout
-        .lines()
-        .filter(|line| line.contains("AgentHarborFS") && line.contains("fskit"))
-        .count())
+    Ok(parse_agentfs_fskit_mounts(&stdout))
+}
+
+#[cfg(target_os = "macos")]
+fn assert_no_agentfs_fskit_mounts(context: &str) -> anyhow::Result<()> {
+    let mounts = agentfs_fskit_mounts()?;
+    anyhow::ensure!(
+        mounts.is_empty(),
+        "{context}: found {} mounted agentfs-fskit filesystems:\n{}",
+        mounts.len(),
+        mounts.join("\n")
+    );
+    Ok(())
 }
 
 /// Verifies interpose shim is located and preload env var is set.
@@ -603,6 +621,19 @@ mod agentfs_matrix_result_validation_tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn parse_agentfs_fskit_mounts_selects_temp_fskit_mounts() {
+        let output = "\
+/dev/disk1 on /System/Volumes/Data type apfs (local)\n\
+/dev/disk9 on /private/var/folders/t/agentfs-fskit-abcd/mount type AgentHarborFS (local, fskit)\n\
+/dev/disk10 on /Volumes/Other type AgentHarborFS (local, fskit)\n";
+
+        let mounts = parse_agentfs_fskit_mounts(output);
+
+        assert_eq!(mounts.len(), 1);
+        assert!(mounts[0].contains("agentfs-fskit-abcd"));
+    }
 }
 
 /// Tests AgentFS interpose provider against the full provider-matrix suite on macOS.
@@ -712,19 +743,14 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     // NOT loaded — FSKit must operate with native syscalls.
     command.env_remove("DYLD_INSERT_LIBRARIES");
 
-    let mount_count_before = agentharbor_fskit_mount_count()?;
+    assert_no_agentfs_fskit_mounts("before AgentFS FSKit provider matrix")?;
     let result = run_subprocess_with_timeout(
         command,
         Duration::from_secs(180),
         "AgentFS FSKit provider-matrix",
     )?;
     let validation = validate_agentfs_matrix_result(result, "FSKit");
-    let mount_count_after = agentharbor_fskit_mount_count()?;
-
-    assert_eq!(
-        mount_count_after, mount_count_before,
-        "AgentFS FSKit provider matrix leaked mounted filesystems: before={mount_count_before}, after={mount_count_after}"
-    );
+    assert_no_agentfs_fskit_mounts("after AgentFS FSKit provider matrix")?;
 
     validation
 }

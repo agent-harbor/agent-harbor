@@ -394,6 +394,35 @@ impl Default for AgentFsProvider {
     }
 }
 
+impl Drop for AgentFsProvider {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let sessions = match self._state.lock() {
+                Ok(mut guard) => {
+                    guard.sessions.drain().map(|(_, session)| session).collect::<Vec<_>>()
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "AgentFS provider state poisoned during drop; unable to clean remaining sessions"
+                    );
+                    return;
+                }
+            };
+
+            for session in sessions {
+                if let Err(err) = self.cleanup_macos_session(session) {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to clean AgentFS session during provider drop"
+                    );
+                }
+            }
+        }
+    }
+}
+
 impl FsSnapshotProvider for AgentFsProvider {
     fn kind(&self) -> SnapshotProviderKind {
         SnapshotProviderKind::AgentFs
@@ -1577,62 +1606,7 @@ impl FsSnapshotProvider for AgentFsProvider {
                     }
                     #[cfg(target_os = "macos")]
                     MacOsSession::FSKit(fskit_session) => {
-                        if fskit_session.owns_mount {
-                            // FSKit cleanup (owned mount): tear down unless the
-                            // mounted-resource pool has an active acquire path.
-                            let saved_to_pool = Self::preserve_owned_fskit_mounts_in_pool()
-                                && self.try_save_fskit_to_pool(&fskit_session);
-
-                            if !saved_to_pool {
-                                // Could not save to pool — tear down the in-process mount.
-                                // FSKitMode::teardown() is async, so we use a blocking runtime
-                                // to drive it from this synchronous cleanup method.
-                                tracing::debug!(
-                                    mount_point = %fskit_session.mount_point.display(),
-                                    "Tearing down FSKit mount during cleanup"
-                                );
-                                let Some(fskit_mode) = fskit_session.fskit_mode else {
-                                    return Err(Error::provider(
-                                        "owned FSKit session missing FSKitMode for teardown",
-                                    ));
-                                };
-
-                                Self::block_on_owned_future("FSKit teardown", async move {
-                                    fskit_mode.teardown().await
-                                })?
-                                .map_err(|err| {
-                                    Error::provider(format!(
-                                        "FSKit teardown failed during cleanup: {err}"
-                                    ))
-                                })?;
-
-                                tracing::debug!(
-                                    mount_point = %fskit_session.mount_point.display(),
-                                    "Successfully tore down FSKit mount during cleanup"
-                                );
-                            }
-                        } else {
-                            // Reused mount: only delete the branch, don't tear down the mount.
-                            tracing::debug!(
-                                branch_id = %fskit_session.branch_id,
-                                mount_point = %fskit_session.mount_point.display(),
-                                "Deleting FSKit branch during cleanup (reused mount)"
-                            );
-                            if let Err(err) =
-                                fskit_session.control.branch_delete(&fskit_session.branch_id)
-                            {
-                                tracing::debug!(
-                                    branch_id = %fskit_session.branch_id,
-                                    error = %err,
-                                    "Failed to delete FSKit branch during cleanup (non-fatal)"
-                                );
-                            } else {
-                                tracing::debug!(
-                                    branch_id = %fskit_session.branch_id,
-                                    "Successfully deleted FSKit branch during cleanup"
-                                );
-                            }
-                        }
+                        self.cleanup_fskit_session(fskit_session)?
                     }
                 }
             }
@@ -1699,6 +1673,114 @@ impl FsSnapshotProvider for AgentFsProvider {
 }
 
 impl AgentFsProvider {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn cleanup_macos_session(&self, session: MacOsSession) -> Result<()> {
+        match session {
+            MacOsSession::Interpose(interpose_session) => interpose_session.release_exports(),
+            MacOsSession::Fuse(fuse_session) => {
+                if let Err(err) = fuse_session.control.branch_delete(&fuse_session.branch_id) {
+                    tracing::debug!(
+                        branch_id = %fuse_session.branch_id,
+                        error = %err,
+                        "Failed to delete AgentFS FUSE branch during cleanup (non-fatal)"
+                    );
+                } else {
+                    tracing::debug!(
+                        branch_id = %fuse_session.branch_id,
+                        "Successfully deleted AgentFS FUSE branch during cleanup"
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "macos")]
+            MacOsSession::FSKit(fskit_session) => self.cleanup_fskit_session(fskit_session),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn cleanup_fskit_session(&self, fskit_session: FSKitSession) -> Result<()> {
+        if fskit_session.owns_mount {
+            // FSKit cleanup (owned mount): tear down unless the mounted-resource
+            // pool has an active acquire path.
+            let saved_to_pool = Self::preserve_owned_fskit_mounts_in_pool()
+                && self.try_save_fskit_to_pool(&fskit_session);
+
+            if !saved_to_pool {
+                tracing::debug!(
+                    mount_point = %fskit_session.mount_point.display(),
+                    "Tearing down FSKit mount during cleanup"
+                );
+                let Some(fskit_mode) = fskit_session.fskit_mode else {
+                    return Err(Error::provider(
+                        "owned FSKit session missing FSKitMode for teardown",
+                    ));
+                };
+
+                Self::teardown_owned_fskit_mode(fskit_mode)?;
+
+                tracing::debug!(
+                    mount_point = %fskit_session.mount_point.display(),
+                    "Successfully tore down FSKit mount during cleanup"
+                );
+            }
+        } else {
+            // Reused mount: only delete the branch, don't tear down the mount.
+            tracing::debug!(
+                branch_id = %fskit_session.branch_id,
+                mount_point = %fskit_session.mount_point.display(),
+                "Deleting FSKit branch during cleanup (reused mount)"
+            );
+            if let Err(err) = fskit_session.control.branch_delete(&fskit_session.branch_id) {
+                tracing::debug!(
+                    branch_id = %fskit_session.branch_id,
+                    error = %err,
+                    "Failed to delete FSKit branch during cleanup (non-fatal)"
+                );
+            } else {
+                tracing::debug!(
+                    branch_id = %fskit_session.branch_id,
+                    "Successfully deleted FSKit branch during cleanup"
+                );
+            }
+        }
+
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn teardown_owned_fskit_mode(mut fskit_mode: agentfs::FSKitMode) -> Result<()> {
+        let mut last_error = None;
+
+        for attempt in 1..=3 {
+            let (mode, teardown_result) =
+                Self::block_on_owned_future("FSKit teardown", async move {
+                    let result = fskit_mode.teardown().await;
+                    (fskit_mode, result)
+                })?;
+            fskit_mode = mode;
+
+            match teardown_result {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    tracing::warn!(
+                        attempt,
+                        error = %err,
+                        "FSKit teardown attempt failed"
+                    );
+                    last_error = Some(err);
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+            }
+        }
+
+        Err(Error::provider(format!(
+            "FSKit teardown failed during cleanup after retries: {}",
+            last_error
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "unknown error".to_string())
+        )))
+    }
+
     /// Create a new FUSE branch from a snapshot, register the session, and
     /// return the prepared workspace.  Shared by the live-session and
     /// reconstructed-from-metadata code paths in `branch_from_snapshot`.
@@ -2062,7 +2144,7 @@ impl AgentFsProvider {
 
         // Step 2: Try to discover and reuse an existing FSKit mount.
         // If found, we skip the expensive hdiutil + mount -F setup.
-        let (mount_point, fskit_mode, owns_mount) =
+        let (mount_point, mut fskit_mode, owns_mount) =
             if let Some(existing_mount) = Self::discover_existing_fskit_mount() {
                 tracing::info!(
                     mount_point = %existing_mount.display(),
@@ -2090,35 +2172,58 @@ impl AgentFsProvider {
                 (setup_result.working_dir, Some(fskit_mode), true)
             };
 
-        // Step 3: Connect the control client to the FSKit extension's control file.
-        let control = fskit_control::FSKitControlClient::new(&mount_point)?;
+        let setup_control_result = (|| -> Result<_> {
+            // Step 3: Connect the control client to the FSKit extension's control file.
+            let control = fskit_control::FSKitControlClient::new(&mount_point)?;
 
-        // Step 3b: Configure the overlay root so the FsCore serves files
-        // from the source repo as the lower (read-only) layer.
-        control.set_overlay_root(repo)?;
+            // Step 3b: Configure the overlay root so the FsCore serves files
+            // from the source repo as the lower (read-only) layer.
+            control.set_overlay_root(repo)?;
 
-        // Step 3c: If BumpAllocator mode is requested, configure the FsCore backstore
-        // to use the backing device for data storage with kernel-assisted I/O.
-        if self.use_bump_allocator {
-            if let Some(ref fskit) = fskit_mode {
-                if let Some((device_path, _backing_image)) = fskit.device_info() {
-                    control.configure_backstore(
-                        std::path::Path::new(&device_path),
-                        4096, // block_size — standard 4K alignment
-                    )?;
+            // Step 3c: If BumpAllocator mode is requested, configure the FsCore backstore
+            // to use the backing device for data storage with kernel-assisted I/O.
+            if self.use_bump_allocator {
+                if let Some(ref fskit) = fskit_mode {
+                    if let Some((device_path, _backing_image)) = fskit.device_info() {
+                        control.configure_backstore(
+                            std::path::Path::new(&device_path),
+                            4096, // block_size - standard 4K alignment
+                        )?;
+                    } else {
+                        tracing::warn!(
+                            "BumpAllocator requested but device info not available from FSKitMode"
+                        );
+                    }
                 } else {
                     tracing::warn!(
-                        "BumpAllocator requested but device info not available from FSKitMode"
+                        "BumpAllocator requested but FSKitMode not owned (reused mount)"
                     );
                 }
-            } else {
-                tracing::warn!("BumpAllocator requested but FSKitMode not owned (reused mount)");
             }
-        }
 
-        // Step 4: Create the initial snapshot and branch for workspace isolation.
-        let snapshot = control.snapshot_create(Some("initial"), None)?;
-        let branch = control.branch_create(&snapshot.id, Some("workspace"))?;
+            // Step 4: Create the initial snapshot and branch for workspace isolation.
+            let snapshot = control.snapshot_create(Some("initial"), None)?;
+            let branch = control.branch_create(&snapshot.id, Some("workspace"))?;
+
+            Ok((control, snapshot, branch))
+        })();
+
+        let (control, snapshot, branch) = match setup_control_result {
+            Ok(result) => result,
+            Err(err) => {
+                if owns_mount {
+                    if let Some(mode) = fskit_mode.take() {
+                        if let Err(teardown_err) = Self::teardown_owned_fskit_mode(mode) {
+                            return Err(Error::provider(format!(
+                                "{err}; additionally failed to tear down FSKit mount {} after setup error: {teardown_err}",
+                                mount_point.display()
+                            )));
+                        }
+                    }
+                }
+                return Err(err);
+            }
+        };
 
         // Step 5: Register the session for cleanup tracking.
         let cleanup_token = generate_unique_id();

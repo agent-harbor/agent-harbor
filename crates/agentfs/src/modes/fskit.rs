@@ -86,6 +86,15 @@ pub(crate) mod fskit_impl {
     /// Delay between mount verification retries.
     const MOUNT_VERIFY_DELAY: Duration = Duration::from_millis(250);
 
+    /// Number of command retry rounds used when unmounting.
+    const UNMOUNT_COMMAND_RETRIES: u32 = 8;
+
+    /// Number of mount-table polling attempts after an unmount command reports success.
+    const UNMOUNT_VERIFY_RETRIES: u32 = 40;
+
+    /// Delay between unmount retry and verification attempts.
+    const UNMOUNT_RETRY_DELAY: Duration = Duration::from_millis(250);
+
     /// The FSKit extension bundle identifier for AgentHarborFS.
     const FSKIT_EXTENSION_ID: &str = "com.agentharbor.AgentHarbor.AgentHarborFS";
 
@@ -268,10 +277,13 @@ pub(crate) mod fskit_impl {
     }
 
     /// Detach a device using the shared hdiutil utility.
-    async fn detach_device(device_path: &str) {
-        if let Err(e) = crate::hdiutil::detach_device(device_path).await {
+    async fn detach_device(device_path: &str) -> Result<(), AgentFsError> {
+        crate::hdiutil::detach_device(device_path).await.map_err(|e| {
             warn!("Failed to detach device {}: {}", device_path, e);
-        }
+            AgentFsError::MountFailed(format!(
+                "Failed to detach FSKit backing device {device_path}: {e}"
+            ))
+        })
     }
 
     /// Mount the FSKit filesystem using `mount -F`.
@@ -352,6 +364,15 @@ pub(crate) mod fskit_impl {
             .await
             .map_err(|e| AgentFsError::MountFailed(format!("Failed to run mount: {}", e)))?;
 
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(AgentFsError::MountFailed(format!(
+                "mount command exited with status {:?}: {}",
+                output.status.code(),
+                stderr.trim()
+            )));
+        }
+
         let stdout = String::from_utf8_lossy(&output.stdout);
         Ok(mount_candidates.iter().any(|candidate| stdout.contains(candidate)))
     }
@@ -400,47 +421,134 @@ pub(crate) mod fskit_impl {
         command.arg(target).output().await
     }
 
+    async fn run_diskutil_force_unmount(
+        target: &str,
+    ) -> Result<std::process::Output, std::io::Error> {
+        Command::new("diskutil").args(["unmount", "force", target]).output().await
+    }
+
+    async fn wait_until_unmounted(mount_candidates: &[String]) -> Result<bool, AgentFsError> {
+        for attempt in 1..=UNMOUNT_VERIFY_RETRIES {
+            if !mount_table_contains_any(mount_candidates).await? {
+                info!(
+                    candidates = ?mount_candidates,
+                    "FSKit unmount verified (attempt {}/{})",
+                    attempt,
+                    UNMOUNT_VERIFY_RETRIES
+                );
+                return Ok(true);
+            }
+
+            sleep(UNMOUNT_RETRY_DELAY).await;
+        }
+
+        Ok(false)
+    }
+
     /// Unmount a filesystem, falling back to force unmount on failure.
-    async fn unmount(mount_point: &std::path::Path) {
+    async fn unmount(mount_point: &std::path::Path) -> Result<(), AgentFsError> {
         let mount_candidates = mount_visibility_candidates(mount_point);
         debug!(candidates = ?mount_candidates, "Unmounting FSKit mount");
 
-        for candidate in &mount_candidates {
-            match run_umount(candidate, false).await {
-                Ok(output) if output.status.success() => {
-                    debug!("Unmounted {} successfully", candidate);
-                    return;
+        if !mount_table_contains_any(&mount_candidates).await? {
+            debug!(candidates = ?mount_candidates, "FSKit mount already absent");
+            return Ok(());
+        }
+
+        let mut errors = Vec::new();
+
+        for force in [false, true] {
+            for attempt in 1..=UNMOUNT_COMMAND_RETRIES {
+                for candidate in &mount_candidates {
+                    match run_umount(candidate, force).await {
+                        Ok(output) if output.status.success() => {
+                            debug!(
+                                target = %candidate,
+                                force,
+                                attempt,
+                                "umount command succeeded; verifying mount table"
+                            );
+                            if wait_until_unmounted(&mount_candidates).await? {
+                                return Ok(());
+                            }
+                            errors.push(format!(
+                                "umount{} {candidate} reported success but mount remained visible",
+                                if force { " -f" } else { "" }
+                            ));
+                        }
+                        Ok(output) => {
+                            let stderr = String::from_utf8_lossy(&output.stderr);
+                            let message = format!(
+                                "umount{} {candidate} failed with status {:?}: {}",
+                                if force { " -f" } else { "" },
+                                output.status.code(),
+                                stderr.trim()
+                            );
+                            if force {
+                                warn!("{message}");
+                            } else {
+                                debug!("{message}");
+                            }
+                            errors.push(message);
+                        }
+                        Err(e) => {
+                            let message = format!(
+                                "failed to run umount{} {candidate}: {e}",
+                                if force { " -f" } else { "" }
+                            );
+                            warn!("{message}");
+                            errors.push(message);
+                        }
+                    }
                 }
-                Ok(output) => {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    debug!("umount failed for {}: {}", candidate, stderr.trim());
+
+                if !mount_table_contains_any(&mount_candidates).await? {
+                    return Ok(());
                 }
-                Err(e) => {
-                    warn!("Failed to run umount for {}: {}", candidate, e);
-                }
+
+                sleep(UNMOUNT_RETRY_DELAY).await;
             }
         }
 
         warn!(
             candidates = ?mount_candidates,
-            "umount failed for all candidates, trying force"
+            "umount retries exhausted, trying diskutil force unmount"
         );
 
         for candidate in &mount_candidates {
-            match run_umount(candidate, true).await {
+            match run_diskutil_force_unmount(candidate).await {
                 Ok(output) if output.status.success() => {
-                    debug!("Force-unmounted {} successfully", candidate);
-                    return;
+                    debug!("diskutil force-unmounted {} successfully", candidate);
+                    if wait_until_unmounted(&mount_candidates).await? {
+                        return Ok(());
+                    }
+                    errors.push(format!(
+                        "diskutil unmount force {candidate} reported success but mount remained visible"
+                    ));
                 }
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    warn!("force umount failed for {}: {}", candidate, stderr.trim());
+                    let message = format!(
+                        "diskutil unmount force {candidate} failed with status {:?}: {}",
+                        output.status.code(),
+                        stderr.trim()
+                    );
+                    warn!("{message}");
+                    errors.push(message);
                 }
                 Err(e) => {
-                    warn!("Failed to run force umount for {}: {}", candidate, e);
+                    let message = format!("failed to run diskutil unmount force {candidate}: {e}");
+                    warn!("{message}");
+                    errors.push(message);
                 }
             }
         }
+
+        Err(AgentFsError::MountFailed(format!(
+            "Failed to unmount FSKit mount at any of {:?}: {}",
+            mount_candidates,
+            errors.join("; ")
+        )))
     }
 
     /// Wait for the filesystem to become ready after mounting.
@@ -612,23 +720,23 @@ pub(crate) mod fskit_impl {
             // Step 6: Mount the FSKit filesystem.
             // If mount fails, we need to detach the device before returning.
             if let Err(e) = mount_fskit(&device_path, &mount_point).await {
-                detach_device(&device_path).await;
+                let _ = detach_device(&device_path).await;
                 return Err(e);
             }
 
             // Step 7: Verify the mount is visible in the mount table.
             // mount -F may report success/failure unreliably, so we always verify.
             if let Err(e) = verify_mount(&mount_point).await {
-                unmount(&mount_point).await;
-                detach_device(&device_path).await;
+                let _ = unmount(&mount_point).await;
+                let _ = detach_device(&device_path).await;
                 return Err(e);
             }
 
             // Step 8: Wait for the filesystem to be ready for I/O.
             if let Err(e) = wait_for_filesystem_ready(&mount_point, config.timeout).await {
                 // Clean up on failure: unmount then detach
-                unmount(&mount_point).await;
-                detach_device(&device_path).await;
+                let _ = unmount(&mount_point).await;
+                let _ = detach_device(&device_path).await;
                 return Err(e);
             }
 
@@ -645,8 +753,8 @@ pub(crate) mod fskit_impl {
             if config.use_bump_allocator {
                 if let Err(e) = configure_backstore_xattr(&mount_point, &device_path).await {
                     warn!("Failed to configure BumpAllocator backstore: {}", e);
-                    unmount(&mount_point).await;
-                    detach_device(&device_path).await;
+                    let _ = unmount(&mount_point).await;
+                    let _ = detach_device(&device_path).await;
                     return Err(e);
                 }
                 info!("BumpAllocator backstore configured on {}", device_path);
@@ -728,10 +836,22 @@ pub(crate) mod fskit_impl {
                 );
 
                 // Step 1: Unmount the filesystem (with force fallback)
-                unmount(&state.mount_point).await;
+                if let Err(err) = unmount(&state.mount_point).await {
+                    let mut guard = self.state.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(state);
+                    }
+                    return Err(err);
+                }
 
                 // Step 2: Detach the backing device
-                detach_device(&state.device_path).await;
+                if let Err(err) = detach_device(&state.device_path).await {
+                    let mut guard = self.state.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(state);
+                    }
+                    return Err(err);
+                }
 
                 // Step 3: _temp_dir is dropped here, cleaning up the backing
                 // image and mount point directory automatically.
