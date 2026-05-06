@@ -898,19 +898,6 @@ mod e2e_tests {
                 events
             }
             Err(e) => {
-                // If mock-agent is not available, skip the test gracefully
-                let error_msg = e.to_string();
-                if error_msg.contains("mock-agent")
-                    || error_msg.contains("No such file or directory")
-                    || error_msg.contains("not found")
-                {
-                    tracing::info!(
-                        "SKIP: mock-agent not available, skipping E2E test: {}",
-                        error_msg
-                    );
-                    harness.cleanup().await?;
-                    return Ok(());
-                }
                 harness.cleanup().await?;
                 return Err(e);
             }
@@ -942,99 +929,82 @@ mod e2e_tests {
             text_events.len()
         );
 
-        // The scenario should produce at least one tool use event (Bash command)
-        // Note: If mock-agent ran successfully but produced no tool events,
-        // this indicates an issue with the event capture pipeline
-        if !events.is_empty() {
-            // Verify we captured some events (the exact count depends on scenario and timing)
-            tracing::info!(
-                "Successfully captured {} events from mock-agent execution",
-                events.len()
+        assert!(
+            !events.is_empty(),
+            "LocalTaskHarness should capture events from mock-agent; zero events usually means `ah agent record` failed to launch"
+        );
+        assert!(
+            !tool_use_events.is_empty(),
+            "tool_terminal.yaml should produce at least one ToolUse event"
+        );
+        assert!(
+            !tool_result_events.is_empty(),
+            "tool_terminal.yaml should produce at least one ToolResult event"
+        );
+
+        tracing::info!(
+            "Successfully captured {} events from mock-agent execution",
+            events.len()
+        );
+
+        for tool_use in &tool_use_events {
+            if let TestEvent::ToolUse {
+                name,
+                args,
+                execution_id,
+                ..
+            } = tool_use
+            {
+                tracing::info!(
+                    "ToolUse event: name='{}', execution_id='{}', args={}",
+                    name,
+                    execution_id,
+                    args
+                );
+
+                assert!(!name.is_empty(), "Tool name should not be empty");
+                assert!(!execution_id.is_empty(), "Execution ID should not be empty");
+                assert!(!args.is_null(), "Args should not be null");
+            }
+        }
+
+        for tool_result in &tool_result_events {
+            if let TestEvent::ToolResult {
+                name,
+                output,
+                execution_id,
+                ..
+            } = tool_result
+            {
+                tracing::info!(
+                    "ToolResult event: name='{}', execution_id='{}', output_len={}",
+                    name,
+                    execution_id,
+                    output.len()
+                );
+
+                if name.is_empty() {
+                    tracing::debug!("ToolResult has empty name (execution_id: {})", execution_id);
+                }
+
+                assert!(!execution_id.is_empty(), "Execution ID should not be empty");
+            }
+        }
+
+        let first_tool_use_pos = events.iter().position(|e| matches!(e, TestEvent::ToolUse { .. }));
+        let first_tool_result_pos =
+            events.iter().position(|e| matches!(e, TestEvent::ToolResult { .. }));
+
+        if let (Some(use_pos), Some(result_pos)) = (first_tool_use_pos, first_tool_result_pos) {
+            assert!(
+                use_pos <= result_pos,
+                "ToolUse should be observed before its ToolResult; events={events:?}"
             );
-
-            // If we have tool use events, verify their structure
-            for tool_use in &tool_use_events {
-                if let TestEvent::ToolUse {
-                    name,
-                    args,
-                    execution_id,
-                    ..
-                } = tool_use
-                {
-                    tracing::info!(
-                        "ToolUse event: name='{}', execution_id='{}', args={}",
-                        name,
-                        execution_id,
-                        args
-                    );
-
-                    // Tool name should be non-empty
-                    assert!(!name.is_empty(), "Tool name should not be empty");
-
-                    // Execution ID should be non-empty
-                    assert!(!execution_id.is_empty(), "Execution ID should not be empty");
-
-                    // Args should be valid JSON (already a Value, so just verify it's not null)
-                    assert!(!args.is_null(), "Args should not be null");
-                }
-            }
-
-            // If we have tool result events, verify their structure
-            for tool_result in &tool_result_events {
-                if let TestEvent::ToolResult {
-                    name,
-                    output,
-                    execution_id,
-                    ..
-                } = tool_result
-                {
-                    tracing::info!(
-                        "ToolResult event: name='{}', execution_id='{}', output_len={}",
-                        name,
-                        execution_id,
-                        output.len()
-                    );
-
-                    // Tool name can be empty in ToolResult events if the session event
-                    // doesn't include it (the execution_id is the primary identifier)
-                    // This is a known pattern in some session event implementations
-                    if name.is_empty() {
-                        tracing::debug!(
-                            "ToolResult has empty name (execution_id: {})",
-                            execution_id
-                        );
-                    }
-
-                    // Execution ID should be non-empty - this is the primary identifier
-                    // that links ToolResult back to its corresponding ToolUse
-                    assert!(!execution_id.is_empty(), "Execution ID should not be empty");
-
-                    // Output can be empty for some tools, but should be a valid string
-                    // (no explicit assertion needed since it's already a String)
-                }
-            }
-
-            // Verify event ordering: ToolUse should come before its corresponding ToolResult
-            // This is a basic sanity check for event timeline ordering
-            if !tool_use_events.is_empty() && !tool_result_events.is_empty() {
-                // Find positions of first tool use and first tool result
-                let first_tool_use_pos =
-                    events.iter().position(|e| matches!(e, TestEvent::ToolUse { .. }));
-                let first_tool_result_pos =
-                    events.iter().position(|e| matches!(e, TestEvent::ToolResult { .. }));
-
-                if let (Some(use_pos), Some(result_pos)) =
-                    (first_tool_use_pos, first_tool_result_pos)
-                {
-                    // Tool use should come before or at the same position as result
-                    // (in some cases they might be batched together)
-                    tracing::info!(
-                        "Event ordering: ToolUse at position {}, ToolResult at position {}",
-                        use_pos,
-                        result_pos
-                    );
-                }
-            }
+            tracing::info!(
+                "Event ordering: ToolUse at position {}, ToolResult at position {}",
+                use_pos,
+                result_pos
+            );
         }
 
         // ====================================================================

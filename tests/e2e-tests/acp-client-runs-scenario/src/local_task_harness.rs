@@ -31,6 +31,7 @@
 
 use crate::mock_multiplexer::MockMultiplexer;
 use crate::test_harness::{TestEvent, TestHarness, TestState};
+use crate::workspace_binaries;
 use agent_client_protocol::StopReason;
 use ah_core::local_task_manager::GenericLocalTaskManager;
 use ah_core::task_manager::{StartingPoint, TaskLaunchParams, TaskLaunchResult, TaskManager};
@@ -42,6 +43,7 @@ use ah_mux_core::SplitMode;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -170,10 +172,14 @@ pub struct LocalTaskHarness {
     /// Saved value of `_AH_TEST_HOME` before the harness overrode it.
     /// Restored in [`cleanup()`] so parallel-safe `#[serial]` tests don't
     /// leak env-var side effects.
-    original_test_home: Option<String>,
+    original_test_home: Option<Option<OsString>>,
 
     /// Saved value of `AH_HOME` before the harness overrode it.
-    original_ah_home: Option<String>,
+    original_ah_home: Option<Option<OsString>>,
+
+    /// Saved value of `AH_BIN` before the harness pointed core launches at the
+    /// workspace-built `ah` binary.
+    original_ah_bin: Option<Option<OsString>>,
 }
 
 impl LocalTaskHarness {
@@ -208,6 +214,22 @@ impl LocalTaskHarness {
             last_stop_reason: None,
             original_test_home: None,
             original_ah_home: None,
+            original_ah_bin: None,
+        }
+    }
+
+    fn remember_env_slot(slot: &mut Option<Option<OsString>>, key: &str) {
+        if slot.is_none() {
+            *slot = Some(std::env::var_os(key));
+        }
+    }
+
+    fn restore_env_slot(slot: &mut Option<Option<OsString>>, key: &str) {
+        if let Some(value) = slot.take() {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
         }
     }
 
@@ -241,8 +263,8 @@ impl LocalTaskHarness {
         std::fs::create_dir_all(&fake_home).context("create writable fake home for test")?;
         std::fs::create_dir_all(&ah_state).context("create writable AH_HOME for test")?;
 
-        self.original_test_home = std::env::var("_AH_TEST_HOME").ok();
-        self.original_ah_home = std::env::var("AH_HOME").ok();
+        Self::remember_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
+        Self::remember_env_slot(&mut self.original_ah_home, "AH_HOME");
 
         std::env::set_var("_AH_TEST_HOME", &fake_home);
         std::env::set_var("AH_HOME", &ah_state);
@@ -251,6 +273,20 @@ impl LocalTaskHarness {
             fake_home = %fake_home.display(),
             ah_state = %ah_state.display(),
             "Redirected _AH_TEST_HOME and AH_HOME to writable temp dirs"
+        );
+
+        let ah_bin =
+            workspace_binaries::resolve_or_build_binary("ah").context("resolve ah binary")?;
+        let mock_agent_bin = workspace_binaries::resolve_or_build_binary("mock-agent")
+            .context("resolve mock-agent binary")?;
+
+        Self::remember_env_slot(&mut self.original_ah_bin, "AH_BIN");
+        std::env::set_var("AH_BIN", &ah_bin);
+
+        info!(
+            ah_bin = %ah_bin.display(),
+            mock_agent = %mock_agent_bin.display(),
+            "Resolved workspace binaries for LocalTaskHarness"
         );
 
         // Create mock multiplexer (doesn't require actual terminal)
@@ -281,7 +317,7 @@ impl LocalTaskHarness {
         // Construct AcpLaunchCommand directly instead of using from_command_string()
         // to avoid shell_words::split treating Windows backslashes as escape characters.
         let acp_launch_cmd = AcpLaunchCommand {
-            binary: PathBuf::from("mock-agent"),
+            binary: mock_agent_bin,
             args: vec![
                 "--scenario".to_string(),
                 self.scenario_path.to_string_lossy().to_string(),
@@ -667,15 +703,12 @@ impl TestHarness for LocalTaskHarness {
         self.session_id = None;
 
         // Restore env vars that were overridden in `ensure_task_launched()` so
-        // subsequent tests in the same process start from a clean state.
-        match self.original_test_home.take() {
-            Some(val) => std::env::set_var("_AH_TEST_HOME", val),
-            None => std::env::remove_var("_AH_TEST_HOME"),
-        }
-        match self.original_ah_home.take() {
-            Some(val) => std::env::set_var("AH_HOME", val),
-            None => std::env::remove_var("AH_HOME"),
-        }
+        // subsequent tests in the same process start from a clean state. Slots
+        // remain `None` when cleanup is called before launch, making cleanup
+        // idempotent without clobbering the caller's environment.
+        Self::restore_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
+        Self::restore_env_slot(&mut self.original_ah_home, "AH_HOME");
+        Self::restore_env_slot(&mut self.original_ah_bin, "AH_BIN");
 
         Ok(())
     }
