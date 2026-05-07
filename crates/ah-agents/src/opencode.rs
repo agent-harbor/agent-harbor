@@ -444,6 +444,12 @@ impl AgentExecutor for OpenCode {
             // project path as its positional argument instead.
             cmd.arg("--dir");
             cmd.arg(&config.working_dir);
+            // OpenCode otherwise asks the model for an automatic title in
+            // addition to the user prompt. Non-interactive launches are
+            // single-turn automation, so provide a deterministic title and
+            // avoid an extra LLM request before the actual task starts.
+            cmd.arg("--title");
+            cmd.arg("");
         }
 
         // Add custom API server if specified
@@ -709,6 +715,7 @@ mod tests {
 
         assert_eq!(args.first().map(String::as_str), Some("run"));
         assert!(args.windows(2).any(|w| w == ["--dir", work.path().to_str().unwrap()]));
+        assert!(args.windows(2).any(|w| w == ["--title", ""]));
         assert!(args.windows(2).any(|w| w == ["--model", "openai/gpt-4o"]));
         assert!(args.windows(2).any(|w| w == ["--", "write a file"]));
         assert!(!args.contains(&"--prompt".to_string()));

@@ -213,21 +213,33 @@ fn extract_prompt_candidates_from_payload(payload: &JsonValue) -> Vec<String> {
         return vec![value.to_string()];
     }
     if let Some(messages) = payload.get("messages").and_then(|v| v.as_array()) {
+        let mut candidates = Vec::new();
         for message in messages.iter().rev() {
             if message.get("role").and_then(|role| role.as_str()) == Some("user") {
                 if let Some(content) = message.get("content") {
-                    return extract_prompt_candidates_from_content(content);
+                    for candidate in extract_prompt_candidates_from_content(content) {
+                        push_unique_nonempty(&mut candidates, candidate);
+                    }
                 }
             }
         }
+        if !candidates.is_empty() {
+            return candidates;
+        }
     }
     if let Some(input_items) = payload.get("input").and_then(|v| v.as_array()) {
+        let mut candidates = Vec::new();
         for item in input_items.iter().rev() {
             if openai_responses_message_role(item) == Some("user") {
                 if let Some(content) = item.get("content") {
-                    return extract_prompt_candidates_from_content(content);
+                    for candidate in extract_prompt_candidates_from_content(content) {
+                        push_unique_nonempty(&mut candidates, candidate);
+                    }
                 }
             }
+        }
+        if !candidates.is_empty() {
+            return candidates;
         }
     }
     Vec::new()
@@ -437,11 +449,18 @@ impl ScenarioPlayer {
         // 3. Initial prompt content matching against server.roles config
         let role = self.identify_role(request, &scenario);
 
-        // Get or create session for this API key
+        let session_key = scenario_session_key(&session_id, role.as_deref());
+
+        // Get or create session for this API key and role. Sub-agents may
+        // inherit the parent key, but their scenario cursors must stay separate.
         let tool_profiles = self.tool_profiles.clone();
-        let session = self.active_sessions.entry(session_id.clone()).or_insert_with(|| {
-            let mut s =
-                ScenarioSession::new(session_id.clone(), tool_profiles, agent_type, backend_style);
+        let session = self.active_sessions.entry(session_key.clone()).or_insert_with(|| {
+            let mut s = ScenarioSession::new(
+                session_key.clone(),
+                tool_profiles,
+                agent_type,
+                backend_style,
+            );
             s.role = role.clone();
             s
         });
@@ -1010,36 +1029,48 @@ impl ScenarioPlayer {
     ///
     /// Three identification mechanisms, in priority order:
     /// 1. Explicit `X-AH-E2E-Role` header (set by test infrastructure)
-    /// 2. API key pattern: keys like "test-key-implementation" → role "implementation"
-    /// 3. Initial prompt content: match "You are an Implementation Agent" etc.
+    /// 2. Sub-agent prompt content when the request inherited `test-key-main_agent`
+    /// 3. API key pattern: keys like "test-key-implementation" → role "implementation"
+    /// 4. Initial prompt content: match "You are an Implementation Agent" etc.
     fn identify_role(&self, request: &ProxyRequest, scenario: &Scenario) -> Option<String> {
         // 1. Explicit header (highest priority — test infrastructure)
         if let Some(role) = request.headers.get("x-ah-e2e-role") {
             return Some(role.clone());
         }
 
-        // 2. API key pattern: "test-key-<role>"
-        if let Some(api_key) = request
+        let api_key_role = request
             .headers
             .get("authorization")
             .and_then(|v| v.strip_prefix("Bearer "))
             .or_else(|| request.headers.get("x-api-key").map(|s| s.as_str()))
-        {
-            if let Some(role) = api_key.strip_prefix("test-key-") {
-                // Verify the role exists in the scenario's server.roles config
-                if let Some(ref server) = scenario.server {
-                    if let Some(ref roles) = server.roles {
-                        if roles.contains_key(role) {
-                            return Some(role.to_string());
-                        }
-                    }
-                }
-                // Even without server.roles config, accept the role from API key
-                return Some(role.to_string());
+            .and_then(|api_key| api_key.strip_prefix("test-key-"));
+
+        // Claude Code and Codex sub-agents inherit the parent API key. Treat
+        // test-key-main_agent as a default role, but let a scenario-specific
+        // sub-agent prompt marker route that inherited request to its own role.
+        if api_key_role == Some("main_agent") {
+            if let Some(role) =
+                self.identify_prompt_contains_role(request, scenario, Some("main_agent"))
+            {
+                return Some(role);
             }
         }
 
-        // 3. Initial prompt content matching against known role prompt prefixes
+        // 3. API key pattern: "test-key-<role>"
+        if let Some(role) = api_key_role {
+            // Verify the role exists in the scenario's server.roles config
+            if let Some(ref server) = scenario.server {
+                if let Some(ref roles) = server.roles {
+                    if roles.contains_key(role) {
+                        return Some(role.to_string());
+                    }
+                }
+            }
+            // Even without server.roles config, accept the role from API key
+            return Some(role.to_string());
+        }
+
+        // 4. Initial prompt content matching against known role prompt prefixes
         let prompt_candidates = extract_prompt_candidates_from_request(request);
         for prompt in &prompt_candidates {
             let role_prefixes = [
@@ -1058,12 +1089,25 @@ impl ScenarioPlayer {
             }
         }
 
-        // 4. Scenario-defined prompt_contains matching against system prompt
+        // 5. Scenario-defined prompt_contains matching against system prompt
+        self.identify_prompt_contains_role(request, scenario, None)
+    }
+
+    fn identify_prompt_contains_role(
+        &self,
+        request: &ProxyRequest,
+        scenario: &Scenario,
+        exclude_role: Option<&str>,
+    ) -> Option<String> {
         if let Some(ref server) = scenario.server {
             if let Some(ref roles) = server.roles {
                 let system_prompt = extract_system_prompt_from_request(request);
+                let prompt_candidates = extract_prompt_candidates_from_request(request);
 
                 for (role_name, role_config) in roles {
+                    if exclude_role == Some(role_name.as_str()) {
+                        continue;
+                    }
                     if let Some(ref contains) = role_config.prompt_contains {
                         // Check system prompt first, then user prompt
                         if let Some(ref sys) = system_prompt {
@@ -1124,6 +1168,11 @@ impl ScenarioPlayer {
         // Fall back to the first scenario
         Ok(&self.scenarios[0].scenario)
     }
+}
+
+fn scenario_session_key(session_id: &str, role: Option<&str>) -> String {
+    role.map(|role| format!("{session_id}::{role}"))
+        .unwrap_or_else(|| session_id.to_string())
 }
 
 /// What the agent is currently expecting based on conversation history
@@ -1410,6 +1459,11 @@ impl ScenarioSession {
                         streaming,
                     );
                 }
+                if tagged.role.is_none()
+                    && self.role.as_deref().is_some_and(|role| role != "main_agent")
+                {
+                    continue;
+                }
                 return Err(Error::Scenario {
                     message: format!(
                         "Pending userInput did not match request content: {}",
@@ -1427,7 +1481,10 @@ impl ScenarioSession {
     fn has_visible_user_inputs_at_or_after_cursor(&self, scenario: &Scenario) -> bool {
         let start = self.current_event_index.min(scenario.timeline.len());
         scenario.timeline.iter().skip(start).any(|tagged| {
-            self.event_visible(tagged) && matches!(&tagged.event, TimelineEvent::UserInputs { .. })
+            self.event_visible(tagged)
+                && matches!(&tagged.event, TimelineEvent::UserInputs { .. })
+                && (tagged.role.is_some()
+                    || self.role.as_deref().is_none_or(|role| role == "main_agent"))
         })
     }
 
@@ -5849,6 +5906,55 @@ timeline:
     }
 
     #[test]
+    fn role_session_matches_role_user_input_after_unmatched_global_input() {
+        let scenario = parse_scenario(
+            r#"
+name: sub_agent_prompt
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "main prompt"
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Main response"
+  - role: sub_agent
+    userInputs:
+      - relativeTime: 0
+        input: "Create unit tests for src/validate.rs"
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 50
+            content: "Sub-agent response"
+"#,
+        );
+        let mut session = make_session(Some("sub_agent"));
+        session.agent_type = tool_profiles::AgentSoftware::Codex;
+
+        let request = openai_responses_user_request("Create unit tests for src/validate.rs", false);
+        let response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("sub-agent prompt should match the role-scoped user input");
+
+        assert_eq!(
+            response.payload["output"][0]["content"][0]["text"],
+            "Sub-agent response"
+        );
+        assert_eq!(
+            session.current_event_index, 4,
+            "sub-agent session must consume the role-scoped input and response"
+        );
+    }
+
+    #[test]
     fn unmatched_tool_result_after_agent_tool_use_does_not_advance() {
         let mut log = TestLog::new("unmatched_tool_result_after_agent_tool_use_does_not_advance");
         let scenario = parse_scenario(
@@ -6352,5 +6458,269 @@ timeline: []
         // Explicit header should win
         let role = player.identify_role(&request, &scenario);
         assert_eq!(role, Some("main_agent".to_string()));
+    }
+
+    #[test]
+    fn identify_role_allows_main_agent_key_to_route_sub_agent_prompt() {
+        let player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: inherited_key_sub_agent_test
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    main_agent:
+      llmApiStyle: anthropic
+    sub_agent:
+      llmApiStyle: anthropic
+      promptContains: "Create comprehensive unit tests for the utils module"
+timeline: []
+"#,
+        );
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Create comprehensive unit tests for the utils module at src/utils.rs."
+                    }
+                ]
+            }),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("x-api-key".to_string(), "test-key-main_agent".to_string());
+                h
+            },
+            request_id: "test".to_string(),
+            streaming: false,
+        };
+
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, Some("sub_agent".to_string()));
+    }
+
+    #[test]
+    fn identify_role_routes_codex_responses_sub_agent_prompt_with_parent_history() {
+        let player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: inherited_key_codex_sub_agent_test
+server:
+  mode: mock
+  llmApiStyle: openai
+  roles:
+    main_agent:
+      llmApiStyle: openai
+    sub_agent:
+      llmApiStyle: openai
+      promptContains: "Create unit tests for src/validate.rs"
+timeline: []
+"#,
+        );
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "Create a data validation module for the project. Read the existing config, create the module with validation helpers, run the linter, then delegate test creation to a sub-agent.\n"
+                        }]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "You are a sub-agent. Create unit tests for src/validate.rs.\nCreate comprehensive unit tests for the validation module at src/validate.rs."
+                        }]
+                    }
+                ]
+            }),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert(
+                    "authorization".to_string(),
+                    "Bearer test-key-main_agent".to_string(),
+                );
+                h
+            },
+            request_id: "test-codex-sub-agent-with-parent-history".to_string(),
+            streaming: false,
+        };
+
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, Some("sub_agent".to_string()));
+    }
+
+    #[test]
+    fn codex_sub_agent_prompt_with_parent_history_returns_role_scoped_tool_call() {
+        let scenario = parse_scenario(
+            r#"
+name: codex_sub_agent_tool_call
+timeline:
+  - userInputs:
+      - relativeTime: 0
+        input: "main prompt"
+  - role: main_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Main response"
+  - role: sub_agent
+    userInputs:
+      - relativeTime: 0
+        input: "Create unit tests for src/validate.rs"
+  - role: sub_agent
+    llmResponse:
+      - assistant:
+          - relativeTime: 0
+            content: "Sub-agent response"
+  - role: sub_agent
+    agentToolUse:
+      toolName: readFile
+      toolCallId: codex-sub-read-validate
+      args:
+        path: "src/validate.rs"
+"#,
+        );
+        let mut session = make_session(Some("sub_agent"));
+        session.agent_type = tool_profiles::AgentSoftware::Codex;
+
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::OpenAIResponses,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "input": [
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "main prompt"
+                        }]
+                    },
+                    {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{
+                            "type": "input_text",
+                            "text": "Create unit tests for src/validate.rs"
+                        }]
+                    }
+                ],
+                "stream": false
+            }),
+            headers: std::collections::HashMap::new(),
+            request_id: "test-codex-sub-agent-tool-call".to_string(),
+            streaming: false,
+        };
+
+        let response = session
+            .find_next_scenario_event(
+                &scenario,
+                AgentExpectation::AssistantResponse,
+                &request,
+                crate::converters::ApiFormat::OpenAIResponses,
+                false,
+            )
+            .expect("sub-agent prompt should return its role-scoped tool call");
+
+        let output = response.payload["output"].as_array().expect("Responses output");
+        assert!(
+            output.iter().any(|item| {
+                item.get("type").and_then(|value| value.as_str()) == Some("function_call")
+                    && item.get("call_id").and_then(|value| value.as_str())
+                        == Some("codex-sub-read-validate")
+            }),
+            "sub-agent response must include the scripted readFile tool call: {output:#?}"
+        );
+        assert_eq!(session.current_event_index, 5);
+    }
+
+    #[test]
+    fn identify_role_keeps_inherited_key_sub_agent_tool_result_on_sub_agent_session() {
+        let player = make_player();
+        let scenario = parse_scenario(
+            r#"
+name: inherited_key_sub_agent_tool_result_test
+server:
+  mode: mock
+  llmApiStyle: anthropic
+  roles:
+    main_agent:
+      llmApiStyle: anthropic
+    sub_agent:
+      llmApiStyle: anthropic
+      promptContains: "Create comprehensive unit tests for the utils module"
+timeline: []
+"#,
+        );
+        let request = ProxyRequest {
+            client_format: crate::converters::ApiFormat::Anthropic,
+            mode: crate::proxy::ProxyMode::Scenario,
+            payload: serde_json::json!({
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": "Create comprehensive unit tests for the utils module at src/utils.rs."
+                    },
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "tool_use",
+                                "id": "claude-sub-read-utils",
+                                "name": "Read",
+                                "input": {"file_path": "src/utils.rs"}
+                            }
+                        ]
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": "claude-sub-read-utils",
+                                "content": "source file contents"
+                            }
+                        ]
+                    }
+                ]
+            }),
+            headers: {
+                let mut h = std::collections::HashMap::new();
+                h.insert("x-api-key".to_string(), "test-key-main_agent".to_string());
+                h
+            },
+            request_id: "test-sub-agent-tool-result".to_string(),
+            streaming: false,
+        };
+
+        let role = player.identify_role(&request, &scenario);
+        assert_eq!(role, Some("sub_agent".to_string()));
+    }
+
+    #[test]
+    fn scenario_session_key_separates_roles_for_shared_api_key() {
+        assert_eq!(
+            scenario_session_key("test-key-main_agent", Some("main_agent")),
+            "test-key-main_agent::main_agent"
+        );
+        assert_eq!(
+            scenario_session_key("test-key-main_agent", Some("sub_agent")),
+            "test-key-main_agent::sub_agent"
+        );
+        assert_ne!(
+            scenario_session_key("test-key-main_agent", Some("main_agent")),
+            scenario_session_key("test-key-main_agent", Some("sub_agent")),
+            "main and sub-agent playback cursors must not share one API-key session"
+        );
     }
 }

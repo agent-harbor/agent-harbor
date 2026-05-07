@@ -232,9 +232,10 @@ status-level = "fail"
 final-status-level = "fail"
 success-output = "immediate"
 retries = 0
-# Increased from 1m to 10m to accommodate matrix tests that run across multiple agents
-# Matrix tests run 4 agents sequentially, each needing ~2min for tool call scenarios
-global-timeout = "10m"
+# Increased from 20m to 30m to accommodate serial package-level validation.
+# acp-client-runs-scenario currently runs 500+ tests in this single-threaded
+# profile, including matrix/native-TUI checks that spawn live agent processes.
+global-timeout = "30m"
 # Disable slow-timeout for single profile since we want tests to run to completion
 slow-timeout = { period = "600s", terminate-after = 1, grace-period = "10s" }
 # Force all LocalTaskHarness tests to run serially to avoid socket conflicts

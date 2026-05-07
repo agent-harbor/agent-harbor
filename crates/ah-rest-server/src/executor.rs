@@ -7,7 +7,10 @@
 //! queued → provisioning → running → completed/failed
 
 use crate::models::{DatabaseSessionStore, SessionStore};
-use ah_agents::{CommandTraceBridge, CommandTraceBridgeConfig};
+use ah_agents::{
+    CommandTraceBridge, CommandTraceBridgeConfig,
+    session_watchers::{SessionEntryType, SessionFileEvent},
+};
 use ah_command_trace_proto::messages::{
     CommandChunk as ProtoCommandChunk, CommandEnd as ProtoCommandEnd,
     CommandStart as ProtoCommandStart, FileWrite as ProtoFileWrite,
@@ -23,10 +26,12 @@ use ah_core::{
 };
 use ah_domain_types::AgentSoftware;
 use ah_local_db::Database;
-use ah_rest_api_contract::{LlmProviderConfig, Session, SessionEvent, SessionStatus};
+use ah_rest_api_contract::{
+    LlmProviderConfig, Session, SessionEvent, SessionStatus, SessionToolStatus,
+};
 use ah_snapshot_service::{SnapshotRequest, take_snapshot};
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::AsyncReadExt;
@@ -34,6 +39,8 @@ use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
 use tokio::time::{Duration, sleep};
 use tracing::{debug, error, info, warn};
 use uuid;
+
+const OPENCODE_REST_PROVIDER_ID: &str = "agent-harbor";
 
 /// Parse a working copy mode string to the WorkingCopyMode enum.
 ///
@@ -87,11 +94,13 @@ fn configure_llm_provider_env_vars(
 
     match agent_software {
         AgentSoftware::Opencode => {
-            // OpenCode uses OPENAI_BASE_URL (with /v1 suffix) and OPENAI_API_KEY
+            // OpenCode's current provider model requires custom endpoints to be
+            // described in config, not only via generic OpenAI environment vars.
             let url = ensure_v1_suffix(base_url);
             env_vars.push(("OPENAI_BASE_URL".to_string(), url));
             env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
-            debug!("Configured OpenCode with OPENAI_BASE_URL and OPENAI_API_KEY");
+            env_vars.extend(opencode_llm_provider_env_vars(llm_provider));
+            debug!("Configured OpenCode with inline provider config and OpenAI env fallback");
         }
         AgentSoftware::Codex => {
             // Codex uses OPENAI_BASE_URL (with /v1 suffix) and CODEX_API_KEY
@@ -130,6 +139,86 @@ fn configure_llm_provider_env_vars(
             debug!(agent = ?agent_software, "Configured agent with generic OpenAI env vars");
         }
     }
+}
+
+fn opencode_model_parts(model: Option<&str>) -> (&str, &str) {
+    let model = model.and_then(|model| {
+        let trimmed = model.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    });
+
+    match model.and_then(|model| model.split_once('/')) {
+        Some((provider, model_id)) if !provider.is_empty() && !model_id.is_empty() => {
+            (provider, model_id)
+        }
+        Some(_) => (OPENCODE_REST_PROVIDER_ID, "gpt-4"),
+        None => (OPENCODE_REST_PROVIDER_ID, model.unwrap_or("gpt-4")),
+    }
+}
+
+fn normalize_opencode_model_for_llm_provider(
+    model: &str,
+    llm_provider: Option<&LlmProviderConfig>,
+) -> String {
+    if llm_provider.is_none() || model.contains('/') {
+        return model.to_string();
+    }
+
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return model.to_string();
+    }
+
+    format!("{OPENCODE_REST_PROVIDER_ID}/{trimmed}")
+}
+
+fn opencode_llm_provider_env_vars(llm_provider: &LlmProviderConfig) -> Vec<(String, String)> {
+    let base_url = ensure_v1_suffix(llm_provider.base_url.as_str());
+    let (provider_id, model_id) = opencode_model_parts(llm_provider.model.as_deref());
+    let model = format!("{provider_id}/{model_id}");
+    let config = serde_json::json!({
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            provider_id: {
+                "name": "Agent Harbor REST LLM provider",
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "baseURL": base_url,
+                    "apiKey": llm_provider.api_key,
+                },
+                "models": {
+                    model_id: {
+                        "id": model_id,
+                        "tool_call": true,
+                        "limit": {
+                            "context": 128000,
+                            "output": 4096,
+                        },
+                    },
+                },
+            },
+        },
+        "model": model,
+        "small_model": model,
+        "lsp": false,
+        "disabled_providers": ["anthropic", "openai", "google"],
+    });
+
+    vec![
+        ("OPENCODE_CONFIG_CONTENT".to_string(), config.to_string()),
+        (
+            "OPENCODE_DISABLE_PROJECT_CONFIG".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "OPENCODE_DISABLE_MODELS_FETCH".to_string(),
+            "true".to_string(),
+        ),
+        (
+            "OPENCODE_DISABLE_DEFAULT_PLUGINS".to_string(),
+            "true".to_string(),
+        ),
+    ]
 }
 
 /// Ensure URL ends with /v1 suffix for OpenAI-compatible APIs.
@@ -904,8 +993,17 @@ impl TaskExecutor {
         let agent_type = if internal_session.session.agent.acp_stdio_launch_command.is_some() {
             "acp".to_string()
         } else {
-            format!("{:?}", internal_session.session.agent.agent.software)
+            internal_session.session.agent.agent.software.cli_arg().to_string()
         };
+        let launch_model =
+            if internal_session.session.agent.agent.software == AgentSoftware::Opencode {
+                normalize_opencode_model_for_llm_provider(
+                    &internal_session.session.agent.model,
+                    internal_session.session.llm_provider.as_ref(),
+                )
+            } else {
+                internal_session.session.agent.model.clone()
+            };
 
         // Determine the working copy mode for the agent process.
         //
@@ -972,7 +1070,7 @@ impl TaskExecutor {
             .spawn_agent_process_with_env(
                 session_id,
                 &agent_type,
-                &internal_session.session.agent.model, // Use the model from agent config
+                &launch_model, // Use the model from agent config, normalized for OpenCode REST providers
                 &internal_session.session.task.prompt,
                 working_copy_mode, // Use configured working copy mode
                 Some(&std::path::PathBuf::from(
@@ -1838,7 +1936,9 @@ impl TaskExecutor {
     /// 1. Waits for the session directory to appear
     /// 2. Watches for new session files (e.g., `.jsonl` files)
     /// 3. Starts the appropriate [`SessionFileWatcher`] on the first file found
-    /// 4. Forwards [`SessionFileEvent`]s to the session store as log events
+    /// 4. Forwards [`SessionFileEvent`]s to the session store as structured API
+    ///    events when possible, falling back to log events for non-structured
+    ///    native entries
     ///
     /// The watcher terminates when the event channel closes (agent process exits
     /// and the watcher has nothing more to read) or when the running_tasks entry
@@ -1852,49 +1952,14 @@ impl TaskExecutor {
         agent_software: &AgentSoftware,
         workspace_path: &Path,
     ) -> Result<()> {
-        use ah_agents::session_watchers::{SessionEntryType, SessionFileWatcher};
+        use ah_agents::session_watchers::SessionFileWatcher;
 
-        // Determine the session file directory pattern based on agent type
-        let session_dir = match agent_software {
-            AgentSoftware::Claude => {
-                // Claude Code: ~/.claude/projects/<encoded-path>/
-                let home = std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
-                let encoded_path = workspace_path.to_string_lossy().replace(['\\', '/', ':'], "-");
-                home.join(".claude").join("projects").join(encoded_path)
-            }
-            AgentSoftware::Codex => {
-                // Codex: ~/.codex/sessions/YYYY/MM/DD/
-                let home = std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
-                let now = chrono::Utc::now();
-                home.join(".codex")
-                    .join("sessions")
-                    .join(now.format("%Y").to_string())
-                    .join(now.format("%m").to_string())
-                    .join(now.format("%d").to_string())
-            }
-            AgentSoftware::Goose => {
-                // Goose: ~/.local/share/goose/sessions/
-                let home = std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
-                home.join(".local").join("share").join("goose").join("sessions")
-            }
-            AgentSoftware::Opencode => {
-                // OpenCode: ~/.local/share/opencode/storage/session/
-                let home = std::env::var("HOME")
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|_| PathBuf::from("/tmp"));
-                home.join(".local")
-                    .join("share")
-                    .join("opencode")
-                    .join("storage")
-                    .join("session")
-            }
-            _ => {
+        // Determine the native agent home the same way `ah agent start` does.
+        // The child agent receives this path as HOME, so watching the parent
+        // process HOME misses isolated AH_HOME runs.
+        let native_home = match native_agent_home_dir(agent_software) {
+            Some(path) => path,
+            None => {
                 debug!(
                     session_id = %session_id,
                     agent = ?agent_software,
@@ -1904,11 +1969,10 @@ impl TaskExecutor {
             }
         };
 
-        let file_extension = match agent_software {
-            AgentSoftware::Claude | AgentSoftware::Goose => ".jsonl",
-            AgentSoftware::Codex => ".rollout.jsonl",
-            AgentSoftware::Opencode => ".json",
-            _ => return Ok(()),
+        let Some(session_root) =
+            native_session_watch_root(&native_home, agent_software, workspace_path)
+        else {
+            return Ok(());
         };
 
         let session_id_owned = session_id.to_string();
@@ -1919,7 +1983,7 @@ impl TaskExecutor {
         tokio::spawn(async move {
             debug!(
                 session_id = %session_id_owned,
-                session_dir = %session_dir.display(),
+                session_root = %session_root.display(),
                 "Session file watcher: waiting for session directory"
             );
 
@@ -1943,10 +2007,74 @@ impl TaskExecutor {
                     return;
                 }
 
-                if session_dir.exists() {
+                if session_root.exists() {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+
+            if agent_sw == AgentSoftware::Claude {
+                let mut watched_files = HashSet::new();
+                let mut watchers: Vec<Box<dyn SessionFileWatcher>> = Vec::new();
+
+                loop {
+                    if !running_tasks.read().await.contains_key(&session_id_owned) {
+                        break;
+                    }
+
+                    for session_file in find_native_session_files(&session_root, agent_sw) {
+                        if !watched_files.insert(session_file.clone()) {
+                            continue;
+                        }
+
+                        info!(
+                            session_id = %session_id_owned,
+                            session_file = %session_file.display(),
+                            "Session file watcher: found Claude session file, starting watcher"
+                        );
+
+                        let mut watcher: Box<dyn SessionFileWatcher> =
+                            Box::new(ah_agents::session_watchers::ClaudeCodeSessionWatcher::new(
+                                session_file,
+                            ));
+                        let mut rx = match watcher.start(false).await {
+                            Ok(rx) => rx,
+                            Err(e) => {
+                                warn!(
+                                    session_id = %session_id_owned,
+                                    error = %e,
+                                    "Session file watcher: failed to start Claude watcher"
+                                );
+                                continue;
+                            }
+                        };
+
+                        let session_id_for_events = session_id_owned.clone();
+                        let session_store_for_events = Arc::clone(&session_store);
+                        tokio::spawn(async move {
+                            while let Some(session_event) = rx.recv().await {
+                                let api_event = session_file_event_to_api_event(&session_event);
+                                let _ = session_store_for_events
+                                    .add_session_event(&session_id_for_events, api_event)
+                                    .await;
+                            }
+                        });
+                        watchers.push(watcher);
+                    }
+
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+
+                for watcher in &mut watchers {
+                    if let Err(e) = watcher.stop().await {
+                        debug!(
+                            session_id = %session_id_owned,
+                            error = %e,
+                            "Session file watcher: error stopping Claude watcher"
+                        );
+                    }
+                }
+                return;
             }
 
             // Phase 2: Watch for a new session file to appear in the directory
@@ -1963,37 +2091,8 @@ impl TaskExecutor {
                     return;
                 }
 
-                // Scan directory for matching files
-                match tokio::fs::read_dir(&session_dir).await {
-                    Ok(mut entries) => {
-                        let mut newest: Option<(PathBuf, std::time::SystemTime)> = None;
-                        while let Ok(Some(entry)) = entries.next_entry().await {
-                            let path = entry.path();
-                            if path.to_string_lossy().ends_with(file_extension) {
-                                if let Ok(meta) = entry.metadata().await {
-                                    if let Ok(modified) = meta.modified() {
-                                        if newest
-                                            .as_ref()
-                                            .map(|(_, t)| modified > *t)
-                                            .unwrap_or(true)
-                                        {
-                                            newest = Some((path, modified));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if let Some((path, _)) = newest {
-                            break path;
-                        }
-                    }
-                    Err(e) => {
-                        debug!(
-                            session_id = %session_id_owned,
-                            error = %e,
-                            "Session file watcher: error reading session directory"
-                        );
-                    }
+                if let Some(path) = find_newest_native_session_file(&session_root, agent_sw) {
+                    break path;
                 }
 
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -2022,7 +2121,7 @@ impl TaskExecutor {
                 _ => return,
             };
 
-            let mut rx = match watcher.start(true).await {
+            let mut rx = match watcher.start(false).await {
                 Ok(rx) => rx,
                 Err(e) => {
                     warn!(
@@ -2040,46 +2139,9 @@ impl TaskExecutor {
                     event = rx.recv() => {
                         match event {
                             Some(session_event) => {
-                                // Convert SessionFileEvent to a SessionEvent log
-                                let message = match &session_event.entry_type {
-                                    SessionEntryType::AgentMessage { content, is_thinking } => {
-                                        if *is_thinking {
-                                            format!("[session-file:thinking] {}", truncate_str(content, 200))
-                                        } else {
-                                            format!("[session-file:agent] {}", truncate_str(content, 200))
-                                        }
-                                    }
-                                    SessionEntryType::UserMessage { content } => {
-                                        format!("[session-file:user] {}", truncate_str(content, 200))
-                                    }
-                                    SessionEntryType::ToolUse { tool_name, tool_id, .. } => {
-                                        format!(
-                                            "[session-file:tool-use] {} ({})",
-                                            tool_name,
-                                            tool_id.as_deref().unwrap_or("no-id")
-                                        )
-                                    }
-                                    SessionEntryType::ToolResult { tool_id, is_error, .. } => {
-                                        let status = if *is_error { "error" } else { "ok" };
-                                        format!("[session-file:tool-result] {} ({})", tool_id, status)
-                                    }
-                                    SessionEntryType::SessionHeader { session_id: sid, .. } => {
-                                        format!("[session-file:header] session_id={}", sid)
-                                    }
-                                    SessionEntryType::Unknown { description } => {
-                                        format!("[session-file:unknown] {}", description)
-                                    }
-                                };
-
-                                let ts = chrono::Utc::now().timestamp_millis() as u64;
-                                let log_event = SessionEvent::log(
-                                    ah_rest_api_contract::SessionLogLevel::Info,
-                                    message,
-                                    None,
-                                    ts,
-                                );
+                                let api_event = session_file_event_to_api_event(&session_event);
                                 let _ = session_store
-                                    .add_session_event(&session_id_owned, log_event)
+                                    .add_session_event(&session_id_owned, api_event)
                                     .await;
                             }
                             None => {
@@ -2387,6 +2449,213 @@ fn truncate_str(s: &str, max_len: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", &s[..max_len])
+    }
+}
+
+fn native_agent_home_dir(agent_software: &AgentSoftware) -> Option<PathBuf> {
+    let base_dir = std::env::var_os("AH_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".agent-harbor")
+    });
+
+    let agent_name = match agent_software {
+        AgentSoftware::Claude => "claude",
+        AgentSoftware::Codex => "codex",
+        AgentSoftware::CursorCli => "cursor-cli",
+        AgentSoftware::Copilot => "copilot",
+        AgentSoftware::Gemini => "gemini",
+        AgentSoftware::Goose => "goose",
+        AgentSoftware::Acp => "acp",
+        AgentSoftware::Opencode => "opencode",
+        _ => return None,
+    };
+
+    Some(base_dir.join("agents").join(agent_name))
+}
+
+fn native_session_watch_root(
+    native_home: &Path,
+    agent_software: &AgentSoftware,
+    _workspace_path: &Path,
+) -> Option<PathBuf> {
+    match agent_software {
+        AgentSoftware::Claude => {
+            // Claude Code may canonicalize macOS `/var` workspaces to
+            // `/private/var` before encoding the project directory. Watching the
+            // projects root and finding the newest JSONL recursively handles
+            // both spellings without losing isolation to the agent HOME.
+            Some(native_home.join(".claude").join("projects"))
+        }
+        AgentSoftware::Codex => {
+            // Codex: $AGENT_HOME/.codex/sessions/YYYY/MM/DD/
+            let now = chrono::Utc::now();
+            Some(
+                native_home
+                    .join(".codex")
+                    .join("sessions")
+                    .join(now.format("%Y").to_string())
+                    .join(now.format("%m").to_string())
+                    .join(now.format("%d").to_string()),
+            )
+        }
+        AgentSoftware::Goose => {
+            // Goose: $AGENT_HOME/.local/share/goose/sessions/
+            Some(native_home.join(".local").join("share").join("goose").join("sessions"))
+        }
+        AgentSoftware::Opencode => {
+            // OpenCode 1.1.x uses nested JSON under storage/session; 1.2.x
+            // writes SQLite DBs directly below this data root.
+            Some(native_home.join(".local").join("share").join("opencode"))
+        }
+        _ => None,
+    }
+}
+
+fn find_newest_native_session_file(root: &Path, agent_software: AgentSoftware) -> Option<PathBuf> {
+    find_native_session_files(root, agent_software).into_iter().max_by_key(|path| {
+        std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+    })
+}
+
+fn find_native_session_files(root: &Path, agent_software: AgentSoftware) -> Vec<PathBuf> {
+    fn visit(dir: &Path, agent_software: AgentSoftware, files: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+
+            if metadata.is_dir() {
+                visit(&path, agent_software, files);
+                continue;
+            }
+
+            if !is_native_session_file(&path, agent_software) {
+                continue;
+            }
+
+            files.push(path);
+        }
+    }
+
+    let mut files = Vec::new();
+    visit(root, agent_software, &mut files);
+    files.sort();
+    files
+}
+
+fn is_native_session_file(path: &Path, agent_software: AgentSoftware) -> bool {
+    let path_str = path.to_string_lossy();
+    match agent_software {
+        AgentSoftware::Claude | AgentSoftware::Goose => {
+            path.extension().is_some_and(|ext| ext == "jsonl")
+        }
+        AgentSoftware::Codex => is_codex_native_session_file(path),
+        AgentSoftware::Opencode => {
+            path.extension().is_some_and(|ext| ext == "db")
+                || (path.extension().is_some_and(|ext| ext == "json")
+                    && path_str.replace('\\', "/").contains("/storage/session/"))
+        }
+        _ => false,
+    }
+}
+
+fn is_codex_native_session_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+
+    // Codex 0.125+ writes `rollout-<timestamp>-<session>.jsonl`.
+    // Older Agent Harbor fixtures used `<session>.rollout.jsonl`.
+    (file_name.starts_with("rollout-") && file_name.ends_with(".jsonl"))
+        || file_name.ends_with(".rollout.jsonl")
+}
+
+fn split_session_file_tool_result_id(tool_id: &str) -> (String, String) {
+    if let Some((tool_name, execution_id)) = tool_id.split_once(':') {
+        if !tool_name.is_empty() && !execution_id.is_empty() {
+            return (tool_name.to_string(), execution_id.to_string());
+        }
+    }
+
+    ("unknown".to_string(), tool_id.to_string())
+}
+
+fn session_file_event_to_api_event(session_event: &SessionFileEvent) -> SessionEvent {
+    let ts = session_event.detected_at.timestamp_millis() as u64;
+
+    match &session_event.entry_type {
+        SessionEntryType::UserMessage { content } => SessionEvent::user_input(
+            content.clone(),
+            "text",
+            None,
+            Some("native-session".into()),
+            ts,
+        ),
+        SessionEntryType::ToolUse {
+            tool_name,
+            tool_id,
+            args,
+        } => SessionEvent::tool_use(
+            tool_name.clone(),
+            args.to_string(),
+            tool_id.clone().unwrap_or_else(|| session_event.event_id.clone()),
+            SessionToolStatus::Started,
+            ts,
+        ),
+        SessionEntryType::ToolResult {
+            tool_id,
+            content,
+            is_error,
+        } => {
+            let (tool_name, execution_id) = split_session_file_tool_result_id(tool_id);
+            let status = if *is_error {
+                SessionToolStatus::Failed
+            } else {
+                SessionToolStatus::Completed
+            };
+            SessionEvent::tool_result(tool_name, content.clone(), execution_id, status, ts)
+        }
+        SessionEntryType::AgentMessage {
+            content,
+            is_thinking,
+        } => {
+            let message = if *is_thinking {
+                format!("[session-file:thinking] {}", truncate_str(content, 200))
+            } else {
+                format!("[session-file:agent] {}", truncate_str(content, 200))
+            };
+            SessionEvent::log(
+                ah_rest_api_contract::SessionLogLevel::Info,
+                message,
+                None,
+                ts,
+            )
+        }
+        SessionEntryType::SessionHeader {
+            session_id,
+            cwd: _,
+            metadata: _,
+        } => SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("[session-file:header] session_id={session_id}"),
+            None,
+            ts,
+        ),
+        SessionEntryType::Unknown { description } => SessionEvent::log(
+            ah_rest_api_contract::SessionLogLevel::Info,
+            format!("[session-file:unknown] {description}"),
+            None,
+            ts,
+        ),
     }
 }
 
@@ -2794,7 +3063,7 @@ mod tests {
     use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
     use ah_local_db::Database;
     use ah_rest_api_contract::{
-        CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
+        CreateTaskRequest, LlmApiStyle, RepoConfig, RepoMode, RuntimeConfig, RuntimeType,
     };
     use std::collections::HashMap;
     use std::time::Duration;
@@ -2802,6 +3071,180 @@ mod tests {
     use tokio::io::AsyncWriteExt;
     use tokio::sync::oneshot;
     use tokio::time::timeout;
+    use url::Url;
+
+    fn test_llm_provider(model: Option<&str>) -> LlmProviderConfig {
+        LlmProviderConfig {
+            api_style: LlmApiStyle::OpenAi,
+            base_url: Url::parse("http://127.0.0.1:18081").unwrap(),
+            api_key: "test-key".to_string(),
+            model: model.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn opencode_llm_provider_env_includes_inline_hermetic_config() {
+        let provider = test_llm_provider(Some("test-model"));
+        let env_vars = opencode_llm_provider_env_vars(&provider);
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+
+        assert_eq!(
+            env.get("OPENCODE_DISABLE_PROJECT_CONFIG").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("OPENCODE_DISABLE_MODELS_FETCH").map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            env.get("OPENCODE_DISABLE_DEFAULT_PLUGINS").map(String::as_str),
+            Some("true")
+        );
+
+        let config: serde_json::Value =
+            serde_json::from_str(env.get("OPENCODE_CONFIG_CONTENT").unwrap()).unwrap();
+        assert_eq!(config["model"], "agent-harbor/test-model");
+        assert_eq!(config["small_model"], "agent-harbor/test-model");
+        assert_eq!(
+            config["provider"]["agent-harbor"]["options"]["baseURL"],
+            "http://127.0.0.1:18081/v1"
+        );
+        assert_eq!(
+            config["provider"]["agent-harbor"]["options"]["apiKey"],
+            "test-key"
+        );
+        assert_eq!(
+            config["provider"]["agent-harbor"]["models"]["test-model"]["tool_call"],
+            true
+        );
+    }
+
+    #[test]
+    fn opencode_rest_model_is_normalized_only_for_custom_llm_provider() {
+        let provider = test_llm_provider(Some("test-model"));
+
+        assert_eq!(
+            normalize_opencode_model_for_llm_provider("test-model", Some(&provider)),
+            "agent-harbor/test-model"
+        );
+        assert_eq!(
+            normalize_opencode_model_for_llm_provider("custom/test-model", Some(&provider)),
+            "custom/test-model"
+        );
+        assert_eq!(
+            normalize_opencode_model_for_llm_provider("test-model", None),
+            "test-model"
+        );
+    }
+
+    #[test]
+    fn claude_session_watcher_uses_projects_root_for_canonicalized_workspace_paths() {
+        let native_home = PathBuf::from("/tmp/ah-home/agents/claude");
+        let workspace = PathBuf::from("/var/folders/test/workspace");
+
+        let root = native_session_watch_root(&native_home, &AgentSoftware::Claude, &workspace)
+            .expect("Claude should have a native session watch root");
+
+        assert_eq!(root, native_home.join(".claude").join("projects"));
+        assert!(
+            !root.to_string_lossy().contains("-var-folders-test-workspace"),
+            "Claude watch root must not depend on a possibly non-canonical encoded workspace"
+        );
+    }
+
+    #[test]
+    fn claude_session_file_discovery_includes_sub_agent_jsonl_files() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let projects_root = temp_dir.path().join(".claude").join("projects");
+        let project_dir = projects_root.join("-tmp-workspace");
+        std::fs::create_dir_all(&project_dir).expect("create project dir");
+
+        let parent = project_dir.join("parent.jsonl");
+        let sub_agent = project_dir.join("sub-agent.jsonl");
+        let ignored = project_dir.join("notes.txt");
+        std::fs::write(&parent, "{}\n").expect("write parent session");
+        std::fs::write(&sub_agent, "{}\n").expect("write sub-agent session");
+        std::fs::write(&ignored, "not a session").expect("write ignored file");
+
+        let files = find_native_session_files(&projects_root, AgentSoftware::Claude);
+
+        assert_eq!(files, vec![parent, sub_agent]);
+    }
+
+    #[test]
+    fn codex_session_file_discovery_accepts_current_rollout_filenames() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let sessions_root = temp_dir.path().join(".codex").join("sessions");
+        let session_dir = sessions_root.join("2026").join("05").join("07");
+        std::fs::create_dir_all(&session_dir).expect("create session dir");
+
+        let current = session_dir.join("rollout-2026-05-07T02-15-00-019e0000-0000-7000-8000.jsonl");
+        let legacy = session_dir.join("019e0000-0000-7000-8000.rollout.jsonl");
+        let ignored = session_dir.join("history.jsonl");
+        std::fs::write(&current, "{}\n").expect("write current session");
+        std::fs::write(&legacy, "{}\n").expect("write legacy session");
+        std::fs::write(&ignored, "{}\n").expect("write ignored file");
+
+        let files = find_native_session_files(&sessions_root, AgentSoftware::Codex);
+
+        assert_eq!(files, vec![legacy, current]);
+    }
+
+    #[test]
+    fn session_file_user_and_tool_events_convert_to_structured_api_events() {
+        use ah_agents::session_watchers::{SessionEntryType, SessionFileEvent};
+
+        let user_event = SessionFileEvent::new(
+            "native-user".to_string(),
+            SessionEntryType::UserMessage {
+                content: "Create a helper module".to_string(),
+            },
+            0,
+            AgentType::OpenCode,
+        );
+        let api_user_event = session_file_event_to_api_event(&user_event);
+        match api_user_event {
+            SessionEvent::UserInput(user_input) => {
+                assert_eq!(
+                    String::from_utf8(user_input.content).expect("utf8 content"),
+                    "Create a helper module"
+                );
+                assert_eq!(
+                    user_input
+                        .user_name
+                        .map(|name| String::from_utf8(name).expect("utf8 user name")),
+                    Some("native-session".to_string())
+                );
+            }
+            other => panic!("expected UserInput event, got {other:?}"),
+        }
+
+        let tool_event = SessionFileEvent::new(
+            "native-tool".to_string(),
+            SessionEntryType::ToolResult {
+                tool_id: "read:call_abc".to_string(),
+                content: "file contents".to_string(),
+                is_error: false,
+            },
+            1,
+            AgentType::OpenCode,
+        );
+        let api_tool_event = session_file_event_to_api_event(&tool_event);
+        match api_tool_event {
+            SessionEvent::ToolResult(tool_result) => {
+                assert_eq!(
+                    String::from_utf8(tool_result.tool_name).expect("utf8 tool name"),
+                    "read"
+                );
+                assert_eq!(
+                    String::from_utf8(tool_result.tool_execution_id).expect("utf8 execution id"),
+                    "call_abc"
+                );
+                assert_eq!(tool_result.status, SessionToolStatus::Completed);
+            }
+            other => panic!("expected ToolResult event, got {other:?}"),
+        }
+    }
 
     /// Verifies recorder session events are persisted to store and broadcast.
     #[tokio::test]

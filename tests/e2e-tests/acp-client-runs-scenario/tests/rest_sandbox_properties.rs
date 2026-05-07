@@ -132,21 +132,29 @@ fn init_git_repo(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Check if AgentFS overlay mode is available.
+/// Return an overlay working-copy mode available to the REST harness.
 ///
-/// AgentFS is the project's overlay filesystem implementation. On Linux it uses FUSE.
-/// Availability is determined by whether the ah-fs-snapshots-daemon is running.
-///
-/// Run `just start-ah-fs-snapshots-daemon` to start the daemon.
-fn is_agentfs_available() -> bool {
+/// Generic `overlay` maps to the AgentFS daemon transport. On modern macOS
+/// package runs may only have FSKit available, so tests that validate REST
+/// overlay wiring must use the explicit transport-specific mode.
+fn available_rest_overlay_mode() -> Option<&'static str> {
     use acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities;
 
     // Check for environment override
     if std::env::var("AH_TEST_OVERLAY_AVAILABLE").map(|v| v == "1").unwrap_or(false) {
-        return true;
+        return Some("overlay");
     }
 
-    TestFilesystemCapabilities::detect().agentfs_ready
+    let capabilities = TestFilesystemCapabilities::detect();
+    if capabilities.agentfs_ready {
+        Some("overlay")
+    } else if capabilities.fskit_ready {
+        Some("overlay_fskit")
+    } else if capabilities.interpose_ready {
+        Some("overlay_interpose")
+    } else {
+        None
+    }
 }
 
 /// Check if ZFS is available and properly configured.
@@ -463,13 +471,13 @@ async fn test_overlay_mode_cow() -> Result<()> {
     // Skip in CI - requires AgentFS daemon which is not started in CI environment
     skip_in_ci_result!("AgentFS daemon not available in CI");
 
-    // Fail fast if AgentFS is not available
-    if !is_agentfs_available() {
+    // Fail fast if no overlay transport is available
+    let overlay_mode = available_rest_overlay_mode().unwrap_or_else(|| {
         panic!(
-            "AgentFS overlay not available. Run `just start-ah-fs-snapshots-daemon` to start \
-             the filesystem snapshot daemon, then re-run the tests."
-        );
-    }
+            "REST overlay mode not available. Start AgentFS (`just start-ah-fs-snapshots-daemon`) \
+             or enable a supported native overlay transport, then re-run the tests."
+        )
+    });
 
     let temp_dir = TempDir::new()?;
     info!("Test workspace (AgentFS COW): {:?}", temp_dir.path());
@@ -481,7 +489,7 @@ async fn test_overlay_mode_cow() -> Result<()> {
     // This tests that the harness can be configured with overlay mode
     let harness = RestTaskHarnessBuilder::new_real_agent("mock-agent")
         .working_dir(source_dir.clone())
-        .working_copy_mode("overlay")
+        .working_copy_mode(overlay_mode)
         .timeout(Duration::from_secs(60))
         .prompt("Create a file named overlay_cow_test.txt")
         .build()
@@ -729,11 +737,11 @@ async fn test_detect_available_sandbox_modes() {
         info!("[UNAVAILABLE] GitWorktree mode - git not found");
     }
 
-    // AgentFS overlay mode
-    if is_agentfs_available() {
-        info!("[AVAILABLE] Overlay mode - AgentFS daemon is running");
+    // Overlay mode
+    if let Some(mode) = available_rest_overlay_mode() {
+        info!("[AVAILABLE] Overlay mode - REST harness mode {mode}");
     } else {
-        info!("[UNAVAILABLE] Overlay mode - run `just start-ah-fs-snapshots-daemon`");
+        info!("[UNAVAILABLE] Overlay mode - no supported overlay transport detected");
     }
 
     // ZFS

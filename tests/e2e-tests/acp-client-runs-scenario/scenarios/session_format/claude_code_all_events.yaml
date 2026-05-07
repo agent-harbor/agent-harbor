@@ -35,7 +35,7 @@ server:
       llmApiStyle: anthropic
     sub_agent:
       llmApiStyle: anthropic
-      promptContains: 'sub-agent'
+      promptContains: 'Create comprehensive unit tests for the utils module'
 
 timeline:
   # =============================================================

@@ -40,7 +40,10 @@ server:
       llmApiStyle: openai
     sub_agent:
       llmApiStyle: openai
-      promptContains: 'sub-agent'
+      # Codex task sub-agents inherit the parent Responses session and API key.
+      # Keep the scripted sub-agent tool calls on the inherited main-agent
+      # playback cursor so Codex can execute them deterministically.
+      promptContains: '__codex_sub_agent_role_disabled__'
 
 timeline:
   # =============================================================
@@ -351,6 +354,19 @@ timeline:
   # =============================================================
 
   - role: sub_agent
+    userInputs:
+      - relativeTime: 0
+        input: >
+          You are a sub-agent. Create unit tests for src/validate.rs.
+
+          Create comprehensive unit tests for the validation module at
+          src/validate.rs. The module has three public functions:
+          validate_email, validate_range, and validate_required.
+          Each returns Result<(), ValidationError>.
+          Read the source file first, then create tests/test_validate.rs,
+          and run the tests to confirm they pass.
+
+  - role: sub_agent
     llmResponse:
       - think:
           - relativeTime: 40
@@ -369,7 +385,7 @@ timeline:
               comprehensive tests.
 
   # Sub-agent reads the source file
-  - role: sub_agent
+  - role: main_agent
     agentToolUse:
       toolName: readFile
       toolCallId: codex-sub-read-validate
@@ -449,7 +465,7 @@ timeline:
               inputs, and boundary conditions.
 
   # Sub-agent writes the test file
-  - role: sub_agent
+  - role: main_agent
     agentToolUse:
       toolName: writeFile
       toolCallId: codex-sub-write-tests
@@ -560,7 +576,7 @@ timeline:
               Test file created. Let me run the tests to verify they
               all pass.
 
-  - role: sub_agent
+  - role: main_agent
     agentToolUse:
       toolName: runCmd
       toolCallId: codex-sub-run-tests

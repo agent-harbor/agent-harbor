@@ -13,6 +13,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
+
+use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const PTY_GROUP: &str = "pty-terminal-sessions";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
@@ -438,6 +441,29 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
             );
         }
     }
+}
+
+#[test]
+fn single_profile_global_timeout_covers_serial_package_validation() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let timeout = config
+        .get("profile")
+        .and_then(toml::Value::as_table)
+        .and_then(|profiles| profiles.get("single"))
+        .and_then(toml::Value::as_table)
+        .and_then(|profile| profile.get("global-timeout"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or_else(|| panic!("profile.single.global-timeout missing from nextest config"));
+    let timeout = parse_timeout_duration(timeout)
+        .unwrap_or_else(|err| panic!("profile.single.global-timeout is invalid: {err}"));
+
+    assert!(
+        timeout >= Duration::from_secs(30 * 60),
+        "profile.single.global-timeout must leave enough room for serial \
+         acp-client-runs-scenario package validation"
+    );
 }
 
 #[test]

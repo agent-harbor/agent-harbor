@@ -10,7 +10,7 @@
 //!
 //! Codex session files are stored at:
 //! ```text
-//! ~/.codex/sessions/YYYY/MM/DD/<session-id>.rollout.jsonl
+//! ~/.codex/sessions/YYYY/MM/DD/rollout-<timestamp>-<session-id>.jsonl
 //! ```
 //!
 //! The directory structure organizes sessions by date.
@@ -26,7 +26,7 @@
 //! use ah_agents::session_watchers::CodexSessionWatcher;
 //! use std::path::PathBuf;
 //!
-//! let path = PathBuf::from("/home/user/.codex/sessions/2025/01/15/session.rollout.jsonl");
+//! let path = PathBuf::from("/home/user/.codex/sessions/2025/01/15/rollout-2025-01-15T12-00-00-session.jsonl");
 //! let mut watcher = CodexSessionWatcher::new(path);
 //!
 //! let mut rx = watcher.start(true).await?;
@@ -108,8 +108,28 @@ impl CodexSessionWatcher {
         line_offset: u64,
         json_line: &str,
     ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
-        let line: CodexRolloutLine =
+        let raw_value: serde_json::Value =
             serde_json::from_str(json_line).map_err(|e| SessionWatcherError::JsonParse {
+                offset: line_offset,
+                message: format!("Failed to parse Codex rollout JSON: {}", e),
+            })?;
+
+        match raw_value.get("type").and_then(|value| value.as_str()) {
+            Some("session_meta") => {
+                return Ok(self
+                    .parse_current_session_meta(line_offset, json_line, &raw_value)
+                    .into_iter()
+                    .collect());
+            }
+            Some("response_item") => {
+                return self.parse_response_item_entry(line_offset, json_line, &raw_value);
+            }
+            Some("turn_context" | "event_msg" | "compacted") => return Ok(Vec::new()),
+            _ => {}
+        }
+
+        let line: CodexRolloutLine =
+            serde_json::from_value(raw_value).map_err(|e| SessionWatcherError::JsonParse {
                 offset: line_offset,
                 message: format!("Failed to parse CodexRolloutLine: {}", e),
             })?;
@@ -187,6 +207,175 @@ impl CodexSessionWatcher {
         }
 
         Ok(events)
+    }
+
+    fn parse_current_session_meta(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+        raw_value: &serde_json::Value,
+    ) -> Option<SessionFileEvent> {
+        let payload = raw_value.get("payload")?;
+        let meta = payload.get("meta").unwrap_or(payload);
+        let session_id = meta.get("id").and_then(|value| value.as_str())?;
+        let cwd = meta.get("cwd").and_then(|value| value.as_str()).unwrap_or_default();
+
+        let mut event = SessionFileEvent::new(
+            format!("codex-{}", Uuid::new_v4()),
+            SessionEntryType::SessionHeader {
+                session_id: session_id.to_string(),
+                cwd: cwd.to_string(),
+                metadata: payload.clone(),
+            },
+            line_offset,
+            AgentType::Codex,
+        );
+        event.raw_json = Some(json_line.to_string());
+        Some(event)
+    }
+
+    fn parse_response_item_entry(
+        &self,
+        line_offset: u64,
+        json_line: &str,
+        raw_value: &serde_json::Value,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let Some(payload) = raw_value.get("payload") else {
+            return Ok(Vec::new());
+        };
+        let payload_type = payload.get("type").and_then(|value| value.as_str()).unwrap_or("");
+
+        let entry_type = match payload_type {
+            "message" => self.convert_response_item_message(payload),
+            "function_call" => {
+                let tool_name =
+                    payload.get("name").and_then(|value| value.as_str()).unwrap_or("unknown");
+                let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
+                let arguments =
+                    payload.get("arguments").and_then(|value| value.as_str()).unwrap_or("{}");
+                let args = serde_json::from_str(arguments)
+                    .unwrap_or_else(|_| serde_json::json!({ "raw": arguments }));
+
+                Some(SessionEntryType::ToolUse {
+                    tool_name: tool_name.to_string(),
+                    tool_id: Some(call_id.to_string()),
+                    args,
+                })
+            }
+            "function_call_output" => {
+                let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
+                let output =
+                    payload.get("output").and_then(|value| value.as_str()).unwrap_or_default();
+
+                Some(SessionEntryType::ToolResult {
+                    tool_id: call_id.to_string(),
+                    content: output.to_string(),
+                    is_error: false,
+                })
+            }
+            "local_shell_call" => {
+                let call_id = payload.get("call_id").and_then(|value| value.as_str()).unwrap_or("");
+                let status =
+                    payload.get("status").and_then(|value| value.as_str()).unwrap_or_default();
+                let command = payload
+                    .get("action")
+                    .and_then(|action| action.get("command"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default();
+                let cwd = payload
+                    .get("action")
+                    .and_then(|action| action.get("cwd"))
+                    .and_then(|value| value.as_str());
+
+                Some(SessionEntryType::ToolUse {
+                    tool_name: "Bash".to_string(),
+                    tool_id: Some(call_id.to_string()),
+                    args: serde_json::json!({
+                        "command": command,
+                        "cwd": cwd,
+                        "status": status,
+                    }),
+                })
+            }
+            "reasoning" => {
+                let content = payload
+                    .get("content")
+                    .and_then(Self::response_item_text_from_value)
+                    .or_else(|| {
+                        payload.get("summary").and_then(Self::response_item_text_from_value)
+                    })
+                    .unwrap_or_default();
+
+                if content.is_empty() {
+                    None
+                } else {
+                    Some(SessionEntryType::AgentMessage {
+                        content,
+                        is_thinking: true,
+                    })
+                }
+            }
+            other => Some(SessionEntryType::Unknown {
+                description: format!("Codex response_item type: {other}"),
+            }),
+        };
+
+        let Some(entry_type) = entry_type else {
+            return Ok(Vec::new());
+        };
+
+        let mut event = SessionFileEvent::new(
+            format!("codex-{}", Uuid::new_v4()),
+            entry_type,
+            line_offset,
+            AgentType::Codex,
+        );
+        event.raw_json = Some(json_line.to_string());
+        Ok(vec![event])
+    }
+
+    fn convert_response_item_message(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Option<SessionEntryType> {
+        let role = payload.get("role").and_then(|value| value.as_str()).unwrap_or("assistant");
+        let content = payload
+            .get("content")
+            .and_then(Self::response_item_text_from_value)
+            .unwrap_or_default();
+
+        if content.is_empty() {
+            return None;
+        }
+
+        if role == "user" {
+            Some(SessionEntryType::UserMessage { content })
+        } else {
+            Some(SessionEntryType::AgentMessage {
+                content,
+                is_thinking: false,
+            })
+        }
+    }
+
+    fn response_item_text_from_value(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::String(text) => Some(text.clone()),
+            serde_json::Value::Array(items) => {
+                let text = items
+                    .iter()
+                    .filter_map(|item| {
+                        item.get("text")
+                            .or_else(|| item.get("thinking"))
+                            .or_else(|| item.get("content"))
+                            .and_then(|value| value.as_str())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (!text.is_empty()).then_some(text)
+            }
+            _ => None,
+        }
     }
 
     /// Convert a CodexRolloutItem into a SessionEntryType.
@@ -576,6 +765,20 @@ mod tests {
         )
     }
 
+    fn make_response_item_function_call(name: &str, args: &str) -> String {
+        serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call",
+                "name": name,
+                "arguments": args,
+                "call_id": "call_response_item"
+            }
+        })
+        .to_string()
+    }
+
     // ========================================================================
     // Basic Tests
     // ========================================================================
@@ -610,6 +813,55 @@ mod tests {
                 assert!(metadata.get("cli_version").is_some());
             }
             _ => panic!("Expected SessionHeader, got {:?}", event.entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_current_flat_session_meta() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "session_meta",
+            "payload": {
+                "id": "019e0000-0000-7000-8000",
+                "timestamp": "2026-05-07T02:15:00.000Z",
+                "cwd": "/workspace",
+                "originator": "codex-tui",
+                "cli_version": "0.125.0"
+            }
+        })
+        .to_string();
+
+        let events = watcher.parse_entry(0, &json).expect("Should parse");
+
+        assert_eq!(events.len(), 1);
+        match &events[0].entry_type {
+            SessionEntryType::SessionHeader {
+                session_id,
+                cwd,
+                metadata,
+            } => {
+                assert_eq!(session_id, "019e0000-0000-7000-8000");
+                assert_eq!(cwd, "/workspace");
+                assert_eq!(metadata["originator"], "codex-tui");
+            }
+            _ => panic!("Expected SessionHeader, got {:?}", events[0].entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_current_non_evidence_records_are_skipped() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+
+        for record_type in ["turn_context", "event_msg", "compacted"] {
+            let json = serde_json::json!({
+                "timestamp": "2026-05-07T02:15:00.000Z",
+                "type": record_type,
+                "payload": { "type": "task_started" }
+            })
+            .to_string();
+            let events = watcher.parse_entry(0, &json).expect("Should parse");
+            assert!(events.is_empty(), "{record_type} should not emit evidence");
         }
     }
 
@@ -863,6 +1115,92 @@ mod tests {
                 assert!(args.get("path").is_some());
             }
             _ => panic!("Expected ToolUse, got {:?}", event.entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_response_item_user_message() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_text", "text": "Create a validation module" }
+                ]
+            }
+        })
+        .to_string();
+
+        let events = watcher.parse_entry(400, &json).expect("Should parse");
+
+        assert_eq!(events.len(), 1);
+        match &events[0].entry_type {
+            SessionEntryType::UserMessage { content } => {
+                assert_eq!(content, "Create a validation module");
+            }
+            _ => panic!("Expected UserMessage, got {:?}", events[0].entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_response_item_function_call() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = make_response_item_function_call(
+            "exec_command",
+            r#"{"cmd":"sed -n '1,80p' src/config.rs"}"#,
+        );
+
+        let events = watcher.parse_entry(500, &json).expect("Should parse");
+
+        assert_eq!(events.len(), 1);
+        match &events[0].entry_type {
+            SessionEntryType::ToolUse {
+                tool_name,
+                tool_id,
+                args,
+            } => {
+                assert_eq!(tool_name, "exec_command");
+                assert_eq!(tool_id, &Some("call_response_item".to_string()));
+                assert_eq!(
+                    args.get("cmd").and_then(|value| value.as_str()),
+                    Some("sed -n '1,80p' src/config.rs")
+                );
+            }
+            _ => panic!("Expected ToolUse, got {:?}", events[0].entry_type),
+        }
+    }
+
+    #[test]
+    fn test_parse_response_item_function_call_output() {
+        let watcher = CodexSessionWatcher::new(PathBuf::from("/tmp/test.jsonl"));
+        let json = serde_json::json!({
+            "timestamp": "2026-05-07T02:15:00.000Z",
+            "type": "response_item",
+            "payload": {
+                "type": "function_call_output",
+                "call_id": "call_response_item",
+                "output": "config contents"
+            }
+        })
+        .to_string();
+
+        let events = watcher.parse_entry(600, &json).expect("Should parse");
+
+        assert_eq!(events.len(), 1);
+        match &events[0].entry_type {
+            SessionEntryType::ToolResult {
+                tool_id,
+                content,
+                is_error,
+            } => {
+                assert_eq!(tool_id, "call_response_item");
+                assert_eq!(content, "config contents");
+                assert!(!is_error);
+            }
+            _ => panic!("Expected ToolResult, got {:?}", events[0].entry_type),
         }
     }
 

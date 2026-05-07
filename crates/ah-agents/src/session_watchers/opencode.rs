@@ -95,6 +95,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ah_core::observed_events::AgentType;
 use async_trait::async_trait;
+use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use tokio::fs;
 use tokio::sync::mpsc;
@@ -150,7 +151,7 @@ pub struct OpenCode11xMessage {
     /// Message ID (e.g., "msg_abc123")
     pub id: String,
     /// Session ID this message belongs to
-    #[serde(rename = "sessionID")]
+    #[serde(rename = "sessionID", alias = "session_id", default)]
     pub session_id: String,
     /// Message role: "user" or "assistant"
     pub role: String,
@@ -158,13 +159,13 @@ pub struct OpenCode11xMessage {
     #[serde(default)]
     pub time: OpenCode11xTime,
     /// Parent message ID (for threading)
-    #[serde(rename = "parentID", default)]
+    #[serde(rename = "parentID", alias = "parent_id", default)]
     pub parent_id: Option<String>,
     /// Model ID used for this message
-    #[serde(rename = "modelID", default)]
+    #[serde(rename = "modelID", alias = "model_id", default)]
     pub model_id: Option<String>,
     /// Provider ID
-    #[serde(rename = "providerID", default)]
+    #[serde(rename = "providerID", alias = "provider_id", default)]
     pub provider_id: Option<String>,
     /// Agent name
     #[serde(default)]
@@ -180,10 +181,10 @@ pub struct OpenCode11xPart {
     /// Part ID (e.g., "prt_abc123")
     pub id: String,
     /// Session ID
-    #[serde(rename = "sessionID")]
+    #[serde(rename = "sessionID", alias = "session_id", default)]
     pub session_id: String,
     /// Message ID this part belongs to
-    #[serde(rename = "messageID")]
+    #[serde(rename = "messageID", alias = "message_id", default)]
     pub message_id: String,
     /// Part type: "text", "tool", "step-start", "step-finish", "reasoning", etc.
     #[serde(rename = "type")]
@@ -196,7 +197,7 @@ pub struct OpenCode11xPart {
 
     // Fields for "tool" type
     /// Tool call ID (for "tool" type)
-    #[serde(rename = "callID", default)]
+    #[serde(rename = "callID", alias = "call_id", default)]
     pub call_id: Option<String>,
     /// Tool name (for "tool" type)
     #[serde(default)]
@@ -382,18 +383,25 @@ impl OpenCodeSessionWatcher {
     /// The file does not need to exist when the watcher is created. The
     /// watcher will wait for the file to be created if it doesn't exist.
     pub fn new(session_path: PathBuf) -> Self {
-        // Derive the storage base from the session path
-        // Session path: .../storage/session/{projectID}/ses_*.json
-        // Storage base: .../storage/
-        let storage_base = session_path
-            .parent() // {projectID}
-            .and_then(|p| p.parent()) // session
-            .and_then(|p| p.parent()) // storage
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| {
-                // Fallback to default storage location
-                dirs_home().join(".local").join("share").join("opencode").join("storage")
-            });
+        // Derive the storage base from the session path. OpenCode 1.1.x uses
+        // .../storage/session/{projectID}/ses_*.json, while 1.2.x stores events
+        // in .../opencode/*.db. SQLite paths do not use `storage_base`.
+        let storage_base = if session_path.extension().is_some_and(|ext| ext == "db") {
+            session_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| dirs_home().join(".local").join("share").join("opencode"))
+        } else {
+            session_path
+                .parent() // {projectID}
+                .and_then(|p| p.parent()) // session
+                .and_then(|p| p.parent()) // storage
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| {
+                    // Fallback to default storage location
+                    dirs_home().join(".local").join("share").join("opencode").join("storage")
+                })
+        };
 
         Self {
             session_path,
@@ -410,6 +418,18 @@ impl OpenCodeSessionWatcher {
         let content = fs::read(session_path).await.ok()?;
         let session: OpenCode11xSession = serde_json::from_slice(&content).ok()?;
         Some(session.id)
+    }
+
+    fn is_known_non_event_part_type(part_type: &str) -> bool {
+        matches!(
+            part_type,
+            // OpenCode MessageV2.Part includes these storage/lifecycle records.
+            // They carry snapshots, patches, retry/compaction metadata, or step
+            // accounting, but not user text, assistant text, or tool calls.
+            // Schema reference:
+            // https://github.com/sst/opencode/blob/dev/packages/opencode/src/session/message-v2.ts
+            "step-start" | "step-finish" | "snapshot" | "patch" | "retry" | "compaction"
+        )
     }
 
     /// Get the message directory for a session.
@@ -574,12 +594,13 @@ impl OpenCodeSessionWatcher {
                 }
             }
 
-            // Skip lifecycle events
-            "step-start" | "step-finish" => return None,
+            other if Self::is_known_non_event_part_type(other) => return None,
 
             other => {
                 trace!("Unknown part type: {}", other);
-                return None;
+                SessionEntryType::Unknown {
+                    description: format!("Unknown OpenCode part type: {other}"),
+                }
             }
         };
 
@@ -851,11 +872,13 @@ impl OpenCodeSessionWatcher {
                 }
             }
 
-            "step-start" | "step-finish" => return None,
+            other if Self::is_known_non_event_part_type(other) => return None,
 
             other => {
                 trace!("Unknown part type: {}", other);
-                return None;
+                SessionEntryType::Unknown {
+                    description: format!("Unknown OpenCode part type: {other}"),
+                }
             }
         };
 
@@ -866,6 +889,249 @@ impl OpenCodeSessionWatcher {
             index,
             AgentType::OpenCode,
         ))
+    }
+
+    fn sqlite_part_json_to_event(
+        role: &str,
+        part_json: &serde_json::Value,
+        index: u64,
+    ) -> Option<SessionFileEvent> {
+        let part_type = part_json["type"].as_str().unwrap_or_default();
+        let part_id = part_json["id"].as_str().unwrap_or("unknown");
+
+        let entry_type = match part_type {
+            "text" => {
+                let content = part_json["text"].as_str().unwrap_or_default().to_string();
+                if content.is_empty() {
+                    return None;
+                }
+
+                match role {
+                    "user" => SessionEntryType::UserMessage { content },
+                    "assistant" => SessionEntryType::AgentMessage {
+                        content,
+                        is_thinking: false,
+                    },
+                    other => SessionEntryType::Unknown {
+                        description: format!("Unknown role: {other}"),
+                    },
+                }
+            }
+            "reasoning" => {
+                let content = part_json["reasoning"]
+                    .as_str()
+                    .or_else(|| part_json["text"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if content.is_empty() {
+                    return None;
+                }
+                SessionEntryType::AgentMessage {
+                    content,
+                    is_thinking: true,
+                }
+            }
+            "tool" => {
+                let tool_name = part_json["tool"].as_str().unwrap_or("unknown").to_string();
+                let call_id = part_json["callID"]
+                    .as_str()
+                    .or_else(|| part_json["call_id"].as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let state = &part_json["state"];
+                let status = state["status"].as_str().unwrap_or_default();
+
+                if status == "completed" || status == "error" || state["output"].is_string() {
+                    let content = state["output"].as_str().unwrap_or_default().to_string();
+                    SessionEntryType::ToolResult {
+                        tool_id: format!("{tool_name}:{call_id}"),
+                        content,
+                        is_error: status == "error",
+                    }
+                } else {
+                    SessionEntryType::ToolUse {
+                        tool_name,
+                        tool_id: Some(call_id),
+                        args: state["input"].clone(),
+                    }
+                }
+            }
+            other if Self::is_known_non_event_part_type(other) => return None,
+            other => {
+                trace!("Unknown OpenCode SQLite part type: {}", other);
+                SessionEntryType::Unknown {
+                    description: format!("Unknown OpenCode SQLite part type: {other}"),
+                }
+            }
+        };
+
+        Some(SessionFileEvent::new(
+            format!("opencode-sqlite-{part_id}-{}", Uuid::new_v4()),
+            entry_type,
+            index,
+            AgentType::OpenCode,
+        ))
+    }
+
+    fn read_latest_sqlite_events(
+        db_path: &Path,
+        seen_parts: &mut HashSet<String>,
+        start_from_end: bool,
+        event_index: &mut u64,
+    ) -> SessionWatcherResult<Vec<SessionFileEvent>> {
+        let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+
+        let session_id = match conn.query_row(
+            "SELECT id FROM session ORDER BY time_updated DESC, time_created DESC, id DESC LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        ) {
+            Ok(session_id) => session_id,
+            Err(rusqlite::Error::QueryReturnedNoRows) => return Ok(Vec::new()),
+            Err(e) => return Err(SessionWatcherError::Io(std::io::Error::other(e))),
+        };
+
+        let mut message_stmt = conn
+            .prepare(
+                "SELECT id, data FROM message \
+                 WHERE session_id = ?1 \
+                 ORDER BY time_created, id",
+            )
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let mut message_rows = message_stmt
+            .query([&session_id])
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+        let mut events = Vec::new();
+
+        while let Some(message_row) = message_rows
+            .next()
+            .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+        {
+            let message_id: String = message_row
+                .get(0)
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let message_data: String = message_row
+                .get(1)
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let message_json: serde_json::Value =
+                serde_json::from_str(&message_data).map_err(|e| {
+                    SessionWatcherError::JsonParse {
+                        offset: *event_index,
+                        message: format!("Failed to parse OpenCode SQLite message: {e}"),
+                    }
+                })?;
+            let role = message_json["role"].as_str().unwrap_or("assistant");
+
+            let mut part_stmt = conn
+                .prepare(
+                    "SELECT id, data FROM part \
+                     WHERE session_id = ?1 AND message_id = ?2 \
+                     ORDER BY time_created, id",
+                )
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+            let mut part_rows = part_stmt
+                .query(rusqlite::params![&session_id, &message_id])
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+
+            while let Some(part_row) = part_rows
+                .next()
+                .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?
+            {
+                let part_id: String = part_row
+                    .get(0)
+                    .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+                let part_data: String = part_row
+                    .get(1)
+                    .map_err(|e| SessionWatcherError::Io(std::io::Error::other(e)))?;
+
+                if !seen_parts.insert(part_id.clone()) {
+                    continue;
+                }
+
+                if start_from_end {
+                    continue;
+                }
+
+                let part_json: serde_json::Value =
+                    serde_json::from_str(&part_data).map_err(|e| {
+                        SessionWatcherError::JsonParse {
+                            offset: *event_index,
+                            message: format!("Failed to parse OpenCode SQLite part {part_id}: {e}"),
+                        }
+                    })?;
+
+                if let Some(mut event) =
+                    Self::sqlite_part_json_to_event(role, &part_json, *event_index)
+                {
+                    event.raw_json = Some(part_data);
+                    events.push(event);
+                    *event_index += 1;
+                }
+            }
+        }
+
+        Ok(events)
+    }
+
+    async fn watch_loop_sqlite(
+        db_path: PathBuf,
+        running: Arc<AtomicBool>,
+        events_seen: Arc<AtomicU64>,
+        event_tx: mpsc::Sender<SessionFileEvent>,
+        mut shutdown_rx: mpsc::Receiver<()>,
+        start_from_end: bool,
+    ) {
+        let mut seen_parts: HashSet<String> = HashSet::new();
+        let mut event_index = events_seen.load(Ordering::Relaxed);
+        let mut first_read = true;
+
+        loop {
+            if !running.load(Ordering::Relaxed) {
+                debug!("OpenCodeSessionWatcher: SQLite shutdown requested");
+                return;
+            }
+
+            if shutdown_rx.try_recv().is_ok() {
+                debug!("OpenCodeSessionWatcher: SQLite shutdown signal received");
+                running.store(false, Ordering::Relaxed);
+                return;
+            }
+
+            if !db_path.exists() {
+                tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+                continue;
+            }
+
+            let skip_existing = start_from_end && first_read;
+            match Self::read_latest_sqlite_events(
+                &db_path,
+                &mut seen_parts,
+                skip_existing,
+                &mut event_index,
+            ) {
+                Ok(events) => {
+                    first_read = false;
+                    for event in events {
+                        if event_tx.send(event).await.is_err() {
+                            debug!("OpenCodeSessionWatcher: SQLite event channel closed");
+                            running.store(false, Ordering::Relaxed);
+                            return;
+                        }
+                        events_seen.store(event_index, Ordering::Relaxed);
+                    }
+                }
+                Err(e) => {
+                    trace!(
+                        "OpenCodeSessionWatcher: SQLite read failed for {}: {}",
+                        db_path.display(),
+                        e
+                    );
+                }
+            }
+
+            tokio::time::sleep(DEFAULT_POLL_INTERVAL).await;
+        }
     }
 
     // ========================================================================
@@ -1145,12 +1411,30 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
         let running = self.running.clone();
         let events_seen = self.events_seen.clone();
 
-        // Detect format: 1.1.x uses storage/session/{projectID}/ses_*.json path structure.
+        // Detect format: 1.2.x uses SQLite DBs; 1.1.x uses
+        // storage/session/{projectID}/ses_*.json path structure.
         // Normalize to forward slashes for cross-platform comparison (Windows uses backslashes).
         let session_path_normalized = session_path.to_string_lossy().replace('\\', "/");
+        let is_sqlite_format = session_path.extension().is_some_and(|ext| ext == "db");
         let is_11x_format = session_path_normalized.contains("/storage/session/");
 
-        if is_11x_format {
+        if is_sqlite_format {
+            debug!(
+                "OpenCodeSessionWatcher: Using SQLite format for {}",
+                session_path.display()
+            );
+            tokio::spawn(async move {
+                Self::watch_loop_sqlite(
+                    session_path,
+                    running,
+                    events_seen,
+                    event_tx,
+                    shutdown_rx,
+                    start_from_end,
+                )
+                .await;
+            });
+        } else if is_11x_format {
             debug!(
                 "OpenCodeSessionWatcher: Using 1.1.x multi-file format for {}",
                 session_path.display()
@@ -1222,6 +1506,7 @@ impl SessionFileWatcher for OpenCodeSessionWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rusqlite::Connection;
     use tempfile::TempDir;
     use tokio::fs;
     use tokio::time::{Duration, timeout};
@@ -1229,6 +1514,16 @@ mod tests {
     // ========================================================================
     // Test Helpers for 1.1.x Format
     // ========================================================================
+
+    fn write_test_log(name: &str, content: &str) {
+        let log_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-logs")
+            .join("opencode-session-watcher");
+        std::fs::create_dir_all(&log_dir).expect("create test log dir");
+        let log_path = log_dir.join(format!("{}-{}.log", name, Uuid::new_v4()));
+        std::fs::write(log_path, content).expect("write test log");
+    }
 
     async fn setup_11x_storage(temp_dir: &TempDir) -> (PathBuf, String) {
         let storage = temp_dir.path().join("storage");
@@ -1431,6 +1726,143 @@ mod tests {
         .unwrap();
     }
 
+    fn setup_sqlite_storage(temp_dir: &TempDir) -> PathBuf {
+        let db_path = temp_dir.path().join("opencode-stable.db");
+        let conn = Connection::open(&db_path).expect("open sqlite db");
+        conn.execute_batch(
+            r#"
+            CREATE TABLE session (
+                id TEXT PRIMARY KEY,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL
+            );
+            CREATE TABLE part (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                data TEXT NOT NULL,
+                time_created INTEGER NOT NULL
+            );
+            "#,
+        )
+        .expect("create sqlite schema");
+
+        conn.execute(
+            "INSERT INTO session (id, time_created, time_updated) VALUES (?1, ?2, ?3)",
+            rusqlite::params!["ses_sqlite", 1_i64, 3_i64],
+        )
+        .expect("insert session");
+
+        let user_message = OpenCode11xMessage {
+            id: "msg_user".to_string(),
+            session_id: "ses_sqlite".to_string(),
+            role: "user".to_string(),
+            time: OpenCode11xTime {
+                created: 1,
+                updated: 0,
+                completed: 0,
+            },
+            parent_id: None,
+            model_id: None,
+            provider_id: None,
+            agent: None,
+        };
+        let tool_message = OpenCode11xMessage {
+            id: "msg_tool".to_string(),
+            session_id: "ses_sqlite".to_string(),
+            role: "assistant".to_string(),
+            time: OpenCode11xTime {
+                created: 2,
+                updated: 0,
+                completed: 0,
+            },
+            parent_id: None,
+            model_id: None,
+            provider_id: None,
+            agent: None,
+        };
+        conn.execute(
+            "INSERT INTO message (id, session_id, data, time_created) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                &user_message.id,
+                "ses_sqlite",
+                serde_json::to_string(&user_message).expect("serialize user message"),
+                1_i64
+            ],
+        )
+        .expect("insert user message");
+        conn.execute(
+            "INSERT INTO message (id, session_id, data, time_created) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                &tool_message.id,
+                "ses_sqlite",
+                serde_json::to_string(&tool_message).expect("serialize tool message"),
+                2_i64
+            ],
+        )
+        .expect("insert tool message");
+
+        let user_part = OpenCode11xPart {
+            id: "prt_user".to_string(),
+            session_id: "ses_sqlite".to_string(),
+            message_id: "msg_user".to_string(),
+            part_type: "text".to_string(),
+            text: Some("Create a helper module".to_string()),
+            call_id: None,
+            tool: None,
+            state: None,
+            reasoning: None,
+        };
+        let tool_part = OpenCode11xPart {
+            id: "prt_tool".to_string(),
+            session_id: "ses_sqlite".to_string(),
+            message_id: "msg_tool".to_string(),
+            part_type: "tool".to_string(),
+            text: None,
+            call_id: Some("call_abc".to_string()),
+            tool: Some("read".to_string()),
+            state: Some(OpenCode11xToolState {
+                status: "completed".to_string(),
+                input: Some(serde_json::json!({"filePath": "src/lib.rs"})),
+                output: Some("pub fn helper() {}".to_string()),
+                title: None,
+                metadata: None,
+                time: None,
+            }),
+            reasoning: None,
+        };
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                &user_part.id,
+                "ses_sqlite",
+                "msg_user",
+                serde_json::to_string(&user_part).expect("serialize user part"),
+                1_i64
+            ],
+        )
+        .expect("insert user part");
+        conn.execute(
+            "INSERT INTO part (id, session_id, message_id, data, time_created) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![
+                &tool_part.id,
+                "ses_sqlite",
+                "msg_tool",
+                serde_json::to_string(&tool_part).expect("serialize tool part"),
+                2_i64
+            ],
+        )
+        .expect("insert tool part");
+
+        db_path
+    }
+
     // ========================================================================
     // 1.1.x Format Tests
     // ========================================================================
@@ -1557,6 +1989,81 @@ mod tests {
         }
 
         watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[tokio::test]
+    async fn test_sqlite_watcher_detects_existing_user_and_tool_events() {
+        let temp_dir = TempDir::new().expect("Failed to create temp dir");
+        let db_path = setup_sqlite_storage(&temp_dir);
+        write_test_log(
+            "test_sqlite_watcher_detects_existing_user_and_tool_events",
+            &format!("db_path={}", db_path.display()),
+        );
+
+        let mut watcher = OpenCodeSessionWatcher::new(db_path);
+        let mut rx = watcher.start(false).await.expect("Failed to start watcher");
+
+        let mut events = Vec::new();
+        while events.len() < 2 {
+            let event = timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("Timeout")
+                .expect("Channel closed");
+            events.push(event);
+        }
+
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.entry_type, SessionEntryType::UserMessage { .. })),
+            "SQLite watcher must emit native user messages"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event.entry_type, SessionEntryType::ToolResult { .. })),
+            "SQLite watcher must emit native tool evidence"
+        );
+
+        watcher.stop().await.expect("Failed to stop");
+    }
+
+    #[test]
+    fn test_sqlite_parser_skips_known_opencode_metadata_parts() {
+        for part_type in [
+            "step-start",
+            "step-finish",
+            "snapshot",
+            "patch",
+            "retry",
+            "compaction",
+        ] {
+            let part = serde_json::json!({
+                "id": format!("prt_{part_type}"),
+                "type": part_type,
+            });
+            let event = OpenCodeSessionWatcher::sqlite_part_json_to_event("assistant", &part, 0);
+            assert!(
+                event.is_none(),
+                "{part_type} is OpenCode storage/lifecycle metadata, not user/agent/tool evidence",
+            );
+        }
+    }
+
+    #[test]
+    fn test_sqlite_parser_reports_unknown_part_types() {
+        let part = serde_json::json!({
+            "id": "prt_future",
+            "type": "future-opencode-event",
+        });
+        let event = OpenCodeSessionWatcher::sqlite_part_json_to_event("assistant", &part, 0)
+            .expect("unknown part should stay visible");
+
+        assert!(matches!(
+            event.entry_type,
+            SessionEntryType::Unknown { ref description }
+                if description == "Unknown OpenCode SQLite part type: future-opencode-event"
+        ));
     }
 
     #[tokio::test]
