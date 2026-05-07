@@ -18,6 +18,7 @@ use std::time::Duration;
 use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const PTY_GROUP: &str = "pty-terminal-sessions";
+const FSKIT_GROUP: &str = "agentfs-fskit";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
@@ -54,7 +55,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(acp-client-runs-scenario)",
     "binary(/native_tui/)",
     "binary(/sandboxed_matrix/)",
-    "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+    "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
     "test(/^matrix_/)",
     "test(/via_local_harness/)",
     "test(/local_task_harness/)",
@@ -309,7 +310,28 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/opencode_native_tui.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_resume_from_ahr.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
         ],
     },
     CoveredPtySource {
@@ -438,6 +460,39 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
                 "profile.{profile} access-point-daemons filter masks PTY-heavy selector \
                  before {PTY_GROUP} can assign it:\n{fragment}\n\nCurrent access-point filter:\n\
                  {access_point_filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn transient_fskit_mount_creators_are_serialized_and_have_extended_timeout() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get(FSKIT_GROUP))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer);
+    assert_eq!(
+        max_threads,
+        Some(1),
+        "{FSKIT_GROUP} must serialize transient FSKit mount creators"
+    );
+
+    for profile in ["default", "single"] {
+        let filter = filter_for_group(&config, profile, FSKIT_GROUP);
+        for fragment in [
+            "package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)",
+            "package(ah-cli) & binary(sandbox_workspace_agentfs)",
+        ] {
+            assert!(
+                filter.contains(fragment),
+                "profile.{profile} {FSKIT_GROUP} filter is missing required fragment:\n\
+                 {fragment}\n\nCurrent filter:\n{filter}"
             );
         }
     }

@@ -83,6 +83,10 @@ browser-credentials-e2e = { max-threads = 1 }
 # nextest's process-per-test scheduling so the full suite cannot exhaust macOS
 # /dev/pty devices or per-user process slots.
 pty-terminal-sessions = { max-threads = 1 }
+# Serialize transient macOS FSKit mount creators. These tests attach sparse
+# disk images and start ExtensionKit workers; concurrent setup is slow and can
+# leave mounted devices behind if nextest kills a timed-out process.
+agentfs-fskit = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -101,6 +105,14 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 # - Provider core behavior tests, snapshot tests, external YAML tests
 filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
 test-group = 'agentfs-daemon'
+
+[[profile.default.overrides]]
+filter = '''
+package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
+| package(ah-cli) & binary(sandbox_workspace_agentfs)
+'''
+test-group = 'agentfs-fskit'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
 
 [[profile.default.overrides]]
 # Match tests that spawn access-point daemons and ACP proxies.
@@ -260,6 +272,14 @@ test-group = 'agentfs-daemon'
 
 [[profile.single.overrides]]
 filter = '''
+package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
+| package(ah-cli) & binary(sandbox_workspace_agentfs)
+'''
+test-group = 'agentfs-fskit'
+slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
+
+[[profile.single.overrides]]
+filter = '''
 test(access_point_merges_models_with_prefixes)
 | test(acp_daemon_auto_spawns_and_routes)
 | package(acp-client-runs-scenario) & test(/^e2e_live_/)
@@ -336,7 +356,7 @@ package(ah-mux) & (
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
   | binary(/sandboxed_matrix/)
-  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui)$/)
+  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr)$/)
   | test(/^matrix_/)
   | test(/via_local_harness/)
   | test(/local_task_harness/)
@@ -427,7 +447,7 @@ package(ah-mux) & (
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
   | binary(/sandboxed_matrix/)
-  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui)$/)
+  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr)$/)
   | test(/^matrix_/)
   | test(/via_local_harness/)
   | test(/local_task_harness/)

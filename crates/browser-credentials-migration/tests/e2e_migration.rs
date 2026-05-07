@@ -294,6 +294,11 @@ impl CookieTestServer {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x00000200); // CREATE_NEW_PROCESS_GROUP
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
 
         let mut child =
             cmd.spawn().expect("Failed to start cookie test server. Is Node.js installed?");
@@ -326,6 +331,7 @@ impl CookieTestServer {
         let (port, stdout_handle, stdout_lines) = match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
+                terminate_cookie_server_process_tree(&mut child);
                 let stderr_output = stderr
                     .and_then(|mut s| {
                         let mut buf = String::new();
@@ -343,6 +349,7 @@ impl CookieTestServer {
         reader_thread.join().expect("reader thread panicked");
 
         if port == 0 {
+            terminate_cookie_server_process_tree(&mut child);
             let stderr_output = stderr
                 .and_then(|mut s| {
                     let mut buf = String::new();
@@ -383,25 +390,52 @@ impl CookieTestServer {
 
 impl Drop for CookieTestServer {
     fn drop(&mut self) {
-        // On Windows, child.kill() only kills the top-level process (npx.cmd),
-        // leaving grandchild node.exe processes orphaned. Use taskkill /T to
-        // kill the entire process tree. This prevents cargo test from hanging
-        // while waiting for orphaned server processes.
-        #[cfg(windows)]
-        {
-            let pid = self.child.id();
-            let _ = Command::new("taskkill")
-                .args(["/F", "/T", "/PID", &pid.to_string()])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = self.child.kill();
-        }
-        let _ = self.child.wait();
+        terminate_cookie_server_process_tree(&mut self.child);
     }
+}
+
+fn terminate_cookie_server_process_tree(child: &mut Child) {
+    let pid = child.id();
+
+    // The launcher is `npx`/`tsx`, which can leave the actual Node server as a
+    // grandchild. Kill the process tree/group so full-suite runs do not leak
+    // long-lived test servers after success, panic, or startup timeout.
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        let process_group = format!("-{pid}");
+        let _ = Command::new("kill")
+            .args(["-TERM", &process_group])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = child.kill();
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -500,6 +534,54 @@ const SUBPATH_COOKIE: &str = "path_scoped";
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+#[cfg(unix)]
+fn cookie_server_process_tree_cleanup_terminates_unix_process_group() {
+    use std::os::unix::process::CommandExt;
+
+    let mut child = Command::new("sh")
+        .arg("-c")
+        .arg("sleep 60 & echo CHILD=$!; wait")
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn process-group cleanup fixture");
+
+    let stdout = child.stdout.take().expect("fixture stdout");
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("read child pid from fixture");
+    let sleeper_pid: u32 = line
+        .trim()
+        .strip_prefix("CHILD=")
+        .expect("fixture should report child pid")
+        .parse()
+        .expect("fixture child pid should parse");
+
+    assert!(
+        process_is_alive(sleeper_pid),
+        "fixture grandchild should be alive before cleanup"
+    );
+
+    terminate_cookie_server_process_tree(&mut child);
+
+    for _ in 0..20 {
+        if !process_is_alive(sleeper_pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let _ = Command::new("kill")
+        .args(["-KILL", &sleeper_pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    panic!("process-group cleanup left grandchild process {sleeper_pid} alive");
+}
 
 #[test]
 fn chromium_to_chromium_migration() {
