@@ -77,7 +77,7 @@ fn parse_working_copy_mode(mode_str: &str) -> WorkingCopyMode {
 /// | Agent       | Environment Variables                                          |
 /// |-------------|----------------------------------------------------------------|
 /// | OpenCode    | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`        |
-/// | Codex       | `OPENAI_BASE_URL` (with `/v1` suffix), `CODEX_API_KEY`         |
+/// | Codex       | `OPENAI_BASE_URL` (with `/v1` suffix), `OPENAI_API_KEY`, `CODEX_API_KEY` |
 /// | Claude Code | `ANTHROPIC_BASE_URL` (without `/v1` suffix), `ANTHROPIC_API_KEY` |
 /// | Goose       | `OPENAI_HOST` (host only, no path), `OPENAI_API_KEY`           |
 ///
@@ -103,11 +103,15 @@ fn configure_llm_provider_env_vars(
             debug!("Configured OpenCode with inline provider config and OpenAI env fallback");
         }
         AgentSoftware::Codex => {
-            // Codex uses OPENAI_BASE_URL (with /v1 suffix) and CODEX_API_KEY
+            // Codex versions and wrappers differ on whether they consult the
+            // generic OpenAI or Codex-prefixed names, so publish both aliases.
             let url = ensure_v1_suffix(base_url);
-            env_vars.push(("OPENAI_BASE_URL".to_string(), url));
+            env_vars.push(("OPENAI_BASE_URL".to_string(), url.clone()));
+            env_vars.push(("OPENAI_API_BASE".to_string(), url.clone()));
+            env_vars.push(("CODEX_API_BASE".to_string(), url));
+            env_vars.push(("OPENAI_API_KEY".to_string(), llm_provider.api_key.clone()));
             env_vars.push(("CODEX_API_KEY".to_string(), llm_provider.api_key.clone()));
-            debug!("Configured Codex with OPENAI_BASE_URL and CODEX_API_KEY");
+            debug!("Configured Codex with OpenAI and Codex-compatible API env vars");
         }
         AgentSoftware::Claude => {
             // Claude Code uses ANTHROPIC_BASE_URL (without /v1 suffix) and ANTHROPIC_API_KEY
@@ -3116,6 +3120,36 @@ mod tests {
         assert_eq!(
             config["provider"]["agent-harbor"]["models"]["test-model"]["tool_call"],
             true
+        );
+    }
+
+    #[test]
+    fn codex_llm_provider_env_includes_openai_and_codex_aliases() {
+        let provider = test_llm_provider(Some("test-model"));
+        let mut env_vars = Vec::new();
+
+        configure_llm_provider_env_vars(&AgentSoftware::Codex, &provider, &mut env_vars);
+
+        let env: HashMap<_, _> = env_vars.into_iter().collect();
+        assert_eq!(
+            env.get("OPENAI_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18081/v1")
+        );
+        assert_eq!(
+            env.get("OPENAI_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:18081/v1")
+        );
+        assert_eq!(
+            env.get("CODEX_API_BASE").map(String::as_str),
+            Some("http://127.0.0.1:18081/v1")
+        );
+        assert_eq!(
+            env.get("OPENAI_API_KEY").map(String::as_str),
+            Some("test-key")
+        );
+        assert_eq!(
+            env.get("CODEX_API_KEY").map(String::as_str),
+            Some("test-key")
         );
     }
 

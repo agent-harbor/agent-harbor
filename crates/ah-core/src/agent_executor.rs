@@ -321,6 +321,10 @@ impl AgentExecutor {
             ]
         };
 
+        if has_launcher && with_recording {
+            agent_args.insert(2, "--no-record".to_string());
+        }
+
         // Add working copy mode
         match working_copy_mode {
             WorkingCopyMode::Isolated => {
@@ -1179,6 +1183,53 @@ mod tests {
             args.windows(2).any(|w| w[0] == "--session-socket"
                 && w[1].as_str() == session_socket.to_string_lossy().as_ref()),
             "session socket path missing from args={args:?}"
+        );
+    }
+
+    #[test]
+    fn recording_command_disables_inner_recorder_for_direct_launchers() {
+        let _env_guard = ENV_LOCK.lock().expect("env lock");
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let ah_path = create_fake_ah(&temp);
+        let _restore_ah_bin = RestoreEnv::set_path("AH_BIN", &ah_path);
+
+        let executor = AgentExecutor::new(AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        });
+
+        let session_socket = temp.path().join("session.sock");
+        let args = executor
+            .get_agent_command(
+                "sess",
+                "codex",
+                "model",
+                "prompt",
+                WorkingCopyMode::InPlace,
+                None,
+                Some(temp.path()),
+                None,
+                true,
+                false,
+                Some("/tmp/task-manager.sock"),
+                Some(&session_socket),
+                true,
+            )
+            .expect("command args");
+
+        assert!(args.windows(3).any(|w| w == ["agent", "record", "--session-id"]));
+        assert_arg_count(&args, "--no-record", 1);
+
+        let separator = args.iter().position(|arg| arg == "--").expect("record command separator");
+        let inner = &args[separator + 1..];
+        assert!(
+            inner.len() >= 4
+                && Path::new(&inner[0]).ends_with("ah")
+                && inner[1] == "codex"
+                && inner[2] == "--no-record"
+                && inner[3] == "--no-sandbox",
+            "expected recorded codex launcher to disable inner recording, got args={args:?}"
         );
     }
 

@@ -246,6 +246,15 @@ impl CodexAgent {
             })
     }
 
+    fn inherited_api_key() -> Option<String> {
+        ["OPENAI_API_KEY", "CODEX_API_KEY"].into_iter().find_map(|name| {
+            std::env::var(name)
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+        })
+    }
+
     fn configure_mcp_servers(config: &AgentLaunchConfig, cmd: &mut Command) {
         // Create isolated .codex directory in agent home
         let codex_config_dir = config.home_dir.join(".codex");
@@ -736,8 +745,11 @@ impl AgentExecutor for CodexAgent {
             }
         }
 
-        // Add API key if specified
-        if let Some(api_key) = &config.api_key {
+        // Add API key if specified or inherited. Codex's current provider
+        // config uses OPENAI_API_KEY as env_key, while older Agent Harbor paths
+        // and wrappers may still provide CODEX_API_KEY.
+        let api_key = config.api_key.clone().or_else(Self::inherited_api_key);
+        if let Some(api_key) = &api_key {
             cmd.env("OPENAI_API_KEY", api_key);
             cmd.env("CODEX_API_KEY", api_key);
         }
@@ -1367,6 +1379,51 @@ mod tests {
         assert_eq!(
             args[config_flag_idx + 1],
             "openai_base_url=\"http://127.0.0.1:53800/v1\""
+        );
+    }
+
+    /// Verifies inherited Codex-prefixed API keys are translated to the generic
+    /// OpenAI key name that Codex provider configuration consumes.
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_prepare_launch_translates_inherited_codex_api_key() {
+        use tempfile::TempDir;
+
+        let _openai_guard = EnvVarGuard::remove("OPENAI_API_KEY");
+        let _codex_guard = EnvVarGuard::set("CODEX_API_KEY", "test-codex-key");
+
+        let agent = CodexAgent {
+            binary_path: "true".to_string(),
+        };
+        let temp_home = TempDir::new().unwrap();
+        let temp_work = TempDir::new().unwrap();
+
+        let config = AgentLaunchConfig::new(temp_home.path())
+            .working_dir(temp_work.path())
+            .copy_credentials(false)
+            .interactive(false);
+
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let env_map: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(key, value)| {
+                value.map(|v| {
+                    (
+                        key.to_string_lossy().into_owned(),
+                        v.to_string_lossy().into_owned(),
+                    )
+                })
+            })
+            .collect();
+
+        assert_eq!(
+            env_map.get("OPENAI_API_KEY").map(String::as_str),
+            Some("test-codex-key")
+        );
+        assert_eq!(
+            env_map.get("CODEX_API_KEY").map(String::as_str),
+            Some("test-codex-key")
         );
     }
 

@@ -107,6 +107,14 @@ fn recording_env_vars_for_agent(agent: AgentSoftware) -> Vec<String> {
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
             "CLAUDE_CODE_OAUTH_TOKEN",
         ],
+        AgentSoftware::Codex | AgentSoftware::CloudCodex => &[
+            "OPENAI_API_KEY",
+            "OPENAI_API_KEY_FILE",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+            "CODEX_API_KEY",
+            "CODEX_API_BASE",
+        ],
         AgentSoftware::Copilot => &[
             "COPILOT_PROVIDER_BASE_URL",
             "COPILOT_PROVIDER_TYPE",
@@ -381,12 +389,20 @@ mod tests {
 
     #[test]
     #[serial_test::serial(env)]
-    fn non_cursor_recording_does_not_forward_cursor_environment() {
+    fn codex_recording_forwards_proxy_environment_without_cursor_environment() {
         let _endpoint = EnvGuard::set("CURSOR_API_ENDPOINT", "http://127.0.0.1:12345");
+        let _openai_base = EnvGuard::set("OPENAI_BASE_URL", "http://127.0.0.1:23456/");
+        let _openai_key = EnvGuard::set("OPENAI_API_KEY", "test-openai-key");
+        let _codex_base = EnvGuard::set("CODEX_API_BASE", "http://127.0.0.1:23456/");
+        let _codex_key = EnvGuard::set("CODEX_API_KEY", "test-codex-key");
 
         let env_vars = recording_env_vars_for_agent(AgentSoftware::Codex);
 
-        assert!(env_vars.is_empty());
+        assert!(env_vars.contains(&"OPENAI_BASE_URL=http://127.0.0.1:23456/".to_string()));
+        assert!(env_vars.contains(&"OPENAI_API_KEY=test-openai-key".to_string()));
+        assert!(env_vars.contains(&"CODEX_API_BASE=http://127.0.0.1:23456/".to_string()));
+        assert!(env_vars.contains(&"CODEX_API_KEY=test-codex-key".to_string()));
+        assert!(!env_vars.iter().any(|value| value.starts_with("CURSOR_API_ENDPOINT=")));
     }
 
     #[test]

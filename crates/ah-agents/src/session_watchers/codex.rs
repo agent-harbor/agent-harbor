@@ -225,13 +225,32 @@ impl CodexSessionWatcher {
             SessionEntryType::SessionHeader {
                 session_id: session_id.to_string(),
                 cwd: cwd.to_string(),
-                metadata: payload.clone(),
+                metadata: Self::normalized_session_meta_metadata(payload, meta),
             },
             line_offset,
             AgentType::Codex,
         );
         event.raw_json = Some(json_line.to_string());
         Some(event)
+    }
+
+    fn normalized_session_meta_metadata(
+        payload: &serde_json::Value,
+        meta: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut metadata = payload.clone();
+
+        if let Some(metadata_object) = metadata.as_object_mut() {
+            if let Some(meta_object) = meta.as_object() {
+                for (key, value) in meta_object {
+                    metadata_object.entry(key.clone()).or_insert_with(|| value.clone());
+                }
+            }
+        } else {
+            metadata = meta.clone();
+        }
+
+        metadata
     }
 
     fn parse_response_item_entry(
