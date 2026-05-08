@@ -283,8 +283,17 @@ class AgentFsVolume: FSVolume {
     private let controlQueue = DispatchQueue(label: "com.agentharbor.AgentHarborFS.control")
     /// Next synthetic handle ID for control file opens.
     private var nextControlHandle: UInt64 = 0xAF_00_0001
-    /// Pending xattr-based RPC response (set by setXattr, read by xattr).
-    private var controlRpcResponse: Data?
+    /// Pending xattr-based RPC responses, keyed by calling PID.
+    ///
+    /// The xattr RPC protocol is a two-step exchange — `setxattr(req)` runs the
+    /// FFI and stores the response, then `getxattr()` reads it back. With
+    /// concurrent clients the response slot must be partitioned per-caller,
+    /// or one client's `getxattr` would observe another client's response
+    /// (the symptom: `unexpected response to snapshot_create:
+    /// SnapshotList(...)` from the FSKit provider matrix concurrency test).
+    /// Indexing by `getCallingPid()` is safe because FSKit assigns each
+    /// caller a stable identity for the lifetime of the volume.
+    private var controlRpcResponsesByPid: [UInt32: Data] = [:]
 
     /// Check if an item is the control pseudo-file.
     private func isControlFile(_ item: AgentFsItem) -> Bool {
@@ -1894,7 +1903,14 @@ extension AgentFsVolume: FSVolume.XattrOperations {
         // We use the root directory (mount point) as the RPC target to avoid
         // path resolution issues with synthetic items.
         if name.string == AgentFsVolume.controlRpcXattr {
-            guard let response = controlQueue.sync(execute: { controlRpcResponse }) else {
+            // Peek at the per-PID response without consuming it. The Rust
+            // client calls `getxattr` twice — once with a null buffer to
+            // probe the size, then once with a real buffer to read the
+            // bytes — and both calls must observe the same response.
+            // Concurrent clients are isolated by PID; a subsequent
+            // `setxattr` from the same caller overwrites the slot.
+            let pid = getCallingPid()
+            guard let response = controlQueue.sync(execute: { controlRpcResponsesByPid[pid] }) else {
                 throw fs_errorForPOSIXError(POSIXError.ENOATTR.rawValue)
             }
             return response
@@ -2002,8 +2018,11 @@ extension AgentFsVolume: FSVolume.XattrOperations {
             var respLen = UInt32(responsePayload.count)
             framedResponse.replaceSubrange(0..<4, with: Data(bytes: &respLen, count: 4))
             framedResponse.append(responsePayload)
-            controlQueue.sync { controlRpcResponse = framedResponse }
-            AgentFsVolume.debugLog("setXattr RPC: stored \(framedResponse.count) byte response, returning success")
+            // Per-PID storage: a concurrent client must not observe this
+            // response when it issues its own `getxattr`.
+            let callingPid = getCallingPid()
+            controlQueue.sync { controlRpcResponsesByPid[callingPid] = framedResponse }
+            AgentFsVolume.debugLog("setXattr RPC: stored \(framedResponse.count) byte response for pid=\(callingPid), returning success")
             return
         }
         // Handle overlay root configuration: user.afs.overlay
