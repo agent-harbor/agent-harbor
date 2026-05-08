@@ -20,93 +20,45 @@ pub use gemini::check_gemini_health;
 use crate::health::types::AgentHealthStatus;
 use tracing::{debug, info, warn};
 
-/// Collect health status for all supported agents based on configuration
+/// Collect health status for all supported agents based on configuration.
+///
+/// Each agent's health probe spawns subprocesses (e.g. `which`, `--version`) and
+/// performs filesystem reads, which are independent across agents. Run them
+/// concurrently so total wall time tracks the slowest probe rather than the
+/// sum of all probes.
 pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<AgentHealthStatus> {
-    let mut agent_statuses = Vec::new();
-
-    // Determine which agents to check
     let agents_to_check = get_agents_to_check(supported_agents);
     debug!(agents_to_check = ?agents_to_check, "Collecting health status for agents");
 
-    // Check each requested agent type
-    for agent_type in agents_to_check {
+    let futures = agents_to_check.into_iter().map(|agent_type| async move {
         debug!(agent_type = %agent_type, "Checking agent health");
         match agent_type.as_str() {
-            "cursor" => {
-                if let Some(status) = check_cursor_health().await {
-                    debug!(
-                        agent = "cursor",
-                        available = status.available,
-                        authenticated = status.authenticated,
-                        "Cursor health check completed"
-                    );
-                    agent_statuses.push(status);
-                }
-            }
-            "codex" => {
-                if let Some(status) = check_codex_health().await {
-                    debug!(
-                        agent = "codex",
-                        available = status.available,
-                        authenticated = status.authenticated,
-                        "Codex health check completed"
-                    );
-                    agent_statuses.push(status);
-                }
-            }
-            "claude" => {
-                if let Some(status) = check_claude_health().await {
-                    debug!(
-                        agent = "claude",
-                        available = status.available,
-                        authenticated = status.authenticated,
-                        "Claude health check completed"
-                    );
-                    agent_statuses.push(status);
-                }
-            }
-            "copilot" => {
-                if let Some(status) = check_copilot_health().await {
-                    debug!(
-                        agent = "copilot",
-                        available = status.available,
-                        authenticated = status.authenticated,
-                        "Copilot health check completed"
-                    );
-                    agent_statuses.push(status);
-                }
-            }
-            "gemini" => {
-                if let Some(status) = check_gemini_health().await {
-                    debug!(
-                        agent = "gemini",
-                        available = status.available,
-                        authenticated = status.authenticated,
-                        "Gemini health check completed"
-                    );
-                    agent_statuses.push(status);
-                }
-            }
-            "amp" => {
-                if let Some(status) = check_amp_health().await {
-                    debug!(
-                        agent = "amp",
-                        available = status.available,
-                        authenticated = status.authenticated,
-                        "Amp health check completed"
-                    );
-                    agent_statuses.push(status);
-                }
-            }
-            _ => {
-                // Unknown agent type - create a status indicating this
-                warn!(agent_type = %agent_type, "Unknown agent type requested");
-                agent_statuses.push(
-                    AgentHealthStatus::new(format!("{} (unknown)", agent_type))
+            "cursor" => check_cursor_health().await,
+            "codex" => check_codex_health().await,
+            "claude" => check_claude_health().await,
+            "copilot" => check_copilot_health().await,
+            "gemini" => check_gemini_health().await,
+            "amp" => check_amp_health().await,
+            other => {
+                warn!(agent_type = %other, "Unknown agent type requested");
+                Some(
+                    AgentHealthStatus::new(format!("{} (unknown)", other))
                         .with_error("Unknown agent type"),
-                );
+                )
             }
         }
+    });
+
+    let agent_statuses: Vec<AgentHealthStatus> =
+        futures_util::future::join_all(futures).await.into_iter().flatten().collect();
+
+    for status in &agent_statuses {
+        debug!(
+            agent = %status.name,
+            available = status.available,
+            authenticated = status.authenticated,
+            "Agent health check completed"
+        );
     }
 
     info!(
