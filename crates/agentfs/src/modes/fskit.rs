@@ -35,6 +35,30 @@ use crate::error::AgentFsError;
 use crate::mode::AgentFsMode;
 use crate::output::{CommandOutput, SetupResult};
 
+/// Magic marker written at offset 0 of an FSKit backing image to opt the mount
+/// out of kernel-offloaded I/O.
+///
+/// When this marker is present at byte 0 of the block device backing an FSKit
+/// volume, the AgentFS FSKit extension's `loadResource` instantiates the
+/// user-space `AgentFsVolume` (no `FSVolumeKernelOffloadedIOOperations`
+/// conformance) and skips `af_init_device_allocator`, so the FsCore retains
+/// its default `InMemoryBackend` and content lives in process memory rather
+/// than being routed through `blockmapFile` / `DeviceAllocatorBackend`.
+///
+/// This byte sequence is a contract between this Rust constant and the
+/// equivalent constant in the FSKit Swift extension at
+/// `adapters/macos/xcode/AgentFSKitExtension/AgentFSKitExtension/AgentFsUnary.swift`
+/// (see `inMemoryBackstoreMarker`). The two MUST stay in sync — there is no
+/// FFI to share it because the Swift extension reads the bytes from the
+/// kernel block resource and never calls into Rust during the marker check.
+///
+/// Why a disk magic marker rather than a `mount -o` option: `mount -F` for
+/// `FSUnaryFileSystem` only accepts `-f` (force) and `--rdonly` per Apple's
+/// FSKit documentation, and the macOS `mount(8)` tool rejects extra
+/// arguments to the FSKit invocation form. The on-disk marker is therefore
+/// the smallest available opt-in mechanism.
+pub const FSKIT_INMEMORY_BACKSTORE_MARKER: &[u8] = b"AGENTHARBORFS_MARKER_INMEMORY";
+
 /// Parse a macOS version string and check if it meets the minimum requirement.
 ///
 /// Version strings are in the format "major.minor" or "major.minor.patch".

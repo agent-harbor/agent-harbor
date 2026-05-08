@@ -328,158 +328,46 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   else
     echo "✅ AgentFS FSKit extension is activated"
 
-    # Create backing disk image if it doesn't exist
-    if [ ! -f "$FSKIT_FILE" ]; then
-      echo "Creating 100MB FSKit backing image..."
-      mkfile -n 100m "$FSKIT_FILE"
-    else
-      echo "FSKit backing image already exists."
-    fi
+    # The FSKit setup uses the agent-harbor CLI for every operation that
+    # production code understands (image creation w/ marker, attach + mount,
+    # BumpAllocator backstore configuration). The shell only orchestrates;
+    # all FSKit-format details live behind `ah system <subcommand>`.
+    AH_BIN="$REPO_ROOT/target/debug/ah"
 
-    # Check if already mounted
-    if mount | grep -q "$FSKIT_MOUNT_POINT"; then
-      echo "FSKit filesystem already mounted at $FSKIT_MOUNT_POINT"
-    else
-      echo "Attaching disk image and mounting FSKit filesystem..."
+    # --- FSKit InMemory mount ---------------------------------------------
+    "$AH_BIN" system create-fskit-image \
+      --backstore in-memory \
+      --capacity-mb 20480 \
+      "$FSKIT_FILE"
+    "$AH_BIN" system mount-fskit-image \
+      --image "$FSKIT_FILE" \
+      --mount-point "$FSKIT_MOUNT_POINT" \
+      --device-file "$FSKIT_DEVICE_FILE"
+    # AgentFS uses synthetic inodes; chown -R confuses it. Set ownership on
+    # the mount point only.
+    sudo chown "$USER:$GID" "$FSKIT_MOUNT_POINT" 2>/dev/null || true
+    echo "✅ FSKit InMemory test filesystem ready at $FSKIT_MOUNT_POINT"
 
-      # Attach the disk image as raw disk
-      DISK_DEVICE=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$FSKIT_FILE" 2>/dev/null | awk '/\/dev\/disk[0-9]+/ {print $1}')
-
-      if [ -z "$DISK_DEVICE" ]; then
-        echo "❌ Error: Failed to attach disk image"
-      else
-        echo "✅ Disk attached as: $DISK_DEVICE"
-
-        # Save the disk device path for cleanup
-        echo "$DISK_DEVICE" >"$FSKIT_DEVICE_FILE"
-
-        # Create mount point
-        mkdir -p "$FSKIT_MOUNT_POINT"
-
-        # Mount with FSKit (use timeout since mount -F hangs on failure)
-        FSKIT_MOUNTED=false
-        if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$DISK_DEVICE" "$FSKIT_MOUNT_POINT" 2>/dev/null; then
-          FSKIT_MOUNTED=true
-        else
-          # After a fresh deploy, fskit_agent may have a stale extension cache.
-          # Sending SIGHUP forces it to re-discover the extension.
-          echo "⚠️  First mount attempt failed, refreshing fskit_agent..."
-          FSKIT_AGENT_PID=$(pgrep fskit_agent 2>/dev/null || true)
-          if [ -n "$FSKIT_AGENT_PID" ]; then
-            kill -HUP "$FSKIT_AGENT_PID"
-            sleep 2
-            if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$DISK_DEVICE" "$FSKIT_MOUNT_POINT" 2>/dev/null; then
-              FSKIT_MOUNTED=true
-            fi
-          fi
-        fi
-
-        if $FSKIT_MOUNTED; then
-          echo "✅ FSKit filesystem mounted at $FSKIT_MOUNT_POINT"
-
-          # Set ownership on mount point only (not recursive — AgentFS is a
-          # virtual filesystem with synthetic inodes that confuse chown -R).
-          sudo chown "$USER:$GID" "$FSKIT_MOUNT_POINT"
-          echo "✅ FSKit test filesystem created and mounted"
-        else
-          echo "❌ Error: Failed to mount FSKit filesystem"
-          echo "   Check system logs: log show --predicate 'subsystem == \"com.agentharbor.AgentHarborFS\"' --last 1m"
-          # Clean up disk device
-          hdiutil detach "$DISK_DEVICE" 2>/dev/null || true
-          rm -f "$FSKIT_DEVICE_FILE"
-        fi
-      fi
-    fi
-
-    # --- FSKit BumpAllocator mount (kernel-assisted I/O) ---
+    # --- FSKit BumpAllocator mount (kernel-assisted I/O) ------------------
     echo ""
     echo "Setting up FSKit/AgentFS BumpAllocator test filesystem..."
-
-    # Create bump allocator backing image if it doesn't exist
-    if [ ! -f "$FSKIT_BUMP_FILE" ]; then
-      echo "Creating 20GB FSKit BumpAllocator backing image (sparse)..."
-      mkfile -n 20g "$FSKIT_BUMP_FILE"
-    else
-      echo "FSKit BumpAllocator backing image already exists."
-    fi
-
-    # Check if already mounted
-    if mount | grep -q "$FSKIT_BUMP_MOUNT_POINT"; then
-      echo "FSKit BumpAllocator filesystem already mounted at $FSKIT_BUMP_MOUNT_POINT"
-    else
-      echo "Attaching BumpAllocator disk image and mounting FSKit filesystem..."
-
-      # Attach the disk image as raw disk
-      BUMP_DISK_DEVICE=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$FSKIT_BUMP_FILE" 2>/dev/null | awk '/\/dev\/disk[0-9]+/ {print $1}')
-
-      if [ -z "$BUMP_DISK_DEVICE" ]; then
-        echo "❌ Error: Failed to attach BumpAllocator disk image"
-      else
-        echo "✅ BumpAllocator disk attached as: $BUMP_DISK_DEVICE"
-
-        # Save the disk device path for cleanup
-        echo "$BUMP_DISK_DEVICE" >"$FSKIT_BUMP_DEVICE_FILE"
-
-        # Create mount point
-        mkdir -p "$FSKIT_BUMP_MOUNT_POINT"
-
-        # Mount with FSKit
-        FSKIT_BUMP_MOUNTED=false
-        if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$BUMP_DISK_DEVICE" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
-          FSKIT_BUMP_MOUNTED=true
-        else
-          echo "⚠️  First mount attempt failed, retrying..."
-          sleep 2
-          if timeout 15 mount -F -t "$FSKIT_FS_TYPE" "$BUMP_DISK_DEVICE" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
-            FSKIT_BUMP_MOUNTED=true
-          fi
-        fi
-
-        if $FSKIT_BUMP_MOUNTED; then
-          echo "✅ FSKit BumpAllocator filesystem mounted at $FSKIT_BUMP_MOUNT_POINT"
-
-          # Set ownership on mount point
-          sudo chown "$USER:$GID" "$FSKIT_BUMP_MOUNT_POINT"
-
-          # Configure BumpAllocator backstore via xattr.
-          # Uses "capacity" mode: Rust creates a temp-file-backed bump allocator
-          # internally (sandbox-safe — the extension can't open raw devices by path).
-          # 20GB = 21474836480 bytes (sparse file, actual disk usage is much less)
-          BUMP_CAPACITY=21474836480
-
-          # Wait a moment for the filesystem to be fully ready
-          echo "Waiting for filesystem to stabilize before configuring backstore..."
-          sleep 2
-
-          XATTR_JSON="{\"capacity\":$BUMP_CAPACITY,\"block_size\":4096}"
-          echo "Setting backstore xattr: $XATTR_JSON on $FSKIT_BUMP_MOUNT_POINT"
-          XATTR_OUTPUT=$(xattr -w user.afs.backstore "$XATTR_JSON" "$FSKIT_BUMP_MOUNT_POINT" 2>&1)
-          XATTR_RC=$?
-          echo "xattr exit code: $XATTR_RC"
-          if [ -n "$XATTR_OUTPUT" ]; then
-            echo "xattr output: $XATTR_OUTPUT"
-          fi
-
-          if [ $XATTR_RC -eq 0 ]; then
-            echo "✅ BumpAllocator backstore configured (${BUMP_CAPACITY} bytes)"
-          else
-            echo "⚠️  Warning: Failed to configure BumpAllocator backstore via xattr (rc=$XATTR_RC)"
-            echo "   The mount is active but using InMemory backstore as fallback"
-            echo ""
-            echo "   Checking recent FSKit extension logs:"
-            log show --predicate 'subsystem == "com.agentharbor.AgentHarborFS"' --last 30s --style compact 2>/dev/null | tail -20 || true
-          fi
-
-          echo "✅ FSKit BumpAllocator test filesystem created and mounted"
-        else
-          echo "❌ Error: Failed to mount FSKit BumpAllocator filesystem"
-          echo "   Check system logs: log show --predicate 'subsystem == \"com.agentharbor.AgentHarborFS\"' --last 1m"
-          # Clean up disk device
-          hdiutil detach "$BUMP_DISK_DEVICE" 2>/dev/null || true
-          rm -f "$FSKIT_BUMP_DEVICE_FILE"
-        fi
-      fi
-    fi
+    "$AH_BIN" system create-fskit-image \
+      --backstore default \
+      --capacity-mb 20480 \
+      "$FSKIT_BUMP_FILE"
+    "$AH_BIN" system mount-fskit-image \
+      --image "$FSKIT_BUMP_FILE" \
+      --mount-point "$FSKIT_BUMP_MOUNT_POINT" \
+      --device-file "$FSKIT_BUMP_DEVICE_FILE"
+    sudo chown "$USER:$GID" "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
+    # Configure the BumpAllocator backstore via the user.afs.backstore xattr.
+    # Uses "capacity" mode (a temp-file-backed bump allocator created
+    # internally by the extension), since the sandbox can't open device
+    # paths directly. 20480 MB == the BumpAllocator backing image capacity.
+    "$AH_BIN" system configure-fskit-backstore \
+      --capacity-mb 20480 \
+      "$FSKIT_BUMP_MOUNT_POINT"
+    echo "✅ FSKit BumpAllocator test filesystem ready at $FSKIT_BUMP_MOUNT_POINT"
   fi
 else
   echo "FSKit setup skipped on $(uname -s) (macOS only)."

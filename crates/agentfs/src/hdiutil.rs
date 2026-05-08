@@ -10,6 +10,71 @@
 #[cfg(target_os = "macos")]
 use std::path::Path;
 
+/// Backstore selection for FSKit backing images created via this module.
+///
+/// Controls whether the FSKit backstore opt-out marker is written to the
+/// backing image. See [`crate::modes::FSKIT_INMEMORY_BACKSTORE_MARKER`] for
+/// the rationale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FskitBackstore {
+    /// Default — kernel-offloaded I/O via `DeviceAllocator` or, post-xattr,
+    /// `BumpAllocator`. Used by the production FSKit mount path.
+    Default,
+    /// User-space I/O via the FsCore's `InMemoryBackend`. Writes the
+    /// `FSKIT_INMEMORY_BACKSTORE_MARKER` to byte 0 of the backing image so
+    /// the FSKit extension's `loadResource` picks the non-offloaded volume
+    /// class.
+    InMemory,
+}
+
+/// Create a sparse backing image file using `mkfile -n`, optionally tagging it
+/// with the FSKit InMemory backstore marker.
+///
+/// `mkfile -n` creates a sparse file that doesn't actually consume disk space
+/// until written to. When `backstore` is [`FskitBackstore::InMemory`] the
+/// magic marker [`crate::modes::FSKIT_INMEMORY_BACKSTORE_MARKER`] is written
+/// at offset 0 so the FSKit extension routes I/O through user-space
+/// `ReadWriteOperations` rather than `blockmapFile`.
+///
+/// # Arguments
+///
+/// * `path` - Path where the backing image file will be created.
+/// * `size_mb` - Size of the image in megabytes.
+/// * `backstore` - Whether to tag the image as an InMemory mount.
+#[cfg(target_os = "macos")]
+pub async fn create_backing_image_for_backstore(
+    path: &Path,
+    size_mb: u32,
+    backstore: FskitBackstore,
+) -> Result<(), String> {
+    create_backing_image(path, size_mb).await?;
+    if backstore == FskitBackstore::InMemory {
+        write_fskit_inmemory_marker(path).await?;
+    }
+    Ok(())
+}
+
+/// Write the FSKit InMemory backstore marker to byte 0 of an existing backing
+/// image. Idempotent — overwrites the first bytes regardless of prior content.
+#[cfg(target_os = "macos")]
+pub async fn write_fskit_inmemory_marker(path: &Path) -> Result<(), String> {
+    use tokio::fs::OpenOptions;
+    use tokio::io::AsyncWriteExt;
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .open(path)
+        .await
+        .map_err(|e| format!("Failed to open backing image at {}: {}", path.display(), e))?;
+    file.write_all(crate::modes::FSKIT_INMEMORY_BACKSTORE_MARKER)
+        .await
+        .map_err(|e| format!("Failed to write FSKit InMemory marker: {}", e))?;
+    file.flush()
+        .await
+        .map_err(|e| format!("Failed to flush FSKit InMemory marker: {}", e))?;
+    Ok(())
+}
+
 /// Create a sparse backing image file using `mkfile -n`.
 ///
 /// The image is created at the given path. `mkfile -n` creates a sparse file

@@ -155,6 +155,7 @@
     "Bitrise",
     "bitvector",
     "blkdev",
+    "blockmap",
     "Blocksense",
     "blocksize",
     "bmap",

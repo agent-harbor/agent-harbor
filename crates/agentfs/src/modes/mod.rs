@@ -22,6 +22,7 @@ mod fuse;
 mod interpose;
 mod winfsp;
 
+pub use fskit::FSKIT_INMEMORY_BACKSTORE_MARKER;
 pub use fskit::FSKitMode;
 pub use fskit::enable_fskit_extension;
 pub use fskit::is_fskit_extension_active;

@@ -1,5 +1,6 @@
 adrienverge
 ahlib
+blockmap
 bootout
 browsable
 dasht

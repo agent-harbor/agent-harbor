@@ -6,6 +6,7 @@ set -euo pipefail
 
 # Source shared configuration
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 source "$SCRIPT_DIR/test-filesystems-config.sh"
 
 echo "Cleaning up test filesystems..."
@@ -86,55 +87,24 @@ fi
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "Cleaning up FSKit/AgentFS test filesystems..."
 
-  # --- Clean up InMemory mount ---
-  if mount | grep -q "$FSKIT_MOUNT_POINT"; then
-    echo "Unmounting FSKit InMemory filesystem..."
-    if ! umount "$FSKIT_MOUNT_POINT" 2>/dev/null; then
-      echo "Normal unmount failed, trying force unmount..."
-      if ! umount -f "$FSKIT_MOUNT_POINT" 2>/dev/null; then
-        echo "ERROR: Failed to unmount $FSKIT_MOUNT_POINT — skipping directory cleanup" >&2
-      fi
-    fi
-  fi
+  # The teardown uses `ah system unmount-fskit`, which handles unmount
+  # (with force fallback), hdiutil detach (using the saved device path),
+  # backing-image deletion, and mount-point directory cleanup as a single
+  # idempotent step. See `crates/ah-cli/src/system.rs::unmount_fskit`.
+  AH_BIN="$REPO_ROOT/target/debug/ah"
 
-  if [ -f "$FSKIT_DEVICE_FILE" ]; then
-    DISK_DEVICE=$(cat "$FSKIT_DEVICE_FILE" 2>/dev/null || echo "")
-    if [ -n "$DISK_DEVICE" ] && diskutil info "$DISK_DEVICE" >/dev/null 2>&1; then
-      echo "Detaching InMemory disk device $DISK_DEVICE..."
-      hdiutil detach "$DISK_DEVICE" 2>/dev/null || true
-    fi
-    rm -f "$FSKIT_DEVICE_FILE"
+  if [ -x "$AH_BIN" ]; then
+    "$AH_BIN" system unmount-fskit \
+      --mount-point "$FSKIT_MOUNT_POINT" \
+      --device-file "$FSKIT_DEVICE_FILE" \
+      --remove-image "$FSKIT_FILE" || true
+    "$AH_BIN" system unmount-fskit \
+      --mount-point "$FSKIT_BUMP_MOUNT_POINT" \
+      --device-file "$FSKIT_BUMP_DEVICE_FILE" \
+      --remove-image "$FSKIT_BUMP_FILE" || true
+  else
+    echo "WARNING: $AH_BIN not built; skipping FSKit teardown. Run \`just build-rust-test-binaries\` first." >&2
   fi
-
-  if [ -d "$FSKIT_MOUNT_POINT" ]; then
-    rmdir "$FSKIT_MOUNT_POINT" 2>/dev/null || true
-  fi
-  rm -f "$FSKIT_FILE"
-
-  # --- Clean up BumpAllocator mount ---
-  if mount | grep -q "$FSKIT_BUMP_MOUNT_POINT"; then
-    echo "Unmounting FSKit BumpAllocator filesystem..."
-    if ! umount "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
-      echo "Normal unmount failed, trying force unmount..."
-      if ! umount -f "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null; then
-        echo "ERROR: Failed to unmount $FSKIT_BUMP_MOUNT_POINT — skipping directory cleanup" >&2
-      fi
-    fi
-  fi
-
-  if [ -f "$FSKIT_BUMP_DEVICE_FILE" ]; then
-    BUMP_DEVICE=$(cat "$FSKIT_BUMP_DEVICE_FILE" 2>/dev/null || echo "")
-    if [ -n "$BUMP_DEVICE" ] && diskutil info "$BUMP_DEVICE" >/dev/null 2>&1; then
-      echo "Detaching BumpAllocator disk device $BUMP_DEVICE..."
-      hdiutil detach "$BUMP_DEVICE" 2>/dev/null || true
-    fi
-    rm -f "$FSKIT_BUMP_DEVICE_FILE"
-  fi
-
-  if [ -d "$FSKIT_BUMP_MOUNT_POINT" ]; then
-    rmdir "$FSKIT_BUMP_MOUNT_POINT" 2>/dev/null || true
-  fi
-  rm -f "$FSKIT_BUMP_FILE"
 
   # --- Clean up orphaned agentfs-fskit-* temp mounts ---
   # These are created by the Rust FSKitMode::setup() via tempfile and may
