@@ -1724,24 +1724,24 @@ impl AgentFsProvider {
                 );
             }
         } else {
-            // Reused mount: only delete the branch, don't tear down the mount.
+            // Reused mount: branches in the persistent FSKit mount must
+            // outlive the provider that created them, because the typical
+            // consumer is a *different* process — e.g. `ah agent workspace
+            // prepare` constructs a branch and exits, returning the branch
+            // path so the parent (REST executor, sandbox runner, etc.) can
+            // chdir into it. Deleting the branch here would race with that
+            // hand-off and surface as ENOENT when the parent's agent
+            // subprocess tries to use the path.
+            //
+            // Branch cleanup for reused mounts is the consumer's
+            // responsibility via the `cleanup_token` returned in
+            // `PreparedWorkspace`, or the test-suite scripts that run
+            // `just cleanup-test-filesystems`.
             tracing::debug!(
                 branch_id = %fskit_session.branch_id,
                 mount_point = %fskit_session.mount_point.display(),
-                "Deleting FSKit branch during cleanup (reused mount)"
+                "Skipping FSKit branch deletion during provider drop (reused mount; consumer-owned)"
             );
-            if let Err(err) = fskit_session.control.branch_delete(&fskit_session.branch_id) {
-                tracing::debug!(
-                    branch_id = %fskit_session.branch_id,
-                    error = %err,
-                    "Failed to delete FSKit branch during cleanup (non-fatal)"
-                );
-            } else {
-                tracing::debug!(
-                    branch_id = %fskit_session.branch_id,
-                    "Successfully deleted FSKit branch during cleanup"
-                );
-            }
         }
 
         Ok(())

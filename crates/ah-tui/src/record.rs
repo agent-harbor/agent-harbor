@@ -1280,6 +1280,15 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             }
         };
 
+        // When the inner agent exits non-zero we want to surface its actual
+        // PTY output so failures are diagnosable. Capture into a memory buffer
+        // and dump to stderr on the unhappy path. The cap keeps the buffer
+        // bounded for healthy long-running sessions; we always log how much
+        // we captured so the operator can tell when output was truncated.
+        const FAILURE_CAPTURE_CAP_BYTES: usize = 64 * 1024;
+        let failure_capture: std::sync::Arc<std::sync::Mutex<Vec<u8>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::with_capacity(8 * 1024)));
+
         // Configure the passthrough recorder
         let config = ah_recorder::passthrough_recorder::PassthroughRecorderConfig {
             command: args.command,
@@ -1290,6 +1299,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             pty_rows,
             out_file: args.out_file,
             brotli_q: args.brotli_q,
+            output_buffer: Some(std::sync::Arc::clone(&failure_capture)),
             ..Default::default()
         };
 
@@ -1322,6 +1332,48 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         );
 
         if !result.exit_status.success() {
+            // Dump the captured PTY output to stderr before bailing so that
+            // callers like `ah agent start` and the REST executor surface
+            // *why* the inner agent died, not just the exit code. This is
+            // user-visible failure diagnostic output (the agent's own
+            // stderr/stdout under PTY) — write directly to file descriptor
+            // 2 rather than going through `tracing::error!`, since the
+            // captured output is raw bytes that should not be reformatted
+            // or filtered by a subscriber.
+            use std::io::Write;
+            let captured =
+                failure_capture.lock().ok().map(|guard| guard.clone()).unwrap_or_default();
+            let stderr = std::io::stderr();
+            let mut handle = stderr.lock();
+            if !captured.is_empty() {
+                let total = captured.len();
+                let truncated_from_front = total > FAILURE_CAPTURE_CAP_BYTES;
+                let slice: &[u8] = if truncated_from_front {
+                    &captured[total - FAILURE_CAPTURE_CAP_BYTES..]
+                } else {
+                    &captured[..]
+                };
+                let suffix = if truncated_from_front {
+                    "; tail only"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    handle,
+                    "--- captured PTY output from failed agent ({total} bytes{suffix}) ---"
+                );
+                let _ = handle.write_all(slice);
+                if !slice.ends_with(b"\n") {
+                    let _ = handle.write_all(b"\n");
+                }
+                let _ = writeln!(handle, "--- end captured PTY output ---");
+            } else {
+                let _ = writeln!(
+                    handle,
+                    "--- failed agent produced no captured PTY output ---"
+                );
+            }
+            drop(handle);
             anyhow::bail!(
                 "Process exited with non-zero status: {:?}",
                 result.exit_status.code
