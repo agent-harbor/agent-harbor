@@ -55,7 +55,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "package(acp-client-runs-scenario)",
     "binary(/native_tui/)",
     "binary(/sandboxed_matrix/)",
-    "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+    "agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
     "test(/^matrix_/)",
     "test(/via_local_harness/)",
     "test(/local_task_harness/)",
@@ -99,6 +99,7 @@ const PTY_SOURCE_MARKERS: &[&str] = &[
     "PassthroughRecorder::from_pty_master(",
     "NativeTuiHarnessBuilder",
     ".arg(\"--passthrough\")",
+    "recordings_dir: Some(",
 ];
 
 const TERMINAL_EXECUTOR_CREATE_TERMINAL_MARKERS: &[&str] =
@@ -274,17 +275,31 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
     },
     CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "agent_session_capture_matrix|cross_client_resume|event_capture",
+        ],
+    },
+    CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+            "matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix",
         ],
     },
     CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/cross_client_resume.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui",
+            "agent_session_capture_matrix|cross_client_resume|event_capture",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/interrupted_subagent_resume.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui",
         ],
     },
     CoveredPtySource {
@@ -310,28 +325,42 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/opencode_native_tui.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+            "interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui",
         ],
     },
     CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+            "opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix",
         ],
     },
     CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+            "session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
+        ],
+    },
+    CoveredPtySource {
+        path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_recording_e2e.rs",
+        filter_fragments: &[
+            "package(acp-client-runs-scenario)",
+            "session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
         ],
     },
     CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_resume_from_ahr.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr",
+            "session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
         ],
     },
     CoveredPtySource {
@@ -444,6 +473,7 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
             !filter.is_empty(),
             "profile.{profile} must assign tests to {PTY_GROUP}"
         );
+        assert_group_reserves_all_nextest_threads(&config, profile, PTY_GROUP);
 
         for fragment in REQUIRED_FILTER_FRAGMENTS {
             assert!(
@@ -711,6 +741,38 @@ fn panic_with_log(prefix: &str, log: &Path) -> ! {
 }
 
 fn filter_for_group(config: &toml::Value, profile: &str, group: &str) -> String {
+    overrides_for_group(config, profile, group)
+        .into_iter()
+        .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn assert_group_reserves_all_nextest_threads(config: &toml::Value, profile: &str, group: &str) {
+    let overrides = overrides_for_group(config, profile, group);
+    assert!(
+        !overrides.is_empty(),
+        "profile.{profile} must define at least one override for {group}"
+    );
+
+    for override_table in overrides {
+        let threads_required = override_table.get("threads-required").and_then(toml::Value::as_str);
+        assert_eq!(
+            threads_required,
+            Some("num-test-threads"),
+            "profile.{profile} {group} overrides must reserve all global nextest \
+             scheduler slots. Test groups only limit tests inside the group; PTY \
+             tests need global exclusivity so unrelated subprocess-heavy tests \
+             cannot exhaust host PTY devices while they run.\n\nOverride:\n{override_table:#?}"
+        );
+    }
+}
+
+fn overrides_for_group<'a>(
+    config: &'a toml::Value,
+    profile: &str,
+    group: &str,
+) -> Vec<&'a toml::Table> {
     let overrides = config
         .get("profile")
         .and_then(toml::Value::as_table)
@@ -726,9 +788,7 @@ fn filter_for_group(config: &toml::Value, profile: &str, group: &str) -> String 
         .filter(|override_table| {
             override_table.get("test-group").and_then(toml::Value::as_str) == Some(group)
         })
-        .filter_map(|override_table| override_table.get("filter").and_then(toml::Value::as_str))
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect()
 }
 
 fn discover_pty_test_sources(root: &Path) -> BTreeSet<String> {

@@ -79,9 +79,11 @@ windows-sandbox-e2e = { max-threads = 1 }
 # stdout pipe buffering issues (server doesn't report its port in time).
 browser-credentials-e2e = { max-threads = 1 }
 # PTY and terminal backend tests allocate scarce host PTY devices and often spawn
-# terminal multiplexer/GUI control processes. Serialize this whole family across
-# nextest's process-per-test scheduling so the full suite cannot exhaust macOS
-# /dev/pty devices or per-user process slots.
+# terminal multiplexer/GUI control processes. Serialize this whole family and
+# reserve all global nextest scheduler slots while one is running. Test groups
+# only constrain tests inside the group; threads-required prevents unrelated
+# subprocess-heavy tests from running beside the active PTY test and exhausting
+# macOS /dev/pty devices or per-user process slots.
 pty-terminal-sessions = { max-threads = 1 }
 # Serialize transient macOS FSKit mount creators. These tests attach sparse
 # disk images and start ExtensionKit workers; concurrent setup is slow and can
@@ -356,7 +358,7 @@ package(ah-mux) & (
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
   | binary(/sandboxed_matrix/)
-  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr)$/)
+  | binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)
   | test(/^matrix_/)
   | test(/via_local_harness/)
   | test(/local_task_harness/)
@@ -372,6 +374,7 @@ package(ah-mux) & (
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
 test-group = 'pty-terminal-sessions'
+threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
@@ -418,8 +421,9 @@ test-group = 'windows-sandbox-e2e'
 [[profile.default.overrides]]
 # PTY and terminal-session tests allocate scarce host PTY devices and often
 # spawn terminal multiplexer/GUI control processes. The in-crate serial
-# annotations only coordinate individual test binaries; this group coordinates
-# all known PTY-heavy tests under workspace-wide nextest scheduling.
+# annotations only coordinate individual test binaries; this override also
+# reserves every global scheduler slot so unrelated subprocess-heavy tests cannot
+# run beside the active PTY test and exhaust the host PTY/process pool.
 filter = '''
 package(ah-mux) & (
   test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
@@ -447,7 +451,7 @@ package(ah-mux) & (
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
   | binary(/sandboxed_matrix/)
-  | binary(/^(cross_client_resume|event_capture|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|session_file_ahr_agreement|session_resume_from_ahr)$/)
+  | binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)
   | test(/^matrix_/)
   | test(/via_local_harness/)
   | test(/local_task_harness/)
@@ -463,4 +467,5 @@ package(ah-mux) & (
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
 test-group = 'pty-terminal-sessions'
+threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
