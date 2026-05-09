@@ -46,6 +46,7 @@
 
 use crate::settings::Settings;
 pub use crate::theme::Theme;
+use crate::view_model::dashboard_model::DashboardSessionLauncher;
 use ah_core::{TaskManager, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator};
 use ah_workflows::WorkspaceWorkflowsEnumerator;
 use std::sync::Arc;
@@ -56,6 +57,11 @@ pub struct TuiDependencies {
     pub workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator>,
     pub workspace_terms: Arc<dyn WorkspaceTermsEnumerator>,
     pub task_manager: Arc<dyn TaskManager>,
+    /// Multiplexer-backed launcher for the TUI's launch flow (M13c Pass D).
+    /// `None` in test/CI configurations without an attached multiplexer; the
+    /// dashboard then surfaces a "session launcher not configured" failure
+    /// when the user clicks Go.
+    pub session_launcher: Option<Arc<DashboardSessionLauncher>>,
     pub repositories_enumerator: Arc<dyn ah_core::RepositoriesEnumerator>,
     pub branches_enumerator: Arc<dyn ah_core::BranchesEnumerator>,
     pub agents_enumerator: Arc<dyn ah_core::AgentsEnumerator>,

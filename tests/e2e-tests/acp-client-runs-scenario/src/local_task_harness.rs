@@ -300,7 +300,6 @@ impl LocalTaskHarness {
         };
 
         // Create LocalTaskManager so we can measure setup time separately from launch.
-        let _ = multiplexer;
         let task_manager = GenericLocalTaskManager::new(config, None)
             .await
             .context("Failed to create LocalTaskManager")?;
@@ -308,6 +307,12 @@ impl LocalTaskHarness {
             elapsed_ms = launch_start.elapsed().as_millis(),
             "LocalTaskManager created"
         );
+
+        // M13c Pass D: build a `SessionLauncher` against the harness's
+        // `MockMultiplexer` and route the launch through
+        // `launch_via_task_manager`. The headless `LocalTaskManager` no
+        // longer drives the multiplexer itself after Pass B.
+        let session_launcher = ah_tui_multiplexer::SessionLauncher::new(multiplexer, None);
 
         // Build the agent launch command for mock-agent
         // The mock-agent binary reads scenarios and replays ACP responses.
@@ -372,7 +377,7 @@ impl LocalTaskHarness {
         info!("Launching task with ID: {}", task_id);
 
         // Launch the task and capture timing to highlight slow agent startup.
-        let result = task_manager.launch_task(params).await;
+        let result = session_launcher.launch_via_task_manager(&task_manager, params).await;
 
         match result {
             TaskLaunchResult::Success {

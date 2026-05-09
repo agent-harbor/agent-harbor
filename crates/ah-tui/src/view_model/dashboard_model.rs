@@ -77,7 +77,18 @@ use ah_domain_types::{
     AgentChoice, AgentSoftware, AgentSoftwareBuild, DeliveryStatus, DraftTask, TaskExecution,
     TaskInfo, TaskState,
 };
+use ah_mux_core::Multiplexer;
+use ah_tui_multiplexer::SessionLauncher;
 use ah_workflows::WorkspaceWorkflowsEnumerator;
+
+/// Concrete `SessionLauncher` parameterization used by the TUI.
+///
+/// The TUI selects its multiplexer at runtime (auto-detection or explicit
+/// preference); the resulting trait object is what the `SessionLauncher`
+/// owns. The blanket `impl<M: Multiplexer + ?Sized> Multiplexer for Box<M>`
+/// in `ah-mux-core` lets us use a boxed trait object as the launcher's
+/// generic parameter without monomorphizing per multiplexer.
+pub type DashboardSessionLauncher = SessionLauncher<Box<dyn Multiplexer + Send + Sync>>;
 use chrono;
 use crossbeam_channel::Sender as UiSender;
 use futures::stream::StreamExt;

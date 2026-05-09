@@ -1141,9 +1141,38 @@ instead")` and removed the `multiplexer: AwMultiplexer<M>` field
       and the launch button is allowed to surface a "launch_task
       moved" failure (this is what the headless `LocalTaskManager`
       returns by design after Pass B).
-- [ ] N3d **TUI task-launch flow.** Pane creation is always local
-      (the multiplexer is the user's local tmux/zellij/screen). What
-      runs in the pane differs by mode:
+- [x] N3d **TUI task-launch flow.** Pass D landed: the dashboard's
+      Go button at
+      `crates/ah-tui/src/view_model/agents_selector_model.rs::launch_task`
+      now routes through a multiplexer-backed
+      `SessionLauncher::launch_via_task_manager(&*task_manager, params)`
+      when one is configured (tests with mock task managers fall back
+      to the legacy `task_manager.launch_task` path, which surfaces a
+      "launch_task moved" failure by design). The launcher is plumbed
+      through `TuiDependencies.session_launcher`,
+      `ah-cli/src/tui.rs` builds it from the auto-detected /
+      explicitly-configured multiplexer in local mode, and
+      `dashboard_loop::run_dashboard` hands it to the dashboard
+      ViewModel via `set_session_launcher`. The recorder's
+      instruction overlay (`crates/ah-tui/src/viewer.rs::launch_task_from_instruction`,
+      called from both `viewer.rs` and `record.rs`) was extended with
+      an `Option<Arc<DashboardSessionLauncher>>` parameter and routes
+      through it when set; `record.rs` builds the launcher with the
+      same auto-detection flow as `tui.rs`. The CLI launch path
+      (`crates/ah-cli/src/task.rs`) constructs a `SessionLauncher`
+      from the auto-detected multiplexer and dispatches the launch
+      via `launch_via_task_manager`. The e2e harness
+      (`tests/e2e-tests/acp-client-runs-scenario/src/local_task_harness.rs`)
+      builds a `SessionLauncher` against its `MockMultiplexer` and
+      calls `launch_via_task_manager` instead of the legacy
+      `task_manager.launch_task` stub. A blanket
+      `impl<M: Multiplexer + ?Sized> Multiplexer for Box<M>` in
+      `ah-mux-core` lets all callers parameterize `SessionLauncher`
+      with a single `Box<dyn Multiplexer + Send + Sync>` trait
+      object selected at runtime; `DashboardSessionLauncher` is the
+      type alias the TUI uses for that boxed parameterization. Pane
+      creation is always local (the multiplexer is the user's local
+      tmux/zellij/screen). What runs in the pane differs by mode:
 
       **Local mode.** The TUI: (1) calls daemon RPC to allocate a
       session id and (M13d) prepare the local workspace, (2) creates
@@ -1209,16 +1238,30 @@ instead")` and removed the `multiplexer: AwMultiplexer<M>` field
       correctness, not just wire-format round-trips. `TaskLaunchCommand`
       gained `Serialize`/`Deserialize` so it ferries through the
       JSON-in-SSZ envelope.
-- [ ] N3f **Daemon binary no longer links multiplexer code.** A
-      build-time check (`cargo tree -p ah-daemon | grep -i tmux`
-      etc., or — more robustly — a `compile_error!`-gated module
-      under `ah-daemon` that fails to build if a forbidden dep is
-      present) confirms the daemon's transitive deps don't include
-      multiplexer code.
-- [ ] N3g **Integration test.** A TUI-launched task appears in the
-      daemon's `GET /api/v1/sessions` response and contributes to
-      the M8 tray feed (`tokensPerSec` / `activeAgents`). Existing
-      TUI tests pass.
+- [x] N3f **Daemon binary no longer links multiplexer code.** Pass D
+      landed `crates/ah-daemon/tests/no_mux_in_daemon.rs`, a
+      cargo-tree-based test that runs `cargo tree -p ah-daemon
+--prefix none` and asserts none of `ah-mux`, `ah-mux-core`, or
+      `ah-tui-multiplexer` appear in the daemon's transitive
+      dependency graph. The test executes (not `#[ignore]`d) and
+      passes; a future regression (e.g., `ah-core` re-acquires a mux
+      dep) is caught at test time.
+- [x] N3g **Integration test.** Pass D landed
+      `crates/ah-cli/tests/m13c_tray_feed.rs`, which spins up an
+      in-process daemon (REST + recording + control + task-manager
+      sockets), connects an `RpcTaskManager` over the control
+      socket, builds a `SessionLauncher` against a tiny mock
+      `Multiplexer`, and drives a launch through
+      `launch_via_task_manager`. The launched session is asserted to
+      appear via `RpcTaskManager::get_initial_tasks` (proving the
+      `register_external_session` step ran end-to-end). Synthetic
+      token-bearing `SessionEvent`s are then written to the daemon's
+      `task_manager_sock` for the launched session, and the test
+      polls the M8 SSE endpoint
+      `GET /api/v1/metrics/tokens` until it observes
+      `activeAgents >= 1` and `tokensPerSec > 0`. The test is
+      `#[serial_test::serial]` and bounded at 10 s for the SSE-poll
+      step plus the daemon's normal start-up budget.
 
 ##### M13d — Branch preparation via daemon RPC
 

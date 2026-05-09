@@ -254,6 +254,7 @@ pub(crate) fn handle_mouse_click_for_view(
 pub(crate) async fn launch_task_from_instruction(
     recording_terminal_state: Rc<RefCell<TerminalState>>,
     task_manager: Arc<dyn TaskManager>,
+    session_launcher: Option<Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>>,
     instruction: String,
     selected_agents: &[ah_domain_types::AgentChoice],
 ) {
@@ -289,7 +290,18 @@ pub(crate) async fn launch_task_from_instruction(
             }
         };
 
-        match task_manager.launch_task(params).await {
+        // M13c Pass D: route through the multiplexer-backed
+        // `SessionLauncher` when configured. The viewer's instruction
+        // overlay is a recorder feature; without a launcher the legacy
+        // `task_manager.launch_task(...)` path produces the
+        // "launch_task moved" failure introduced in Pass B.
+        let launch_result = if let Some(launcher) = session_launcher.as_ref() {
+            launcher.launch_via_task_manager(&*task_manager, params).await
+        } else {
+            task_manager.launch_task(params).await
+        };
+
+        match launch_result {
             ah_core::TaskLaunchResult::Success { session_ids, .. } => {
                 if session_ids.len() == 1 {
                     tracing::info!(
@@ -330,6 +342,11 @@ pub struct ViewerEventLoop {
     view_model: SessionViewerViewModel,
     config: ViewerConfig,
     task_manager: std::sync::Arc<dyn TaskManager>,
+    /// Multiplexer-backed launcher for the instruction-overlay launch flow
+    /// (M13c Pass D). When `None`, launch attempts surface a clear
+    /// "launch_task moved" failure from the headless task manager.
+    session_launcher:
+        Option<std::sync::Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>>,
     theme: Theme,
 }
 
@@ -371,8 +388,18 @@ impl ViewerEventLoop {
             view_model,
             config,
             task_manager,
+            session_launcher: None,
             theme,
         })
+    }
+
+    /// Configure the multiplexer-backed session launcher used by the
+    /// instruction-overlay launch flow (M13c Pass D).
+    pub fn set_session_launcher(
+        &mut self,
+        launcher: std::sync::Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>,
+    ) {
+        self.session_launcher = Some(launcher);
     }
 
     /// Run the event loop until quit
@@ -502,6 +529,7 @@ impl ViewerEventLoop {
                 if let Some(instruction) = self.view_model.instruction_text() {
                     let recording_state = self.view_model.recording_terminal_state.clone();
                     let task_manager = Arc::clone(&self.task_manager);
+                    let session_launcher = self.session_launcher.clone();
                     self.view_model.cancel_instruction_overlay();
                     let empty_agents = Vec::new();
                     let selected_agents = self
@@ -512,6 +540,7 @@ impl ViewerEventLoop {
                     launch_task_from_instruction(
                         recording_state,
                         task_manager,
+                        session_launcher,
                         instruction,
                         selected_agents,
                     )

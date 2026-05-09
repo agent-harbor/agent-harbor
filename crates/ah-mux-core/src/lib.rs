@@ -144,6 +144,68 @@ pub trait Multiplexer {
     }
 }
 
+/// Forwarding implementation so `Box<dyn Multiplexer + Send + Sync>` itself
+/// satisfies `Multiplexer`. This lets callers (e.g. the TUI's `SessionLauncher`)
+/// hold a single concrete type whose generic parameter is the boxed trait
+/// object selected at runtime by `ah_tui_multiplexer::build_multiplexer`.
+impl<M: Multiplexer + ?Sized> Multiplexer for Box<M> {
+    fn id(&self) -> &'static str {
+        (**self).id()
+    }
+    fn is_available(&self) -> bool {
+        (**self).is_available()
+    }
+    fn version(&self) -> Option<String> {
+        (**self).version()
+    }
+    fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
+        (**self).open_window(opts)
+    }
+    fn split_pane(
+        &self,
+        window: Option<&WindowId>,
+        target: Option<&PaneId>,
+        dir: SplitDirection,
+        percent: Option<u8>,
+        opts: &CommandOptions,
+        initial_cmd: Option<&str>,
+    ) -> Result<PaneId, MuxError> {
+        (**self).split_pane(window, target, dir, percent, opts, initial_cmd)
+    }
+    fn run_command(&self, pane: &PaneId, cmd: &str, opts: &CommandOptions) -> Result<(), MuxError> {
+        (**self).run_command(pane, cmd, opts)
+    }
+    fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
+        (**self).send_text(pane, text)
+    }
+    fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
+        (**self).focus_window(window)
+    }
+    fn focus_pane(&self, pane: &PaneId) -> Result<(), MuxError> {
+        (**self).focus_pane(pane)
+    }
+    fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
+        (**self).list_windows(title_substr)
+    }
+    fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
+        (**self).list_panes(window)
+    }
+    fn current_pane(&self) -> Result<Option<PaneId>, MuxError> {
+        (**self).current_pane()
+    }
+    fn current_window(&self) -> Result<Option<WindowId>, MuxError> {
+        (**self).current_window()
+    }
+    fn start_session(
+        &self,
+        session_name: &str,
+        command: Option<&str>,
+        opts: &WindowOptions,
+    ) -> Result<(), MuxError> {
+        (**self).start_session(session_name, command, opts)
+    }
+}
+
 /// Test lifecycle trait for multiplexer implementations
 ///
 /// This trait provides methods for starting and stopping test sessions.

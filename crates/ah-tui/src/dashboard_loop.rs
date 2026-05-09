@@ -50,6 +50,7 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     let (tx_ui, rx_ui) = chan::unbounded::<ViewModelMsg>();
 
     let tui_config = deps.tui_config.clone();
+    let session_launcher = deps.session_launcher.clone();
     let mut view_model = ViewModel::new_with_background_loading_and_current_repo(
         deps.workspace_files,
         deps.workspace_workflows,
@@ -63,6 +64,10 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
         deps.current_repository,
         tx_ui.clone(),
     );
+
+    if let Some(launcher) = session_launcher {
+        view_model.set_session_launcher(launcher);
+    }
 
     // Start background loading of workspace data
     view_model.start_background_loading();

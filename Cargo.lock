@@ -22,6 +22,7 @@ dependencies = [
  "ah-rest-client",
  "ah-rest-server",
  "ah-scenario-format",
+ "ah-tui-multiplexer",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",

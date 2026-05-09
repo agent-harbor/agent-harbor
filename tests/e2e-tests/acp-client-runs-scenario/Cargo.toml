@@ -261,6 +261,7 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
 ah-mux-core = { workspace = true }
+ah-tui-multiplexer = { workspace = true }
 
 # REST API support (for RestTaskManager)
 ah-rest-api-contract = { workspace = true }

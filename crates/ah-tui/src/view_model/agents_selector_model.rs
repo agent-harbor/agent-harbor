@@ -2102,6 +2102,7 @@ impl ViewModel {
             // Launch the task asynchronously (only if runtime is available)
             if tokio::runtime::Handle::try_current().is_ok() {
                 let task_manager_for_events = Arc::clone(&self.task_manager);
+                let session_launcher_for_events = self.session_launcher.clone();
                 let task_card_for_events: Arc<Mutex<TaskExecutionViewModel>> =
                     Arc::clone(&task_card_arc);
                 let settings_for_events = self.settings.clone();
@@ -2110,7 +2111,21 @@ impl ViewModel {
                 let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
                 tokio::spawn(async move {
-                    match task_manager_for_events.launch_task(params).await {
+                    // M13c Pass D: route the launch through the
+                    // multiplexer-backed `SessionLauncher`, which drives the
+                    // prepare → spawn → register flow against the headless
+                    // task manager. After Pass B, calling
+                    // `task_manager.launch_task(...)` directly returns a
+                    // "launch_task moved" failure — we keep that path as a
+                    // fallback so unconfigured environments produce a clear
+                    // error rather than a silent hang.
+                    let launch_result = if let Some(launcher) = session_launcher_for_events.as_ref()
+                    {
+                        launcher.launch_via_task_manager(&*task_manager_for_events, params).await
+                    } else {
+                        task_manager_for_events.launch_task(params).await
+                    };
+                    match launch_result {
                         ah_core::task_manager::TaskLaunchResult::Success {
                             session_ids, ..
                         } => {
@@ -4492,6 +4507,12 @@ pub struct ViewModel {
     pub workspace_workflows: Arc<dyn WorkspaceWorkflowsEnumerator>,
     pub workspace_terms: Arc<dyn WorkspaceTermsEnumerator>,
     pub task_manager: Arc<dyn TaskManager>, // Task launching abstraction
+    /// Multiplexer-backed session launcher used by the dashboard's launch
+    /// button (M13c Pass D). Set via [`ViewModel::set_session_launcher`]
+    /// after the TUI detects/constructs its multiplexer. When `None`,
+    /// the launch button falls back to `task_manager.launch_task(...)`,
+    /// which after Pass B returns a clear "launch_task moved" failure.
+    pub session_launcher: Option<Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>>,
     pub repositories_enumerator: Arc<dyn RepositoriesEnumerator>,
     pub branches_enumerator: Arc<dyn BranchesEnumerator>,
     pub agents_enumerator: Arc<dyn ah_core::AgentsEnumerator>,
@@ -4971,6 +4992,7 @@ impl ViewModel {
             workspace_workflows: workspace_workflows.clone(),
             workspace_terms: workspace_terms.clone(),
             task_manager: task_manager.clone(),
+            session_launcher: None,
             repositories_enumerator: repositories_enumerator.clone(),
             branches_enumerator: branches_enumerator.clone(),
             agents_enumerator: agents_enumerator.clone(),
@@ -9014,6 +9036,17 @@ impl ViewModel {
         });
 
         self.needs_redraw = true;
+    }
+
+    /// Configure the multiplexer-backed session launcher used by the
+    /// dashboard's launch button (M13c Pass D). The TUI hands an
+    /// already-constructed `SessionLauncher` whose generic parameter is the
+    /// auto-detected (or explicitly configured) user-terminal multiplexer.
+    pub fn set_session_launcher(
+        &mut self,
+        launcher: Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>,
+    ) {
+        self.session_launcher = Some(launcher);
     }
 
     /// Start background loading of workspace files and workflows

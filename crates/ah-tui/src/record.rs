@@ -2688,6 +2688,39 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         )
     };
 
+    // Build a multiplexer-backed `SessionLauncher` for the recorder's
+    // instruction overlay (M13c Pass D). Auto-detect the user's terminal
+    // multiplexer; on unsupported environments, fall back to tmux. If
+    // construction fails, leave the launcher unset — the headless task
+    // manager surfaces a clear "launch_task moved" failure if the user
+    // tries to launch a task from the overlay.
+    let session_launcher: Option<
+        std::sync::Arc<crate::view_model::dashboard_model::DashboardSessionLauncher>,
+    > = if args.headless {
+        None
+    } else {
+        let terminal_envs = ah_mux::detection::detect_terminal_environments();
+        let mux_pref = match ah_tui_multiplexer::determine_multiplexer_choice(&terminal_envs) {
+            ah_tui_multiplexer::MultiplexerChoice::InSupportedMultiplexer(mux) => mux,
+            ah_tui_multiplexer::MultiplexerChoice::InSupportedTerminal
+            | ah_tui_multiplexer::MultiplexerChoice::UnsupportedEnvironment => {
+                ah_domain_types::MultiplexerType::Tmux
+            }
+        };
+        match ah_tui_multiplexer::build_multiplexer(mux_pref) {
+            Ok(mux) => Some(std::sync::Arc::new(
+                ah_tui_multiplexer::SessionLauncher::new(mux, None),
+            )),
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to build multiplexer for recorder SessionLauncher; instruction-overlay launches will fail"
+                );
+                None
+            }
+        }
+    };
+
     // Set up viewer if not in headless mode (including inside tmux panes).
     // The session viewer provides mouse wheel scroll, keyboard scroll (PageUp/Down),
     // frame scrollback for TUI agents, and text selection with clipboard copy.
@@ -3005,6 +3038,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                             launch_task_from_instruction(
                                                 recording_state,
                                                 Arc::clone(task_manager),
+                                                session_launcher.clone(),
                                                 instruction,
                                                 &view_model.task_entry.selected_agents,
                                             )

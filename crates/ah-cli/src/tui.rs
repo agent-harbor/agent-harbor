@@ -2500,6 +2500,13 @@ controlling TTY is available for tmux.",
                 workspace_workflows,
                 workspace_terms,
                 task_manager,
+                // Remote mode: the local TUI still drives the multiplexer
+                // pane (M13e2 will build the SessionLauncher with the local
+                // user-terminal multiplexer here). Until then, leaving the
+                // launcher as `None` is fine — the dashboard's Go button
+                // routes through `RpcTaskManager`-mediated flows that don't
+                // require a local launcher.
+                session_launcher: None,
                 repositories_enumerator,
                 branches_enumerator,
                 agents_enumerator: agents_enumerator.clone(),
@@ -2587,7 +2594,29 @@ controlling TTY is available for tmux.",
             };
 
             let _ = recording_disabled;
-            let _ = multiplexer_preference;
+
+            // M13c Pass D: build the multiplexer and wrap it in a
+            // SessionLauncher. The dashboard owns the launcher and uses it
+            // when the user clicks Go; the daemon's RpcTaskManager remains
+            // the source of truth for task state. Errors from
+            // `build_multiplexer` are surfaced as `None` so unsupported
+            // environments still let the dashboard render — the launch
+            // button will just produce a clear "session launcher not
+            // configured" error if used.
+            let session_launcher: Option<
+                std::sync::Arc<ah_tui::view_model::dashboard_model::DashboardSessionLauncher>,
+            > = match ah_tui_multiplexer::build_multiplexer(multiplexer_preference) {
+                Ok(mux) => Some(std::sync::Arc::new(
+                    ah_tui_multiplexer::SessionLauncher::new(mux, None),
+                )),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to build multiplexer for SessionLauncher; launch button disabled"
+                    );
+                    None
+                }
+            };
 
             let pid_file_path = ah_daemon::paths::default_pid_file_path();
             let control_sock_path = ah_daemon::paths::default_control_socket_path();
@@ -2638,6 +2667,7 @@ controlling TTY is available for tmux.",
                 workspace_workflows,
                 workspace_terms,
                 task_manager,
+                session_launcher,
                 repositories_enumerator,
                 branches_enumerator,
                 agents_enumerator: agents_enumerator.clone(),
@@ -2725,6 +2755,10 @@ controlling TTY is available for tmux.",
             workspace_workflows,
             workspace_terms,
             task_manager,
+            // Headless record dependencies don't render the dashboard
+            // (and don't surface a Go button), so no SessionLauncher is
+            // required here.
+            session_launcher: None,
             repositories_enumerator,
             branches_enumerator,
             agents_enumerator,

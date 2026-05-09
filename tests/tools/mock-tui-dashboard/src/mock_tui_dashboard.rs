@@ -98,6 +98,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace_workflows,
         workspace_terms,
         task_manager,
+        session_launcher: None,
         repositories_enumerator: Arc::new(RemoteRepositoriesEnumerator::new(
             mock_client.clone(),
             "mock-server".to_string(),
