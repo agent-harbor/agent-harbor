@@ -38,11 +38,13 @@ fn require_ah_bin() -> std::path::PathBuf {
 /// 4. Verifies greeting.txt exists in the temp directory
 #[tokio::test]
 async fn test_codex_basic_launcher() -> Result<()> {
-    // Hard-fail if codex is not installed (not a build artifact — it's a
-    // third-party agent binary that must be in PATH).
-    ci_skip_tracker::skip_if_binary_unavailable!(
-        "codex",
-        "Codex agent not installed (third-party binary, not built by cargo)"
+    // The Codex agent is provided unconditionally by the project's Nix
+    // dev-shell (see flake/devshell). Per M14 strict-test rules we assert
+    // its presence rather than gracefully skip.
+    assert!(
+        which::which("codex").is_ok(),
+        "codex must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
     );
 
     let ah_bin = require_ah_bin();
