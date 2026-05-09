@@ -7,14 +7,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
-    CleanupArenaWorkspaceResponse, ClearTaskResponse, ControlRequest, ControlResponse,
-    GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse, PrepareSessionResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse,
-    SubscribeAckResponse, TaskEventPush,
+    CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
+    ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
+    PrepareSessionResponse, PrepareWorkspaceResponse, RegisterExternalSessionResponse,
+    SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
+    TaskEventPush,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
     TaskStopResult,
+};
+use ah_core::workspace_prep::{
+    PrepareWorkspaceRequestPayload, PreparedWorkspace, cleanup_workspace_local,
+    prepare_workspace_local,
 };
 use ah_domain_types::AgentChoice;
 use anyhow::Result;
@@ -436,6 +441,82 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 ControlResponse::LaunchCommands(LaunchCommandsResponse {
                     request_id: id,
                     commands_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::PrepareWorkspace(r) => {
+            // M13d (N4a/N4b/N4c): in local mode, dispatch to the
+            // existing `ah agent workspace prepare` subprocess via
+            // `prepare_workspace_local`. Remote mode is deferred to a
+            // follow-up milestone (N4g) since the remote `ah serve`
+            // contract for prepare-workspace is not yet defined.
+            let id = r.request_id;
+            let payload: PrepareWorkspaceRequestPayload =
+                match serde_json::from_slice(&r.payload_json) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        send(
+                            &writer,
+                            ControlResponse::decode_error(
+                                id,
+                                &format!("decode PrepareWorkspaceRequestPayload: {e}"),
+                            ),
+                        )
+                        .await;
+                        return;
+                    }
+                };
+            let result: Result<PreparedWorkspace, String> = prepare_workspace_local(&payload).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode PreparedWorkspace result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::PrepareWorkspace(PrepareWorkspaceResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::CleanupWorkspace(r) => {
+            let id = r.request_id;
+            let cleanup_token = String::from_utf8_lossy(&r.cleanup_token).to_string();
+            let exec_path =
+                std::path::PathBuf::from(String::from_utf8_lossy(&r.exec_path).to_string());
+            let result: Result<(), String> =
+                cleanup_workspace_local(&cleanup_token, &exec_path).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode CleanupWorkspace result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::CleanupWorkspace(CleanupWorkspaceResponse {
+                    request_id: id,
+                    result_json,
                 }),
             )
             .await;

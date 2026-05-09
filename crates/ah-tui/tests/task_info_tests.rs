@@ -84,6 +84,7 @@ fn make_sample_task_card() -> TaskExecutionViewModel {
         cumulative_running: chrono::Duration::zero(),
         last_running_start: None,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }

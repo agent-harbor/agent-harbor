@@ -74,6 +74,7 @@ fn make_running_task_vm(task_id: &str) -> TaskExecutionViewModel {
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }
 }
 

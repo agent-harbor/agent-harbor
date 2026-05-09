@@ -1510,6 +1510,45 @@ pub trait TaskManager: Send + Sync {
         Ok(())
     }
 
+    /// M13d (N4a): prepare a writable workspace ahead of session launch.
+    ///
+    /// The default implementation invokes the local `ah agent workspace
+    /// prepare` flow directly. `RpcTaskManager` overrides this to drive
+    /// the daemon's `PrepareWorkspace` control-plane RPC instead, so
+    /// every consumer (TUI, REST, in-process) sees the same prepared
+    /// workspace state for a given (repo, starting_point, mode).
+    async fn prepare_workspace(
+        &self,
+        repo_path: std::path::PathBuf,
+        starting_point: StartingPoint,
+        working_copy_mode: crate::WorkingCopyMode,
+        fs_snapshots: Option<String>,
+        task_id: Option<String>,
+    ) -> Result<crate::workspace_prep::PreparedWorkspace, String> {
+        let payload = crate::workspace_prep::PrepareWorkspaceRequestPayload {
+            repo_path,
+            starting_point,
+            working_copy_mode,
+            fs_snapshots,
+            task_id,
+        };
+        crate::workspace_prep::prepare_workspace_local(&payload).await
+    }
+
+    /// M13d (N4d): clean up a workspace previously returned by
+    /// [`TaskManager::prepare_workspace`].
+    ///
+    /// The default implementation invokes the local cleanup helper.
+    /// `RpcTaskManager` overrides this to drive the daemon's
+    /// `CleanupWorkspace` RPC.
+    async fn cleanup_workspace(
+        &self,
+        cleanup_token: &str,
+        exec_path: &std::path::Path,
+    ) -> Result<(), String> {
+        crate::workspace_prep::cleanup_workspace_local(cleanup_token, exec_path).await
+    }
+
     /// Get a human-readable description of this task manager
     fn description(&self) -> &str;
 

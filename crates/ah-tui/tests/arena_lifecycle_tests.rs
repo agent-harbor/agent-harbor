@@ -97,6 +97,7 @@ fn make_arena_card(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     };
 
     // Bind session IDs immediately so per-side event routing works.
@@ -2251,6 +2252,7 @@ fn arena_scroll_output_noop_on_non_arena_card() {
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     };
 
     // Must not panic.

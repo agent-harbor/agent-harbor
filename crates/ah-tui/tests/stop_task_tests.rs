@@ -217,6 +217,7 @@ fn make_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewModel {
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }
 }
 
@@ -291,6 +292,7 @@ fn make_arena_task_card(task_id: &str, state: TaskState) -> TaskExecutionViewMod
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }
 }
 

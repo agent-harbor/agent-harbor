@@ -9,16 +9,18 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
-    CleanupArenaWorkspaceRequest, ClearTaskRequest, ControlRequest, ControlResponse,
-    ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest, LaunchCommandsRequest,
-    LaunchTaskRequest, PrepareSessionRequest, RegisterExternalSessionRequest, SaveDraftRequest,
-    SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
+    CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest, ClearTaskRequest, ControlRequest,
+    ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
+    LaunchCommandsRequest, LaunchTaskRequest, PrepareSessionRequest, PrepareWorkspaceRequest,
+    RegisterExternalSessionRequest, SaveDraftRequest, SetMcpConfigPathRequest, StopTaskRequest,
+    SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
-    PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams,
-    TaskLaunchResult, TaskManager, TaskStopResult,
+    PreparedSession, SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchCommand,
+    TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
-use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo, TaskState};
+use ah_core::workspace_prep::{PrepareWorkspaceRequestPayload, PreparedWorkspace};
+use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo, TaskState, WorkingCopyMode};
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::net::UnixStream;
@@ -191,6 +193,8 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::PrepareSession(r) => r.request_id,
                 ControlResponse::CleanupArenaWorkspace(r) => r.request_id,
                 ControlResponse::LaunchCommands(r) => r.request_id,
+                ControlResponse::PrepareWorkspace(r) => r.request_id,
+                ControlResponse::CleanupWorkspace(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -611,6 +615,79 @@ impl TaskManager for RpcTaskManager {
                 serde_json::from_slice::<Result<(), String>>(&r.result_json).map_err(|e| {
                     format!("RpcTaskManager: decode cleanup_arena_workspace result: {e}")
                 })?
+            }
+            ControlResponse::Error(e) => Err(format!(
+                "RpcTaskManager: server error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            )),
+            other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
+        }
+    }
+
+    /// M13d (N4a): drive the daemon's `PrepareWorkspace` RPC. Overrides
+    /// the trait default so the daemon — not the caller — owns the
+    /// subprocess invocation, giving every TaskManager consumer a
+    /// consistent view of the prepared workspace.
+    async fn prepare_workspace(
+        &self,
+        repo_path: std::path::PathBuf,
+        starting_point: StartingPoint,
+        working_copy_mode: WorkingCopyMode,
+        fs_snapshots: Option<String>,
+        task_id: Option<String>,
+    ) -> Result<PreparedWorkspace, String> {
+        let payload = PrepareWorkspaceRequestPayload {
+            repo_path,
+            starting_point,
+            working_copy_mode,
+            fs_snapshots,
+            task_id,
+        };
+        let payload_json = serde_json::to_vec(&payload)
+            .map_err(|e| format!("encode PrepareWorkspaceRequestPayload: {e}"))?;
+
+        let id = self.alloc_request_id();
+        let resp = self
+            .send_and_await(ControlRequest::PrepareWorkspace(PrepareWorkspaceRequest {
+                request_id: id,
+                payload_json,
+            }))
+            .await
+            .map_err(|e| format!("RpcTaskManager: transport error: {e}"))?;
+        match resp {
+            ControlResponse::PrepareWorkspace(r) => {
+                serde_json::from_slice::<Result<PreparedWorkspace, String>>(&r.result_json)
+                    .map_err(|e| format!("RpcTaskManager: decode PreparedWorkspace result: {e}"))?
+            }
+            ControlResponse::Error(e) => Err(format!(
+                "RpcTaskManager: server error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            )),
+            other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
+        }
+    }
+
+    /// M13d (N4d): drive the daemon's `CleanupWorkspace` RPC.
+    async fn cleanup_workspace(
+        &self,
+        cleanup_token: &str,
+        exec_path: &std::path::Path,
+    ) -> Result<(), String> {
+        let id = self.alloc_request_id();
+        let resp = self
+            .send_and_await(ControlRequest::CleanupWorkspace(CleanupWorkspaceRequest {
+                request_id: id,
+                cleanup_token: cleanup_token.as_bytes().to_vec(),
+                exec_path: exec_path.to_string_lossy().as_bytes().to_vec(),
+            }))
+            .await
+            .map_err(|e| format!("RpcTaskManager: transport error: {e}"))?;
+        match resp {
+            ControlResponse::CleanupWorkspace(r) => {
+                serde_json::from_slice::<Result<(), String>>(&r.result_json)
+                    .map_err(|e| format!("RpcTaskManager: decode CleanupWorkspace result: {e}"))?
             }
             ControlResponse::Error(e) => Err(format!(
                 "RpcTaskManager: server error (kind={}): {}",

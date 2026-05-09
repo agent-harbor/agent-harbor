@@ -181,6 +181,48 @@ pub struct LaunchCommandsResponse {
     pub commands_json: Vec<u8>,
 }
 
+/// M13d (N4a): prepare a writable workspace via the daemon. The daemon
+/// dispatches to `prepare_workspace_with_fallback` (local mode) or
+/// proxies to the configured remote `ah serve` (remote mode).
+///
+/// Rich payloads are JSON-in-SSZ (`ah-core::workspace_prep::PrepareWorkspaceRequestPayload`
+/// / `PreparedWorkspace`) per the M4 wire convention.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PrepareWorkspaceRequest {
+    pub request_id: u64,
+    /// JSON-encoded `ah-core::workspace_prep::PrepareWorkspaceRequestPayload`.
+    /// Carries the repo path, starting point, working-copy mode, and the
+    /// optional fs-snapshots provider hint.
+    pub payload_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PrepareWorkspaceResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Result<ah-core::workspace_prep::PreparedWorkspace, String>`.
+    pub result_json: Vec<u8>,
+}
+
+/// M13d (N4d): clean up a workspace previously returned by `PrepareWorkspace`.
+/// The daemon uses the `cleanup_token`'s prefix to dispatch to the correct
+/// snapshot provider. In remote mode this is forwarded to the remote server.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct CleanupWorkspaceRequest {
+    pub request_id: u64,
+    /// Cleanup token returned by `PrepareWorkspace`.
+    pub cleanup_token: Vec<u8>,
+    /// Workspace exec_path (used for fallback provider auto-detection
+    /// when the cleanup-token prefix doesn't match a known provider).
+    pub exec_path: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct CleanupWorkspaceResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Result<(), String>`.
+    pub result_json: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -221,6 +263,8 @@ pub enum ControlRequest {
     PrepareSession(PrepareSessionRequest),
     CleanupArenaWorkspace(CleanupArenaWorkspaceRequest),
     LaunchCommands(LaunchCommandsRequest),
+    PrepareWorkspace(PrepareWorkspaceRequest),
+    CleanupWorkspace(CleanupWorkspaceRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -244,6 +288,8 @@ pub enum ControlResponse {
     PrepareSession(PrepareSessionResponse),
     CleanupArenaWorkspace(CleanupArenaWorkspaceResponse),
     LaunchCommands(LaunchCommandsResponse),
+    PrepareWorkspace(PrepareWorkspaceResponse),
+    CleanupWorkspace(CleanupWorkspaceResponse),
 }
 
 impl ControlRequest {
@@ -261,6 +307,8 @@ impl ControlRequest {
             ControlRequest::PrepareSession(r) => r.request_id,
             ControlRequest::CleanupArenaWorkspace(r) => r.request_id,
             ControlRequest::LaunchCommands(r) => r.request_id,
+            ControlRequest::PrepareWorkspace(r) => r.request_id,
+            ControlRequest::CleanupWorkspace(r) => r.request_id,
         }
     }
 
@@ -575,6 +623,50 @@ mod tests {
             request_id: 403,
             commands_json: b"[]".to_vec(),
         }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prepare_workspace_round_trip() {
+        round_trip_request(ControlRequest::PrepareWorkspace(PrepareWorkspaceRequest {
+            request_id: 501,
+            payload_json:
+                b"{\"repo_path\":\"/tmp/r\",\"starting_point\":{\"RepositoryBranch\":{\"repository\":\"/tmp/r\",\"branch\":\"main\"}},\"working_copy_mode\":\"InPlace\"}"
+                    .to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::PrepareWorkspace(
+            PrepareWorkspaceResponse {
+                request_id: 501,
+                result_json:
+                    b"{\"Ok\":{\"path\":\"/tmp/r\",\"snapshot_ref\":null,\"cleanup_token\":null,\"host_handle\":\"Local\"}}"
+                        .to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::PrepareWorkspace(
+            PrepareWorkspaceResponse {
+                request_id: 502,
+                result_json: b"{\"Err\":\"boom\"}".to_vec(),
+            },
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_workspace_round_trip() {
+        round_trip_request(ControlRequest::CleanupWorkspace(CleanupWorkspaceRequest {
+            request_id: 601,
+            cleanup_token: b"git:abc".to_vec(),
+            exec_path: b"/tmp/r".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::CleanupWorkspace(
+            CleanupWorkspaceResponse {
+                request_id: 601,
+                result_json: b"{\"Ok\":null}".to_vec(),
+            },
+        ))
         .await;
     }
 

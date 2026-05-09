@@ -92,6 +92,7 @@ fn push_running_task_card(vm: &mut ViewModel, task_id: &str) {
         cumulative_running: chrono::Duration::zero(),
         last_running_start: None,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     })));

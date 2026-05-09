@@ -2111,6 +2111,49 @@ impl ViewModel {
                 let broadcast_dirty_flag = Arc::clone(&self.broadcast_events_dirty);
 
                 tokio::spawn(async move {
+                    // M13d (N4d): drive the daemon's `PrepareWorkspace`
+                    // RPC ahead of the launcher so the daemon owns the
+                    // workspace contract. The returned `cleanup_token`
+                    // is stored on the task card so session teardown can
+                    // dispatch `cleanup_workspace`.
+                    //
+                    // Note: `launch_via_task_manager` calls
+                    // `prepare_session` per-session, which currently does
+                    // its own workspace prep via `ah agent workspace
+                    // prepare`. The explicit call here adds the daemon
+                    // RPC to the contract path and is the seam future
+                    // milestones will use to skip the per-session
+                    // workspace prep once a workspace has been prepared
+                    // explicitly.
+                    let repo_path = if params.repository().is_empty() {
+                        std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
+                    } else {
+                        std::path::PathBuf::from(params.repository())
+                    };
+                    let prep_result = task_manager_for_events
+                        .prepare_workspace(
+                            repo_path,
+                            params.starting_point().clone(),
+                            *params.working_copy_mode(),
+                            params.fs_snapshots().map(|s| s.to_string()),
+                            Some(params.task_id().to_string()),
+                        )
+                        .await;
+                    if let Ok(prepared) = &prep_result {
+                        if let Ok(mut card) = task_card_for_events.lock() {
+                            card.prepared_workspace =
+                                crate::view_model::task_execution::PreparedWorkspaceRecord {
+                                    path: Some(prepared.path.clone()),
+                                    cleanup_token: prepared.cleanup_token.clone(),
+                                };
+                        }
+                    } else if let Err(e) = &prep_result {
+                        tracing::warn!(
+                            error = %e,
+                            "PrepareWorkspace RPC failed; proceeding with launcher-internal prep"
+                        );
+                    }
+
                     // M13c Pass D: route the launch through the
                     // multiplexer-backed `SessionLauncher`, which drives the
                     // prepare → spawn → register flow against the headless
@@ -2158,6 +2201,8 @@ impl ViewModel {
                                 let task_card_for_session = Arc::clone(&task_card_for_events);
                                 let settings_for_session = settings_for_events.clone();
                                 let dirty_flag = Arc::clone(&broadcast_dirty_flag);
+                                let task_manager_for_cleanup = Arc::clone(&task_manager_for_events);
+                                let task_card_for_cleanup = Arc::clone(&task_card_for_events);
 
                                 tokio::spawn(async move {
                                     tracing::info!(
@@ -2263,6 +2308,37 @@ impl ViewModel {
                                                 }
                                                 continue;
                                             } // Removed unreachable catch-all Err(e) arm; specific variants handled above.
+                                        }
+                                    }
+
+                                    // M13d (N4d): the per-session event loop has
+                                    // exited (channel closed or terminal state
+                                    // observed). Drive `cleanup_workspace` against
+                                    // the daemon so the workspace's snapshot
+                                    // resources are torn down. Best-effort: errors
+                                    // are logged but don't propagate, and the call
+                                    // is a no-op for InPlace / disabled-provider
+                                    // workspaces (empty cleanup_token).
+                                    let cleanup = {
+                                        let card = task_card_for_cleanup.lock().ok();
+                                        card.and_then(|c| {
+                                            c.prepared_workspace
+                                                .cleanup_token
+                                                .clone()
+                                                .map(|t| (t, c.prepared_workspace.path.clone()))
+                                        })
+                                    };
+                                    if let Some((token, path)) = cleanup {
+                                        let path =
+                                            path.unwrap_or_else(|| std::path::PathBuf::from("."));
+                                        if let Err(e) = task_manager_for_cleanup
+                                            .cleanup_workspace(&token, &path)
+                                            .await
+                                        {
+                                            tracing::warn!(
+                                                error = %e,
+                                                "CleanupWorkspace RPC failed"
+                                            );
                                         }
                                     }
                                 });
@@ -12100,6 +12176,7 @@ fn create_task_card_from_execution(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
     }
 }
 
@@ -12318,6 +12395,7 @@ fn create_task_card_view_models(
                         collapsed_winner_session_id: None,
                         last_tool_use_event: None,
                         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+                        prepared_workspace: Default::default(),
                     }
                 }
                 TaskItem::Draft(_) => {
@@ -13330,6 +13408,7 @@ impl ViewModel {
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+            prepared_workspace: Default::default(),
         };
 
         self.task_cards.insert(0, Arc::new(Mutex::new(card)));

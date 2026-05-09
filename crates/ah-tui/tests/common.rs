@@ -439,6 +439,7 @@ pub fn make_minimal_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewM
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -559,6 +560,7 @@ pub fn make_task_cards_with_activity(
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -717,6 +719,7 @@ pub fn make_task_cards_with_diverse_agents(
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -833,6 +836,7 @@ pub fn make_task_cards_with_extreme_activity(
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -915,6 +919,7 @@ pub fn make_task_cards_with_token_boundaries(
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -1007,6 +1012,7 @@ pub fn make_task_cards_with_state(
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -1082,6 +1088,7 @@ pub fn make_task_card_running_with_time(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))
 }
 
@@ -1153,6 +1160,7 @@ pub fn make_task_card_with_tokens(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))
 }
 
@@ -1265,6 +1273,7 @@ pub fn make_task_card_with_title(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))
 }
 
@@ -1357,5 +1366,6 @@ pub fn make_arena_task_card_with_agents(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))
 }

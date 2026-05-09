@@ -7458,6 +7458,7 @@ fn create_task_card_from_execution(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
     }
 }
 
@@ -7677,6 +7678,7 @@ fn create_task_card_view_models(
                         collapsed_winner_session_id: None,
                         last_tool_use_event: None,
                         token_usage: crate::view_model::token_usage::TokenUsageVM::default(),
+                        prepared_workspace: Default::default(),
                     }
                 }
                 TaskItem::Draft(_) => {

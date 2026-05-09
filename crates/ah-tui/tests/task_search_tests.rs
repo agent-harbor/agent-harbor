@@ -84,6 +84,7 @@ fn make_task_card(
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))
 }
 

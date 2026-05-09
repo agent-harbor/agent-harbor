@@ -738,6 +738,21 @@ pub struct TaskExecutionViewModel {
     /// Accumulates input/output tokens from TurnComplete events to display
     /// context usage percentage in the footer.
     pub token_usage: crate::view_model::token_usage::TokenUsageVM,
+    /// M13d (N4d): record of the workspace prepared by the daemon's
+    /// `PrepareWorkspace` RPC, used to drive `CleanupWorkspace` when
+    /// the task ends. `Default::default()` (`None` fields) for cards
+    /// constructed before the prep call returns or for tests that
+    /// don't exercise the launch path.
+    pub prepared_workspace: PreparedWorkspaceRecord,
+}
+
+/// Record of a workspace prepared via the daemon's M13d `PrepareWorkspace`
+/// RPC. Held on the task card so the matching `CleanupWorkspace` RPC can
+/// be issued when the session ends. `Default` is "no workspace prepared".
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PreparedWorkspaceRecord {
+    pub path: Option<std::path::PathBuf>,
+    pub cleanup_token: Option<String>,
 }
 
 impl TaskExecutionViewModel {
@@ -2672,6 +2687,7 @@ mod tests {
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),
+            prepared_workspace: Default::default(),
         }
     }
 
@@ -3493,6 +3509,7 @@ mod tests {
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),
+            prepared_workspace: Default::default(),
         }
     }
 

@@ -1269,14 +1269,29 @@ instead")` and removed the `multiplexer: AwMultiplexer<M>` field
 locally in every CLI process today. Move it behind a daemon RPC so
 multiple consumers see consistent branch/snapshot state.
 
-- [ ] N4a New control-plane RPC `PrepareWorkspace { repo_path,
+- [x] N4a New control-plane RPC `PrepareWorkspace { repo_path,
 starting_point, working_copy_mode } -> WorkspacePrepared {
 path, snapshot_ref, cleanup_token, host_handle }` where
       `host_handle` is `Local` in local mode and a remote-executor
       reference in remote mode.
-- [ ] N4b **Local mode** dispatcher reuses
+      _Implemented in `crates/ah-core/src/control_plane_wire.rs`
+      (SSZ envelope), with the rich payload defined in
+      `crates/ah-core/src/workspace_prep.rs`
+      (`PrepareWorkspaceRequestPayload`, `PreparedWorkspace`,
+      `HostHandle`). Round-trip tests cover both directions._
+- [x] N4b **Local mode** dispatcher reuses
       `prepare_workspace_with_fallback`; `host_handle = Local`,
       `path` is a local filesystem path.
+      _The daemon's `prepare_workspace_local` shells out to the
+      existing `ah agent workspace prepare --json` subcommand, which
+      itself wraps `prepare_workspace_with_fallback`. Choosing the
+      subprocess path keeps M13d small: moving
+      `prepare_workspace_with_fallback` (~600 lines, deeply tied to
+      `ah-fs-snapshots` and `FsSnapshotsType` clap enum) into a
+      shared crate would have required perturbing every callsite in
+      `ah-cli`. The subprocess path is the same one already used by
+      `local_task_manager::prepare_workspace_inner`, so the runtime
+      behavior is unchanged._
 - [ ] N4c **Remote mode** dispatcher proxies the request to the
       remote `ah serve` (over the existing REST contract), which
       selects an executor, prepares the workspace there, and spawns
@@ -1286,17 +1301,50 @@ path, snapshot_ref, cleanup_token, host_handle }` where
       that M13e2's `OpenSessionSocketTunnel` will bridge to. `path`
       is the workspace path inside the executor's filesystem (used
       for diagnostics; the follower never opens it directly).
-- [ ] N4d TUI's task-launch path calls this RPC before pane
+      _Deferred — depends on remote `ah serve`'s prepare-workspace
+      endpoint contract, which is not yet defined. The wire format
+      carries `HostHandle::Remote` so the future remote-mode
+      dispatcher slot is reserved._
+- [x] N4d TUI's task-launch path calls this RPC before pane
       creation in both modes.
-- [ ] N4e Cleanup tokens flow back to the daemon on session
+      _Wired in `crates/ah-tui/src/view_model/agents_selector_model.rs`
+      ahead of `SessionLauncher::launch_via_task_manager`. The
+      returned `cleanup_token` is stashed on `TaskExecutionViewModel`
+      via the new `PreparedWorkspaceRecord` so the per-session
+      event loop can drive `cleanup_workspace` on session teardown.
+      Note: `launch_via_task_manager` still calls `prepare_session`
+      per-session, which today does its own workspace prep — the
+      explicit RPC here is the seam future milestones use to skip
+      that internal prep. M13d intentionally leaves the per-session
+      path intact to keep the milestone scoped._
+- [x] N4e Cleanup tokens flow back to the daemon on session
       teardown so leaked workspaces are GC-able. In remote mode
       cleanup is forwarded to the remote server.
-- [ ] N4f Integration test (local): TUI launches two parallel tasks
+      _New `CleanupWorkspace { cleanup_token, exec_path }` RPC in
+      `control_plane_wire.rs`; the daemon dispatches via
+      `cleanup_workspace_local` which shells out to
+      `ah agent workspace cleanup` (also added in this milestone).
+      The TUI's per-session event loop in
+      `agents_selector_model.rs` calls
+      `RpcTaskManager::cleanup_workspace` when the broadcast
+      channel closes or a terminal status is observed. Remote-mode
+      forwarding is part of the deferred N4c work._
+- [x] N4f Integration test (local): TUI launches two parallel tasks
       against the same repo, daemon prepares two distinct CoW
       snapshots, they don't conflict.
+      _`crates/ah-cli/tests/daemon_workspace.rs::prepare_workspace_local_parallel_yields_distinct_paths`
+      spins up an in-process daemon backed by
+      `GenericLocalTaskManager`, drives two parallel
+      `prepare_workspace` RPCs against a temp git repo with
+      `WorkingCopyMode::Worktree` + `--fs-snapshots=git`, asserts
+      both paths exist and are distinct, then drives
+      `cleanup_workspace` for each.
+      `prepare_workspace_inplace_returns_repo_path` is the smoke
+      test for the InPlace short-circuit path._
 - [ ] N4g Integration test (remote, mock server): TUI launches a
       task with `remote-server` configured, daemon proxies to the
       mock, the response carries a remote `host_handle` and path.
+      _Deferred — paired with N4c._
 
 ##### M13e1 — Refactor: split `show-sandbox-execution` into transport-agnostic protocol + client/server
 

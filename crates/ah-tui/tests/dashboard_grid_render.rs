@@ -114,6 +114,7 @@ fn make_task_vm(index: usize, state: TaskState) -> TaskExecutionViewModel {
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }
 }
 
@@ -1370,6 +1371,7 @@ fn paused_arena_card_paints_background_across_entire_card_area() {
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))];
     vm.refresh_task_cards();
     vm.change_focus(DashboardFocusState::ExistingTask(0));
@@ -1533,6 +1535,7 @@ fn test_arena_gap_cleared_after_render() {
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),
+            prepared_workspace: Default::default(),
         },
     ))];
     vm.refresh_task_cards();

@@ -31,6 +31,24 @@ pub struct WorkspaceArgs {
 pub enum WorkspaceCommands {
     /// Prepare an isolated workspace and output the path
     Prepare(WorkspacePrepareArgs),
+    /// Tear down a workspace previously created via `prepare` using its
+    /// cleanup token. Used by the daemon's `CleanupWorkspace` RPC and by
+    /// any caller that retains a token from `prepare --json`.
+    Cleanup(WorkspaceCleanupArgs),
+}
+
+/// Arguments for workspace cleanup command.
+#[derive(Args, Clone)]
+pub struct WorkspaceCleanupArgs {
+    /// Cleanup token returned by `workspace prepare --json`.
+    #[arg(long)]
+    pub cleanup_token: String,
+
+    /// Path the workspace was created at (used as a fallback when the
+    /// cleanup-token prefix is unrecognized and the provider has to be
+    /// auto-detected from the filesystem).
+    #[arg(long)]
+    pub exec_path: PathBuf,
 }
 
 /// Arguments for workspace prepare command
@@ -74,7 +92,57 @@ impl WorkspaceArgs {
     pub async fn run(self) -> anyhow::Result<()> {
         match self.command {
             WorkspaceCommands::Prepare(args) => args.run().await,
+            WorkspaceCommands::Cleanup(args) => args.run().await,
         }
+    }
+}
+
+impl WorkspaceCleanupArgs {
+    pub async fn run(self) -> anyhow::Result<()> {
+        if self.cleanup_token.is_empty() {
+            // Mirrors the daemon's local cleanup helper: empty token is a
+            // no-op (typical of InPlace or disabled-provider workspaces).
+            return Ok(());
+        }
+
+        // Pick provider by cleanup-token prefix; fall back to filesystem
+        // auto-detection. This is a copy of the dispatch already used in
+        // `agent/start.rs` and `sandbox.rs::cleanup_prepared_workspace`,
+        // intentionally duplicated rather than refactored to avoid
+        // perturbing those well-trodden paths in M13d.
+        let provider: Box<dyn ah_fs_snapshots::FsSnapshotProvider> =
+            if self.cleanup_token.starts_with("git:") {
+                Box::new(ah_fs_snapshots::GitProvider::new())
+            } else if self.cleanup_token.starts_with("zfs:") {
+                #[cfg(feature = "zfs")]
+                {
+                    Box::new(ah_fs_snapshots::ZfsProvider::new())
+                }
+                #[cfg(not(feature = "zfs"))]
+                {
+                    anyhow::bail!("ZFS provider not compiled in");
+                }
+            } else if self.cleanup_token.starts_with("btrfs:") {
+                #[cfg(feature = "btrfs")]
+                {
+                    Box::new(ah_fs_snapshots::BtrfsProvider::new())
+                }
+                #[cfg(not(feature = "btrfs"))]
+                {
+                    anyhow::bail!("Btrfs provider not compiled in");
+                }
+            } else if self.cleanup_token.starts_with("agentfs:") {
+                Box::new(ah_fs_snapshots::AgentFsProvider::new())
+            } else {
+                ah_fs_snapshots::provider_for(&self.exec_path)
+                    .context("Failed to auto-detect provider for cleanup")?
+            };
+
+        provider
+            .cleanup(&self.cleanup_token)
+            .with_context(|| format!("Cleanup failed for token {}", self.cleanup_token))?;
+
+        Ok(())
     }
 }
 

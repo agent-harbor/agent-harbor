@@ -200,6 +200,7 @@ fn create_test_active_card() -> TaskExecutionViewModel {
         cumulative_running: chrono::Duration::zero(),
         last_running_start: None,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }
@@ -268,6 +269,7 @@ fn create_test_completed_card() -> TaskExecutionViewModel {
         cumulative_running: chrono::Duration::zero(),
         last_running_start: None,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }
@@ -659,6 +661,7 @@ fn create_test_arena_card(
         cumulative_running: chrono::Duration::zero(),
         last_running_start: None,
         token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+        prepared_workspace: Default::default(),
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
     }

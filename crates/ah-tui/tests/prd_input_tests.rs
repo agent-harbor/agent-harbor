@@ -330,6 +330,7 @@ mod keyboard {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -418,6 +419,7 @@ mod keyboard {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -499,6 +501,7 @@ mod keyboard {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -1118,6 +1121,7 @@ mod keyboard {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -1352,6 +1356,7 @@ mod keyboard {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -2268,6 +2273,7 @@ mod mouse {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -2759,6 +2765,7 @@ mod mouse {
                 cumulative_running: chrono::Duration::zero(),
                 last_running_start: None,
                 token_usage: ah_tui::view_model::token_usage::TokenUsageVM::default(),
+                prepared_workspace: Default::default(),
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
             },
@@ -2858,6 +2865,7 @@ mod mouse {
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             },
         )));
         vm.update(Msg::TaskSessionsUpdated {
@@ -3063,6 +3071,7 @@ esac
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             },
         )));
 
@@ -3242,6 +3251,7 @@ esac
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             },
         )));
 
@@ -4444,6 +4454,7 @@ esac
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             },
         )));
     }

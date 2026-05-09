@@ -117,6 +117,7 @@ fn make_active_task_cards(count: usize) -> Vec<Arc<Mutex<TaskExecutionViewModel>
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             }))
         })
         .collect()
@@ -207,6 +208,7 @@ fn make_arena_task_card(task_id: &str) -> Arc<Mutex<TaskExecutionViewModel>> {
         collapsed_winner_session_id: None,
         last_tool_use_event: None,
         token_usage: Default::default(),
+        prepared_workspace: Default::default(),
     }))
 }
 

@@ -353,6 +353,7 @@ mod tests {
             collapsed_winner_session_id: None,
             last_tool_use_event: None,
             token_usage: Default::default(),
+            prepared_workspace: Default::default(),
         };
 
         vm.task_cards = vec![Arc::new(Mutex::new(task_vm))];

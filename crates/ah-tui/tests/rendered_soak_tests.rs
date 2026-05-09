@@ -1565,6 +1565,7 @@ proptest! {
                 collapsed_winner_session_id: None,
                 last_tool_use_event: None,
                 token_usage: Default::default(),
+                prepared_workspace: Default::default(),
             },
         ))];
         vm.change_focus(DashboardFocusState::ExistingTask(0));

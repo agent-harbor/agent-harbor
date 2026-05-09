@@ -60,6 +60,7 @@ pub mod user_home;
 pub mod webui_channel;
 pub mod workspace;
 pub mod workspace_files_enumerator;
+pub mod workspace_prep;
 pub mod workspace_terms_enumerator;
 
 /// Core result type used throughout the AH system.
