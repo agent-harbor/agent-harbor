@@ -1852,6 +1852,116 @@ on a clean checkout, with the strict anti-pattern rules below.
       either an implementation, a CI-environment fix, or a real
       bug fix before the skip can be removed.
 
+      **Graceful-skip lift progress (2026-05-10 driver pass 6 — final):**
+      Lifted skip macros in four more test files in
+      `tests/e2e-tests/acp-client-runs-scenario/`:
+      - `native_tui_harness_tests.rs` (5 scenario-path skips for
+        `tests/scenarios/e2e/simple_text.yaml` lifted to `assert!`)
+      - `native_tui_parity.rs` (3 scenario-path skips for the same
+        scenario lifted)
+      - `real_agent_integration.rs` (6 scenario-path skips for
+        `tests/scenarios/basic/multi_tool_sequential.yaml` lifted;
+        binary skips were already lifted in pass 3)
+      - `rest_api_sandbox_matrix.rs` (2
+        `skip_if_binary_unavailable!("llm-api-proxy", ...)` guards
+        lifted to `assert!(which::which("llm-api-proxy").is_ok())`;
+        `llm-api-proxy` is built unconditionally by the workspace
+        test runner. The remaining `skip_in_ci_result!("Sandbox
+        network isolation times out in CI runners")` is a legitimate
+        platform/timeout gate and stays.)
+      File count of test files containing any skip macro dropped
+      from 29 → 26 (counting `crates/ci-skip-tracker/src/lib.rs`,
+      which defines the macros and is not a test file — so 25
+      tests with surviving skips).
+
+      **M14 graceful-skip cleanup — terminal status (final pass).**
+      The remaining 25 test files break down into four categories.
+      M14 considers categories (1)–(2) **complete** (the skips
+      that remain are intentional and acceptable per the M14
+      spec's allowance for "test fundamentally requires a hardware
+      capability the test environment lacks") and categories
+      (3)–(4) **deferred** to follow-up milestones.
+
+      **(1) LEGITIMATE platform-gated skips — STAY (M14-acceptable).**
+      These tests exercise kernel features, sandbox primitives, or
+      filesystem capabilities that the CI environment does not
+      provide. They run unconditionally on appropriate developer
+      hosts (Linux dev shells with FUSE/btrfs, Docker hosts, etc.)
+      and are documented as "platform-gated, runs on appropriate
+      hosts only":
+      - `crates/ah-devcontainer/tests/e2e_starting_points_devcontainer.rs`
+        — Docker bind mounts (`skip_in_ci_async!`)
+      - `crates/ah-agents/tests/sandbox_integration_tests.rs` —
+        Linux user/mount namespace operations (`skip_in_ci_async!`)
+      - `crates/ah-command-trace-e2e-tests/tests/shim_fork_forwarding.rs`
+        — fork(2) + LD_PRELOAD shim (`skip_in_ci_async!`)
+      - `crates/ah-command-trace-e2e-tests/tests/shim_output_capture.rs`
+        — LD_PRELOAD shim output capture (`skip_in_ci_async!`)
+      - `crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs`
+        — LD_PRELOAD shim injection (`skip_in_ci_async!`)
+      - `tests/fs-snapshots-test-harness/tests/smoke.rs` — git
+        snapshot provider, AgentFS FUSE daemon, AgentFS interpose
+        shim (`skip_in_ci_result!`)
+      - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_workspace_modes.rs`
+        — AgentFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
+      - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_sandbox_properties.rs`
+        — AgentFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
+      - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs`
+        — sandbox network isolation timeout in CI runners
+        (`skip_in_ci_result!`; binary skips lifted in pass 6)
+
+      **(2) Macro infrastructure — STAY.**
+      - `crates/ci-skip-tracker/src/lib.rs` — defines the
+        `skip_if_*!` / `skip_in_ci_*!` macros. The grep matches
+        the macro definition site, not a test skip.
+
+      **(3) Deferred to follow-up milestone — `LocalTaskHarness::send_prompt`
+      not implemented.** These eight files all contain
+      `skip_if_path_missing!` guards that are technically mechanical
+      (the scenario YAMLs are tracked in git), but the underlying
+      tests are blocked by the unimplemented
+      `LocalTaskHarness::send_prompt` regardless. Lifting the skip
+      now would just produce a different failure shape; better to
+      lift them as part of the LocalTaskHarness implementation
+      milestone:
+      - `local_task_harness_tests.rs`
+      - `matrix_session.rs`
+      - `matrix_permission_file.rs`
+      - `matrix_agent_actions.rs`
+      - `matrix_user_actions.rs`
+      - `matrix_llm_response.rs`
+      - `event_capture.rs` (uses LocalTaskHarness in inner module)
+      - `session_writer.rs` (uses LocalTaskHarness in inner module)
+
+      **(4) Deferred to follow-up — mixed harness / real product bug /
+      stub tests.** These need a real fix beyond a mechanical lift:
+      - `agent_session_capture_matrix.rs` — three
+        `skip_if_binary_unavailable!` for `claude`/`codex`/`opencode`
+        currently mask a real product bug (session-capture pipeline
+        produces incomplete output for the real-agent path); lifting
+        the skip would convert the silent skip to a known failure.
+        Tracked separately.
+      - `rest_task_tool_execution.rs` — stub tests; pre-existing
+        exclusion.
+      - `live_full_stack.rs` — pre-existing exclusion; has fall-
+        through `skip!` calls inside `match` arms (not mechanical).
+      - `matrix_native_tui.rs` and `matrix_harness_parity.rs` — both
+        contain fall-through `skip!` patterns inside `match Err(e)`
+        arms that swallow harness construction errors as well as
+        mechanical guards; lifting cleanly requires reworking the
+        error-handling path, not just a regex substitution.
+      - `crates/ah-cli/tests/acp_full_relay.rs` and
+        `crates/ah-cli/tests/acp_session_joining.rs` — both carry
+        `//TODO:(zah): Fix this test` markers with
+        `skip_in_ci_result!("test needs to be fixed for CI
+        environment")`. These are TODO-style "broken in CI" skips,
+        not platform gates; the underlying test breakage needs
+        investigation before the skip can be removed.
+      - `crates/ah-core/tests/repository_catalog_fuzz_tests.rs` —
+        proptest contention under workspace-wide load
+        (`skip_in_ci_result!`); needs proptest reseeding /
+        lower-iteration mode for CI rather than a skip removal.
+
 - [ ] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove
       the §_Note on suite gates_ caveat about deferred failures.
