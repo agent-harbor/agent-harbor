@@ -336,6 +336,69 @@ async fn task_events_subscription_yields_events() {
     }
 }
 
+/// M13c N3a: a TUI-spawned session can be registered with the daemon's
+/// headless task manager via the `RegisterExternalSession` RPC. After
+/// registration the session is visible through `get_initial_tasks` over
+/// the same RPC connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn register_external_session_round_trip_through_rpc() {
+    let tm = GenericLocalTaskManager::new(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        NoopMux,
+        None,
+    )
+    .await
+    .expect("create LocalTaskManager");
+    let tm = Arc::new(tm);
+
+    let harness = spawn_server(tm.clone()).await;
+    let client = connect_client(&harness).await;
+
+    let agent_choice = AgentChoice {
+        agent: AgentSoftwareBuild {
+            software: AgentSoftware::Codex,
+            version: "latest".to_string(),
+        },
+        model: "gpt-test".to_string(),
+        count: 1,
+        settings: std::collections::HashMap::new(),
+        display_name: None,
+        acp_stdio_launch_command: None,
+    };
+
+    let session_id = "rpc-external-session".to_string();
+    timeout(
+        Duration::from_secs(5),
+        client.register_external_session(
+            session_id.clone(),
+            4242,
+            "tmux".to_string(),
+            "@1".to_string(),
+            "%2".to_string(),
+            agent_choice.clone(),
+        ),
+    )
+    .await
+    .expect("register_external_session timed out")
+    .expect("register_external_session must succeed");
+
+    // The registered session must show up in get_initial_tasks now.
+    let (_drafts, executions) = timeout(Duration::from_secs(5), client.get_initial_tasks())
+        .await
+        .expect("get_initial_tasks timeout");
+    let found = executions
+        .iter()
+        .find(|e| e.id == session_id)
+        .expect("registered session must be visible via RPC get_initial_tasks");
+    assert_eq!(found.agents.len(), 1);
+    assert_eq!(found.agents[0].model, agent_choice.model);
+}
+
 /// D2: a server-emitted `Unimplemented` error frame decodes cleanly through
 /// the wire format without panicking. The current `RpcTaskManager` does not
 /// surface unimplemented errors to its clients (M4 implements every RPC

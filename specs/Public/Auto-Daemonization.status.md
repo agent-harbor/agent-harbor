@@ -1068,16 +1068,38 @@ passes since the whole milestone is too large for one pass:
 
 Sub-milestones, in dependency order:
 
-- [ ] N3a **Headless `LocalTaskManager`.** Refactor
-      `crates/ah-core/src/local_task_manager.rs` to remove the
-      multiplexer dependency from its constructor. The session-
-      launch code path that currently calls `multiplexer.create_*`
-      becomes a "register existing session" path that takes session
-      metadata (id, agent PID, working dir, multiplexer kind/window/
-      pane refs as plain strings for diagnostics) and persists it.
-      Existing callers that pass a multiplexer compile-fail with a
-      clear deprecation diagnostic; this milestone updates them in
-      lockstep.
+- [x] N3a **Headless `LocalTaskManager`.** Pass A landed: the
+      `TaskManager` trait now exposes a `prepare_session` method
+      returning `PreparedSession`, and a `register_external_session`
+      method taking session id, agent pid, mux kind, window ref,
+      pane ref, and the agent choice. Both have default impls that
+      return `Err("not supported by this TaskManager")`.
+      `GenericLocalTaskManager` implements both: `prepare_session`
+      extracts the workspace prep + session-id + recorder-socket +
+      agent argv + curated env, and `register_external_session`
+      allocates the broadcast/watch channels and records the
+      session in a new `external_sessions` map surfaced by
+      `get_initial_tasks`. Legacy `launch_task` keeps its
+      multi-session pane-spawn body but now calls the same
+      `prepare_workspace_inner` / `build_pane_env_vars` helpers
+      `prepare_session` uses. M4 RPC gained
+      `RegisterExternalSession{Request,Response}` with a wire
+      round-trip test, server dispatch, and a
+      `RpcTaskManager::register_external_session` client impl
+      driven by the integration test
+      `register_external_session_round_trip_through_rpc` in
+      `crates/ah-cli/tests/daemon_rpc.rs`. Pass A defers
+      `prepare_session` over RPC to Pass C and keeps the
+      multiplexer dependency on `GenericLocalTaskManager`'s
+      constructor unchanged — N3b removes that dependency by
+      moving the driver to `ah-tui-multiplexer`.
+- [ ] N3a-followup **Drop multiplexer from constructor.** The
+      Pass A scope intentionally leaves the multiplexer field on
+      `GenericLocalTaskManager` so the legacy `launch_task` body
+      keeps working unchanged; N3b replaces that body with a
+      stub that returns `Err("launch_task moved to ah-tui")` and
+      removes the multiplexer field, completing the headless
+      transition.
 - [ ] N3b **Move multiplexer driver to `ah-tui`.** Code that
       currently lives in `ah-core` and orchestrates the multiplexer
       (window/pane creation, agent spawn, env passthrough) moves

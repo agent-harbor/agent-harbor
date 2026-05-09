@@ -65,6 +65,7 @@ use ah_mux_core::SplitMode;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fmt;
 use std::path::PathBuf;
 use tracing::debug;
@@ -1330,6 +1331,39 @@ pub enum SessionEvent {
     },
 }
 
+/// Result of [`TaskManager::prepare_session`].
+///
+/// Captures the session-level metadata that the daemon's headless
+/// `LocalTaskManager` produces *before* a multiplexer pane is created.
+/// In M13c the TUI uses this to spawn the agent process in a local
+/// terminal pane it owns; the daemon never spawns the agent itself.
+///
+/// `agent_argv[0]` is the executable; subsequent entries are arguments.
+/// The `env` vector lists key/value pairs to set on the spawned process
+/// in addition to the inherited environment (the multiplexer pane the
+/// TUI creates inherits the user's terminal env, so this list is
+/// typically used for AH-specific overrides like `AH_*` variables and
+/// the `--task-manager-socket` plumbing).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreparedSession {
+    /// The session id allocated for this preparation.
+    pub session_id: String,
+    /// Path to the daemon's task-manager socket. The TUI must pass this
+    /// to the spawned agent (typically as `--task-manager-socket=<path>`)
+    /// so the recorder embedded in the agent can connect back and stream
+    /// events to the daemon.
+    pub recorder_socket_path: PathBuf,
+    /// Argv for the agent process — `[0]` is the binary, rest are args.
+    pub agent_argv: Vec<OsString>,
+    /// Additional env vars to set on the spawned process (key/value).
+    pub env: Vec<(String, String)>,
+    /// Working directory to launch the agent in (the prepared workspace).
+    pub working_dir: PathBuf,
+    /// Path to the workspace itself when an isolated workspace was
+    /// prepared (None for in-place execution).
+    pub workspace_path: Option<PathBuf>,
+}
+
 /// Abstract trait for task launching functionality
 ///
 /// This trait defines the interface that all task managers must implement.
@@ -1351,6 +1385,50 @@ pub trait TaskManager: Send + Sync {
     /// The TaskLaunchParams includes a starting_point field that defines
     /// where the task should start from (repository branch, commit, or snapshot).
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult;
+
+    /// Prepare a session without spawning the agent process.
+    ///
+    /// This is the M13c "prepare/register" split: the daemon's headless
+    /// task manager prepares a workspace and computes the agent argv +
+    /// env, then hands the result to the TUI which is responsible for
+    /// creating the multiplexer pane and spawning the agent. After the
+    /// agent is spawned, the TUI calls [`TaskManager::register_external_session`]
+    /// to tell the daemon to start tracking it.
+    ///
+    /// Implementations that don't support this split (RPC, REST, mock)
+    /// return `Err("not supported by this TaskManager")` by default.
+    async fn prepare_session(&self, _params: TaskLaunchParams) -> Result<PreparedSession, String> {
+        Err("prepare_session not supported by this TaskManager".to_string())
+    }
+
+    /// Register a session that was spawned externally (typically by the
+    /// TUI's multiplexer driver) so the task manager can begin tracking
+    /// it for events, status, and database persistence.
+    ///
+    /// This is the back half of [`TaskManager::prepare_session`]: the
+    /// caller invoked `prepare_session` to obtain argv + env, spawned
+    /// the agent itself (in a multiplexer pane), and now reports the
+    /// resulting metadata back so the daemon's task manager can wire
+    /// up its event broadcast channels and wait for the recorder to
+    /// connect on the task-manager socket.
+    ///
+    /// `mux_kind`, `window_ref`, `pane_ref` are diagnostic strings
+    /// (e.g. `"tmux"`, `"%42"`, `"%43"`); the daemon does not parse
+    /// them — it stores them for later display and logging.
+    ///
+    /// Implementations that don't support this return
+    /// `Err("not supported by this TaskManager")` by default.
+    async fn register_external_session(
+        &self,
+        _session_id: String,
+        _agent_pid: u32,
+        _mux_kind: String,
+        _window_ref: String,
+        _pane_ref: String,
+        _agent_choice: AgentChoice,
+    ) -> Result<(), String> {
+        Err("register_external_session not supported by this TaskManager".to_string())
+    }
 
     /// Get a receiver for task events for the given task ID
     ///

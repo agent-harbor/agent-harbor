@@ -107,6 +107,33 @@ pub struct SubscribeTaskEventsRequest {
     pub task_id: Vec<u8>,
 }
 
+/// Register a session that the caller spawned externally. M13c (N3a):
+/// the TUI's multiplexer driver creates the pane and spawns the agent,
+/// then notifies the daemon's headless `LocalTaskManager` so it can
+/// track the session, set up event channels, and surface it in the
+/// dashboard.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RegisterExternalSessionRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    pub agent_pid: u32,
+    /// Multiplexer kind tag (e.g. "tmux", "zellij", "screen", "noop").
+    pub mux_kind: Vec<u8>,
+    /// Multiplexer-specific window reference (opaque diagnostic string).
+    pub window_ref: Vec<u8>,
+    /// Multiplexer-specific pane reference (opaque diagnostic string).
+    pub pane_ref: Vec<u8>,
+    /// JSON-encoded `AgentChoice`.
+    pub agent_choice_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct RegisterExternalSessionResponse {
+    pub request_id: u64,
+    /// Empty on success; non-empty UTF-8 error message on failure.
+    pub error: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -143,6 +170,7 @@ pub enum ControlRequest {
     SetMcpConfigPath(SetMcpConfigPathRequest),
     SubscribeTaskEvents(SubscribeTaskEventsRequest),
     Ping(u64),
+    RegisterExternalSession(RegisterExternalSessionRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -162,6 +190,7 @@ pub enum ControlResponse {
     /// nested struct is the subscription id returned by
     /// `SubscribeTaskEventsAck`.
     TaskEvent(TaskEventPush),
+    RegisterExternalSession(RegisterExternalSessionResponse),
 }
 
 impl ControlRequest {
@@ -175,6 +204,7 @@ impl ControlRequest {
             ControlRequest::SetMcpConfigPath(r) => r.request_id,
             ControlRequest::SubscribeTaskEvents(r) => r.request_id,
             ControlRequest::Ping(id) => *id,
+            ControlRequest::RegisterExternalSession(r) => r.request_id,
         }
     }
 
@@ -413,6 +443,37 @@ mod tests {
     async fn ping_pong_round_trip() {
         round_trip_request(ControlRequest::Ping(123)).await;
         round_trip_response(ControlResponse::Pong(123)).await;
+    }
+
+    #[tokio::test]
+    async fn register_external_session_round_trip() {
+        round_trip_request(ControlRequest::RegisterExternalSession(
+            RegisterExternalSessionRequest {
+                request_id: 555,
+                session_id: b"sess-1".to_vec(),
+                agent_pid: 42,
+                mux_kind: b"tmux".to_vec(),
+                window_ref: b"@1".to_vec(),
+                pane_ref: b"%2".to_vec(),
+                agent_choice_json: b"{\"agent\":{\"software\":\"codex\",\"version\":\"latest\"},\"model\":\"gpt-test\"}"
+                    .to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::RegisterExternalSession(
+            RegisterExternalSessionResponse {
+                request_id: 555,
+                error: Vec::new(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::RegisterExternalSession(
+            RegisterExternalSessionResponse {
+                request_id: 556,
+                error: b"agent_pid is zero".to_vec(),
+            },
+        ))
+        .await;
     }
 
     #[tokio::test]

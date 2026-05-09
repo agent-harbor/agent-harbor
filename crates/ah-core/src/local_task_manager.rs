@@ -12,8 +12,8 @@
 
 use crate::db::DatabaseManager;
 use crate::task_manager::{
-    PlanEntry, PlanEntryStatus, SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams,
-    TaskLaunchResult, TaskManager, TaskStopResult,
+    PlanEntry, PlanEntryStatus, PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand,
+    TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
 use crate::task_manager_ipc::{BoxedIpcStream, IpcListener as TaskManagerListener};
 use crate::task_manager_wire::{TaskManagerMessage, socket_dir};
@@ -1537,6 +1537,25 @@ pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
     snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
     /// Active COW workspaces keyed by session ID, for cleanup on keep/cancel.
     arena_workspaces: Arc<Mutex<HashMap<String, ah_fs_snapshots_traits::PreparedWorkspace>>>,
+    /// Sessions registered via [`register_external_session`] (M13c headless mode).
+    /// The TUI calls this after spawning the agent in its own multiplexer pane;
+    /// the daemon's task manager records the metadata here so the session
+    /// shows up in `get_initial_tasks` and the M8 tray feed even though the
+    /// daemon never spawned the agent itself.
+    external_sessions: Arc<Mutex<HashMap<String, ExternalSessionRecord>>>,
+}
+
+/// Bookkeeping for a session that was spawned externally (typically by
+/// the TUI) and registered with this task manager so it can be tracked.
+#[derive(Clone, Debug)]
+pub struct ExternalSessionRecord {
+    pub session_id: String,
+    pub agent_pid: u32,
+    pub mux_kind: String,
+    pub window_ref: String,
+    pub pane_ref: String,
+    pub agent_choice: AgentChoice,
+    pub registered_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl<M> GenericLocalTaskManager<M>
@@ -1702,6 +1721,7 @@ where
         let accept_loop_handle = Arc::new(Mutex::new(None));
         let shared_tasks_window = Arc::new(Mutex::new(None));
         let arena_workspaces = Arc::new(Mutex::new(HashMap::new()));
+        let external_sessions = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             agent_executor,
             db_manager,
@@ -1718,12 +1738,291 @@ where
             accept_loop_handle,
             snapshot_provider,
             arena_workspaces,
+            external_sessions,
         })
     }
 
     /// Get a clone of the database manager
     pub fn db_manager(&self) -> DatabaseManager {
         self.db_manager.clone()
+    }
+
+    /// Resolve the starting directory for a task launch.
+    ///
+    /// Uses the repository path from the starting point if non-empty, else
+    /// the process cwd. Mirrors what the head of `launch_task` used to do
+    /// inline; extracted so `prepare_session` and `launch_task` share the
+    /// resolution logic.
+    fn resolve_starting_dir(params: &TaskLaunchParams) -> std::path::PathBuf {
+        let repo_path = params.repository();
+        let process_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+        if repo_path.is_empty() {
+            process_cwd
+        } else {
+            std::path::PathBuf::from(repo_path)
+        }
+    }
+
+    /// Run `ah agent workspace prepare` for the given launch params,
+    /// returning the resolved working directory and parsed output.
+    ///
+    /// In `InPlace` mode this returns `(starting_dir.clone(), None)`
+    /// without invoking the prepare command.
+    ///
+    /// Errors are returned as `String` so callers (both `prepare_session`
+    /// and `launch_task`) can surface them through their respective
+    /// result types.
+    fn prepare_workspace_inner(
+        params: &TaskLaunchParams,
+        starting_dir: &std::path::Path,
+    ) -> Result<(std::path::PathBuf, Option<WorkspacePrepareOutput>), String> {
+        if *params.working_copy_mode() == crate::WorkingCopyMode::InPlace {
+            tracing::info!("Using in-place mode, no workspace isolation");
+            return Ok((starting_dir.to_path_buf(), None));
+        }
+
+        tracing::info!("Preparing isolated workspace using ah workspace prepare command");
+
+        let ah_path = crate::agent_executor::ah_full_path()
+            .map_err(|e| format!("Failed to get ah path: {}", e))?;
+
+        let working_copy_arg = match params.working_copy_mode() {
+            crate::WorkingCopyMode::Isolated => "isolated",
+            crate::WorkingCopyMode::CowOverlay => "cow-overlay",
+            crate::WorkingCopyMode::Worktree => "worktree",
+            crate::WorkingCopyMode::InPlace => "in-place",
+        };
+
+        let mut cmd_args = vec![
+            ah_path.clone(),
+            "agent".to_string(),
+            "workspace".to_string(),
+            "prepare".to_string(),
+            "--json".to_string(),
+            "--working-copy".to_string(),
+            working_copy_arg.to_string(),
+            "--cwd".to_string(),
+            starting_dir.to_string_lossy().to_string(),
+        ];
+
+        if let Some(fs_snapshots) = params.fs_snapshots() {
+            let trimmed = fs_snapshots.trim();
+            if !trimmed.is_empty() && trimmed != "disable" {
+                tracing::debug!("Adding --fs-snapshots flag with value: {}", trimmed);
+                cmd_args.push("--fs-snapshots".to_string());
+                cmd_args.push(trimmed.to_string());
+            } else {
+                tracing::debug!(
+                    "Skipping --fs-snapshots flag (value is '{}', which means auto-detect)",
+                    fs_snapshots
+                );
+            }
+        }
+
+        let task_id = params.task_id();
+        if !task_id.is_empty() {
+            cmd_args.push("--task-id".to_string());
+            cmd_args.push(task_id.to_string());
+            tracing::debug!(
+                task_id = %task_id,
+                "Passing task ID for branch creation in prepared workspace"
+            );
+        }
+
+        let branch = params.branch();
+        if !branch.is_empty() {
+            cmd_args.push("--base-branch".to_string());
+            cmd_args.push(branch.to_string());
+            tracing::debug!(
+                base_branch = %branch,
+                "Passing base branch for task branch creation"
+            );
+        }
+
+        tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
+
+        let output = std::process::Command::new(&cmd_args[0])
+            .args(&cmd_args[1..])
+            .output()
+            .map_err(|e| format!("Failed to execute workspace prepare command: {}", e))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("Workspace preparation failed: {}", stderr));
+        }
+
+        let stdout = String::from_utf8(output.stdout.clone())
+            .map_err(|e| format!("Failed to parse workspace prepare output as UTF-8: {}", e))?;
+
+        let workspace_output: WorkspacePrepareOutput =
+            serde_json::from_str(&stdout).map_err(|e| {
+                format!(
+                    "Failed to parse workspace prepare JSON output: {}. Output was: {}",
+                    e,
+                    stdout.trim()
+                )
+            })?;
+
+        tracing::info!(
+            "Prepared isolated workspace at: {} (mode: {}, provider: {}{})",
+            workspace_output.exec_path.display(),
+            workspace_output.working_copy,
+            workspace_output.provider,
+            workspace_output
+                .task_branch
+                .as_ref()
+                .map(|b| format!(", task_branch: {}", b))
+                .unwrap_or_default()
+        );
+
+        let exec_path = workspace_output.exec_path.clone();
+        Ok((exec_path, Some(workspace_output)))
+    }
+
+    /// Build the curated environment vector to pass to a multiplexer pane
+    /// (or to a `PreparedSession`). Mirrors the env-collection code that
+    /// used to live inline in `launch_task` so both code paths share it.
+    fn build_pane_env_vars() -> Vec<(String, String)> {
+        let mut env_vars: Vec<(String, String)> = Vec::new();
+        let mut env_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_env = |key: &str, value: String| {
+            let value = value.trim().to_string();
+            if value.is_empty() {
+                return;
+            }
+            if env_seen.insert(key.to_string()) {
+                env_vars.push((key.to_string(), value));
+            }
+        };
+
+        if let Ok(path) = std::env::var("PATH") {
+            push_env("PATH", prefer_user_bin_dirs_in_path(&path));
+        }
+
+        let tmux_client_termname = || -> Option<String> {
+            std::env::var_os("TMUX")?;
+            let output = std::process::Command::new("tmux")
+                .args(["display-message", "-p", "#{client_termname}"])
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let termname = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if termname.is_empty() {
+                None
+            } else {
+                Some(termname)
+            }
+        };
+
+        let colorterm_to_inject = std::env::var("COLORTERM").ok().and_then(|val| {
+            let trimmed = val.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        let colorterm_to_inject = colorterm_to_inject.or_else(|| {
+            let termname = tmux_client_termname().or_else(|| std::env::var("TERM").ok())?;
+            let termname = termname.trim();
+            if termname.is_empty() {
+                return None;
+            }
+            let term_lower = termname.to_ascii_lowercase();
+            let likely_truecolor = term_lower.contains("xterm")
+                || term_lower.contains("tmux")
+                || term_lower.contains("screen")
+                || term_lower.contains("kitty")
+                || term_lower.contains("wezterm")
+                || term_lower.contains("ghostty")
+                || term_lower.contains("alacritty")
+                || term_lower.contains("foot");
+            likely_truecolor.then_some("truecolor".to_string())
+        });
+        if let Some(colorterm) = colorterm_to_inject {
+            push_env("COLORTERM", colorterm);
+        }
+
+        if let Some(real_home) = crate::user_home::resolve_real_user_home() {
+            push_env("HOME", real_home.to_string_lossy().to_string());
+        } else if let Ok(env_home) = std::env::var("HOME") {
+            push_env("HOME", env_home);
+        }
+
+        for key in [
+            "USER",
+            "LOGNAME",
+            "SHELL",
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_STATE_HOME",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "DISPLAY",
+            "WAYLAND_DISPLAY",
+            "XAUTHORITY",
+            "XDG_CURRENT_DESKTOP",
+            "BROWSER",
+            "SSH_AUTH_SOCK",
+            "SSH_AGENT_PID",
+            "SSH_ASKPASS",
+            "GIT_ASKPASS",
+            "GIT_SSH_COMMAND",
+            "GH_TOKEN",
+            "GITHUB_TOKEN",
+            "OPENAI_API_KEY",
+            "OPENAI_API_BASE",
+            "OPENAI_BASE_URL",
+            "OPENAI_ORG_ID",
+            "OPENAI_PROJECT",
+            "AZURE_OPENAI_API_KEY",
+            "AZURE_OPENAI_ENDPOINT",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "NO_PROXY",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                push_env(key, value);
+            }
+        }
+
+        for (key, value) in std::env::vars() {
+            if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
+                push_env(&key, value);
+            }
+        }
+
+        env_vars
+    }
+
+    /// Allocate broadcast + watch channels for a session id and ensure the
+    /// shared task-manager socket listener is up. Mirrors the per-session
+    /// bookkeeping `launch_task` does for recording sessions.
+    async fn ensure_session_channels(&self, session_id: &str) -> anyhow::Result<()> {
+        self.ensure_shared_listener().await?;
+
+        {
+            let mut event_senders = self.event_senders.lock().unwrap();
+            if !event_senders.contains_key(session_id) {
+                let (tx, _rx) = broadcast::channel(1000);
+                event_senders.insert(session_id.to_string(), tx);
+            }
+        }
+
+        {
+            let mut watchers = self.status_watchers.lock().unwrap();
+            if !watchers.contains_key(session_id) {
+                let (watch_tx, _) = tokio::sync::watch::channel(TaskState::Running);
+                watchers.insert(session_id.to_string(), watch_tx);
+            }
+        }
+
+        Ok(())
     }
 
     /// Ensure the shared listener is created and the accept loop is running
@@ -2461,6 +2760,151 @@ where
         self.agent_executor.set_mcp_config_path(mcp_config_path);
     }
 
+    /// Prepare a single session for launch without spawning anything.
+    ///
+    /// This is the M13c "prepare" half of the prepare/register split. The
+    /// caller (the TUI in M13c) is responsible for actually creating the
+    /// multiplexer pane and spawning the agent process with the returned
+    /// argv + env, then calling [`register_external_session`] to hand
+    /// tracking back to this task manager.
+    ///
+    /// In Pass A only the **single-session** case is supported here
+    /// (one model entry with `count == 1`); the legacy multi-instance/
+    /// arena flow continues to live in [`launch_task`] until Pass B/D
+    /// migrates it.
+    async fn prepare_session(&self, params: TaskLaunchParams) -> Result<PreparedSession, String> {
+        // Only the simple single-session shape is supported in Pass A.
+        // Arena (multi-model, multi-instance) launches still go through
+        // launch_task. This keeps the surface area minimal while still
+        // covering the M13c TUI flow which only ever launches one
+        // session via the prepare/register split.
+        let total_sessions: usize = params.models().iter().map(|m| m.count).sum();
+        if total_sessions != 1 {
+            return Err(format!(
+                "prepare_session only supports single-session launches in Pass A; got {} session(s)",
+                total_sessions
+            ));
+        }
+
+        let model = params
+            .models()
+            .first()
+            .ok_or_else(|| "TaskLaunchParams.models is empty".to_string())?;
+
+        let starting_dir = Self::resolve_starting_dir(&params);
+        tracing::info!(
+            session_id = params.task_id(),
+            starting_dir = %starting_dir.display(),
+            "prepare_session: resolving workspace"
+        );
+
+        let (working_dir, workspace_prepare_output) =
+            Self::prepare_workspace_inner(&params, &starting_dir)?;
+
+        let snapshot_id = match params.starting_point() {
+            crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
+                Some(snapshot_id.clone())
+            }
+            _ => None,
+        };
+
+        let session_id = params.task_id().to_string();
+
+        let task_manager_socket_path = if params.record() {
+            Some(self.task_manager_socket_path.to_string_lossy().to_string())
+        } else {
+            None
+        };
+
+        let agent_cmd_args = self
+            .agent_executor
+            .get_agent_command_with_options(
+                &params,
+                model,
+                crate::agent_executor::AgentCommandContext {
+                    session_id: &session_id,
+                    cwd: Some(&working_dir),
+                    snapshot_id: snapshot_id.clone(),
+                    task_manager_socket_path: task_manager_socket_path.as_deref(),
+                    session_socket_path: None,
+                },
+            )
+            .map_err(|e| format!("Failed to generate agent command: {}", e))?;
+
+        let agent_argv: Vec<std::ffi::OsString> =
+            agent_cmd_args.into_iter().map(std::ffi::OsString::from).collect();
+
+        let env = Self::build_pane_env_vars();
+
+        let workspace_path = workspace_prepare_output.as_ref().map(|w| w.exec_path.clone());
+
+        Ok(PreparedSession {
+            session_id,
+            recorder_socket_path: self.task_manager_socket_path.clone(),
+            agent_argv,
+            env,
+            working_dir,
+            workspace_path,
+        })
+    }
+
+    /// Register a session that the caller already spawned (typically the
+    /// TUI's multiplexer driver). This sets up the broadcast/watch
+    /// channels and ensures the shared task-manager socket listener is
+    /// running so the recorder embedded in the agent can connect back.
+    async fn register_external_session(
+        &self,
+        session_id: String,
+        agent_pid: u32,
+        mux_kind: String,
+        window_ref: String,
+        pane_ref: String,
+        agent_choice: AgentChoice,
+    ) -> Result<(), String> {
+        tracing::info!(
+            session_id = %session_id,
+            agent_pid,
+            mux_kind = %mux_kind,
+            window_ref = %window_ref,
+            pane_ref = %pane_ref,
+            "register_external_session"
+        );
+
+        self.ensure_session_channels(&session_id).await.map_err(|e| {
+            format!(
+                "Failed to set up session channels for {}: {}",
+                session_id, e
+            )
+        })?;
+
+        let record = ExternalSessionRecord {
+            session_id: session_id.clone(),
+            agent_pid,
+            mux_kind,
+            window_ref,
+            pane_ref,
+            agent_choice,
+            registered_at: chrono::Utc::now(),
+        };
+
+        {
+            let mut external = self.external_sessions.lock().unwrap();
+            external.insert(session_id.clone(), record);
+        }
+
+        // Emit a Status event so subscribers get an immediate signal.
+        // Mirrors the implicit "Running" state launch_task installs in
+        // the watch channel by way of `ensure_session_channels`.
+        if let Some(sender) = self.event_senders.lock().unwrap().get(&session_id).cloned() {
+            let _ = sender.send(SessionEvent::Status {
+                status: TaskState::Running,
+                ts: chrono::Utc::now(),
+            });
+        }
+
+        Ok(())
+    }
+
     async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
         tracing::info!(
             "Starting task launch for description: {} with {} model(s)",
@@ -2485,29 +2929,7 @@ where
         // Use the repository path from the starting point if available.
         // This allows tasks to be launched in a different repository than where the TUI was started.
         // For FilesystemSnapshot or when no repository is specified, fall back to the process cwd.
-        let starting_dir = {
-            let repo_path = params.repository();
-            let process_cwd =
-                std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-
-            if repo_path.is_empty() {
-                tracing::debug!(
-                    "No repository path in starting point, using process cwd: {}",
-                    process_cwd.display()
-                );
-                process_cwd
-            } else {
-                let repo_dir = std::path::PathBuf::from(repo_path);
-                if repo_dir != process_cwd {
-                    tracing::info!(
-                        "Task will execute in selected repository '{}' (different from TUI start directory '{}')",
-                        repo_dir.display(),
-                        process_cwd.display()
-                    );
-                }
-                repo_dir
-            }
-        };
+        let starting_dir = Self::resolve_starting_dir(&params);
         // Alias for HEAD-originated code paths (arena snapshot, session cwd, etc.)
         let current_dir = starting_dir.clone();
 
@@ -2518,142 +2940,11 @@ where
         );
 
         // Prepare isolated workspace if not in-place mode
-        let (working_dir, workspace_prepare_output) = if *params.working_copy_mode()
-            != crate::WorkingCopyMode::InPlace
-        {
-            tracing::info!("Preparing isolated workspace using ah workspace prepare command");
-
-            // Get the full path to the ah binary
-            let ah_path = match crate::agent_executor::ah_full_path() {
-                Ok(path) => path,
-                Err(e) => {
-                    return TaskLaunchResult::Failure {
-                        error: format!("Failed to get ah path: {}", e),
-                    };
-                }
+        let (working_dir, workspace_prepare_output) =
+            match Self::prepare_workspace_inner(&params, &starting_dir) {
+                Ok(v) => v,
+                Err(error) => return TaskLaunchResult::Failure { error },
             };
-
-            // Construct the workspace prepare command with --json flag for machine-readable output
-            let working_copy_arg = match params.working_copy_mode() {
-                crate::WorkingCopyMode::Isolated => "isolated",
-                crate::WorkingCopyMode::CowOverlay => "cow-overlay",
-                crate::WorkingCopyMode::Worktree => "worktree",
-                crate::WorkingCopyMode::InPlace => "in-place",
-            };
-
-            let mut cmd_args = vec![
-                ah_path.clone(),
-                "agent".to_string(),
-                "workspace".to_string(),
-                "prepare".to_string(),
-                "--json".to_string(),
-                "--working-copy".to_string(),
-                working_copy_arg.to_string(),
-                "--cwd".to_string(),
-                starting_dir.to_string_lossy().to_string(),
-            ];
-
-            // Add fs-snapshots parameter if specified
-            // Skip if value is "disable" or empty, as these mean no explicit provider selection
-            if let Some(fs_snapshots) = params.fs_snapshots() {
-                let trimmed = fs_snapshots.trim();
-                if !trimmed.is_empty() && trimmed != "disable" {
-                    tracing::debug!("Adding --fs-snapshots flag with value: {}", trimmed);
-                    cmd_args.push("--fs-snapshots".to_string());
-                    cmd_args.push(trimmed.to_string());
-                } else {
-                    tracing::debug!(
-                        "Skipping --fs-snapshots flag (value is '{}', which means auto-detect)",
-                        fs_snapshots
-                    );
-                }
-            }
-
-            // Add task-id parameter for branch creation
-            // This ensures the agent works on an isolated branch from the start
-            let task_id = params.task_id();
-            if !task_id.is_empty() {
-                cmd_args.push("--task-id".to_string());
-                cmd_args.push(task_id.to_string());
-                tracing::debug!(
-                    task_id = %task_id,
-                    "Passing task ID for branch creation in prepared workspace"
-                );
-            }
-
-            // Add base-branch parameter if a branch is specified in the starting point
-            // This ensures the task branch is created from the user-selected branch,
-            // not whatever branch happens to be checked out in the repository
-            let branch = params.branch();
-            if !branch.is_empty() {
-                cmd_args.push("--base-branch".to_string());
-                cmd_args.push(branch.to_string());
-                tracing::debug!(
-                    base_branch = %branch,
-                    "Passing base branch for task branch creation"
-                );
-            }
-
-            tracing::debug!("Executing workspace prepare command: {:?}", cmd_args);
-
-            // Execute the workspace prepare command and capture output
-            let output =
-                match std::process::Command::new(&cmd_args[0]).args(&cmd_args[1..]).output() {
-                    Ok(output) => output,
-                    Err(e) => {
-                        return TaskLaunchResult::Failure {
-                            error: format!("Failed to execute workspace prepare command: {}", e),
-                        };
-                    }
-                };
-
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return TaskLaunchResult::Failure {
-                    error: format!("Workspace preparation failed: {}", stderr),
-                };
-            }
-
-            // Parse the JSON output to extract the workspace path
-            let stdout = match String::from_utf8(output.stdout.clone()) {
-                Ok(s) => s,
-                Err(e) => {
-                    return TaskLaunchResult::Failure {
-                        error: format!("Failed to parse workspace prepare output as UTF-8: {}", e),
-                    };
-                }
-            };
-
-            let workspace_output: WorkspacePrepareOutput = match serde_json::from_str(&stdout) {
-                Ok(output) => output,
-                Err(e) => {
-                    return TaskLaunchResult::Failure {
-                        error: format!(
-                            "Failed to parse workspace prepare JSON output: {}. Output was: {}",
-                            e,
-                            stdout.trim()
-                        ),
-                    };
-                }
-            };
-
-            tracing::info!(
-                "Prepared isolated workspace at: {} (mode: {}, provider: {}{})",
-                workspace_output.exec_path.display(),
-                workspace_output.working_copy,
-                workspace_output.provider,
-                workspace_output
-                    .task_branch
-                    .as_ref()
-                    .map(|b| format!(", task_branch: {}", b))
-                    .unwrap_or_default()
-            );
-            let exec_path = workspace_output.exec_path.clone();
-            (exec_path, Some(workspace_output))
-        } else {
-            tracing::info!("Using in-place mode, no workspace isolation");
-            (starting_dir.clone(), None)
-        };
 
         // Store the working directory for later use (e.g., copy button in TUI)
         let working_dir_for_task = working_dir.clone();
@@ -2932,153 +3223,11 @@ where
         let mut window_id: Option<String> = None;
         let mut split_source: Option<String> = None;
 
-        // Capture current PATH to inject into tmux panes so agent binaries can be found.
-        // This is critical when the TUI runs inside a nix-shell or direnv that adds
-        // agent binaries (codex, claude, etc.) to PATH - tmux panes don't inherit
-        // these by default.
-        //
-        // Also propagate a curated set of environment variables that agents commonly rely on
-        // (API keys, SSH agent socket, etc.). tmux servers may outlive the shell that set these
-        // variables, so new panes might miss them unless we inject them explicitly.
-        //
-        // Also propagate COLORTERM (or provide a best-effort fallback) to preserve truecolor
-        // detection in agent CLIs.
-        let mut env_vars: Vec<(String, String)> = Vec::new();
-        let mut env_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut push_env = |key: &str, value: String| {
-            let value = value.trim().to_string();
-            if value.is_empty() {
-                return;
-            }
-            if env_seen.insert(key.to_string()) {
-                env_vars.push((key.to_string(), value));
-            }
-        };
-
-        if let Ok(path) = std::env::var("PATH") {
-            // Prefer user-local installs (e.g. ~/.local/bin) ahead of nix-shell PATH entries so
-            // wrappers like `codex-acp` resolve the expected `codex` binary.
-            push_env("PATH", prefer_user_bin_dirs_in_path(&path));
-        }
-        let tmux_client_termname = || -> Option<String> {
-            std::env::var_os("TMUX")?;
-            let output = std::process::Command::new("tmux")
-                .args(["display-message", "-p", "#{client_termname}"])
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            let termname = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if termname.is_empty() {
-                None
-            } else {
-                Some(termname)
-            }
-        };
-
-        let colorterm_to_inject = std::env::var("COLORTERM").ok().and_then(|val| {
-            let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        });
-        let colorterm_to_inject = colorterm_to_inject.or_else(|| {
-            let termname = tmux_client_termname().or_else(|| std::env::var("TERM").ok())?;
-            let termname = termname.trim();
-            if termname.is_empty() {
-                return None;
-            }
-            let term_lower = termname.to_ascii_lowercase();
-            let likely_truecolor = term_lower.contains("xterm")
-                || term_lower.contains("tmux")
-                || term_lower.contains("screen")
-                || term_lower.contains("kitty")
-                || term_lower.contains("wezterm")
-                || term_lower.contains("ghostty")
-                || term_lower.contains("alacritty")
-                || term_lower.contains("foot");
-            likely_truecolor.then_some("truecolor".to_string())
-        });
-        if let Some(colorterm) = colorterm_to_inject {
-            push_env("COLORTERM", colorterm);
-        }
-
-        // Agent Harbor & agent credentials / runtime environment.
-        //
-        // These are intentionally explicit to avoid passing the entire environment through to tmux,
-        // but still cover common agent CLIs and auth flows.
-
-        // Resolve the real user HOME from the OS passwd database, not from $HOME.
-        // When Agent Harbor is launched inside a sandboxed environment (e.g., Claude Code
-        // sets HOME to its agent sandbox), $HOME points to the sandbox directory rather
-        // than the real OS user home. Forwarding the real home ensures agent CLIs can
-        // find their stored credentials and that build_home_dir() in start.rs creates
-        // agent homes under the correct ~/.agent-harbor/.
-        if let Some(real_home) = crate::user_home::resolve_real_user_home() {
-            push_env("HOME", real_home.to_string_lossy().to_string());
-        } else if let Ok(env_home) = std::env::var("HOME") {
-            // Fall back to $HOME if passwd lookup fails entirely.
-            push_env("HOME", env_home);
-        }
-
-        for key in [
-            // User/session identity and config roots (required for agent CLIs that store login
-            // state under HOME/XDG directories, e.g. Claude Code).
-            "USER",
-            "LOGNAME",
-            "SHELL",
-            "XDG_CONFIG_HOME",
-            "XDG_CACHE_HOME",
-            "XDG_DATA_HOME",
-            "XDG_STATE_HOME",
-            "XDG_RUNTIME_DIR",
-            // Desktop/keyring context for OAuth-backed CLI logins.
-            "DBUS_SESSION_BUS_ADDRESS",
-            "DISPLAY",
-            "WAYLAND_DISPLAY",
-            "XAUTHORITY",
-            "XDG_CURRENT_DESKTOP",
-            "BROWSER",
-            // SSH auth forwarding for git operations.
-            "SSH_AUTH_SOCK",
-            "SSH_AGENT_PID",
-            "SSH_ASKPASS",
-            "GIT_ASKPASS",
-            "GIT_SSH_COMMAND",
-            // Common GitHub auth variables.
-            "GH_TOKEN",
-            "GITHUB_TOKEN",
-            // OpenAI/Codex auth variables (common names).
-            "OPENAI_API_KEY",
-            "OPENAI_API_BASE",
-            "OPENAI_BASE_URL",
-            "OPENAI_ORG_ID",
-            "OPENAI_PROJECT",
-            // Azure OpenAI.
-            "AZURE_OPENAI_API_KEY",
-            "AZURE_OPENAI_ENDPOINT",
-            // Anthropic/Claude auth variables.
-            "ANTHROPIC_API_KEY",
-            "ANTHROPIC_BASE_URL",
-            // Proxy settings (some environments require these for network egress).
-            "HTTP_PROXY",
-            "HTTPS_PROXY",
-            "NO_PROXY",
-        ] {
-            if let Ok(value) = std::env::var(key) {
-                push_env(key, value);
-            }
-        }
-
-        // Propagate all AH_* variables (Agent Harbor configuration), including ACP helper vars.
-        for (key, value) in std::env::vars() {
-            if key.starts_with("AH_") || key.starts_with("CLAUDE_") || key.starts_with("CODEX_") {
-                push_env(&key, value);
-            }
-        }
+        // Capture current PATH to inject into tmux panes so agent binaries can be found,
+        // along with credentials, SSH/Git auth, COLORTERM, and AH_* configuration.
+        // The full curation lives in `build_pane_env_vars` so `prepare_session` and
+        // `launch_task` share the same set.
+        let env_vars = Self::build_pane_env_vars();
         let env_vars = if env_vars.is_empty() {
             None
         } else {
@@ -3625,6 +3774,27 @@ where
     }
 
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+        // Surface any externally registered sessions (M13c headless mode)
+        // as TaskExecution entries so the dashboard sees them even though
+        // this task manager never spawned them itself.
+        let external_executions: Vec<TaskExecution> = {
+            let external = self.external_sessions.lock().unwrap();
+            external
+                .values()
+                .map(|rec| TaskExecution {
+                    id: rec.session_id.clone(),
+                    repository: String::new(),
+                    branch: String::new(),
+                    agents: vec![rec.agent_choice.clone()],
+                    state: TaskState::Running,
+                    timestamp: rec.registered_at.to_rfc3339(),
+                    activity: Vec::new(),
+                    delivery_status: Vec::new(),
+                    working_dir: None,
+                })
+                .collect()
+        };
+
         // Get draft tasks from the database
         match self.db_manager.list_drafts().await {
             Ok(draft_records) => {
@@ -3650,12 +3820,11 @@ where
                     })
                     .collect();
 
-                // For completed tasks, return empty for now (could be extended to get from database)
-                (draft_tasks, Vec::<TaskExecution>::new())
+                (draft_tasks, external_executions)
             }
             Err(e) => {
                 tracing::warn!("Failed to list drafts: {}", e);
-                (Vec::new(), Vec::new())
+                (Vec::new(), external_executions)
             }
         }
     }
@@ -8436,5 +8605,220 @@ mod tests {
             change_result.is_err(),
             "no more changes should be pending after reading latest"
         );
+    }
+
+    /// M13c N3a: `prepare_session` returns a `PreparedSession` with the
+    /// session id, recorder socket path, agent argv, env, and working
+    /// directory populated. Uses InPlace mode so we don't shell out to
+    /// `ah agent workspace prepare`.
+    #[tokio::test]
+    async fn prepare_session_returns_populated_prepared_session() {
+        use crate::task_manager::StartingPoint;
+        use ah_domain_types::AgentSoftwareBuild;
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux,
+            None,
+        )
+        .await
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(starting_point)
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("prepare_session unit test".to_string())
+            .agents(vec![AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software: AgentSoftware::Codex,
+                    version: "latest".to_string(),
+                },
+                model: "gpt-test".to_string(),
+                count: 1,
+                settings: std::collections::HashMap::new(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+            }])
+            .agent_type(AgentSoftware::Codex)
+            .split_mode(ah_mux_core::SplitMode::None)
+            .focus(false)
+            .record(true)
+            .task_id("prepare-session-test".to_string())
+            .build()
+            .expect("build params");
+
+        let prepared = manager
+            .prepare_session(params)
+            .await
+            .expect("prepare_session should succeed for single-session InPlace launch");
+
+        assert_eq!(prepared.session_id, "prepare-session-test");
+        // The recorder socket path is allocated by the constructor; just
+        // assert it's the same one the manager reports.
+        assert_eq!(
+            prepared.recorder_socket_path,
+            manager.task_manager_socket_path
+        );
+        assert!(
+            !prepared.agent_argv.is_empty(),
+            "agent_argv must be non-empty (binary + args)"
+        );
+        assert!(
+            prepared.env.iter().any(|(k, _)| k == "PATH"),
+            "expected PATH to be in the prepared env vars"
+        );
+        // InPlace launches reuse the starting dir as the working dir and
+        // do not produce a workspace_path.
+        assert_eq!(prepared.working_dir, cwd);
+        assert!(prepared.workspace_path.is_none());
+    }
+
+    /// M13c N3a: `prepare_session` rejects multi-session params in Pass A.
+    #[tokio::test]
+    async fn prepare_session_rejects_multi_session() {
+        use crate::task_manager::StartingPoint;
+        use ah_domain_types::AgentSoftwareBuild;
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux,
+            None,
+        )
+        .await
+        .expect("create local task manager");
+
+        let cwd = std::env::current_dir().expect("current_dir");
+        let starting_point = StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        };
+
+        let multi_choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-test".to_string(),
+            count: 2,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+        let params = crate::task_manager::TaskLaunchParams::builder()
+            .starting_point(starting_point)
+            .working_copy_mode(crate::WorkingCopyMode::InPlace)
+            .description("multi-session prepare".to_string())
+            .agents(vec![multi_choice])
+            .agent_type(AgentSoftware::Codex)
+            .split_mode(ah_mux_core::SplitMode::None)
+            .focus(false)
+            .record(false)
+            .task_id("multi-session".to_string())
+            .build()
+            .expect("build params");
+
+        let err = manager
+            .prepare_session(params)
+            .await
+            .expect_err("multi-session prepare_session should be rejected");
+        assert!(
+            err.contains("single-session"),
+            "expected single-session rejection, got: {err}"
+        );
+    }
+
+    /// M13c N3a: `register_external_session` records the session in the
+    /// task manager's internal state so it shows up in `get_initial_tasks`
+    /// and event subscribers see a Status::Running event.
+    #[tokio::test]
+    async fn register_external_session_records_session_visible_in_initial_tasks() {
+        use ah_domain_types::AgentSoftwareBuild;
+
+        let manager = super::GenericLocalTaskManager::new(
+            crate::AgentExecutionConfig {
+                config_file: None,
+                mcp_config_path: None,
+                recording_disabled: false,
+            },
+            NoopMux,
+            None,
+        )
+        .await
+        .expect("create local task manager");
+
+        let agent_choice = AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-test".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        };
+
+        let session_id = "ext-session-1".to_string();
+
+        // Subscribe BEFORE registering so we can observe the Running event
+        // emitted by register_external_session.
+        manager
+            .ensure_session_channels(&session_id)
+            .await
+            .expect("ensure session channels for subscription");
+        let mut rx = manager.task_events_receiver(&session_id);
+
+        manager
+            .register_external_session(
+                session_id.clone(),
+                12345,
+                "tmux".to_string(),
+                "@1".to_string(),
+                "%2".to_string(),
+                agent_choice.clone(),
+            )
+            .await
+            .expect("register_external_session should succeed");
+
+        // Status::Running event should arrive on the broadcast channel.
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv())
+            .await
+            .expect("status event timeout")
+            .expect("status event recv error");
+        match event {
+            SessionEvent::Status { status, .. } => {
+                assert_eq!(status, TaskState::Running);
+            }
+            other => panic!("expected Status event, got {other:?}"),
+        }
+
+        // get_initial_tasks should now surface the registered session as a
+        // TaskExecution.
+        let (_drafts, executions) = manager.get_initial_tasks().await;
+        let found = executions.iter().find(|e| e.id == session_id);
+        let exec = found.expect("registered session must be visible in get_initial_tasks");
+        assert_eq!(exec.state, TaskState::Running);
+        assert_eq!(exec.agents.len(), 1);
+        assert_eq!(exec.agents[0].model, agent_choice.model);
+
+        // task_status_watcher must report Running too.
+        let watcher = manager
+            .task_status_watcher(&session_id)
+            .expect("status watcher must exist after register_external_session");
+        assert_eq!(*watcher.borrow(), TaskState::Running);
     }
 }

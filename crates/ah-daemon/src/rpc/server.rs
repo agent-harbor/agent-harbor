@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     ClearTaskResponse, ControlRequest, ControlResponse, GetInitialTasksResponse,
-    LaunchTaskResponse, SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse,
-    SubscribeAckResponse, TaskEventPush,
+    LaunchTaskResponse, RegisterExternalSessionResponse, SaveDraftResponse,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
 };
 use ah_core::task_manager::{
     SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
@@ -299,6 +299,46 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     }
                 }
             });
+        }
+        ControlRequest::RegisterExternalSession(r) => {
+            let id = r.request_id;
+            let session_id = String::from_utf8_lossy(&r.session_id).to_string();
+            let mux_kind = String::from_utf8_lossy(&r.mux_kind).to_string();
+            let window_ref = String::from_utf8_lossy(&r.window_ref).to_string();
+            let pane_ref = String::from_utf8_lossy(&r.pane_ref).to_string();
+            let agent_choice: AgentChoice = match serde_json::from_slice(&r.agent_choice_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode AgentChoice: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let result = tm
+                .register_external_session(
+                    session_id,
+                    r.agent_pid,
+                    mux_kind,
+                    window_ref,
+                    pane_ref,
+                    agent_choice,
+                )
+                .await;
+            let error_bytes = match result {
+                Ok(()) => Vec::new(),
+                Err(e) => e.into_bytes(),
+            };
+            send(
+                &writer,
+                ControlResponse::RegisterExternalSession(RegisterExternalSessionResponse {
+                    request_id: id,
+                    error: error_bytes,
+                }),
+            )
+            .await;
         }
     }
 }

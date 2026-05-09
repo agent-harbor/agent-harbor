@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     ClearTaskRequest, ControlRequest, ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED,
-    GetInitialTasksRequest, LaunchTaskRequest, SaveDraftRequest, SetMcpConfigPathRequest,
-    StopTaskRequest, SubscribeTaskEventsRequest,
+    GetInitialTasksRequest, LaunchTaskRequest, RegisterExternalSessionRequest, SaveDraftRequest,
+    SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
     SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
@@ -166,6 +166,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::SubscribeTaskEventsAck(r) => r.request_id,
                 ControlResponse::Pong(id) => *id,
                 ControlResponse::Error(e) => e.request_id,
+                ControlResponse::RegisterExternalSession(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -442,9 +443,53 @@ impl TaskManager for RpcTaskManager {
         Vec::new()
     }
 
-    // task_status_watcher and cleanup_arena_workspace fall back to trait
-    // defaults: `None` and `Ok(())` respectively. Per M4 D2 these must not
-    // panic; the defaults are sufficient.
+    async fn register_external_session(
+        &self,
+        session_id: String,
+        agent_pid: u32,
+        mux_kind: String,
+        window_ref: String,
+        pane_ref: String,
+        agent_choice: AgentChoice,
+    ) -> Result<(), String> {
+        let id = self.alloc_request_id();
+        let agent_choice_json =
+            serde_json::to_vec(&agent_choice).map_err(|e| format!("encode AgentChoice: {e}"))?;
+        let resp = self
+            .send_and_await(ControlRequest::RegisterExternalSession(
+                RegisterExternalSessionRequest {
+                    request_id: id,
+                    session_id: session_id.into_bytes(),
+                    agent_pid,
+                    mux_kind: mux_kind.into_bytes(),
+                    window_ref: window_ref.into_bytes(),
+                    pane_ref: pane_ref.into_bytes(),
+                    agent_choice_json,
+                },
+            ))
+            .await
+            .map_err(|e| format!("RpcTaskManager: transport error: {e}"))?;
+        match resp {
+            ControlResponse::RegisterExternalSession(r) => {
+                if r.error.is_empty() {
+                    Ok(())
+                } else {
+                    Err(String::from_utf8_lossy(&r.error).to_string())
+                }
+            }
+            ControlResponse::Error(e) => Err(format!(
+                "RpcTaskManager: server error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            )),
+            other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
+        }
+    }
+
+    // prepare_session, task_status_watcher, and cleanup_arena_workspace
+    // fall back to trait defaults. prepare_session is intentionally
+    // stubbed in Pass A — Pass C is the natural place to wire it through
+    // the control socket once the TUI's task-launch flow needs it.
     //
     // TODO(M5/M6/M7): wire task_status_watcher and cleanup_arena_workspace
     // through the control socket once the TUI consumers need them remotely.
