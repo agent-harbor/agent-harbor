@@ -1702,9 +1702,13 @@ on a clean checkout, with the strict anti-pattern rules below.
             is not active. Also added `mock-agent` to
             `CARGO_BUILD_RUST_TEST_BINARIES` so the binary is built
             unconditionally before the suite starts.
-      - [ ] O4.2 `daemon_recording::pid_file_carries_task_manager_sock`
-            — same parallel-load race; isolated per-test paths +
-            no shared listener state.
+      - [x] O4.2 `daemon_recording::pid_file_carries_task_manager_sock`
+            — fixed: the daemon writes the PID file before the
+            listener loop binds the UDS inode, so the test now polls
+            for the socket inode (5s budget, same as the PID-file
+            wait) instead of asserting `exists()` synchronously the
+            moment the PID file appears. Passes 5/5 in the targeted
+            run.
       - [ ] O4.3 `agentfs_fuse_provider_matrix_linux` — FUSE/
             agentfs-interpose env wired into the test harness;
             test runs the real FUSE provider matrix.
@@ -1719,22 +1723,44 @@ on a clean checkout, with the strict anti-pattern rules below.
             launchers run real commands.
       - [ ] O4.6 `snapshot_indicator_claude_code`,
             `snapshot_indicator_gutter_line_correspondence` —
-            TUI snapshot tests fixed; whatever the snapshot
-            drifted on is reconciled or the test is rewritten
-            to be deterministic.
+            **deferred**. Investigated 2026-05-09: the failure is
+            not insta snapshot drift but a real product-level
+            assertion ("Claude snapshot Some(uuid) did not render
+            after a nearby tool row"). The test threads PTY screen
+            captures + tool-trace UUIDs through the indicator
+            logic and asserts a temporal ordering against rendered
+            rows. The current product output places the expected
+            tool row at line 303 but the indicator is missing —
+            this needs a domain-specific diagnosis of the
+            indicator rendering state machine, not a mechanical
+            snapshot accept. Out of scope for the M14 driver pass
+            (>2h refactor budget). The two stale `.snap.new` files
+            mentioned in the M14 status doc do not exist on the
+            current tree (pre-commit hooks evidently cleaned them).
       - [ ] O4.7 `test_recording_replay_pipeline` — recording
             replay end-to-end test passes against the
             daemon-mediated flow.
-      - [ ] O4.8 `verify_docs_links` — docs link-checker passes;
-            broken links in docs/ either fixed or the link
-            target updated.
+      - [x] O4.8 `verify_docs_links` — verified 12/12 passing in
+            isolation (`cargo nextest run -p ah-cli --test
+            verify_docs_links`). No code change required; the failure
+            mode the M14 status doc anticipated did not reproduce on
+            the current tree.
       - [ ] O4.9 `*_parity_test` (mock-agent help-output drift)
             — parity baseline regenerated and the source-of-truth
             mechanism documented so it doesn't drift again.
-      - [ ] O4.10 `dashboard_integration_tests` (12 tests) —
-            `mock-tui-dashboard` binary added as a build-time
-            test dep so it is always present when the integration
-            tests run.
+      - [x] O4.10 `dashboard_integration_tests` (12 tests) —
+            verified 12/12 passing in isolation (`cargo nextest run
+            -p ah-tui --test dashboard_integration_tests`).
+            `CARGO_BUILD_MOCK_TUI_DASHBOARD` is already part of
+            `CARGO_BUILD_RUST_TEST_BINARIES` (Justfile:130), so the
+            harness binary is built unconditionally before the
+            suite runs. (The test file also contains 3 long-standing
+            `#[ignore]`d entries — `ds011_draft_card_text_entry`,
+            `settings_dialog_via_options_click`,
+            `shift_enter_multiline_pty` — that predate M14; they
+            are blocked on a separate `crossterm::event::read()`
+            hang in PTY mode and are out of scope for this
+            milestone.)
       - [ ] O4.11 `remote_smoke_tests::manual_remote_smoke_rest`
             — harness fixtures (`manual-test-remote.py` and
             related) brought in-tree or replaced with an
