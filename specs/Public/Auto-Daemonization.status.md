@@ -1019,6 +1019,53 @@ This is a strictly cleaner separation of concerns than the prior
 switch on, because the daemon's TaskManager simply has no
 multiplexer to drive.
 
+**Design decisions resolved before implementation** (recorded so
+sub-agent passes have a stable target):
+
+1. **TaskManager trait surface.** `launch_task` is split into
+   `prepare_session(params) -> PreparedSession` (returns
+   session_id, recorder_socket_path, agent_argv, env, working_dir)
+   and `register_external_session(session_id, agent_pid, mux_kind,
+window_ref, pane_ref, ...)`. The legacy `launch_task` stays for
+   the migration as a default impl that calls `prepare_session` +
+   spawns via the implementation's own multiplexer (so existing
+   direct callers keep working); the in-daemon `LocalTaskManager`
+   returns `Unimplemented` from `launch_task` and only supports the
+   prepare+register pair.
+2. **Workspace preparation.** `prepare_session` calls
+   `prepare_workspace_with_fallback` for now; M13d moves it to a
+   separate `prepare_workspace` daemon RPC. Two distinct methods
+   from day one keeps M13d a small follow-up.
+3. **Multiplexer driver location.** Extend
+   `crates/ah-tui-multiplexer` (which owns `AwMultiplexer`,
+   `LayoutConfig`, `PaneRole`) with a `SessionLauncher` module.
+4. **Test migration.** Tests using `RecordingMux`/`RepeatMux`/etc
+   move to `crates/ah-tui-multiplexer/tests/`. Tests using
+   `NoopMux` stay in `ah-core` with the headless constructor.
+5. **`RpcTaskManager` coverage.** Sub-agent must grep the TUI for
+   every `Arc<dyn TaskManager>` call and add wire variants for
+   anything not in the M4 RPC surface.
+6. **N3f's no-multiplexer-in-daemon check.** After N3b's code move
+   `ah-core` no longer depends on `ah-mux`/`ah-mux-core`/
+   `ah-tui-multiplexer`. N3f codifies this as
+   `tests/no_mux_in_daemon.rs` running `cargo metadata` and
+   asserting the daemon's transitive graph excludes those crates.
+
+**Implementation plan.** M13c is split into four sequential sub-agent
+passes since the whole milestone is too large for one pass:
+
+- **Pass A (N3a)**: introduce `prepare_session` + `register_external_session`
+  on `TaskManager`/`LocalTaskManager`; refactor `launch_task` to use
+  them with a back-compat default. Existing tests pass.
+- **Pass B (N3b)**: move multiplexer code from
+  `local_task_manager.rs::launch_task` into
+  `crates/ah-tui-multiplexer::session_launcher`. Drop
+  `ah-mux`/`ah-mux-core`/`ah-tui-multiplexer` deps from `ah-core`.
+- **Pass C (N3c + N3e)**: `RpcTaskManager` covers the TUI's full
+  surface; TUI swaps to `RpcTaskManager`.
+- **Pass D (N3d + N3f + N3g)**: new launch flow; build-time
+  multiplexer-dep check; M8-tray-feed integration test.
+
 Sub-milestones, in dependency order:
 
 - [ ] N3a **Headless `LocalTaskManager`.** Refactor
