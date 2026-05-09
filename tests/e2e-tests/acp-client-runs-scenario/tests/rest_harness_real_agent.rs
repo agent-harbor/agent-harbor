@@ -17,7 +17,6 @@
 use acp_client_runs_scenario::test_harness::TestHarness;
 use acp_client_runs_scenario::{RestTaskHarnessBuilder, SpawnMode};
 use anyhow::Result;
-use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -178,9 +177,9 @@ async fn test_with_spawn_mode_builder() -> Result<()> {
 #[tokio::test]
 async fn test_mock_agent_real_mode_execution() -> Result<()> {
     init_tracing();
-    skip_if_binary_unavailable!(
-        "mock-agent",
-        "Mock-agent real mode test requires mock-agent binary"
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent required; install via nix develop or comparable"
     );
 
     let temp_dir = TempDir::new()?;
@@ -223,9 +222,9 @@ async fn test_mock_agent_real_mode_execution() -> Result<()> {
 #[tokio::test]
 async fn test_real_agent_file_operations() -> Result<()> {
     init_tracing();
-    skip_if_binary_unavailable!(
-        "mock-agent",
-        "Real agent file operations test requires mock-agent binary"
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent required; install via nix develop or comparable"
     );
 
     let temp_dir = TempDir::new()?;
@@ -269,9 +268,9 @@ async fn test_real_agent_file_operations() -> Result<()> {
 #[tokio::test]
 async fn test_real_agent_timeout_handling() -> Result<()> {
     init_tracing();
-    skip_if_binary_unavailable!(
-        "mock-agent",
-        "Real agent timeout test requires mock-agent binary"
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent required; install via nix develop or comparable"
     );
 
     let temp_dir = TempDir::new()?;
@@ -317,9 +316,9 @@ async fn test_real_agent_timeout_handling() -> Result<()> {
 #[tokio::test]
 async fn test_opencode_real_agent() -> Result<()> {
     init_tracing();
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode real agent test requires opencode-local binary"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
 
     let temp_dir = TempDir::new()?;
@@ -360,9 +359,9 @@ async fn test_opencode_real_agent() -> Result<()> {
 #[tokio::test]
 async fn test_real_agent_multi_turn() -> Result<()> {
     init_tracing();
-    skip_if_binary_unavailable!(
-        "mock-agent",
-        "Real agent multi-turn test requires mock-agent binary"
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent required; install via nix develop or comparable"
     );
 
     let temp_dir = TempDir::new()?;
