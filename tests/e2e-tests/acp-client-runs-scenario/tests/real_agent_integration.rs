@@ -39,7 +39,7 @@ use ah_agents::goose::GooseSessionWriter;
 use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::AgentSessionWriter;
 use anyhow::Result;
-use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
+use ci_skip_tracker::skip_if_path_missing;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -52,6 +52,18 @@ fn init() {
         )
         .with_test_writer()
         .try_init();
+}
+
+/// Assert that an agent binary is available on PATH.
+/// All real-agent binaries (`claude`, `codex-acp`, `goose`,
+/// `opencode-local`) are provided by the project's Nix dev-shell, so the
+/// test must execute and assert when run from `nix develop`.
+fn assert_agent_binary(name: &str) {
+    assert!(
+        which::which(name).is_ok(),
+        "{name} must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
 }
 
 /// Get the path to scenario files.
@@ -84,8 +96,7 @@ async fn e2e_m4_claude_code_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m4_claude_code_real_agent_structural_match");
 
-    // Check if Claude Code is available
-    skip_if_binary_unavailable!("claude", "M4 test requires Claude Code binary");
+    assert_agent_binary("claude");
 
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
@@ -178,8 +189,7 @@ async fn e2e_m6_codex_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m6_codex_real_agent_structural_match");
 
-    // Check if Codex is available
-    skip_if_binary_unavailable!("codex-acp", "M6 test requires Codex binary");
+    assert_agent_binary("codex-acp");
 
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
@@ -265,8 +275,7 @@ async fn e2e_m7_codex_acp_real_agent_event_capture() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m7_codex_acp_real_agent_event_capture");
 
-    // Check if codex-acp is available
-    skip_if_binary_unavailable!("codex-acp", "M7 test requires codex-acp binary");
+    assert_agent_binary("codex-acp");
 
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
@@ -345,8 +354,7 @@ async fn e2e_m8_goose_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m8_goose_real_agent_structural_match");
 
-    // Check if Goose is available
-    skip_if_binary_unavailable!("goose", "M8 Goose test requires goose binary");
+    assert_agent_binary("goose");
 
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
@@ -432,11 +440,7 @@ async fn e2e_m8_opencode_real_agent_structural_match() -> Result<()> {
     init();
     tracing::info!("Test: e2e_m8_opencode_real_agent_structural_match");
 
-    // Check if OpenCode is available
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "M8 OpenCode test requires opencode binary"
-    );
+    assert_agent_binary("opencode-local");
 
     let temp_dir = tempfile::tempdir()?;
     let launcher = AgentLauncher::new(temp_dir.path());
