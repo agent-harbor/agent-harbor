@@ -106,9 +106,12 @@ const PREEXISTING_FUSE_MOUNT: &str = ".cache/agent-harbor/fuse_mount";
 /// Created by `just create-test-filesystems` and persisted across test runs.
 const PREEXISTING_FSKIT_MOUNT: &str = ".cache/agent-harbor/fskit_mount";
 
-/// Well-known path for the pre-existing FSKit BumpAllocator test filesystem.
-/// Created by `just create-test-filesystems` with kernel-assisted I/O enabled.
-const PREEXISTING_FSKIT_BUMP_MOUNT: &str = ".cache/agent-harbor/fskit_bump_mount";
+/// Per-test BumpAllocator capacity for fresh FSKit mounts.
+///
+/// Some shared filesystem tests seek to 100 MiB offsets and then continue
+/// mutating the same file. Keep this comfortably above that workload while
+/// staying small enough for many concurrent sparse test images.
+const BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB: u32 = 512;
 
 /// Check if a pre-existing mount is available at the given relative path under `$HOME`.
 ///
@@ -170,14 +173,14 @@ fn create_test_subdir(mount_point: &std::path::Path) -> Result<PathBuf, AgentFsE
     Ok(subdir)
 }
 
-/// Unified test setup that handles all transports, with pre-existing mount optimization for FUSE and FSKit.
+/// Unified test setup that handles all transports, with pre-existing mount optimization for FUSE and FSKit InMemory.
 ///
 /// Encapsulates the working directory and optional mode, providing a uniform interface
 /// for running test commands and tearing down regardless of whether we're using a
 /// fresh mount or a pre-existing one.
 struct TestSetup {
     working_dir: PathBuf,
-    /// None when reusing a pre-existing mount (FUSE or FSKit).
+    /// None when reusing a pre-existing mount (FUSE or FSKit InMemory).
     mode: Option<Box<dyn AgentFsMode>>,
     /// True if working_dir is a subdirectory we created inside a pre-existing mount.
     is_subdir: bool,
@@ -186,18 +189,20 @@ struct TestSetup {
 impl TestSetup {
     /// Set up a test environment for the given transport.
     ///
-    /// For FUSE and FSKit, prefers the pre-existing mount from `just create-test-filesystems`
-    /// (~0ms) over creating a fresh mount (~5-10s per mount).
+    /// For FUSE and FSKit InMemory, prefers the pre-existing mount from
+    /// `just create-test-filesystems` (~0ms) over creating a fresh mount
+    /// (~5-10s per mount). FSKit BumpAllocator tests intentionally use a fresh
+    /// mount because bump allocations are not reclaimed when per-test
+    /// subdirectories are deleted; sharing one persistent bump mount makes
+    /// concurrent or repeated full-suite runs fail with ENOSPC.
     async fn new(transport: Transport, backstore: BackstoreConfig) -> Result<Self, AgentFsError> {
-        // For FUSE and FSKit, require the pre-existing mount from `just create-test-filesystems`.
+        // For FUSE and FSKit InMemory, require the pre-existing mount from
+        // `just create-test-filesystems`.
         // Creating fresh mounts per-test is too slow (~5-10s each) and leaks macFUSE devices
         // on test failure (teardown is skipped on panic), exhausting the 64-slot limit.
         let preexisting_path = match (&transport, &backstore) {
             (Transport::Fuse, BackstoreConfig::InMemory) => Some(PREEXISTING_FUSE_MOUNT),
             (Transport::FSKit, BackstoreConfig::InMemory) => Some(PREEXISTING_FSKIT_MOUNT),
-            (Transport::FSKit, BackstoreConfig::BumpAllocator) => {
-                Some(PREEXISTING_FSKIT_BUMP_MOUNT)
-            }
             _ => None,
         };
         if let Some(mount_path) = preexisting_path {
@@ -395,7 +400,7 @@ async fn setup_mode_with_backstore(
             label: Some("shared-fs-test-bump".to_string()),
             fuse_standalone: true,
             use_bump_allocator: true,
-            sparse_device_size_mb: 100,
+            sparse_device_size_mb: BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB,
             ..Default::default()
         },
     };
@@ -415,8 +420,10 @@ async fn setup_mode_with_backstore(
 //
 // Each test is parametrized over Transport::{Interpose, Fuse, FSKit, WinFsp} using rstest.
 //
-// FUSE and FSKit tests reuse the pre-existing mount from `just create-test-filesystems`,
-// with each test getting its own subdirectory. These run in parallel via nextest.
+// FUSE and FSKit InMemory tests reuse the pre-existing mount from
+// `just create-test-filesystems`, with each test getting its own subdirectory.
+// FSKit BumpAllocator tests use fresh mounts because the allocator does not
+// reclaim deleted test data. These run in parallel via nextest.
 //
 // Interpose tests are serialized via nextest test-groups because they create fresh
 // mounts through the daemon and could contend on daemon resources.
@@ -822,7 +829,7 @@ async fn setup_overlay_test(
             label: Some("overlay-test-bump".to_string()),
             fuse_standalone: true,
             use_bump_allocator: true,
-            sparse_device_size_mb: 100,
+            sparse_device_size_mb: BUMP_ALLOCATOR_TEST_DEVICE_SIZE_MB,
             ..Default::default()
         },
     };
