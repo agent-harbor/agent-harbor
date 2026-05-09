@@ -76,9 +76,7 @@ async fn full_session_over_duplex() {
         .expect("backlog stdout read timeout")
         .expect("backlog stdout read");
     assert!(
-        std::str::from_utf8(&buf[..n])
-            .unwrap_or("")
-            .contains("backlog-bytes"),
+        std::str::from_utf8(&buf[..n]).unwrap_or("").contains("backlog-bytes"),
         "expected backlog bytes in client stdout, got {:?}",
         &buf[..n]
     );
@@ -112,10 +110,7 @@ async fn full_session_over_duplex() {
     // Write keystrokes to the client's stdin; assert they arrive on the
     // server's inject_rx as the original bytes.
     use tokio::io::AsyncWriteExt;
-    test_drives_stdin
-        .write_all(b"typed-input\n")
-        .await
-        .expect("write stdin");
+    test_drives_stdin.write_all(b"typed-input\n").await.expect("write stdin");
     test_drives_stdin.flush().await.expect("flush stdin");
 
     let injected = timeout(Duration::from_secs(2), inject_rx.recv())

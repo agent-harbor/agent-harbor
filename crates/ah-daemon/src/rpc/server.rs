@@ -11,8 +11,8 @@ use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
     OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SetMcpConfigPathResponse,
-    StopTaskResponse, SubscribeAckResponse, TaskEventPush,
+    RegisterExternalSessionResponse, SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse,
+    SubscribeAckResponse, TaskEventPush,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -38,9 +38,11 @@ use tracing::{debug, warn};
 /// can inject an in-memory map without depending on a full
 /// `LocalTaskManager`.
 pub type SessionSocketResolver = Arc<
-    dyn Fn(&str, &str) -> std::pin::Pin<Box<
-            dyn std::future::Future<Output = Result<PathBuf, String>> + Send,
-        >>
+    dyn Fn(
+            &str,
+            &str,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<PathBuf, String>> + Send>>
         + Send
         + Sync
         + 'static,
@@ -113,13 +115,11 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
                     // the writer and reuniting the stream halves.
                     send(
                         &writer,
-                        ControlResponse::OpenSessionSocketTunnel(
-                            OpenSessionSocketTunnelResponse {
-                                request_id: id,
-                                ok: true,
-                                error: Vec::new(),
-                            },
-                        ),
+                        ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                            request_id: id,
+                            ok: true,
+                            error: Vec::new(),
+                        }),
                     )
                     .await;
 
@@ -178,13 +178,11 @@ pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static
                 Err(err) => {
                     send(
                         &writer,
-                        ControlResponse::OpenSessionSocketTunnel(
-                            OpenSessionSocketTunnelResponse {
-                                request_id: id,
-                                ok: false,
-                                error: err.into_bytes(),
-                            },
-                        ),
+                        ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                            request_id: id,
+                            ok: false,
+                            error: err.into_bytes(),
+                        }),
                     )
                     .await;
                     // On failure the connection stays in SSZ mode; loop.
@@ -671,13 +669,11 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             let id = r.request_id;
             send(
                 &writer,
-                ControlResponse::OpenSessionSocketTunnel(
-                    OpenSessionSocketTunnelResponse {
-                        request_id: id,
-                        ok: false,
-                        error: b"session-socket tunnel resolver not configured".to_vec(),
-                    },
-                ),
+                ControlResponse::OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse {
+                    request_id: id,
+                    ok: false,
+                    error: b"session-socket tunnel resolver not configured".to_vec(),
+                }),
             )
             .await;
         }

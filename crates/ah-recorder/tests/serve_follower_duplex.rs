@@ -47,7 +47,11 @@ async fn serve_follower_full_session_over_duplex() {
         let mut bg = backlog.lock().expect("lock backlog");
         bg.push(ServerToFollower::PtyData(b"backlog-line\n".to_vec()).to_length_prefixed_bytes());
         bg.push(
-            ServerToFollower::Resize { cols: 100, rows: 30 }.to_length_prefixed_bytes(),
+            ServerToFollower::Resize {
+                cols: 100,
+                rows: 30,
+            }
+            .to_length_prefixed_bytes(),
         );
     }
 

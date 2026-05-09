@@ -123,9 +123,7 @@ impl FollowerToServer {
     /// already has a `TaskManagerMessage` plumbed through can stay typed).
     pub fn as_task_manager_message(&self) -> TaskManagerMessage {
         match self {
-            FollowerToServer::Keystrokes(bytes) => {
-                TaskManagerMessage::InjectInput(bytes.clone())
-            }
+            FollowerToServer::Keystrokes(bytes) => TaskManagerMessage::InjectInput(bytes.clone()),
             FollowerToServer::Resize { cols, rows } => {
                 TaskManagerMessage::PtyResize((*cols, *rows))
             }
@@ -397,16 +395,14 @@ mod tests {
             stream: 1,
             data: b"err\n".to_vec(),
         };
-        let pre_bytes =
-            TaskManagerMessage::CommandChunk(chunk.clone()).to_length_prefixed_bytes();
+        let pre_bytes = TaskManagerMessage::CommandChunk(chunk.clone()).to_length_prefixed_bytes();
         let (mut a, mut b) = duplex(1024);
         a.write_all(&pre_bytes).await.expect("write");
         let decoded = ServerToFollower::read_from(&mut b).await.expect("read");
         assert_eq!(decoded, ServerToFollower::CommandChunk(chunk));
 
         // Follower → server: InjectInput (keystrokes).
-        let pre_bytes =
-            TaskManagerMessage::InjectInput(b"abc".to_vec()).to_length_prefixed_bytes();
+        let pre_bytes = TaskManagerMessage::InjectInput(b"abc".to_vec()).to_length_prefixed_bytes();
         let (mut a, mut b) = duplex(1024);
         a.write_all(&pre_bytes).await.expect("write");
         let decoded = FollowerToServer::read_from(&mut b).await.expect("read");
@@ -436,11 +432,7 @@ mod tests {
             TaskManagerMessage::InjectInput(b"x".to_vec()).to_length_prefixed_bytes()
         );
         assert_eq!(
-            FollowerToServer::Resize {
-                cols: 80,
-                rows: 24
-            }
-            .to_length_prefixed_bytes(),
+            FollowerToServer::Resize { cols: 80, rows: 24 }.to_length_prefixed_bytes(),
             TaskManagerMessage::PtyResize((80, 24)).to_length_prefixed_bytes()
         );
 
@@ -472,10 +464,7 @@ mod tests {
     async fn server_to_follower_streamed_sequence_decodes_in_order() {
         let frames = vec![
             ServerToFollower::PtyData(b"line1\n".to_vec()),
-            ServerToFollower::Resize {
-                cols: 80,
-                rows: 24,
-            },
+            ServerToFollower::Resize { cols: 80, rows: 24 },
             ServerToFollower::PtyData(b"line2\n".to_vec()),
             ServerToFollower::ExitCode(0),
         ];
@@ -497,9 +486,7 @@ mod tests {
     async fn read_eof_returns_io_error() {
         let (a, mut b) = duplex(64);
         drop(a); // half-close so the reader sees EOF immediately
-        let err = ServerToFollower::read_from(&mut b)
-            .await
-            .expect_err("expected error on EOF");
+        let err = ServerToFollower::read_from(&mut b).await.expect_err("expected error on EOF");
         match err {
             ProtocolError::Io(io_err) => {
                 assert!(matches!(

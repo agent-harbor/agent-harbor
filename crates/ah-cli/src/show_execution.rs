@@ -111,14 +111,9 @@ impl ShowExecArgs {
         };
 
         if self.remote_via_daemon {
-            let session = self
-                .session
-                .as_deref()
-                .context("--remote-via-daemon requires --session")?;
-            let execution = self
-                .id
-                .as_deref()
-                .context("--remote-via-daemon requires --id")?;
+            let session =
+                self.session.as_deref().context("--remote-via-daemon requires --session")?;
+            let execution = self.id.as_deref().context("--remote-via-daemon requires --id")?;
             let daemon_sock = if let Some(p) = self.daemon_socket {
                 p
             } else if let Ok(env) = std::env::var("AH_DAEMON_SOCKET") {

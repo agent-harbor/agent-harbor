@@ -718,14 +718,12 @@ pub async fn open_session_socket_tunnel_via_daemon(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<tokio::net::UnixStream, String> {
-    let mut stream = tokio::net::UnixStream::connect(control_sock_path)
-        .await
-        .map_err(|e| {
-            format!(
-                "connect daemon control socket {}: {e}",
-                control_sock_path.display()
-            )
-        })?;
+    let mut stream = tokio::net::UnixStream::connect(control_sock_path).await.map_err(|e| {
+        format!(
+            "connect daemon control socket {}: {e}",
+            control_sock_path.display()
+        )
+    })?;
     let request_id: u64 = 1;
     let req = ControlRequest::OpenSessionSocketTunnel(OpenSessionSocketTunnelRequest {
         request_id,

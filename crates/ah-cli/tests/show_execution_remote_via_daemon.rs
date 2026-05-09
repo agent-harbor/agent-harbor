@@ -49,10 +49,7 @@ use tokio::time::timeout;
 /// Spawn a control-plane UDS listener that dispatches every accepted
 /// connection through `serve_control_socket_with_tunnel`. Returns the
 /// listener path. The listener runs until the test's tempdir is dropped.
-async fn spawn_daemon_with_resolver(
-    socket_path: PathBuf,
-    resolver: SessionSocketResolver,
-) {
+async fn spawn_daemon_with_resolver(socket_path: PathBuf, resolver: SessionSocketResolver) {
     let listener = UnixListener::bind(&socket_path).expect("bind daemon control socket");
     // The control socket has no real TaskManager; tunnel requests don't
     // need one, and no test in this file issues other RPCs over it.
@@ -143,9 +140,7 @@ impl ah_core::task_manager::TaskManager for NoopTaskManager {
 
 /// Build a session-socket resolver from an in-memory map of
 /// `(session_id, execution_id) -> uds path`.
-fn map_resolver(
-    map: HashMap<(String, String), PathBuf>,
-) -> SessionSocketResolver {
+fn map_resolver(map: HashMap<(String, String), PathBuf>) -> SessionSocketResolver {
     let map = Arc::new(StdMutex::new(map));
     Arc::new(move |session_id: &str, execution_id: &str| {
         let map = map.clone();
@@ -268,17 +263,19 @@ async fn single_follower_tunnel_round_trips_cat_session() {
     // Write a known input through the tunnel; expect `cat` to echo it
     // back through the PTY → backlog → broadcast → tunnel → follower
     // stdout pipeline.
-    test_stdin_writer
-        .write_all(b"hello-tunnel\n")
-        .await
-        .expect("write stdin");
+    test_stdin_writer.write_all(b"hello-tunnel\n").await.expect("write stdin");
     test_stdin_writer.flush().await.expect("flush stdin");
 
     let mut acc = String::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         let mut buf = vec![0u8; 256];
-        match timeout(Duration::from_millis(500), test_stdout_reader.read(&mut buf)).await {
+        match timeout(
+            Duration::from_millis(500),
+            test_stdout_reader.read(&mut buf),
+        )
+        .await
+        {
             Ok(Ok(0)) => break,
             Ok(Ok(n)) => {
                 acc.push_str(&String::from_utf8_lossy(&buf[..n]));
@@ -358,10 +355,9 @@ async fn multi_follower_tunnel_observes_backlog_and_live_output() {
     spawn_daemon_with_resolver(daemon_sock.clone(), map_resolver(map)).await;
 
     // Follower A — early joiner.
-    let stream_a =
-        open_session_socket_tunnel_via_daemon(&daemon_sock, "sess-multi", "exec-multi")
-            .await
-            .expect("open tunnel A");
+    let stream_a = open_session_socket_tunnel_via_daemon(&daemon_sock, "sess-multi", "exec-multi")
+        .await
+        .expect("open tunnel A");
 
     let (_a_stdin_w, a_stdin_r) = duplex(1024);
     let (a_stdout_w, mut a_stdout_r) = duplex(64 * 1024);
@@ -377,10 +373,9 @@ async fn multi_follower_tunnel_observes_backlog_and_live_output() {
     tokio::time::sleep(Duration::from_millis(450)).await;
 
     // Follower B — late joiner. Should still see `line1` via backlog.
-    let stream_b =
-        open_session_socket_tunnel_via_daemon(&daemon_sock, "sess-multi", "exec-multi")
-            .await
-            .expect("open tunnel B");
+    let stream_b = open_session_socket_tunnel_via_daemon(&daemon_sock, "sess-multi", "exec-multi")
+        .await
+        .expect("open tunnel B");
 
     let (_b_stdin_w, b_stdin_r) = duplex(1024);
     let (b_stdout_w, mut b_stdout_r) = duplex(64 * 1024);
@@ -394,10 +389,7 @@ async fn multi_follower_tunnel_observes_backlog_and_live_output() {
 
     // Read both followers' stdouts until they accumulate all three lines or
     // we hit the deadline.
-    async fn read_until_lines(
-        reader: &mut tokio::io::DuplexStream,
-        lines: &[&str],
-    ) -> String {
+    async fn read_until_lines(reader: &mut tokio::io::DuplexStream, lines: &[&str]) -> String {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
         let mut acc = String::new();
         while tokio::time::Instant::now() < deadline {
