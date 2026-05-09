@@ -32,7 +32,18 @@ use acp_client_runs_scenario::{
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
+/// Assert that the binaries required by the live simple tests are available.
+/// `llm-api-proxy` is built unconditionally by the workspace
+/// (`CARGO_BUILD_RUST_TEST_BINARIES`) and resolved through
+/// `workspace_binaries::resolve_or_build_binary` inside the orchestrator;
+/// `opencode-local` is provided by the project's Nix dev-shell.
+fn assert_required_binaries() {
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
+}
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -73,8 +84,7 @@ async fn e2e_live_simple_text_response() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_simple_text_response");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -226,8 +236,7 @@ async fn e2e_live_response_streaming() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_response_streaming");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -378,8 +387,7 @@ async fn e2e_live_stop_reason() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_stop_reason");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
