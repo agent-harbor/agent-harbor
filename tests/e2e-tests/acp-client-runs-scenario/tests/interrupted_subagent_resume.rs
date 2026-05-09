@@ -44,7 +44,6 @@ use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -75,6 +74,24 @@ fn find_mock_agent_binary() -> Option<PathBuf> {
         return Some(debug_bin);
     }
     which::which("mock-agent").ok()
+}
+
+/// Assert that the mock-agent binary is built. Built by `just build-rust`
+/// (workspace `cargo build`).
+fn assert_mock_agent_binary() -> PathBuf {
+    find_mock_agent_binary().expect(
+        "mock-agent binary must be built. Run `just build-rust` (or `cargo build -p mock-agent`) \
+         from a Nix dev-shell before executing tests.",
+    )
+}
+
+/// Assert that an agent binary is available on PATH (provided by Nix dev-shell).
+fn assert_agent_binary(name: &str) {
+    assert!(
+        which::which(name).is_ok(),
+        "{name} must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
 }
 
 /// Scenario files for the capture phase.
@@ -523,10 +540,7 @@ async fn interrupted_subagent_claude_code() -> Result<()> {
     init();
     tracing::info!("Test: interrupted_subagent_claude_code");
 
-    if find_mock_agent_binary().is_none() {
-        tracing::warn!("SKIP: mock-agent binary not found");
-        return Ok(());
-    }
+    let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
     // Phase 1: Record full session via REST server + mock-agent
@@ -777,10 +791,7 @@ async fn truncation_at_every_tool_boundary() -> Result<()> {
     init();
     tracing::info!("Test: truncation_at_every_tool_boundary");
 
-    if find_mock_agent_binary().is_none() {
-        tracing::warn!("SKIP: mock-agent binary not found");
-        return Ok(());
-    }
+    let _ = assert_mock_agent_binary();
 
     // Record full session
     let (ahr_events, _capture_dir) = record_ahr_session("claude_code_all_events.yaml").await?;
@@ -931,12 +942,8 @@ async fn real_agent_resume_interrupted_subagent() -> Result<()> {
     init();
     tracing::info!("Test: real_agent_resume_interrupted_subagent");
 
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
-
-    if find_mock_agent_binary().is_none() {
-        tracing::warn!("SKIP: mock-agent binary not found");
-        return Ok(());
-    }
+    assert_agent_binary("claude");
+    let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
     // Phase 1: Record full session via REST server + mock-agent
