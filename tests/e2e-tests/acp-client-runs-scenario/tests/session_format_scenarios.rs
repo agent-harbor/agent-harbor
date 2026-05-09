@@ -17,7 +17,6 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
 use acp_client_runs_scenario::port_allocator::allocate_port;
 use anyhow::Result;
-use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -69,11 +68,14 @@ async fn session_format_claude_code_all_events() -> Result<()> {
     init();
     tracing::info!("Test: session_format_claude_code_all_events");
 
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
+    assert!(
+        which::which("claude").is_ok(),
+        "claude required; install via nix develop or comparable"
+    );
 
     let scenario_path = scenarios_dir().join("session_format/claude_code_all_events.yaml");
-    skip_if_path_missing!(
-        &scenario_path,
+    assert!(
+        scenario_path.exists(),
         "Session format scenario file not found: claude_code_all_events.yaml"
     );
 
@@ -167,11 +169,14 @@ async fn session_format_codex_all_events() -> Result<()> {
     init();
     tracing::info!("Test: session_format_codex_all_events");
 
-    skip_if_binary_unavailable!("codex-acp", "Test requires Codex binary");
+    assert!(
+        which::which("codex-acp").is_ok(),
+        "codex-acp required; install via nix develop or comparable"
+    );
 
     let scenario_path = scenarios_dir().join("session_format/codex_all_events.yaml");
-    skip_if_path_missing!(
-        &scenario_path,
+    assert!(
+        scenario_path.exists(),
         "Session format scenario file not found: codex_all_events.yaml"
     );
 
@@ -261,11 +266,14 @@ async fn session_format_opencode_all_events() -> Result<()> {
     init();
     tracing::info!("Test: session_format_opencode_all_events");
 
-    skip_if_binary_unavailable!("opencode-local", "Test requires OpenCode binary");
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
+    );
 
     let scenario_path = scenarios_dir().join("session_format/opencode_all_events.yaml");
-    skip_if_path_missing!(
-        &scenario_path,
+    assert!(
+        scenario_path.exists(),
         "Session format scenario file not found: opencode_all_events.yaml"
     );
 
