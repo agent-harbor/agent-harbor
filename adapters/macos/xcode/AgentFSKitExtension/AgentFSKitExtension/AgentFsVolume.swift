@@ -873,8 +873,10 @@ extension AgentFsVolume: FSVolume.Operations {
 
         var nodeId: UInt64 = 0
         var parentId: UInt64 = 0
-        let resolveResult = withNullTerminatedCStr(fullPathBytes) { cPath in
-            af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+        let resolveResult = coreQueue.sync {
+            withNullTerminatedCStr(fullPathBytes) { cPath in
+                af_resolve_id(fsHandle, getCallingPid(), cPath, &nodeId, &parentId)
+            }
         }
         if resolveResult != 0 {
             let debugPath = String(decoding: fullPathBytes, as: UTF8.self)
@@ -890,8 +892,8 @@ extension AgentFsVolume: FSVolume.Operations {
         }
 
         if result != 0 {
-            let debugPath = String(decoding: fullPathBytes, as: UTF8.self)
             // Debug: uncomment for lookup error tracing
+            // let debugPath = String(decoding: fullPathBytes, as: UTF8.self)
             // dbg("lookupItem ENOENT/error: path=\(debugPath), error=\(result)")
             if let error = afResultToFSKitError(result) {
                 throw error
@@ -1133,8 +1135,10 @@ extension AgentFsVolume: FSVolume.Operations {
         // Resolve the node ID for the newly created item
         var createdNodeId: UInt64 = 0
         var _parentId: UInt64 = 0
-        withNullTerminatedCStr(pathBytes) { cPath in
-            _ = af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
+        coreQueue.sync {
+            withNullTerminatedCStr(pathBytes) { cPath in
+                _ = af_resolve_id(fsHandle, callingPid, cPath, &createdNodeId, &_parentId)
+            }
         }
 
         // Build AgentFsItem and cache it — FSKit requires object identity stability
