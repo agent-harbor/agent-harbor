@@ -38,7 +38,6 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::TestEvent;
 use anyhow::Result;
-use ci_skip_tracker::skip_if_path_missing;
 use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -599,7 +598,11 @@ async fn test_native_tui_harness_output_capture_config() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     // Build harness with output capture enabled
     let harness = NativeTuiHarnessBuilder::new(scenario_path)
@@ -625,7 +628,11 @@ async fn test_native_tui_harness_output_capture_default_disabled() -> Result<()>
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     // Build harness without explicit output capture setting
     let harness = NativeTuiHarnessBuilder::new(scenario_path)
@@ -650,7 +657,11 @@ async fn test_native_tui_harness_output_events_empty_when_disabled() -> Result<(
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     // Build harness without output capture
     let harness = NativeTuiHarnessBuilder::new(scenario_path)
