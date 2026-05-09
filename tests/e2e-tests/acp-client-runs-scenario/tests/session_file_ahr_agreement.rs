@@ -54,7 +54,6 @@ use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use ah_scenario_format::{Scenario, TimelineEvent, extract_prompt_from_input_content};
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
 use llm_api_proxy::scenario::tool_profiles::ToolProfiles;
 use rusqlite::{Connection, OpenFlags};
@@ -2597,7 +2596,10 @@ fn opencode_unknown_part_type_stays_visible() {
 /// and AHR events, and verifies structural agreement between them.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_file_agreement_claude_code() -> Result<()> {
-    skip_if_binary_unavailable!("claude", "Requires Claude Code CLI");
+    assert!(
+        which::which("claude").is_ok(),
+        "claude required; install via nix develop or comparable"
+    );
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "claude_code",
         scenario: "claude_code_all_events.yaml",
@@ -2614,7 +2616,10 @@ async fn session_file_agreement_claude_code() -> Result<()> {
 /// events, and verifies structural agreement between them.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_file_agreement_codex() -> Result<()> {
-    skip_if_binary_unavailable!("codex", "Requires Codex CLI");
+    assert!(
+        which::which("codex").is_ok(),
+        "codex required; install via nix develop or comparable"
+    );
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "codex",
         scenario: "codex_all_events.yaml",
@@ -2631,7 +2636,10 @@ async fn session_file_agreement_codex() -> Result<()> {
 /// and AHR events, and verifies structural agreement between them.
 #[tokio::test(flavor = "multi_thread")]
 async fn session_file_agreement_opencode() -> Result<()> {
-    skip_if_binary_unavailable!("opencode", "Requires OpenCode CLI");
+    assert!(
+        which::which("opencode").is_ok(),
+        "opencode required; install via nix develop or comparable"
+    );
     run_session_file_ahr_agreement(AgreementTestConfig {
         name: "opencode",
         scenario: "opencode_all_events.yaml",
