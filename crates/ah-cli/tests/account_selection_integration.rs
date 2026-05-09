@@ -211,8 +211,12 @@ fn health_includes_credentials_section() {
     let home = TempDir::new().unwrap();
 
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path())
-        .args(["health", "--skip-fs", "--check-agent-credentials=skip"]);
+    cmd.env("AH_HOME", home.path()).args([
+        "health",
+        "--skip-fs",
+        "--supported-agents=none",
+        "--check-agent-credentials=skip",
+    ]);
     let output = cmd.assert().success().get_output().stdout.clone();
 
     let log_path = write_test_log("health_credentials_section", &output);
@@ -244,8 +248,12 @@ fn health_shows_account_counts_per_agent() -> Result<(), Box<dyn std::error::Err
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path())
-        .args(["health", "--skip-fs", "--check-agent-credentials=skip"]);
+    cmd.env("AH_HOME", home.path()).args([
+        "health",
+        "--skip-fs",
+        "--supported-agents=none",
+        "--check-agent-credentials=skip",
+    ]);
     let output = cmd.assert().success().get_output().stdout.clone();
 
     let log_path = write_test_log("health_account_counts", &output);
@@ -284,8 +292,12 @@ fn health_shows_per_account_status() -> Result<(), Box<dyn std::error::Error>> {
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path())
-        .args(["health", "--skip-fs", "--check-agent-credentials=skip"]);
+    cmd.env("AH_HOME", home.path()).args([
+        "health",
+        "--skip-fs",
+        "--supported-agents=none",
+        "--check-agent-credentials=skip",
+    ]);
     let output = cmd.assert().success().get_output().stdout.clone();
 
     let log_path = write_test_log("health_account_status", &output);
@@ -321,8 +333,12 @@ fn health_generates_recommendations_for_expired() -> Result<(), Box<dyn std::err
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path())
-        .args(["health", "--skip-fs", "--check-agent-credentials=skip"]);
+    cmd.env("AH_HOME", home.path()).args([
+        "health",
+        "--skip-fs",
+        "--supported-agents=none",
+        "--check-agent-credentials=skip",
+    ]);
     let output = cmd.assert().success().get_output().stdout.clone();
 
     let log_path = write_test_log("health_recommendations", &output);
@@ -362,6 +378,7 @@ fn health_json_includes_credentials() -> Result<(), Box<dyn std::error::Error>> 
         "health",
         "--json",
         "--skip-fs",
+        "--supported-agents=none",
         "--check-agent-credentials=skip",
     ]);
     let output = cmd.assert().success().get_output().stdout.clone();
@@ -417,8 +434,12 @@ fn health_recommends_setting_default_for_multiple_accounts()
     rt.block_on(async { save_registry(&cfg, &registry).await.unwrap() });
 
     let mut cmd = ah_bin();
-    cmd.env("AH_HOME", home.path())
-        .args(["health", "--skip-fs", "--check-agent-credentials=skip"]);
+    cmd.env("AH_HOME", home.path()).args([
+        "health",
+        "--skip-fs",
+        "--supported-agents=none",
+        "--check-agent-credentials=skip",
+    ]);
     let output = cmd.assert().success().get_output().stdout.clone();
 
     let log_path = write_test_log("health_default_recommendation", &output);

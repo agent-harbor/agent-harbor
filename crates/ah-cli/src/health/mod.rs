@@ -57,7 +57,7 @@ pub struct HealthArgs {
     #[arg(
         long,
         value_delimiter = ',',
-        help = "Supported agent types (default: all)"
+        help = "Supported agent types (default: all; use 'none' to skip agent CLI probes)"
     )]
     pub(crate) supported_agents: Option<Vec<String>>,
 

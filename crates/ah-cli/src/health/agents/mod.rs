@@ -71,6 +71,9 @@ pub async fn collect_agent_health(supported_agents: Option<&[String]>) -> Vec<Ag
 /// Determine which agents to check based on configuration
 fn get_agents_to_check(supported_agents: Option<&[String]>) -> Vec<String> {
     if let Some(agents) = supported_agents {
+        if agents.iter().any(|agent| agent.eq_ignore_ascii_case("none")) {
+            return Vec::new();
+        }
         // If specific agents are requested, check those
         agents.to_vec()
     } else {
@@ -83,5 +86,16 @@ fn get_agents_to_check(supported_agents: Option<&[String]>) -> Vec<String> {
             "gemini".to_string(),
             "amp".to_string(),
         ]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::get_agents_to_check;
+
+    #[test]
+    fn none_supported_agent_skips_agent_probes() {
+        let agents = vec!["none".to_string()];
+        assert!(get_agents_to_check(Some(&agents)).is_empty());
     }
 }
