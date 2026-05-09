@@ -60,7 +60,9 @@ async fn acp_daemon_auto_spawns_and_routes() -> anyhow::Result<()> {
         let uds_path = tmp.path().join("auto-acp.sock");
 
         // Start `ah acp` with only --endpoint (defaults to daemonize=auto).
-        let mut ah = Command::new("ah");
+        // Use the workspace test binary, not the system PATH copy, since the
+        // latter may be stale on Nix-managed dev workstations.
+        let mut ah = Command::new(env!("CARGO_BIN_EXE_ah"));
         ah.arg("acp")
             .arg("server")
             .arg("--endpoint")

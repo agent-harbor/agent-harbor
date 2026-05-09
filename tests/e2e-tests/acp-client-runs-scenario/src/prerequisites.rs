@@ -206,9 +206,13 @@ pub fn verify_ah_cli_available() -> Result<()> {
 pub fn verify_ah_agent_record_available() -> Result<()> {
     verify_ah_cli_available()?;
 
+    // Resolve `ah` to the workspace target binary, not the system PATH copy.
+    let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+        .context("resolve workspace ah binary")?;
+
     // Verify the subcommand exists by running --help
     // This is a lightweight check that doesn't actually start recording
-    let output = std::process::Command::new("ah")
+    let output = std::process::Command::new(&ah_bin)
         .args(["agent", "record", "--help"])
         .output()
         .context("Failed to execute 'ah agent record --help'")?;
@@ -235,8 +239,12 @@ pub fn verify_ah_agent_record_available() -> Result<()> {
 pub fn verify_ah_acp_available() -> Result<()> {
     verify_ah_cli_available()?;
 
+    // Resolve `ah` to the workspace target binary, not the system PATH copy.
+    let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+        .context("resolve workspace ah binary")?;
+
     // Verify the subcommand exists by checking help
-    let output = std::process::Command::new("ah")
+    let output = std::process::Command::new(&ah_bin)
         .args(["acp", "--help"])
         .output()
         .context("Failed to execute 'ah acp --help'")?;
@@ -337,19 +345,34 @@ impl PrerequisiteReport {
         let llm_api_proxy_available = is_binary_in_path("llm-api-proxy");
         let ah_cli_available = is_binary_in_path("ah");
 
+        // Resolve the workspace `ah` binary to avoid invoking a stale system copy
+        // when querying subcommand availability. If resolution fails (e.g. cargo
+        // build itself fails), the subcommand probes are reported as unavailable.
+        let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah").ok();
+
         // Check ah subcommands only if ah is available
         let ah_agent_record_available = ah_cli_available
-            && std::process::Command::new("ah")
-                .args(["agent", "record", "--help"])
-                .output()
-                .map(|o| o.status.success())
+            && ah_bin
+                .as_ref()
+                .map(|bin| {
+                    std::process::Command::new(bin)
+                        .args(["agent", "record", "--help"])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
 
         let ah_acp_available = ah_cli_available
-            && std::process::Command::new("ah")
-                .args(["acp", "--help"])
-                .output()
-                .map(|o| o.status.success())
+            && ah_bin
+                .as_ref()
+                .map(|bin| {
+                    std::process::Command::new(bin)
+                        .args(["acp", "--help"])
+                        .output()
+                        .map(|o| o.status.success())
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
 
         let all_met = missing_agents.is_empty() && llm_api_proxy_available && ah_cli_available;

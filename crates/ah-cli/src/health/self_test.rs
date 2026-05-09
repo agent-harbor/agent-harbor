@@ -338,15 +338,21 @@ async fn test_sandbox_quick() -> SelfTestResult {
 
     debug!("Running sandbox smoke test");
 
-    // Check if ah is available
-    let ah_path = which::which("ah");
-    if ah_path.is_err() {
-        return SelfTestResult::skip(test_name, "ah not found in PATH");
-    }
+    // Resolve the path to the running `ah` so the smoke test re-invokes the
+    // same binary, not whatever happens to be on the system PATH.
+    let ah_path = match std::env::current_exe() {
+        Ok(path) => path,
+        Err(err) => {
+            return SelfTestResult::skip(
+                test_name,
+                format!("could not resolve current_exe(): {err}"),
+            );
+        }
+    };
 
     // Try a minimal sandbox run with /bin/true or echo
     // This tests that libseccomp works and namespaces can be created
-    let result = Command::new("ah").args(["agent", "sandbox", "--", "true"]).output();
+    let result = Command::new(&ah_path).args(["agent", "sandbox", "--", "true"]).output();
 
     let duration = start.elapsed();
 

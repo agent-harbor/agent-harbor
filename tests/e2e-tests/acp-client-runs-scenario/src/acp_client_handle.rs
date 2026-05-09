@@ -370,8 +370,14 @@ impl AcpClientBuilder {
             "spawning ah acp client process"
         );
 
+        // Resolve `ah` to the workspace target binary, not the system PATH copy.
+        // On Nix-managed dev workstations the system PATH may carry a stale `ah`
+        // that lacks current subcommands.
+        let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+            .context("resolve workspace ah binary for acp client")?;
+
         // Spawn the process
-        let mut command = Command::new("ah");
+        let mut command = Command::new(&ah_bin);
         command.args(&args);
 
         // Set working directory if specified (used in bridge mode)

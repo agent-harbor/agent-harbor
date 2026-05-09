@@ -204,8 +204,14 @@ impl RecorderHandle {
             (socket_path, true)
         };
 
+        // Resolve `ah` to the workspace target binary, not the system PATH copy.
+        // On Nix-managed dev workstations the system PATH may carry a stale `ah`
+        // that lacks current subcommands.
+        let ah_bin = crate::workspace_binaries::resolve_or_build_binary("ah")
+            .context("resolve workspace ah binary for recorder")?;
+
         // Build command
-        let mut cmd = Command::new("ah");
+        let mut cmd = Command::new(&ah_bin);
         cmd.arg("agent").arg("record");
 
         // Add options

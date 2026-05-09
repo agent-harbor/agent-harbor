@@ -130,6 +130,20 @@ pub struct ManagerRunArgs {
     pub service: Option<String>,
 }
 
+/// Resolve the path to the currently-running `ah` executable.
+///
+/// Manager-agent subprocesses must invoke the same `ah` binary that the user
+/// launched, not whatever the system PATH happens to resolve to. On
+/// Nix-managed workstations the system PATH may carry a stale binary that
+/// lacks newer subcommands.
+fn ah_invocation() -> std::process::Command {
+    let exe = std::env::current_exe().unwrap_or_else(|err| {
+        warn!(error = %err, "current_exe() failed; falling back to bare `ah` lookup");
+        std::path::PathBuf::from("ah")
+    });
+    std::process::Command::new(exe)
+}
+
 impl ManagerRunArgs {
     pub async fn run(&self, workspace_root: &Path, ah_lib: &AhLib) -> anyhow::Result<()> {
         let description = self.description.join(" ");
@@ -182,7 +196,7 @@ impl ManagerRunArgs {
         println!("  Workspace: {}", work_dir.display());
         println!();
 
-        let mut cmd = std::process::Command::new("ah");
+        let mut cmd = ah_invocation();
         cmd.arg("agent").arg("start");
         cmd.arg("--agent").arg(&self.agent);
         if let Some(ref model) = self.model {
@@ -236,7 +250,7 @@ impl ManagerRunArgs {
         println!("  Workspace: {}", work_dir.display());
         println!();
 
-        let mut cmd = std::process::Command::new("ah");
+        let mut cmd = ah_invocation();
         cmd.arg("agent").arg("start");
         cmd.arg("--agent").arg(&self.agent);
         if let Some(ref model) = self.model {
@@ -292,7 +306,7 @@ impl ManagerRunArgs {
 
         // Helper to build a command with optional --service flag.
         let build_cmd = |args: &[&str]| -> std::process::Command {
-            let mut cmd = std::process::Command::new("ah");
+            let mut cmd = ah_invocation();
             for arg in args {
                 cmd.arg(arg);
             }
@@ -341,7 +355,7 @@ impl ManagerRunArgs {
 
         // Step 4: Implement (no --service flag — it uses a local agent)
         info!("Step 4/4: Implementation...");
-        let mut impl_cmd = std::process::Command::new("ah");
+        let mut impl_cmd = ah_invocation();
         impl_cmd.arg("implement");
         impl_cmd.current_dir(work_dir);
         let status = impl_cmd
