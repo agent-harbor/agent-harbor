@@ -3852,6 +3852,9 @@ mod runtime {
 
 #[cfg(test)]
 mod tests {
+    // Used by macOS-only tests below; on other platforms the test module is
+    // empty and the import would be flagged as unused.
+    #[cfg(target_os = "macos")]
     use super::*;
 
     #[cfg(target_os = "macos")]

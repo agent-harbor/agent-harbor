@@ -62,7 +62,12 @@ use ah_fs_snapshots::{AgentFsMode, AgentFsProvider};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::agentfs;
 
+// Used by macOS-only matrix code at line 355 and by a Linux+macOS unit test;
+// in the Linux lib build (without `#[test]`) the call at 355 is gated out, so
+// this is dead from the lib's perspective. The allow keeps clippy happy
+// without losing the helper.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)]
 fn agentfs_mode_for_transport(transport: agentfs::Transport) -> AgentFsMode {
     match transport {
         agentfs::Transport::Fuse => AgentFsMode::Fuse,
