@@ -188,9 +188,16 @@ mod unix_impl {
 
         match &config.backstore {
             BackstoreSpec::InMemory => {
-                // InMemory mode: upper layer in memory, lower layer from working_dir
+                // Interpose mode forwards raw OS file descriptors to the shim, so
+                // the upper layer must have a real per-session filesystem root.
+                // Use a temporary HostFs upper while preserving InMemory's
+                // ephemeral behavior from the caller's perspective.
+                let backstore_dir = temp_dir.join("backstore");
+                tokio::fs::create_dir_all(&backstore_dir).await?;
                 cmd.arg("--backstore-mode")
-                    .arg("InMemory")
+                    .arg("HostFs")
+                    .arg("--backstore-root")
+                    .arg(&backstore_dir)
                     .arg("--lower-dir")
                     .arg(working_dir)
                     .arg(socket_path);
@@ -542,8 +549,12 @@ mod windows_impl {
 
         match &config.backstore {
             BackstoreSpec::InMemory => {
+                let backstore_dir = temp_dir.join("backstore");
+                tokio::fs::create_dir_all(&backstore_dir).await?;
                 cmd.arg("--backstore-mode")
-                    .arg("InMemory")
+                    .arg("HostFs")
+                    .arg("--backstore-root")
+                    .arg(&backstore_dir)
                     .arg("--lower-dir")
                     .arg(working_dir)
                     .arg(pipe_path);
