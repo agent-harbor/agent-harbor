@@ -89,6 +89,10 @@ CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS := "-p overlay-enforcement-tests"
 CARGO_BUILD_MOCK_TUI_DASHBOARD := "-p mock-tui-dashboard"
 CARGO_BUILD_MOCK_SESSION_VIEWER := "-p mock-session-viewer"
 CARGO_BUILD_LLM_API_PROXY := "-p llm-api-proxy"
+# `mock-agent` is invoked directly from `target/debug` by integration tests
+# (e.g. crates/ah-cli/tests/acp_models_merge.rs and tests/e2e-tests/...).
+# It must therefore be present on disk before any test in the suite starts.
+CARGO_BUILD_MOCK_AGENT := "-p mock-agent"
 CARGO_BUILD_AH_FLEETCTL := "-p ah-fleetctl"
 CARGO_BUILD_AH_FOLLOWERD := "-p ah-followerd"
 CARGO_BUILD_AH_ACCESS_POINTD := "-p ah-access-pointd"
@@ -125,6 +129,7 @@ CARGO_BUILD_RUST_TEST_BINARIES := \
   CARGO_BUILD_OVERLAY_ENFORCEMENT_TESTS + " " + \
   CARGO_BUILD_MOCK_TUI_DASHBOARD + " " + \
   CARGO_BUILD_MOCK_SESSION_VIEWER + " " + \
+  CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
 # Windows currently excludes AgentFS/FUSE-oriented packages until AgentFS core
@@ -139,6 +144,7 @@ CARGO_BUILD_RUST_TEST_BINARIES_WINDOWS := \
   CARGO_BUILD_E2E_SHIM_B + " " + \
   CARGO_BUILD_AH_COMMAND_TRACE_SHIM + " " + \
   CARGO_BUILD_AH_CLI + " " + \
+  CARGO_BUILD_MOCK_AGENT + " " + \
   CARGO_BUILD_LLM_API_PROXY
 
 # Windows test exclusions:

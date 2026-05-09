@@ -19,7 +19,6 @@ use agent_client_protocol::{
     InitializeResponse, NewSessionRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SessionNotification,
 };
-use scopeguard::defer;
 use tokio::{fs, process::Command, task::LocalSet};
 
 fn which(bin: &str) -> bool {
@@ -31,20 +30,25 @@ fn ah_bin() -> PathBuf {
 }
 
 /// Tests access-point merges models from multiple agents with prefixes.
+///
+/// This test requires `opencode-local` and `mock-agent` on `PATH`. The
+/// project's Nix dev-shell provides both unconditionally, and `mock-agent`
+/// is built by the workspace's `build-rust-test-binaries` step before the
+/// suite runs (see Justfile). Per M14 strict-test rules, this test asserts
+/// (rather than gracefully skips) when either binary is missing.
 #[tokio::test]
 async fn access_point_merges_models_with_prefixes() -> anyhow::Result<()> {
-    ci_skip_tracker::skip_in_ci_result!(
-        "Access-point model merge test requires running agents not available in CI"
+    assert!(
+        which("opencode-local"),
+        "opencode-local must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
     );
-
-    if !which("opencode-local") {
-        tracing::info!("skipping: opencode-local not on PATH");
-        return Ok(());
-    }
-    if !which("mock-agent") {
-        tracing::info!("skipping: required binary (mock-agent) not on PATH");
-        return Ok(());
-    }
+    assert!(
+        which("mock-agent"),
+        "mock-agent must be on PATH; the workspace builds it via \
+         `just build-rust-test-binaries` (or any `just test-rust*` target) \
+         before the suite runs. Run that first if invoking the test directly."
+    );
 
     let tmp = tempfile::tempdir()?;
     let uds_path = tmp.path().join("acp.sock");
@@ -82,8 +86,12 @@ timeline: []
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());
+    // `kill_on_drop` so the OS reaps the access-point process if the test
+    // panics before we explicitly wait. Without this, the access-point's
+    // spawned upstream children (mock-agent, opencode-local) leak between
+    // tests and starve later parallel runs of file descriptors.
+    ap.kill_on_drop(true);
     let mut ap_child = ap.spawn()?;
-    defer! { let _ = ap_child.start_kill(); }
 
     // Wait for socket - longer timeout for concurrent test scenarios
     // Under high parallel test load, daemon startup can be significantly slower
@@ -110,10 +118,10 @@ timeline: []
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
+    ah.kill_on_drop(true);
     let mut ah_child = ah.spawn()?;
     let ah_stdin = ah_child.stdin.take().expect("ah stdin");
     let ah_stdout = ah_child.stdout.take().expect("ah stdout");
-    defer! { let _ = ah_child.start_kill(); }
 
     // Build ACP client over ah acp stdio using a LocalSet (RPC uses !Send)
     let local = LocalSet::new();
@@ -177,6 +185,19 @@ timeline: []
             Ok::<(), anyhow::Error>(())
         })
         .await;
+
+    // Explicit, awaited cleanup of both child processes. Earlier this test used
+    // `scopeguard::defer { start_kill() }`, which only sent SIGKILL but never
+    // awaited the child's exit. The leaked process kept the access-point UDS
+    // listener bound and held FDs into mock-agent/opencode-local subprocesses,
+    // causing parallel-load races where a follow-up test would observe a stale
+    // socket or hit FD-limit errors. With `kill_on_drop(true)` set above, the
+    // child is reaped on panic; on the happy path we wait synchronously here
+    // so that no upstream child outlives the test boundary.
+    let _ = ah_child.start_kill();
+    let _ = ah_child.wait().await;
+    let _ = ap_child.start_kill();
+    let _ = ap_child.wait().await;
 
     result
 }
