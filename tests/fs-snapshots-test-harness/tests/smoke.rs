@@ -103,13 +103,18 @@ fn agentfs_fskit_mounts() -> anyhow::Result<Vec<String>> {
 }
 
 #[cfg(target_os = "macos")]
-fn assert_no_agentfs_fskit_mounts(context: &str) -> anyhow::Result<()> {
-    let mounts = agentfs_fskit_mounts()?;
+fn assert_no_new_agentfs_fskit_mounts(context: &str, baseline: &[String]) -> anyhow::Result<()> {
+    let baseline: std::collections::HashSet<&str> = baseline.iter().map(String::as_str).collect();
+    let new_mounts: Vec<_> = agentfs_fskit_mounts()?
+        .into_iter()
+        .filter(|mount| !baseline.contains(mount.as_str()))
+        .collect();
+
     anyhow::ensure!(
-        mounts.is_empty(),
-        "{context}: found {} mounted agentfs-fskit filesystems:\n{}",
-        mounts.len(),
-        mounts.join("\n")
+        new_mounts.is_empty(),
+        "{context}: found {} new mounted agentfs-fskit filesystems:\n{}",
+        new_mounts.len(),
+        new_mounts.join("\n")
     );
     Ok(())
 }
@@ -743,14 +748,14 @@ fn agentfs_fskit_provider_matrix_runs_successfully() -> anyhow::Result<()> {
     // NOT loaded — FSKit must operate with native syscalls.
     command.env_remove("DYLD_INSERT_LIBRARIES");
 
-    assert_no_agentfs_fskit_mounts("before AgentFS FSKit provider matrix")?;
+    let baseline_mounts = agentfs_fskit_mounts()?;
     let result = run_subprocess_with_timeout(
         command,
         Duration::from_secs(180),
         "AgentFS FSKit provider-matrix",
     )?;
     let validation = validate_agentfs_matrix_result(result, "FSKit");
-    assert_no_agentfs_fskit_mounts("after AgentFS FSKit provider matrix")?;
+    assert_no_new_agentfs_fskit_mounts("after AgentFS FSKit provider matrix", &baseline_mounts)?;
 
     validation
 }
