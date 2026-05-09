@@ -45,7 +45,6 @@ use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -389,7 +388,10 @@ async fn session_resume_claude_code_from_ahr() -> Result<()> {
     init();
     tracing::info!("Test: session_resume_claude_code_from_ahr");
 
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
+    assert!(
+        which::which("claude").is_ok(),
+        "claude required; install via nix develop or comparable"
+    );
 
     let mock_agent_binary = match find_mock_agent_binary() {
         Some(b) => b,
