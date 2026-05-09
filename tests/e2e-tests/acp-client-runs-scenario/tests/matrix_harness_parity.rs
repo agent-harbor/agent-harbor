@@ -50,6 +50,21 @@ use acp_client_runs_scenario::{
 };
 use anyhow::Result;
 use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
+
+/// Assert that `mock-agent` is on PATH.
+///
+/// `LocalTaskHarness` and `RestTaskHarness` both spawn `mock-agent` to replay
+/// scenarios, and it is workspace-built unconditionally
+/// (`acp-client-runs-scenario` declares `mock-agent = { workspace = true }`
+/// as a dev-dependency). Silently skipping when it is missing would mask
+/// workspace breakage.
+fn require_mock_agent_binary() {
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent must be on PATH (built unconditionally by the workspace test runner). \
+         Enter the dev-shell with `nix develop` or run via `just test-rust`."
+    );
+}
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -737,6 +752,7 @@ fn check_event_parity(
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
     init_logging();
+    require_mock_agent_binary();
     info!("Test: matrix_harness_parity_with_tool_execution (M5)");
 
     // Get scenario file
@@ -755,25 +771,15 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
     info!("LocalTask working dir: {}", local_temp_dir.path().display());
     info!("RestTask working dir: {}", rest_temp_dir.path().display());
 
-    // Run through LocalTaskHarness
+    // Run through LocalTaskHarness — mock-agent is asserted above; any error
+    // here is a real failure.
     info!("Running LocalTaskHarness...");
-    let local_result = match run_with_local_harness(&scenario_file, local_temp_dir).await {
-        Ok(result) => result,
-        Err(e) => {
-            // LocalTaskHarness might fail if mock-agent or infrastructure is unavailable
-            skip!(&format!("LocalTaskHarness failed (may be expected): {}", e));
-        }
-    };
+    let local_result = run_with_local_harness(&scenario_file, local_temp_dir).await?;
 
-    // Run through RestTaskHarness
+    // Run through RestTaskHarness — same rationale: with mock-agent present
+    // and the REST server brought up by the harness builder, errors are real.
     info!("Running RestTaskHarness...");
-    let rest_result = match run_with_rest_harness(&scenario_file, rest_temp_dir).await {
-        Ok(result) => result,
-        Err(e) => {
-            // RestTaskHarness might fail if server infrastructure is unavailable
-            skip!(&format!("RestTaskHarness failed (may be expected): {}", e));
-        }
-    };
+    let rest_result = run_with_rest_harness(&scenario_file, rest_temp_dir).await?;
 
     // Compare events
     info!("Checking event parity...");
@@ -841,6 +847,7 @@ async fn matrix_harness_parity_with_tool_execution() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn matrix_harness_parity_terminal_execution() -> Result<()> {
     init_logging();
+    require_mock_agent_binary();
     info!("Test: matrix_harness_parity_terminal_execution (M5)");
 
     // Get scenario file
@@ -855,23 +862,14 @@ async fn matrix_harness_parity_terminal_execution() -> Result<()> {
     info!("LocalTask working dir: {}", local_temp_dir.path().display());
     info!("RestTask working dir: {}", rest_temp_dir.path().display());
 
-    // Run through LocalTaskHarness
+    // Run through LocalTaskHarness — mock-agent is asserted above; any error
+    // here is a real failure.
     info!("Running LocalTaskHarness for terminal execution...");
-    let local_result = match run_with_local_harness(&scenario_file, local_temp_dir).await {
-        Ok(result) => result,
-        Err(e) => {
-            skip!(&format!("LocalTaskHarness failed (may be expected): {}", e));
-        }
-    };
+    let local_result = run_with_local_harness(&scenario_file, local_temp_dir).await?;
 
-    // Run through RestTaskHarness
+    // Run through RestTaskHarness — same rationale.
     info!("Running RestTaskHarness for terminal execution...");
-    let rest_result = match run_with_rest_harness(&scenario_file, rest_temp_dir).await {
-        Ok(result) => result,
-        Err(e) => {
-            skip!(&format!("RestTaskHarness failed (may be expected): {}", e));
-        }
-    };
+    let rest_result = run_with_rest_harness(&scenario_file, rest_temp_dir).await?;
 
     // Compare filesystem states
     info!("Checking filesystem parity for terminal execution...");
@@ -935,9 +933,10 @@ async fn test_native_tui_acp_parity() -> Result<()> {
     init_logging();
     info!("Test: test_native_tui_acp_parity (M16)");
 
-    // CI runners have the binaries (built by Nix) but no functional LLM proxy,
-    // so the test hangs waiting for agent output until the timeout fires.
-    // Skip on non-Unix (no PTY support)
+    // Legitimate platform gate: portable-pty's Unix backend (used by
+    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
+    // test cannot run on Windows. Documented under M14 category (1) as a
+    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
     }
@@ -954,28 +953,13 @@ async fn test_native_tui_acp_parity() -> Result<()> {
     skip_if_path_missing!(&scenario_file, "Test scenario file not found");
     info!("Scenario file: {}", scenario_file.display());
 
-    // Run through both harness types with OpenCode
-    // Note: AcpClient harness uses LocalSet internally which can cause issues
-    // with the multi-threaded test runtime. We handle errors gracefully.
+    // Run through both harness types with OpenCode. With binaries gated above,
+    // any error from `run_harness_matrix_test` is a real failure (not a
+    // missing-infrastructure skip). Per-harness errors are recorded inside
+    // `HarnessMatrixResults::failed`/`skipped`; only the runner itself
+    // returning `Err` would land here.
     let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
-    let results =
-        match run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await {
-            Ok(r) => r,
-            Err(e) => {
-                // Handle errors gracefully - may be infrastructure issues
-                let err_msg = format!("{:?}", e);
-                if err_msg.contains("session watcher")
-                    || err_msg.contains("Unsupported agent type")
-                    || err_msg.contains("blocking")
-                {
-                    skip!(&format!(
-                        "Harness matrix test failed (expected in some environments): {}",
-                        e
-                    ));
-                }
-                return Err(e);
-            }
-        };
+    let results = run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await?;
 
     info!("Parity test results: {}", results.summary());
     info!("{}", results.parity_report());
@@ -1039,9 +1023,10 @@ async fn test_opencode_harness_parity() -> Result<()> {
     init_logging();
     info!("Test: test_opencode_harness_parity (M16)");
 
-    // CI runners have the binaries (built by Nix) but no functional LLM proxy,
-    // so the test hangs waiting for agent output until the timeout fires.
-    // Skip on non-Unix
+    // Legitimate platform gate: portable-pty's Unix backend (used by
+    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
+    // test cannot run on Windows. Documented under M14 category (1) as a
+    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
     }
@@ -1062,27 +1047,13 @@ async fn test_opencode_harness_parity() -> Result<()> {
         scenario_file.display()
     );
 
-    // Test with harness types that support real agents
-    // Note: AcpClient harness uses LocalSet internally which can cause issues
-    // with the multi-threaded test runtime. We handle errors gracefully.
+    // Test with harness types that support real agents. With binaries gated
+    // above, any error from `run_harness_matrix_test` is a real failure (not
+    // a missing-infrastructure skip). Per-harness errors are recorded inside
+    // `HarnessMatrixResults::failed`/`skipped`; only the runner itself
+    // returning `Err` would land here.
     let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
-    let results =
-        match run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await {
-            Ok(r) => r,
-            Err(e) => {
-                let err_msg = format!("{:?}", e);
-                if err_msg.contains("session watcher")
-                    || err_msg.contains("Unsupported agent type")
-                    || err_msg.contains("blocking")
-                {
-                    skip!(&format!(
-                        "Harness matrix test failed (expected in some environments): {}",
-                        e
-                    ));
-                }
-                return Err(e);
-            }
-        };
+    let results = run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await?;
 
     info!("OpenCode harness parity results: {}", results.summary());
     info!("{}", results.parity_report());
