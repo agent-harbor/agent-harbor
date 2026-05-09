@@ -146,7 +146,9 @@ async fn main() -> anyhow::Result<()> {
             },
             is_replay_mode: true,
         },
-        task_manager: ah_core::create_session_viewer_task_manager().await.expect("task manager"),
+        task_manager: ah_tui_multiplexer::create_session_viewer_task_manager()
+            .await
+            .expect("task manager"),
         autocomplete: None,
         settings: ah_tui::settings::Settings::default(),
         theme: ah_tui::theme::Theme::default(),

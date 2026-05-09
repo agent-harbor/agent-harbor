@@ -2682,7 +2682,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         None
     } else {
         Some(
-            ah_core::create_session_viewer_task_manager()
+            ah_tui_multiplexer::create_session_viewer_task_manager()
                 .await
                 .expect("Failed to create local task manager"),
         )

@@ -7,9 +7,8 @@ use crate::SubcommandOverrides;
 use crate::repo::resolve_repository_path;
 use ah_config_types::repositories::{LocalProviderConfig, RepositoriesConfig};
 use ah_core::{
-    DefaultWorkspaceTermsEnumerator, EmptyWorkspaceFilesEnumerator, MultiplexerChoice,
-    RemoteWorkspaceFilesEnumerator, WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
-    determine_multiplexer_choice,
+    DefaultWorkspaceTermsEnumerator, EmptyWorkspaceFilesEnumerator, RemoteWorkspaceFilesEnumerator,
+    WorkspaceFilesEnumerator, WorkspaceTermsEnumerator,
 };
 use ah_domain_types::ExperimentalFeature;
 use ah_domain_types::task::{TaskExecution, TaskInfo};
@@ -22,6 +21,7 @@ use ah_tui::dashboard_loop::run_dashboard;
 use ah_tui::settings::Settings;
 use ah_tui::tui_config::TuiConfig;
 use ah_tui::view::TuiDependencies;
+use ah_tui_multiplexer::{MultiplexerChoice, determine_multiplexer_choice};
 use ah_workflows::{WorkflowConfig, WorkflowProcessor, WorkspaceWorkflowsEnumerator};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -2557,9 +2557,10 @@ controlling TTY is available for tmux.",
                     } else {
                         // Auto detection: run detection logic
                         let terminal_envs = detection::detect_terminal_environments();
-                        let choice = ah_core::determine_multiplexer_choice(&terminal_envs);
+                        let choice =
+                            ah_tui_multiplexer::determine_multiplexer_choice(&terminal_envs);
                         match choice {
-                            ah_core::MultiplexerChoice::InSupportedMultiplexer(
+                            ah_tui_multiplexer::MultiplexerChoice::InSupportedMultiplexer(
                                 multiplexer_type,
                             ) => {
                                 tracing::info!(
@@ -2568,13 +2569,13 @@ controlling TTY is available for tmux.",
                                 );
                                 multiplexer_type
                             }
-                            ah_core::MultiplexerChoice::InSupportedTerminal => {
+                            ah_tui_multiplexer::MultiplexerChoice::InSupportedTerminal => {
                                 tracing::info!(
                                     "Auto-detected supported terminal, using tmux for task manager"
                                 );
                                 ah_domain_types::MultiplexerType::Tmux
                             }
-                            ah_core::MultiplexerChoice::UnsupportedEnvironment => {
+                            ah_tui_multiplexer::MultiplexerChoice::UnsupportedEnvironment => {
                                 tracing::warn!(
                                     "Unsupported terminal environment, defaulting to tmux for task manager"
                                 );
@@ -2586,8 +2587,8 @@ controlling TTY is available for tmux.",
             };
 
             #[allow(clippy::disallowed_methods)]
-            let task_manager = ah_core::create_local_task_manager_with_multiplexer(
-                ah_core::TaskManagerConfig {
+            let task_manager = ah_tui_multiplexer::create_local_task_manager_with_multiplexer(
+                ah_tui_multiplexer::TaskManagerConfig {
                     recording_disabled,
                     config_file: None, // Use default configuration
                     mcp_config_path,

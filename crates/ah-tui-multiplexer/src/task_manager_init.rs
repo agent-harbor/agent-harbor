@@ -1,0 +1,471 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Task manager initialization utilities.
+//!
+//! Constructs a headless `GenericLocalTaskManager` (no multiplexer) along with
+//! the multiplexer-selection helpers needed by the TUI to drive a
+//! `SessionLauncher` later in the launch flow.
+
+use ah_core::TaskManager;
+use ah_core::agent_executor::AgentExecutionConfig;
+use ah_core::local_task_manager::GenericLocalTaskManager;
+use ah_domain_types::MultiplexerType;
+#[cfg(all(unix, feature = "ah-native"))]
+use ah_mux::AhMultiplexer;
+#[cfg(feature = "emacs")]
+use ah_mux::EmacsMultiplexer;
+#[cfg(feature = "ghostty")]
+use ah_mux::GhosttyMultiplexer;
+#[cfg(all(feature = "iterm2", target_os = "macos"))]
+use ah_mux::ITerm2Multiplexer;
+#[cfg(feature = "kitty")]
+use ah_mux::KittyMultiplexer;
+#[cfg(feature = "neovim")]
+use ah_mux::NeovimMultiplexer;
+#[cfg(feature = "screen")]
+use ah_mux::ScreenMultiplexer;
+#[cfg(all(feature = "tilix", target_os = "linux"))]
+use ah_mux::TilixMultiplexer;
+#[cfg(feature = "vim")]
+use ah_mux::VimMultiplexer;
+#[cfg(feature = "wezterm")]
+use ah_mux::WezTermMultiplexer;
+#[cfg(feature = "windows-terminal")]
+use ah_mux::WindowsTerminalMultiplexer;
+#[cfg(feature = "zellij")]
+use ah_mux::ZellijMultiplexer;
+use ah_mux::{
+    TmuxMultiplexer,
+    detection::{TerminalEmulator, TerminalEnvironment, TerminalMultiplexer},
+};
+use ah_mux_core::Multiplexer;
+use std::sync::Arc;
+
+/// Configuration for task manager initialization
+#[derive(Clone)]
+pub struct TaskManagerConfig {
+    pub recording_disabled: bool,
+    pub config_file: Option<String>,
+    pub mcp_config_path: Option<String>,
+    pub tui_user_shell: Option<String>,
+    pub snapshot_provider: Option<std::sync::Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
+}
+
+impl std::fmt::Debug for TaskManagerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TaskManagerConfig")
+            .field("recording_disabled", &self.recording_disabled)
+            .field("config_file", &self.config_file)
+            .field("mcp_config_path", &self.mcp_config_path)
+            .field("tui_user_shell", &self.tui_user_shell)
+            .field(
+                "snapshot_provider",
+                &self.snapshot_provider.as_ref().map(|p| p.kind()),
+            )
+            .finish()
+    }
+}
+
+/// Result of terminal environment analysis for multiplexer choice
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiplexerChoice {
+    InSupportedMultiplexer(MultiplexerType),
+    InSupportedTerminal,
+    UnsupportedEnvironment,
+}
+
+/// Determine multiplexer choice based on terminal environments.
+pub fn determine_multiplexer_choice(terminal_envs: &[TerminalEnvironment]) -> MultiplexerChoice {
+    for env in terminal_envs.iter().rev() {
+        match env {
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Tmux) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tmux);
+            }
+            #[cfg(feature = "zellij")]
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Zellij) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Zellij);
+            }
+            #[cfg(feature = "screen")]
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Screen) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Screen);
+            }
+            #[cfg(feature = "kitty")]
+            TerminalEnvironment::Emulator(TerminalEmulator::Kitty) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Kitty);
+            }
+            #[cfg(feature = "wezterm")]
+            TerminalEnvironment::Emulator(TerminalEmulator::WezTerm) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::WezTerm);
+            }
+            #[cfg(all(feature = "iterm2", target_os = "macos"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::ITerm2) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::ITerm2);
+            }
+            #[cfg(all(feature = "tilix", target_os = "linux"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tilix);
+            }
+            #[cfg(feature = "windows-terminal")]
+            TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::WindowsTerminal);
+            }
+            TerminalEnvironment::Emulator(TerminalEmulator::Ghostty) => {
+                // Ghostty: treat as unsupported so we fall back to tmux.
+            }
+            #[cfg(feature = "vim")]
+            TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Vim);
+            }
+            #[cfg(feature = "neovim")]
+            TerminalEnvironment::Emulator(TerminalEmulator::Neovim) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Neovim);
+            }
+            #[cfg(feature = "emacs")]
+            TerminalEnvironment::Emulator(TerminalEmulator::Emacs) => {
+                return MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Emacs);
+            }
+            #[cfg(not(feature = "zellij"))]
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Zellij) => {}
+            #[cfg(not(feature = "screen"))]
+            TerminalEnvironment::Multiplexer(TerminalMultiplexer::Screen) => {}
+            #[cfg(not(feature = "kitty"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::Kitty) => {}
+            #[cfg(not(feature = "wezterm"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::WezTerm) => {}
+            #[cfg(not(all(feature = "iterm2", target_os = "macos")))]
+            TerminalEnvironment::Emulator(TerminalEmulator::ITerm2) => {}
+            #[cfg(not(all(feature = "tilix", target_os = "linux")))]
+            TerminalEnvironment::Emulator(TerminalEmulator::Tilix) => {}
+            #[cfg(not(feature = "windows-terminal"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::WindowsTerminal) => {}
+            #[cfg(not(feature = "vim"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::Vim) => {}
+            #[cfg(not(feature = "neovim"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::Neovim) => {}
+            #[cfg(not(feature = "emacs"))]
+            TerminalEnvironment::Emulator(TerminalEmulator::Emacs) => {}
+        }
+    }
+
+    MultiplexerChoice::UnsupportedEnvironment
+}
+
+/// Construct a multiplexer instance for the given preference.
+///
+/// Returned as `Box<dyn Multiplexer + Send + Sync>` so callers (typically
+/// the TUI building a `SessionLauncher`) can hold a single trait object
+/// regardless of the concrete multiplexer kind.
+pub fn build_multiplexer(
+    multiplexer_preference: MultiplexerType,
+) -> Result<Box<dyn Multiplexer + Send + Sync>, String> {
+    match multiplexer_preference {
+        MultiplexerType::Tmux => Ok(Box::new(TmuxMultiplexer::default())),
+        #[cfg(all(feature = "iterm2", target_os = "macos"))]
+        MultiplexerType::ITerm2 => ITerm2Multiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("iTerm2 multiplexer is not available: {}", e)),
+        #[cfg(not(all(feature = "iterm2", target_os = "macos")))]
+        MultiplexerType::ITerm2 => Err(
+            "iTerm2 multiplexer is only available on macOS with the iterm2 feature enabled"
+                .to_string(),
+        ),
+        #[cfg(feature = "kitty")]
+        MultiplexerType::Kitty => KittyMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Kitty multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "kitty"))]
+        MultiplexerType::Kitty => Err("Kitty multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "wezterm")]
+        MultiplexerType::WezTerm => WezTermMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("WezTerm multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "wezterm"))]
+        MultiplexerType::WezTerm => Err("WezTerm multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "zellij")]
+        MultiplexerType::Zellij => ZellijMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Zellij multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "zellij"))]
+        MultiplexerType::Zellij => Err("Zellij multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "screen")]
+        MultiplexerType::Screen => ScreenMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Screen multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "screen"))]
+        MultiplexerType::Screen => Err("Screen multiplexer feature is not enabled".to_string()),
+        #[cfg(all(feature = "tilix", target_os = "linux"))]
+        MultiplexerType::Tilix => TilixMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Tilix multiplexer is not available: {}", e)),
+        #[cfg(not(all(feature = "tilix", target_os = "linux")))]
+        MultiplexerType::Tilix => Err(
+            "Tilix multiplexer is only available on Linux with the tilix feature enabled"
+                .to_string(),
+        ),
+        #[cfg(feature = "windows-terminal")]
+        MultiplexerType::WindowsTerminal => WindowsTerminalMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Windows Terminal multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "windows-terminal"))]
+        MultiplexerType::WindowsTerminal => {
+            Err("Windows Terminal multiplexer feature is not enabled".to_string())
+        }
+        #[cfg(feature = "ghostty")]
+        MultiplexerType::Ghostty => GhosttyMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Ghostty multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "ghostty"))]
+        MultiplexerType::Ghostty => Err("Ghostty multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "vim")]
+        MultiplexerType::Vim => VimMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Vim multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "vim"))]
+        MultiplexerType::Vim => Err("Vim multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "neovim")]
+        MultiplexerType::Neovim => NeovimMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Neovim multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "neovim"))]
+        MultiplexerType::Neovim => Err("Neovim multiplexer feature is not enabled".to_string()),
+        #[cfg(feature = "emacs")]
+        MultiplexerType::Emacs => EmacsMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("Emacs multiplexer is not available: {}", e)),
+        #[cfg(not(feature = "emacs"))]
+        MultiplexerType::Emacs => Err("Emacs multiplexer feature is not enabled".to_string()),
+        #[cfg(all(unix, feature = "ah-native"))]
+        MultiplexerType::Ah => AhMultiplexer::new()
+            .map(|m| Box::new(m) as Box<dyn Multiplexer + Send + Sync>)
+            .map_err(|e| format!("AH Native multiplexer is not available: {}", e)),
+        #[cfg(not(all(unix, feature = "ah-native")))]
+        MultiplexerType::Ah => Err("AH native multiplexer feature is not enabled".to_string()),
+    }
+}
+
+/// Construct a headless `GenericLocalTaskManager` (no multiplexer).
+///
+/// In M13c the task manager itself is multiplexer-agnostic; the multiplexer
+/// preference is consulted only when constructing a `SessionLauncher` for
+/// the TUI launch path. This helper preserves the legacy entry point used
+/// by the daemon and CLI.
+pub async fn create_local_task_manager(
+    config: TaskManagerConfig,
+) -> Result<Arc<dyn TaskManager>, String> {
+    create_local_task_manager_with_multiplexer(config, MultiplexerType::Tmux).await
+}
+
+pub async fn create_dashboard_task_manager() -> Result<Arc<dyn TaskManager>, String> {
+    create_local_task_manager(TaskManagerConfig {
+        recording_disabled: false,
+        config_file: None,
+        mcp_config_path: None,
+        tui_user_shell: None,
+        snapshot_provider: None,
+    })
+    .await
+}
+
+pub async fn create_session_viewer_task_manager() -> Result<Arc<dyn TaskManager>, String> {
+    create_local_task_manager(TaskManagerConfig {
+        recording_disabled: false,
+        config_file: None,
+        mcp_config_path: None,
+        tui_user_shell: None,
+        snapshot_provider: None,
+    })
+    .await
+}
+
+pub async fn create_local_task_manager_with_multiplexer(
+    config: TaskManagerConfig,
+    _multiplexer_preference: MultiplexerType,
+) -> Result<Arc<dyn TaskManager>, String> {
+    let TaskManagerConfig {
+        recording_disabled,
+        config_file,
+        mcp_config_path,
+        tui_user_shell,
+        snapshot_provider,
+    } = config;
+    let agent_config = AgentExecutionConfig {
+        config_file,
+        mcp_config_path,
+        recording_disabled,
+    };
+
+    if snapshot_provider.is_some() {
+        tracing::info!("Arena COW workspace isolation enabled via snapshot provider");
+    }
+
+    GenericLocalTaskManager::new_with_snapshot_provider(
+        agent_config,
+        tui_user_shell,
+        snapshot_provider,
+    )
+    .await
+    .map(|tm| Arc::new(tm) as Arc<dyn TaskManager>)
+    .map_err(|e| format!("Failed to create local task manager: {}", e))
+}
+
+pub async fn create_task_manager_no_recording() -> Result<Arc<dyn TaskManager>, String> {
+    create_local_task_manager(TaskManagerConfig {
+        recording_disabled: true,
+        config_file: None,
+        mcp_config_path: None,
+        tui_user_shell: None,
+        snapshot_provider: None,
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_explicit_tmux_selection() {
+        let config = TaskManagerConfig {
+            recording_disabled: true,
+            config_file: None,
+            mcp_config_path: None,
+            tui_user_shell: None,
+            snapshot_provider: None,
+        };
+
+        let result =
+            create_local_task_manager_with_multiplexer(config.clone(), MultiplexerType::Tmux).await;
+        match result {
+            Ok(_) => {}
+            Err(e) => {
+                assert!(
+                    e.contains("local task manager"),
+                    "Expected error about task manager construction, got: {}",
+                    e
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_auto_detection_works() {
+        let config = TaskManagerConfig {
+            recording_disabled: true,
+            config_file: None,
+            mcp_config_path: None,
+            tui_user_shell: None,
+            snapshot_provider: None,
+        };
+
+        let result =
+            create_local_task_manager_with_multiplexer(config, MultiplexerType::Tmux).await;
+        match result {
+            Ok(_) => {}
+            Err(_e) => {}
+        }
+    }
+
+    #[tokio::test]
+    async fn test_all_multiplexer_variants_handled() {
+        let config = TaskManagerConfig {
+            recording_disabled: true,
+            config_file: None,
+            mcp_config_path: None,
+            tui_user_shell: None,
+            snapshot_provider: None,
+        };
+
+        let variants = vec![
+            MultiplexerType::Tmux,
+            MultiplexerType::ITerm2,
+            MultiplexerType::Kitty,
+            MultiplexerType::WezTerm,
+            MultiplexerType::Zellij,
+            MultiplexerType::Screen,
+            MultiplexerType::Tilix,
+            MultiplexerType::WindowsTerminal,
+            MultiplexerType::Ghostty,
+            MultiplexerType::Vim,
+            MultiplexerType::Neovim,
+            MultiplexerType::Emacs,
+            MultiplexerType::Ah,
+        ];
+
+        for variant in variants {
+            let result =
+                create_local_task_manager_with_multiplexer(config.clone(), variant.clone()).await;
+            match result {
+                Ok(_) => {}
+                Err(e) => {
+                    assert!(!e.is_empty(), "Variant {:?} returned empty error", variant);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_environment_detection_mapping() {
+        let test_cases = vec![
+            (vec![TerminalMultiplexer::Tmux.into()], "Tmux"),
+            #[cfg(feature = "kitty")]
+            (vec![TerminalEmulator::Kitty.into()], "Kitty"),
+            #[cfg(feature = "wezterm")]
+            (vec![TerminalEmulator::WezTerm.into()], "WezTerm"),
+            #[cfg(feature = "zellij")]
+            (vec![TerminalMultiplexer::Zellij.into()], "Zellij"),
+            #[cfg(feature = "screen")]
+            (vec![TerminalMultiplexer::Screen.into()], "Screen"),
+        ];
+
+        for (envs, _expected_name) in test_cases {
+            let choice = determine_multiplexer_choice(&envs);
+            match choice {
+                MultiplexerChoice::InSupportedMultiplexer(_) => {}
+                MultiplexerChoice::InSupportedTerminal => {
+                    panic!(
+                        "Environment {:?} incorrectly mapped to InSupportedTerminal",
+                        envs
+                    );
+                }
+                MultiplexerChoice::UnsupportedEnvironment => {
+                    panic!(
+                        "Environment {:?} incorrectly mapped to UnsupportedEnvironment",
+                        envs
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_ghostty_maps_to_unsupported_environment() {
+        let choice = determine_multiplexer_choice(&[TerminalEnvironment::Emulator(
+            TerminalEmulator::Ghostty,
+        )]);
+        assert_eq!(choice, MultiplexerChoice::UnsupportedEnvironment);
+    }
+
+    #[test]
+    fn test_nested_environment_detection() {
+        #[cfg(feature = "kitty")]
+        {
+            let envs = vec![
+                TerminalEmulator::Kitty.into(),
+                TerminalMultiplexer::Tmux.into(),
+            ];
+            let choice = determine_multiplexer_choice(&envs);
+            match choice {
+                MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tmux) => {}
+                _ => panic!("Failed to select innermost Tmux from {:?}", envs),
+            }
+        }
+
+        let envs = vec![TerminalMultiplexer::Tmux.into()];
+        let choice = determine_multiplexer_choice(&envs);
+        match choice {
+            MultiplexerChoice::InSupportedMultiplexer(MultiplexerType::Tmux) => {}
+            _ => panic!("Failed to select Tmux from {:?}", envs),
+        }
+    }
+}

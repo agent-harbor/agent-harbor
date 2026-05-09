@@ -32,67 +32,13 @@ use ah_core::task_manager::{
 use ah_core::{AgentExecutionConfig, WorkingCopyMode};
 use ah_daemon::rpc::client::RpcTaskManager;
 use ah_daemon::rpc::server::serve_control_socket;
-use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, TaskExecution, TaskInfo};
-use ah_mux_core::{
-    CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, SplitMode, WindowId,
-    WindowOptions,
+use ah_domain_types::{
+    AgentChoice, AgentSoftware, AgentSoftwareBuild, SplitMode, TaskExecution, TaskInfo,
 };
 use async_trait::async_trait;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 use tokio::time::timeout;
-
-/// In-test no-op multiplexer. Mirrors the private `NoopMux` in
-/// `local_task_manager.rs`'s test module so we can construct a
-/// `GenericLocalTaskManager` without actually shelling out to tmux.
-#[derive(Clone, Default)]
-struct NoopMux;
-
-impl Multiplexer for NoopMux {
-    fn id(&self) -> &'static str {
-        "noop"
-    }
-    fn is_available(&self) -> bool {
-        true
-    }
-    fn version(&self) -> Option<String> {
-        Some("noop".to_string())
-    }
-    fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
-        Ok("noop-window".to_string())
-    }
-    fn split_pane(
-        &self,
-        _window: Option<&WindowId>,
-        _target: Option<&PaneId>,
-        _dir: SplitDirection,
-        _percent: Option<u8>,
-        _opts: &CommandOptions,
-        _initial_cmd: Option<&str>,
-    ) -> Result<PaneId, MuxError> {
-        Ok("noop-pane".to_string())
-    }
-    fn run_command(
-        &self,
-        _pane: &PaneId,
-        _cmd: &str,
-        _opts: &CommandOptions,
-    ) -> Result<(), MuxError> {
-        Ok(())
-    }
-    fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-        Ok(())
-    }
-    fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-        Ok(())
-    }
-    fn list_windows(&self, _t: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-        Ok(Vec::new())
-    }
-    fn list_panes(&self, _w: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-        Ok(Vec::new())
-    }
-}
 
 struct ServerHarness {
     socket_path: PathBuf,
@@ -155,7 +101,9 @@ fn build_launch_params(task_id: &str, repo: &str, branch: &str) -> TaskLaunchPar
 }
 
 /// D3: launch_task round-trips through the RPC and reaches the daemon-hosted
-/// `LocalTaskManager`, which returns Success.
+/// `LocalTaskManager`. After M13c Pass B the headless `LocalTaskManager`
+/// returns `Failure` with a "launch_task moved" message — this test asserts
+/// that the RPC plumbing still delivers the response intact.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn launch_task_round_trip_through_rpc() {
@@ -165,7 +113,6 @@ async fn launch_task_round_trip_through_rpc() {
             mcp_config_path: None,
             recording_disabled: false,
         },
-        NoopMux,
         None,
     )
     .await
@@ -184,19 +131,18 @@ async fn launch_task_round_trip_through_rpc() {
 
     match result {
         TaskLaunchResult::Success { session_ids, .. } => {
-            assert!(
-                !session_ids.is_empty(),
-                "expected at least one session id from launch"
+            panic!(
+                "headless LocalTaskManager.launch_task should not succeed; got Success with session_ids = {session_ids:?}"
             );
         }
         TaskLaunchResult::Failure { error } => {
-            panic!("expected Success from RPC launch_task, got failure: {error}");
+            assert!(
+                error.contains("launch_task moved"),
+                "expected 'launch_task moved' message, got: {error}"
+            );
         }
     }
 
-    // get_initial_tasks: drafts are read from SQLite, executions are empty
-    // by current LocalTaskManager semantics. We assert the call completes
-    // successfully (non-empty drafts not guaranteed in a fresh DB).
     let (_drafts, executions) = timeout(Duration::from_secs(5), client.get_initial_tasks())
         .await
         .expect("get_initial_tasks timeout");
@@ -205,10 +151,6 @@ async fn launch_task_round_trip_through_rpc() {
         "executions list is empty post-launch"
     );
 
-    // stop_task without a recorder is expected to return Failure (the
-    // LocalTaskManager refuses to send Ctrl+C to a non-existent recorder).
-    // We only assert the RPC delivered the call and got *some* TaskStopResult
-    // back without panicking.
     let stop_res = timeout(Duration::from_secs(5), client.stop_task("rpc-launch-test"))
         .await
         .expect("stop_task timeout");
@@ -349,7 +291,6 @@ async fn register_external_session_round_trip_through_rpc() {
             mcp_config_path: None,
             recording_disabled: false,
         },
-        NoopMux,
         None,
     )
     .await

@@ -57,11 +57,11 @@
 
 use ah_domain_types::AgentSoftware;
 use ah_domain_types::McpServerConfig;
+use ah_domain_types::SplitMode;
 use ah_domain_types::{
     AgentChoice, AgentOutputConfig, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus,
 };
 use ah_local_db::models::DraftRecord;
-use ah_mux_core::SplitMode;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -257,6 +257,18 @@ impl TaskLaunchParams {
     /// Get the task ID
     pub fn task_id(&self) -> &str {
         &self.task_id
+    }
+
+    /// Replace the task id in-place. Used by `SessionLauncher` to derive
+    /// per-session ids from a multi-model launch.
+    pub fn set_task_id(&mut self, task_id: String) {
+        self.task_id = task_id;
+    }
+
+    /// Replace the models in-place. Used by `SessionLauncher` to fan a
+    /// multi-model launch out into per-session prepare_session calls.
+    pub fn set_models(&mut self, models: Vec<AgentChoice>) {
+        self.models = models;
     }
 
     // Advanced launch options getters

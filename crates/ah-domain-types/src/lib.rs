@@ -48,7 +48,7 @@ pub use task::*;
 // Re-export shared enums and constants
 pub use task::{
     AgentOutputConfig, AgentUiStyle, DEFAULT_AGENT_UI_STYLE_STR, DEFAULT_NODEJS_INTERPRETER_STR,
-    DEFAULT_TASK_EXECUTOR_STR, MultiplexerType, NodejsInterpreter, OutputFormat,
+    DEFAULT_TASK_EXECUTOR_STR, MultiplexerType, NodejsInterpreter, OutputFormat, SplitMode,
     TaskExecutorConfig, TaskExecutorEngine, TaskState, TaskStatus, ToolStatus,
 };
 

@@ -222,6 +222,23 @@ impl std::str::FromStr for TaskStatus {
     }
 }
 
+/// How a task launch should be laid out across multiplexer panes.
+///
+/// This is the AH-level semantic option exposed in the `TaskLaunchParams`
+/// builder; it does not depend on any concrete multiplexer crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum SplitMode {
+    /// No splitting - create new window
+    None,
+    /// Split horizontally (side by side)
+    Horizontal,
+    /// Split vertically (top/bottom)
+    Vertical,
+    /// Auto - let the multiplexer decide the best split direction
+    Auto,
+}
+
 /// Multiplexer type - consolidated enum for terminal multiplexers
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]

@@ -11,7 +11,6 @@ use crate::record::CliGutterPosition;
 use crate::theme::Theme;
 use crate::view_model::session_viewer_model::{GutterConfig, GutterPosition};
 use crate::viewer::{ViewerConfig, ViewerEventLoop, build_session_viewer_view_model};
-use ah_core;
 use ah_recorder::replay_ahr_file;
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -236,7 +235,7 @@ async fn run_viewer_mode(ahr_path: &PathBuf, gutter: &CliGutterPosition) -> Resu
         build_session_viewer_view_model(recording_terminal_state, &config, None, &Theme::default());
 
     // Create local task manager for instruction-based task creation
-    let task_manager = ah_core::create_session_viewer_task_manager()
+    let task_manager = ah_tui_multiplexer::create_session_viewer_task_manager()
         .await
         .expect("Failed to create local task manager");
 

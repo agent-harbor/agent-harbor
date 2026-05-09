@@ -9,7 +9,6 @@ use ah_core::WorkingCopyMode;
 use ah_core::editor::edit_content_interactive_with_hint;
 use ah_core::repository::{RepositoryRegistry, RepositoryRegistryConfig};
 use ah_core::task_manager::StartingPoint;
-use ah_core::task_manager_init::create_task_manager_no_recording;
 use ah_core::{
     AgentTasks, DatabaseManager, EditorError, PushHandler, PushOptions, TaskLaunchParams,
     TaskLaunchResult, TaskManager as CoreTaskManager, devshell_names, parse_push_to_remote_flag,
@@ -21,6 +20,7 @@ use ah_fs_snapshots::PreparedWorkspace;
 use ah_local_db::{SessionRecord, TaskLaunchParamsRecord, connection::Database};
 use ah_repo::VcsRepo;
 use ah_rest_mock_client::MockRestClient;
+use ah_tui_multiplexer::create_task_manager_no_recording;
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand, ValueEnum};
 use config_core::{env, load_all, paths};

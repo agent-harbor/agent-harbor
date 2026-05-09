@@ -158,7 +158,7 @@ pub struct LocalTaskHarness {
     idle_timeout: Duration,
 
     /// LocalTaskManager instance (created when needed)
-    task_manager: Option<GenericLocalTaskManager<MockMultiplexer>>,
+    task_manager: Option<GenericLocalTaskManager>,
 
     /// Session ID from launched task
     session_id: Option<String>,
@@ -300,7 +300,8 @@ impl LocalTaskHarness {
         };
 
         // Create LocalTaskManager so we can measure setup time separately from launch.
-        let task_manager = GenericLocalTaskManager::new(config, multiplexer, None)
+        let _ = multiplexer;
+        let task_manager = GenericLocalTaskManager::new(config, None)
             .await
             .context("Failed to create LocalTaskManager")?;
         info!(
@@ -838,11 +839,9 @@ mod tests {
             config_file: None,
             mcp_config_path: None,
         };
-        let result = GenericLocalTaskManager::new(config, mux, None).await;
+        let _ = mux;
+        let result = GenericLocalTaskManager::new(config, None).await;
 
-        assert!(
-            result.is_ok(),
-            "Should create LocalTaskManager with mock multiplexer"
-        );
+        assert!(result.is_ok(), "Should create LocalTaskManager");
     }
 }

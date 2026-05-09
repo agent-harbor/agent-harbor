@@ -17,20 +17,7 @@ pub enum SplitDirection {
     Auto, // Might not be supproted by all muxes
 }
 
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum SplitMode {
-    /// No splitting - create new window
-    None,
-    /// Split horizontally (side by side)
-    Horizontal,
-    /// Split vertically (top/bottom)
-    Vertical,
-    /// Auto - let the multiplexer decide the best split direction
-    Auto,
-}
+pub use ah_domain_types::SplitMode;
 
 #[derive(Clone, Debug, Default)]
 pub struct WindowOptions<'a> {

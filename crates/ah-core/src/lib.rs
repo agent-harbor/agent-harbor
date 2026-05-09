@@ -53,7 +53,6 @@ pub mod task;
 pub mod task_config;
 pub mod task_executor;
 pub mod task_manager;
-pub mod task_manager_init;
 pub mod task_manager_ipc;
 pub mod task_manager_wire;
 pub mod telegram_channel;
@@ -98,23 +97,17 @@ pub use db::{
     partition_name_for_tenant, sanitize_tenant_id,
 };
 
-/// Re-export SplitMode from ah-mux-core for convenience
-pub use ah_mux_core::SplitMode;
+/// Re-export SplitMode from ah-domain-types for convenience
+pub use ah_domain_types::SplitMode;
 /// Task manager abstraction for different execution modes (local, remote, mock).
 pub use task_manager::{
     DelegationKind, OrchestrationKind, PlanEntry, PlanEntryStatus, SessionEvent, TaskLaunchCommand,
     TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
 
-/// Task manager initialization utilities.
-pub use task_manager_init::{
-    MultiplexerChoice, TaskManagerConfig, create_dashboard_task_manager, create_local_task_manager,
-    create_local_task_manager_with_multiplexer, create_session_viewer_task_manager,
-    create_task_manager_no_recording, determine_multiplexer_choice,
-};
-
 /// Local task manager for direct execution on the local machine.
-/// Uses a dynamic multiplexer implementation.
+/// In M13c the multiplexer-driving code moved out of `ah-core` into
+/// `ah-tui-multiplexer`; this is the headless variant.
 pub use local_task_manager::LocalTaskManager;
 
 /// Workspace file enumeration for repositories.

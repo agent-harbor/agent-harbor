@@ -1093,19 +1093,39 @@ Sub-milestones, in dependency order:
       multiplexer dependency on `GenericLocalTaskManager`'s
       constructor unchanged — N3b removes that dependency by
       moving the driver to `ah-tui-multiplexer`.
-- [ ] N3a-followup **Drop multiplexer from constructor.** The
-      Pass A scope intentionally leaves the multiplexer field on
-      `GenericLocalTaskManager` so the legacy `launch_task` body
-      keeps working unchanged; N3b replaces that body with a
-      stub that returns `Err("launch_task moved to ah-tui")` and
-      removes the multiplexer field, completing the headless
-      transition.
-- [ ] N3b **Move multiplexer driver to `ah-tui`.** Code that
-      currently lives in `ah-core` and orchestrates the multiplexer
-      (window/pane creation, agent spawn, env passthrough) moves
-      into a new module under `crates/ah-tui/src/multiplexer/`. The
-      `Multiplexer` trait stays put. Tests that exercised this code
-      from `ah-core::tests` migrate to `ah-tui::tests` unchanged.
+- [x] N3a-followup **Drop multiplexer from constructor.** Pass B
+      replaced `GenericLocalTaskManager`'s `launch_task` body with a
+      stub that returns `Err("launch_task moved to ah-tui-multiplexer's
+SessionLauncher; use prepare_session + register_external_session
+instead")` and removed the `multiplexer: AwMultiplexer<M>` field
+      and the `<M: Multiplexer>` generic parameter. The constructor
+      now takes only `(AgentExecutionConfig, Option<String>)` (and the
+      snapshot-provider variant).
+- [x] N3b **Move multiplexer driver to `ah-tui-multiplexer`.** The
+      multiplexer-driving code (tmux helpers, window/pane creation,
+      shared-tasks-window machinery, env injection, agent-command
+      spawn) moved from `ah-core::local_task_manager.rs::launch_task`
+      into a new `crates/ah-tui-multiplexer/src/session_launcher.rs`
+      module exposing `SessionLauncher<M>` with a
+      `launch_via_task_manager(&dyn TaskManager, TaskLaunchParams)`
+      entry point that drives the prepare → spawn → register flow.
+      `crates/ah-core/Cargo.toml` no longer depends on `ah-mux`,
+      `ah-mux-core`, or `ah-tui-multiplexer`; `cargo tree -p ah-core
+| grep -E 'ah-mux|tui-multiplexer'` returns empty. `SplitMode`
+      moved from `ah-mux-core` to `ah-domain-types` (re-exported from
+      both `ah-mux-core` and `ah-core` for source-compat).
+      `task_manager_init.rs` (the multiplexer-selection factory) and
+      its `MultiplexerChoice` / `determine_multiplexer_choice` /
+      `create_local_task_manager*` / `TaskManagerConfig` symbols
+      moved to `ah-tui-multiplexer`; `ah-cli` and `ah-tui` updated
+      to import them from there. Mock-multiplexer tests
+      (`RecordingMux`/`PerTaskMux`/`SequenceMux`/`RepeatMux`/
+      `FailingSplitMux`/`EnvCaptureMux`) migrated from
+      `crates/ah-core/src/local_task_manager.rs::tests` to
+      `crates/ah-tui-multiplexer/tests/session_launcher_integration.rs`
+      and now drive `launch_via_task_manager` against a headless
+      `GenericLocalTaskManager`. `sanitize_tmux_window_name` tests
+      moved into the `session_launcher` unit-test module.
 - [ ] N3c **`ah-tui` constructs `RpcTaskManager` for local mode.**
       `crates/ah-cli/src/tui.rs:2589`'s call to
       `create_local_task_manager_with_multiplexer` is replaced with

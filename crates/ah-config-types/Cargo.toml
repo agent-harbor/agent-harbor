@@ -16,7 +16,6 @@ utoipa = ["dep:utoipa"]
 
 [dependencies]
 ah-domain-types = { workspace = true }
-ah-mux-core = { workspace = true }
 schemars = { version = "0.8", features = ["preserve_order"] }
 serde = { workspace = true }
 shellexpand = "3"

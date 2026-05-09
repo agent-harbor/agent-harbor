@@ -10,9 +10,51 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = [
+  "tmux",
+  "kitty",
+  "neovim",
+  "emacs",
+  "screen",
+  "vim",
+  "wezterm",
+  "zellij",
+  "iterm2",
+  "ghostty",
+  "tilix",
+  "windows-terminal",
+]
+tmux = ["ah-mux/tmux"]
+kitty = ["ah-mux/kitty"]
+wezterm = ["ah-mux/wezterm"]
+zellij = ["ah-mux/zellij"]
+screen = ["ah-mux/screen"]
+ghostty = ["ah-mux/ghostty"]
+tilix = ["ah-mux/tilix"]
+windows-terminal = ["ah-mux/windows-terminal"]
+vim = ["ah-mux/vim"]
+neovim = ["ah-mux/neovim"]
+emacs = ["ah-mux/emacs"]
+iterm2 = ["ah-mux/iterm2"]
+ah-native = ["ah-mux/ah-native"]
+
 [dependencies]
+ah-core = { workspace = true }
+ah-domain-types = { workspace = true }
+ah-fs-snapshots-traits = { workspace = true }
 ah-mux = { workspace = true }
 ah-mux-core = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+chrono = { version = "0.4", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "1.0"
+tokio = { workspace = true }
 tracing = { workspace = true }
+which = "8.0"
+
+[dev-dependencies]
+ci-skip-tracker = { path = "../ci-skip-tracker" }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

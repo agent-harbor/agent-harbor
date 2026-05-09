@@ -765,6 +765,7 @@ dependencies = [
  "ah-ssh-bridge",
  "ah-starting-point",
  "ah-tui",
+ "ah-tui-multiplexer",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -959,7 +960,6 @@ name = "ah-config-types"
 version = "0.2.0"
 dependencies = [
  "ah-domain-types",
- "ah-mux-core",
  "config-core",
  "schemars 0.8.22",
  "serde",
@@ -1025,12 +1025,9 @@ dependencies = [
  "ah-fs-snapshots-traits",
  "ah-ipc",
  "ah-local-db",
- "ah-mux",
- "ah-mux-core",
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
- "ah-tui-multiplexer",
  "ah-workflows",
  "anyhow",
  "async-stream",
@@ -1586,6 +1583,7 @@ dependencies = [
 name = "ah-mux-core"
 version = "0.2.0"
 dependencies = [
+ "ah-domain-types",
  "schemars 0.8.22",
  "serde",
  "thiserror 1.0.69",
@@ -2121,6 +2119,7 @@ dependencies = [
  "ah-rest-server",
  "ah-scenario-format",
  "ah-test-scenarios",
+ "ah-tui-multiplexer",
  "ah-workflows",
  "anyhow",
  "async-trait",
@@ -2177,11 +2176,21 @@ dependencies = [
 name = "ah-tui-multiplexer"
 version = "0.2.0"
 dependencies = [
+ "ah-core",
+ "ah-domain-types",
+ "ah-fs-snapshots-traits",
  "ah-mux",
  "ah-mux-core",
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "ci-skip-tracker",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
  "tracing",
+ "which 8.0.2",
 ]
 
 [[package]]

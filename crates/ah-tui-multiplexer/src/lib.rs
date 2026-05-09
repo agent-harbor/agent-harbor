@@ -6,6 +6,17 @@
 //! This crate provides AH-specific functionality on top of the low-level
 //! multiplexer trait, including standard layouts and task management.
 
+pub mod session_launcher;
+pub mod task_manager_init;
+
+pub use session_launcher::{LaunchedSession, SessionLauncher};
+pub use task_manager_init::{
+    MultiplexerChoice, TaskManagerConfig, build_multiplexer, create_dashboard_task_manager,
+    create_local_task_manager, create_local_task_manager_with_multiplexer,
+    create_session_viewer_task_manager, create_task_manager_no_recording,
+    determine_multiplexer_choice,
+};
+
 use ah_mux_core::{SplitMode, *};
 use std::collections::HashMap;
 

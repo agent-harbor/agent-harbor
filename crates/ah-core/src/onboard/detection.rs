@@ -12,8 +12,6 @@ use super::types::{
     BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
     ServiceCookieStatus,
 };
-use ah_mux::{ScreenMultiplexer, TmuxMultiplexer, ZellijMultiplexer};
-use ah_mux_core::Multiplexer;
 use std::collections::HashMap;
 use tracing::debug;
 
@@ -60,48 +58,34 @@ fn get_multiplexer_status() -> HashMap<String, String> {
     multiplexers
 }
 
-fn get_tmux_status() -> String {
-    match TmuxMultiplexer::new() {
-        Ok(mux) => {
-            if mux.is_available() {
-                mux.version()
-                    .map(|v| format!("available:{}", v))
-                    .unwrap_or_else(|| "available".to_string())
+fn binary_version_status(binary: &str, version_args: &[&str]) -> String {
+    if which::which(binary).is_err() {
+        return "not_available".to_string();
+    }
+    match std::process::Command::new(binary).args(version_args).output() {
+        Ok(output) if output.status.success() => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let trimmed = stdout.trim();
+            if trimmed.is_empty() {
+                "available".to_string()
             } else {
-                "not_available".to_string()
+                format!("available:{}", trimmed)
             }
         }
-        Err(_) => "failed_to_initialize".to_string(),
+        _ => "available".to_string(),
     }
+}
+
+fn get_tmux_status() -> String {
+    binary_version_status("tmux", &["-V"])
 }
 
 fn get_zellij_status() -> String {
-    if which::which("zellij").is_ok() {
-        if let Ok(mux) = ZellijMultiplexer::new() {
-            mux.version()
-                .map(|v| format!("available:{}", v))
-                .unwrap_or_else(|| "available".to_string())
-        } else {
-            "available".to_string()
-        }
-    } else {
-        "not_available".to_string()
-    }
+    binary_version_status("zellij", &["--version"])
 }
 
 fn get_screen_status() -> String {
-    match ScreenMultiplexer::new() {
-        Ok(mux) => {
-            if mux.is_available() {
-                mux.version()
-                    .map(|v| format!("available:{}", v))
-                    .unwrap_or_else(|| "available".to_string())
-            } else {
-                "not_available".to_string()
-            }
-        }
-        Err(_) => "failed_to_initialize".to_string(),
-    }
+    binary_version_status("screen", &["--version"])
 }
 
 /// Parse multiplexer status string.

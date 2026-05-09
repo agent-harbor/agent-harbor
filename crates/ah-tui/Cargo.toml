@@ -29,6 +29,7 @@ ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 ah-scenario-format = { workspace = true }
 ah-test-scenarios = { workspace = true }
+ah-tui-multiplexer = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
 async-trait = "0.1"

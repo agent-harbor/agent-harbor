@@ -11,34 +11,7 @@ authors.workspace = true
 repository.workspace = true
 
 [features]
-default = [
-  "tmux",
-  "kitty",
-  "neovim",
-  "emacs",
-  "screen",
-  "vim",
-  "wezterm",
-  "zellij",
-  "iterm2",
-  "ghostty",
-  "tilix",
-  "windows-terminal",
-]
-# Propagate multiplexer features to ah-mux
-tmux = ["ah-mux/tmux"]
-kitty = ["ah-mux/kitty"]
-wezterm = ["ah-mux/wezterm"]
-zellij = ["ah-mux/zellij"]
-screen = ["ah-mux/screen"]
-ghostty = ["ah-mux/ghostty"]
-tilix = ["ah-mux/tilix"]
-windows-terminal = ["ah-mux/windows-terminal"]
-vim = ["ah-mux/vim"]
-neovim = ["ah-mux/neovim"]
-emacs = ["ah-mux/emacs"]
-iterm2 = ["ah-mux/iterm2"]
-ah-native = ["ah-mux/ah-native"]
+default = []
 
 [dependencies]
 agent-browser-profiles = { workspace = true }
@@ -47,12 +20,9 @@ ah-domain-types = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 ah-ipc = { workspace = true }
 ah-local-db = { workspace = true }
-ah-mux = { workspace = true }
-ah-mux-core = { workspace = true }
 ah-repo = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
-ah-tui-multiplexer = { workspace = true }
 ah-workflows = { workspace = true }
 anyhow = { workspace = true }
 async-stream = "0.3"

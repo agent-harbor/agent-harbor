@@ -21,10 +21,6 @@ use ah_domain_types::{
     AgentChoice, LogLevel, TaskExecution, TaskInfo, TaskState, ToolStatus, WorkspacePrepareOutput,
 };
 use ah_local_db::models::DraftRecord;
-use ah_mux_core::{
-    CommandOptions, Multiplexer, SplitDirection, SplitMode, WindowId, WindowOptions,
-};
-use ah_tui_multiplexer::{AwMultiplexer, LayoutConfig, PaneRole};
 use async_trait::async_trait;
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -1215,12 +1211,14 @@ fn truncate_for_log(value: &str) -> String {
     format!("{}...", &value[..end])
 }
 
+#[allow(dead_code)]
 fn expand_user_shell_template(template: &str, working_dir: &Path) -> String {
     let workspace =
         crate::agent_executor::AgentExecutor::shell_escape(working_dir.to_string_lossy().as_ref());
     template.replace("{workspace}", &workspace)
 }
 
+#[allow(dead_code)]
 fn default_user_shell() -> Option<String> {
     fn env_non_empty(key: &str) -> Option<String> {
         std::env::var(key).ok().and_then(|value| {
@@ -1236,6 +1234,7 @@ fn default_user_shell() -> Option<String> {
     env_non_empty("SHELL").or_else(|| env_non_empty("COMSPEC"))
 }
 
+#[allow(dead_code)]
 fn resolve_user_shell(template: Option<&str>, working_dir: &Path) -> String {
     if let Some(template) = template {
         let trimmed = template.trim();
@@ -1315,206 +1314,21 @@ fn unique_task_manager_socket_path() -> std::path::PathBuf {
     socket_dir().join(format!("task-manager-{}-{}.sock", pid, nonce))
 }
 
-const TMUX_TASKS_WINDOW_TITLE: &str = "ah-tasks";
-const TMUX_TASKS_WINDOW_BG_STYLE: &str = "bg=colour238";
-const TMUX_TASKS_HISTORY_LIMIT: &str = "200000";
-const TMUX_TERM_BCE_FRIENDLY: &str = "screen-256color-bce";
-const TMUX_SHARED_TASKS_MAX_PANES: usize = 12;
-
-/// Create a `Command` targeting the correct Agent Harbor tmux socket.
+/// Headless Local task manager.
 ///
-/// Delegates to [`ah_mux::tmux::tmux_command()`] which always includes
-/// `-L <socket>` to prevent cross-dashboard interference.
-fn tmux_command() -> std::process::Command {
-    ah_mux::tmux::tmux_command()
-}
-
-#[derive(Debug, Clone)]
-struct SharedTasksWindowState {
-    window_id: WindowId,
-}
-
-fn best_effort_set_tmux_pane_title(pane_id: &str, title: &str) {
-    let _ = tmux_command().args(["select-pane", "-t", pane_id, "-T", title]).status();
-}
-
-fn best_effort_set_tmux_pane_user_option(pane_id: &str, option: &str, value: &str) {
-    let _ = tmux_command().args(["set-option", "-p", "-t", pane_id, option, value]).status();
-}
-
-fn best_effort_tag_tmux_task_pane(pane_id: &str, task_id: &str, session_id: &str) {
-    // Use per-pane user options so the dashboard can reliably "step into" task panes even when
-    // window names are auto-renamed or the agent updates terminal titles.
-    // Ref: https://man.openbsd.org/tmux.1 (FORMATS and user options via "#{@option}")
-    best_effort_set_tmux_pane_user_option(pane_id, "@ah_task_id", task_id);
-    best_effort_set_tmux_pane_user_option(pane_id, "@ah_session_id", session_id);
-}
-
-/// Set `remain-on-exit on` on a tmux pane so it survives agent process exit.
-///
-/// This is a belt-and-suspenders complement to the shell wrapper that also sets
-/// `remain-on-exit` from *inside* the pane. Setting it from the task manager
-/// (which always uses the correct tmux socket via [`tmux_command()`]) ensures
-/// the option is applied even when the inner shell has a different `PATH` or
-/// the inner `tmux` invocation fails silently.
-fn best_effort_set_tmux_pane_remain_on_exit(pane_id: &str) {
-    let _ = tmux_command()
-        .args(["set-option", "-p", "-t", pane_id, "remain-on-exit", "on"])
-        .status();
-}
-
-fn best_effort_disable_tmux_window_auto_rename(window_id: &str) {
-    let _ = tmux_command()
-        .args([
-            "set-window-option",
-            "-t",
-            window_id,
-            "automatic-rename",
-            "off",
-        ])
-        .status();
-    let _ = tmux_command()
-        .args(["set-window-option", "-t", window_id, "allow-rename", "off"])
-        .status();
-}
-
-/// Sanitize a name for use as a tmux window title.
-///
-/// Replaces characters that tmux disallows or that interfere with tmux
-/// target parsing (`.` and `:`) with underscores, and truncates to 40
-/// characters to keep `Ctrl+B w` listings readable.
-fn sanitize_tmux_window_name(name: &str) -> String {
-    name.chars()
-        .map(|c| if c == '.' || c == ':' { '_' } else { c })
-        .take(40)
-        .collect()
-}
-
-/// Rename a tmux window to a human-readable task title.
-fn best_effort_rename_tmux_window(window_id: &str, name: &str) {
-    let safe_name = sanitize_tmux_window_name(name);
-    let _ = tmux_command().args(["rename-window", "-t", window_id, &safe_name]).status();
-}
-
-fn best_effort_set_tmux_window_background(window_id: &str) {
-    // Some agent CLIs (notably Codex) render background colours only behind drawn characters.
-    // When the window background is left as the terminal default, "empty" lines can show up as
-    // black, producing distracting stripes between rendered content. We set a dark-grey
-    // background to match Codex's default UI background (ANSI 256 colour 238).
-    let _ = tmux_command()
-        .args([
-            "set-window-option",
-            "-t",
-            window_id,
-            "window-style",
-            TMUX_TASKS_WINDOW_BG_STYLE,
-        ])
-        .status();
-    let _ = tmux_command()
-        .args([
-            "set-window-option",
-            "-t",
-            window_id,
-            "window-active-style",
-            TMUX_TASKS_WINDOW_BG_STYLE,
-        ])
-        .status();
-}
-
-fn best_effort_enable_tmux_window_mouse(window_id: &str) {
-    // `mouse` is a session option in tmux, not a window option.
-    // Derive the owning session from "<session>:<window-index>" targets.
-    let session_target = window_id
-        .split_once(':')
-        .map(|(session, _)| session)
-        .filter(|session| !session.is_empty())
-        .unwrap_or(window_id);
-
-    // Enable wheel scrolling via tmux copy-mode in task windows.
-    let _ = tmux_command()
-        .args(["set-option", "-t", session_target, "mouse", "on"])
-        .status();
-
-    // Ensure sufficient scrollback in task windows so copy-mode has useful history
-    // even for verbose agent output.
-    let _ = tmux_command()
-        .args([
-            "set-window-option",
-            "-t",
-            window_id,
-            "history-limit",
-            TMUX_TASKS_HISTORY_LIMIT,
-        ])
-        .status();
-}
-
-fn terminfo_entry_exists(term: &str) -> bool {
-    let Some(first_byte) = term.as_bytes().first().copied() else {
-        return false;
-    };
-
-    // ncurses stores terminfo entries under a directory derived from the first byte of the name:
-    // - alphabetic: `<dir>/<first-char>/<term>`
-    // - otherwise:  `<dir>/<hex>/<term>`
-    // Ref: https://invisible-island.net/ncurses/man/terminfo.5.html
-    let subdir = if first_byte.is_ascii_alphabetic() {
-        String::from_utf8_lossy(&[first_byte]).to_string()
-    } else {
-        format!("{first_byte:02x}")
-    };
-
-    let mut dirs: Vec<std::path::PathBuf> = Vec::new();
-    if let Some(dir) = std::env::var_os("TERMINFO") {
-        if !dir.is_empty() {
-            dirs.push(std::path::PathBuf::from(dir));
-        }
-    }
-    if let Some(dirs_var) = std::env::var_os("TERMINFO_DIRS") {
-        for dir in dirs_var.to_string_lossy().split(':') {
-            let trimmed = dir.trim();
-            if !trimmed.is_empty() {
-                dirs.push(std::path::PathBuf::from(trimmed));
-            }
-        }
-    }
-
-    // Common fallbacks (TERMINFO_DIRS isn't always set, and TERMINFO may be unset).
-    dirs.push(std::path::PathBuf::from("/etc/terminfo"));
-    dirs.push(std::path::PathBuf::from("/usr/share/terminfo"));
-    dirs.push(std::path::PathBuf::from("/lib/terminfo"));
-    dirs.push(std::path::PathBuf::from("/usr/lib/terminfo"));
-
-    dirs.into_iter().any(|dir| dir.join(&subdir).join(term).exists())
-}
-
-fn wrap_command_with_tmux_term_bce(command: &str) -> String {
-    // Some terminal UIs rely on background-colour erase (BCE) semantics to keep the "canvas"
-    // background consistent when clearing regions of the screen. In practice, tmux defaults
-    // panes to TERM=tmux-256color, but that entry does not advertise BCE. This can show up as
-    // black "stripes" on fully blank lines between rendered content.
-    //
-    // tmux will always reset TERM for panes, even if we pass `-e TERM=...` at window creation.
-    // Instead, wrap the launched command so the agent process itself sees a BCE-friendly TERM.
-    if terminfo_entry_exists(TMUX_TERM_BCE_FRIENDLY) {
-        format!("env TERM={} {}", TMUX_TERM_BCE_FRIENDLY, command)
-    } else {
-        command.to_string()
-    }
-}
-
-/// Generic Local task manager implementation that executes tasks through a multiplexer
-///
-/// This implementation runs agents directly from the current filesystem state,
-/// without the snapshot caching complexity used by the server. Tasks are executed
-/// through the configured multiplexer (tmux, kitty, etc.) to provide proper terminal
-/// window management and session isolation.
-pub struct GenericLocalTaskManager<M: Multiplexer + Send + Sync + 'static> {
+/// In M13c the multiplexer-driving code moved out of `ah-core` into
+/// `ah-tui-multiplexer::SessionLauncher`. This task manager now exposes
+/// only the `prepare_session` / `register_external_session` pair plus
+/// session bookkeeping (recorder socket listener, broadcast channels,
+/// SQLite drafts). The legacy `launch_task` method returns an error.
+pub struct GenericLocalTaskManager {
     agent_executor: std::sync::Arc<crate::AgentExecutor>,
     db_manager: DatabaseManager,
-    multiplexer: AwMultiplexer<M>,
+    /// Retained for the TUI launch path which still threads a user-shell
+    /// template through `TaskManagerConfig`. Currently unread by the
+    /// headless task manager itself.
+    #[allow(dead_code)]
     tui_user_shell: Option<String>,
-    /// Shared tasks window for tmux split-mode launches. Keeps the dashboard window separate.
-    shared_tasks_window: Arc<Mutex<Option<SharedTasksWindowState>>>,
     task_manager_socket_path: std::path::PathBuf,
     /// Single shared socket listener for all recording tasks
     shared_listener: Arc<TokioMutex<Option<TaskManagerListener>>>,
@@ -1558,10 +1372,7 @@ pub struct ExternalSessionRecord {
     pub registered_at: chrono::DateTime<chrono::Utc>,
 }
 
-impl<M> GenericLocalTaskManager<M>
-where
-    M: Multiplexer + Send + Sync + 'static,
-{
+impl GenericLocalTaskManager {
     /// Update the MCP config path for the agent executor
     pub fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
         self.agent_executor.set_mcp_config_path(mcp_config_path);
@@ -1580,6 +1391,7 @@ where
     /// # Returns
     /// * `Ok(())` if the branch was created/checked out successfully
     /// * `Err` if git operations failed
+    #[allow(dead_code)]
     fn create_git_branch_in_workspace(
         workspace_path: &Path,
         branch_name: &str,
@@ -1687,30 +1499,25 @@ where
         Ok(())
     }
 
-    /// Create a new generic local task manager with the specified multiplexer.
+    /// Create a new headless local task manager.
     ///
-    /// If `snapshot_provider` is `Some`, arena-mode launches will use COW workspace
-    /// isolation so each agent gets its own copy-on-write filesystem branch.
-    /// If `None`, arena mode still works but both agents share the same directory
-    /// (the current behavior).
+    /// `snapshot_provider`, if `Some`, is retained for `cleanup_arena_workspace`
+    /// and any future arena-aware code paths driven by the headless flow.
     pub async fn new(
         config: crate::AgentExecutionConfig,
-        multiplexer: M,
         tui_user_shell: Option<String>,
     ) -> anyhow::Result<Self> {
-        Self::new_with_snapshot_provider(config, multiplexer, tui_user_shell, None).await
+        Self::new_with_snapshot_provider(config, tui_user_shell, None).await
     }
 
     /// Create a new local task manager with an optional snapshot provider for COW isolation.
     pub async fn new_with_snapshot_provider(
         config: crate::AgentExecutionConfig,
-        multiplexer: M,
         tui_user_shell: Option<String>,
         snapshot_provider: Option<Arc<dyn ah_fs_snapshots_traits::FsSnapshotProvider>>,
     ) -> anyhow::Result<Self> {
         let agent_executor = std::sync::Arc::new(crate::AgentExecutor::new(config));
         let db_manager = DatabaseManager::new().await?;
-        let multiplexer = AwMultiplexer::new(multiplexer);
         let task_manager_socket_path = unique_task_manager_socket_path();
         let shared_listener = Arc::new(TokioMutex::new(None));
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
@@ -1719,15 +1526,12 @@ where
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
-        let shared_tasks_window = Arc::new(Mutex::new(None));
         let arena_workspaces = Arc::new(Mutex::new(HashMap::new()));
         let external_sessions = Arc::new(Mutex::new(HashMap::new()));
         Ok(Self {
             agent_executor,
             db_manager,
-            multiplexer,
             tui_user_shell,
-            shared_tasks_window,
             task_manager_socket_path,
             shared_listener,
             event_senders,
@@ -2752,10 +2556,7 @@ where
 }
 
 #[async_trait]
-impl<M> TaskManager for GenericLocalTaskManager<M>
-where
-    M: Multiplexer + Send + Sync + 'static,
-{
+impl TaskManager for GenericLocalTaskManager {
     fn set_mcp_config_path(&self, mcp_config_path: Option<String>) {
         self.agent_executor.set_mcp_config_path(mcp_config_path);
     }
@@ -2905,755 +2706,15 @@ where
         Ok(())
     }
 
-    async fn launch_task(&self, params: TaskLaunchParams) -> TaskLaunchResult {
-        tracing::info!(
-            "Starting task launch for description: {} with {} model(s)",
-            params.description(),
-            params.models().len()
-        );
-
-        let is_tmux = self.multiplexer.inner().id() == "tmux";
-
-        // For local mode, we run agents directly from the current filesystem state
-        // without snapshot caching. Tasks are executed through the configured multiplexer
-        // to provide proper terminal window management and session isolation.
-
-        // Disable recording if configured globally (e.g., when fs-snapshots is set to disable)
-        if self.agent_executor.config().recording_disabled {
-            // Note: record field is now immutable, we can't modify it
-            tracing::info!("Recording disabled by configuration");
-        }
-
-        let base_task_id = params.task_id().to_string();
-
-        // Use the repository path from the starting point if available.
-        // This allows tasks to be launched in a different repository than where the TUI was started.
-        // For FilesystemSnapshot or when no repository is specified, fall back to the process cwd.
-        let starting_dir = Self::resolve_starting_dir(&params);
-        // Alias for HEAD-originated code paths (arena snapshot, session cwd, etc.)
-        let current_dir = starting_dir.clone();
-
-        tracing::info!(
-            "Using base task ID: {}, starting directory: {}",
-            base_task_id,
-            starting_dir.display()
-        );
-
-        // Prepare isolated workspace if not in-place mode
-        let (working_dir, workspace_prepare_output) =
-            match Self::prepare_workspace_inner(&params, &starting_dir) {
-                Ok(v) => v,
-                Err(error) => return TaskLaunchResult::Failure { error },
-            };
-
-        // Store the working directory for later use (e.g., copy button in TUI)
-        let working_dir_for_task = working_dir.clone();
-
-        // Determine the working copy mode and provider strings for the event
-        let (working_copy_str, provider_str) =
-            if let Some(ref workspace_out) = workspace_prepare_output {
-                // Values captured during workspace preparation
-                (
-                    workspace_out.working_copy.clone(),
-                    workspace_out.provider.clone(),
-                )
-            } else {
-                ("in_place".to_string(), "none".to_string())
-            };
-
-        // Extract working copy mode and snapshot from starting point
-        let (_working_copy_mode, snapshot_id) = match params.starting_point() {
-            crate::task_manager::StartingPoint::RepositoryBranch { .. } => {
-                // For repository branches, use the specified working copy mode
-                (*params.working_copy_mode(), None)
-            }
-            crate::task_manager::StartingPoint::RepositoryCommit { .. } => {
-                // For specific commits, we would need to checkout that commit
-                // For now, fall back to in-place mode
-                tracing::warn!(
-                    "RepositoryCommit starting point not fully implemented, using in-place mode"
-                );
-                (crate::WorkingCopyMode::InPlace, None)
-            }
-            crate::task_manager::StartingPoint::FilesystemSnapshot { snapshot_id } => {
-                // For filesystem snapshots, always use auto mode
-                (crate::WorkingCopyMode::Isolated, Some(snapshot_id.clone()))
-            }
-        };
-
-        // Detect arena-like launch: exactly 2 sessions from 2 different agent providers.
-        let total_sessions: usize = params.models().iter().map(|m| m.count).sum();
-        let is_arena_like = total_sessions == 2
-            && params.models().len() == 2
-            && params.models().iter().all(|m| m.count == 1)
-            && params.models()[0].agent.software != params.models()[1].agent.software;
-
-        // Resolve the arena workspace isolation mode from launch parameters.
-        // Default to CowOverlay when not explicitly set (preserves previous behaviour).
-        // InPlace means "no isolation" — skip the snapshot/workspace creation entirely.
-        let arena_ws_mode = params
-            .arena_workspace_mode()
-            .unwrap_or(ah_fs_snapshots_traits::WorkingCopyMode::CowOverlay);
-
-        // For arena launches with a snapshot provider, create a base snapshot from the
-        // working directory so we can branch per-session below.
-        let arena_base_snapshot = if is_arena_like
-            && arena_ws_mode != ah_fs_snapshots_traits::WorkingCopyMode::InPlace
-        {
-            if let Some(provider) = &self.snapshot_provider {
-                match provider.prepare_writable_workspace(&current_dir, arena_ws_mode) {
-                    Ok(base_ws) => match provider.snapshot_now(&base_ws, Some("arena-base")) {
-                        Ok(snap) => {
-                            tracing::info!(
-                                snapshot_id = %snap.id,
-                                "Created base snapshot for arena COW isolation"
-                            );
-                            Some((snap, provider.clone()))
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                error = %e,
-                                "Failed to create arena base snapshot; falling back to shared directory"
-                            );
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Failed to prepare arena base workspace; falling back to shared directory"
-                        );
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Launch a task for each model instance (respecting count).
-        // session_plans: Vec<(session_id, command, per_session_cwd)>
-        let mut launched_task_ids = Vec::new();
-        let mut launched_working_dirs = Vec::new();
-        let mut errors = Vec::new();
-        let mut global_instance_index = 0;
-        let mut session_plans: Vec<(String, String, std::path::PathBuf)> = Vec::new();
-
-        for (model_index, model) in params.models().iter().enumerate() {
-            for instance_index in 0..model.count {
-                // Generate unique session ID for this model instance
-                let session_id = if params.models().len() == 1 && model.count == 1 {
-                    // Single model, single instance - use base task ID
-                    base_task_id.clone()
-                } else if model.count == 1 {
-                    // Single instance per model - use model index
-                    format!("{}-{}", base_task_id, model_index)
-                } else {
-                    // Multiple instances - use global instance index
-                    format!("{}-{}", base_task_id, global_instance_index)
-                };
-
-                tracing::info!(
-                    "Launching task for agent '{:?}' with version '{}' and model '{}' (instance {}/{}) with session ID: {}",
-                    model.agent.software,
-                    model.agent.version,
-                    model.model,
-                    instance_index + 1,
-                    model.count,
-                    session_id
-                );
-
-                global_instance_index += 1;
-
-                // For recording, ensure the shared socket listener is set up
-                let task_manager_socket_path = if params.record() {
-                    let name = self.task_manager_socket_path.to_string_lossy().to_string();
-                    tracing::debug!("Using task manager socket: {}", name);
-
-                    // Ensure the shared listener is created and accept loop is running
-                    if let Err(e) = self.ensure_shared_listener().await {
-                        errors.push(format!(
-                            "Failed to setup shared listener for {}: {}",
-                            session_id, e
-                        ));
-                        continue;
-                    }
-
-                    // Create broadcast channel for this task's events
-                    {
-                        let mut event_senders = self.event_senders.lock().unwrap();
-                        // Buffer size of 1000 events — large enough to avoid Lagged errors
-                        // when multiple concurrent agents produce high-volume PTY output.
-                        // Each event is relatively small (Status, Log, FileEdit, etc.) so
-                        // 1000 entries per session is well within memory budget.
-                        let (tx, _rx) = broadcast::channel(1000);
-                        event_senders.insert(session_id.clone(), tx);
-                    }
-
-                    // Create watch channel for latest-value status (never lags).
-                    // Receivers always see the most recent TaskState even if they
-                    // missed broadcast events due to Lagged errors.
-                    {
-                        let mut watchers = self.status_watchers.lock().unwrap();
-                        let (watch_tx, _) = tokio::sync::watch::channel(TaskState::Running);
-                        watchers.insert(session_id.clone(), watch_tx);
-                    }
-
-                    Some(name)
-                } else {
-                    None
-                };
-
-                // Get the agent command line from the executor with advanced options
-                let agent_cmd_args = match self.agent_executor.get_agent_command_with_options(
-                    &params,
-                    model,
-                    crate::agent_executor::AgentCommandContext {
-                        session_id: &session_id,
-                        cwd: Some(&working_dir),
-                        snapshot_id: snapshot_id.clone(),
-                        task_manager_socket_path: task_manager_socket_path.as_deref(),
-                        session_socket_path: None,
-                    },
-                ) {
-                    Ok(cmd) => cmd,
-                    Err(e) => {
-                        tracing::error!(
-                            "Failed to generate agent command for {}: {}",
-                            session_id,
-                            e
-                        );
-                        // Clean up broadcast channel if it was created
-                        if params.record() {
-                            let mut event_senders = self.event_senders.lock().unwrap();
-                            event_senders.remove(&session_id);
-                            let mut watchers = self.status_watchers.lock().unwrap();
-                            watchers.remove(&session_id);
-                        }
-                        errors.push(format!(
-                            "Failed to generate agent command for {}: {}",
-                            session_id, e
-                        ));
-                        continue;
-                    }
-                };
-
-                let agent_cmd_inner = agent_cmd_args
-                    .iter()
-                    .map(|arg| crate::agent_executor::AgentExecutor::shell_escape(arg))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let agent_cmd_inner = if is_tmux {
-                    wrap_command_with_tmux_term_bce(&agent_cmd_inner)
-                } else {
-                    agent_cmd_inner
-                };
-
-                tracing::info!(
-                    "Generated agent command for {}: {}",
-                    session_id,
-                    agent_cmd_inner
-                );
-
-                // For arena launches with workspace isolation, branch from the base
-                // snapshot to give this session its own writable workspace.
-                let session_cwd = if let Some((ref snap, ref provider)) = arena_base_snapshot {
-                    match provider.branch_from_snapshot(snap, arena_ws_mode) {
-                        Ok(workspace) => {
-                            let exec_path = workspace.exec_path.clone();
-                            tracing::info!(
-                                session_id = %session_id,
-                                exec_path = %exec_path.display(),
-                                "Created COW branch for arena session"
-                            );
-
-                            // Create git branch for this session using the session_id
-                            // This ensures each arena session has its own isolated git branch
-                            if let Err(e) = Self::create_git_branch_in_workspace(
-                                &exec_path,
-                                &session_id,
-                                params.branch(),
-                            ) {
-                                tracing::error!(
-                                    error = %e,
-                                    session_id = %session_id,
-                                    exec_path = %exec_path.display(),
-                                    "Failed to create git branch in arena session workspace"
-                                );
-                                // Continue anyway - workspace is still usable without branch isolation
-                            }
-
-                            let mut workspaces = self.arena_workspaces.lock().unwrap();
-                            workspaces.insert(session_id.clone(), workspace);
-                            exec_path
-                        }
-                        Err(e) => {
-                            tracing::warn!(
-                                session_id = %session_id,
-                                error = %e,
-                                "Failed to create COW branch; using shared directory"
-                            );
-                            current_dir.clone()
-                        }
-                    }
-                } else {
-                    current_dir.clone()
-                };
-
-                session_plans.push((session_id, agent_cmd_inner, session_cwd));
-            }
-        }
-
-        if let Some(shell_template) = self.tui_user_shell.as_deref() {
-            let resolved = resolve_user_shell(Some(shell_template), &current_dir);
-            tracing::info!(
-                command = %resolved,
-                "TUI shell pane command configured but disabled (agent-only layout)"
-            );
-        }
-
-        let split_direction = match *params.split_mode() {
-            SplitMode::Horizontal => SplitDirection::Horizontal,
-            SplitMode::Vertical => SplitDirection::Vertical,
-            SplitMode::Auto | SplitMode::None => SplitDirection::Auto,
-        };
-
-        let mut window_id: Option<String> = None;
-        let mut split_source: Option<String> = None;
-
-        // Capture current PATH to inject into tmux panes so agent binaries can be found,
-        // along with credentials, SSH/Git auth, COLORTERM, and AH_* configuration.
-        // The full curation lives in `build_pane_env_vars` so `prepare_session` and
-        // `launch_task` share the same set.
-        let env_vars = Self::build_pane_env_vars();
-        let env_vars = if env_vars.is_empty() {
-            None
-        } else {
-            Some(env_vars)
-        };
-
-        // Convert env vars to borrowed slices for multiplexer calls that need &str pairs.
-        let env_owned: Vec<(String, String)> = env_vars.clone().unwrap_or_default();
-        let env_refs: Vec<(&str, &str)> =
-            env_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-        let env_slice: Option<&[(&str, &str)]> = if env_refs.is_empty() {
-            None
-        } else {
-            Some(env_refs.as_slice())
-        };
-
-        // For tmux: do NOT split the dashboard window. Instead:
-        // - Single-session tasks go into a shared "ah-tasks" window (panes per task).
-        // - Multi-session tasks (e.g., arena mode) get a dedicated task window so the
-        //   related panes stay adjacent and easy to focus as a unit.
-        // total_sessions was computed earlier for arena detection.
-        // Disable shared-window mode: each agent gets its own dedicated tmux window (tab)
-        // so agents always appear fullscreen instead of in split-screen layouts.
-        // The shared-window code path is kept dormant for potential future use.
-        let use_shared_tasks_window = false;
-        let tmux_shared_window_has_capacity = |window_id: &WindowId| -> bool {
-            match self.multiplexer.inner().list_panes(window_id) {
-                Ok(panes) => {
-                    let pane_count = panes.len();
-                    if pane_count >= TMUX_SHARED_TASKS_MAX_PANES {
-                        tracing::info!(
-                            window_id = %window_id,
-                            pane_count,
-                            pane_cap = TMUX_SHARED_TASKS_MAX_PANES,
-                            "Shared tmux tasks window reached pane capacity; rotating to a fresh shared window"
-                        );
-                        false
-                    } else {
-                        true
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        window_id = %window_id,
-                        error = %err,
-                        "Failed to inspect tmux shared tasks window panes; proceeding with split attempt"
-                    );
-                    true
-                }
-            }
-        };
-
-        for (session_id, agent_cmd_inner, session_cwd) in session_plans {
-            // Use per-session cwd when COW isolation is active, otherwise current_dir.
-            let effective_cwd = &session_cwd;
-            if window_id.is_none() {
-                let mut layout_split_mode = *params.split_mode();
-
-                if is_tmux && !use_shared_tasks_window {
-                    // For multi-session launches in tmux, always use a dedicated window to avoid
-                    // splitting the dashboard pane. Additional sessions will still be split within
-                    // the dedicated task window below.
-                    layout_split_mode = SplitMode::None;
-                }
-
-                if use_shared_tasks_window {
-                    let shared_snapshot = self.shared_tasks_window.lock().unwrap().clone();
-
-                    let (tasks_window_id, first_agent_pane) = match shared_snapshot {
-                        None => {
-                            // First task in this TUI session:
-                            // - If an `ah-tasks` window already exists, split a new pane there.
-                            // - Otherwise create it and start the agent in the initial pane.
-                            let existing_window = self
-                                .multiplexer
-                                .inner()
-                                .list_windows(Some(TMUX_TASKS_WINDOW_TITLE))
-                                .ok()
-                                .and_then(|windows| {
-                                    windows
-                                        .into_iter()
-                                        .rev()
-                                        .find(|window| tmux_shared_window_has_capacity(window))
-                                });
-
-                            if let Some(window_id) = existing_window {
-                                best_effort_disable_tmux_window_auto_rename(&window_id);
-                                best_effort_set_tmux_window_background(&window_id);
-                                best_effort_enable_tmux_window_mouse(&window_id);
-
-                                match self.multiplexer.inner().split_pane(
-                                    Some(&window_id),
-                                    None,
-                                    split_direction,
-                                    Some(50),
-                                    &CommandOptions {
-                                        cwd: Some(effective_cwd),
-                                        env: env_slice,
-                                    },
-                                    Some(&agent_cmd_inner),
-                                ) {
-                                    Ok(pane_id) => {
-                                        let mut shared = self.shared_tasks_window.lock().unwrap();
-                                        *shared = Some(SharedTasksWindowState {
-                                            window_id: window_id.clone(),
-                                        });
-
-                                        (window_id, pane_id)
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            error = %err,
-                                            "Failed to split existing shared tmux tasks window; falling back to per-task window"
-                                        );
-                                        (String::new(), String::new())
-                                    }
-                                }
-                            } else {
-                                let window_opts = WindowOptions {
-                                    title: Some(TMUX_TASKS_WINDOW_TITLE),
-                                    cwd: Some(effective_cwd),
-                                    profile: None,
-                                    init_command: Some(&agent_cmd_inner),
-                                    // Keep the dashboard focused unless explicitly requested.
-                                    focus: params.focus(),
-                                    env: env_slice,
-                                };
-
-                                match self.multiplexer.inner().open_window(&window_opts) {
-                                    Ok(window_id) => {
-                                        best_effort_disable_tmux_window_auto_rename(&window_id);
-                                        best_effort_set_tmux_window_background(&window_id);
-                                        best_effort_enable_tmux_window_mouse(&window_id);
-                                        let first_pane = self
-                                            .multiplexer
-                                            .inner()
-                                            .list_panes(&window_id)
-                                            .ok()
-                                            .and_then(|panes| panes.into_iter().next())
-                                            .unwrap_or_else(|| window_id.clone());
-
-                                        let mut shared = self.shared_tasks_window.lock().unwrap();
-                                        *shared = Some(SharedTasksWindowState {
-                                            window_id: window_id.clone(),
-                                        });
-
-                                        (window_id, first_pane)
-                                    }
-                                    Err(err) => {
-                                        // Fall back to per-task window creation below.
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            error = %err,
-                                            "Failed to create shared tmux tasks window; falling back to per-task window"
-                                        );
-                                        (String::new(), String::new())
-                                    }
-                                }
-                            }
-                        }
-                        Some(shared) => {
-                            // Subsequent task: create a new pane in the shared tasks window.
-                            // Target the window, not a pane, so tmux picks a currently live pane.
-                            if !tmux_shared_window_has_capacity(&shared.window_id) {
-                                let mut shared_state = self.shared_tasks_window.lock().unwrap();
-                                *shared_state = None;
-                                (String::new(), String::new())
-                            } else {
-                                match self.multiplexer.inner().split_pane(
-                                    Some(&shared.window_id),
-                                    None,
-                                    split_direction,
-                                    Some(50),
-                                    &CommandOptions {
-                                        cwd: Some(effective_cwd),
-                                        env: env_slice,
-                                    },
-                                    Some(&agent_cmd_inner),
-                                ) {
-                                    Ok(pane_id) => {
-                                        best_effort_disable_tmux_window_auto_rename(
-                                            &shared.window_id,
-                                        );
-                                        best_effort_set_tmux_window_background(&shared.window_id);
-                                        best_effort_enable_tmux_window_mouse(&shared.window_id);
-                                        (shared.window_id, pane_id)
-                                    }
-                                    Err(err) => {
-                                        // Clear cached state and fall back to per-task window creation below.
-                                        tracing::warn!(
-                                            session_id = %session_id,
-                                            error = %err,
-                                            "Failed to split shared tmux tasks window; falling back to per-task window"
-                                        );
-                                        let mut shared_state =
-                                            self.shared_tasks_window.lock().unwrap();
-                                        *shared_state = None;
-                                        (String::new(), String::new())
-                                    }
-                                }
-                            }
-                        }
-                    };
-
-                    if !tasks_window_id.is_empty() && !first_agent_pane.is_empty() {
-                        let pane_title = format!("ah-task-{}", session_id);
-                        best_effort_set_tmux_pane_title(&first_agent_pane, &pane_title);
-                        best_effort_tag_tmux_task_pane(
-                            &first_agent_pane,
-                            &base_task_id,
-                            &session_id,
-                        );
-                        best_effort_set_tmux_pane_remain_on_exit(&first_agent_pane);
-
-                        window_id = Some(tasks_window_id);
-                        split_source = Some(first_agent_pane);
-                        tracing::info!("Task launched successfully with ID: {}", session_id);
-                        launched_task_ids.push(session_id);
-                        continue;
-                    }
-
-                    // Shared-window attempt failed. Never split the dashboard window as a
-                    // fallback; use a dedicated task window instead.
-                    layout_split_mode = SplitMode::None;
-                }
-
-                let layout_config = LayoutConfig {
-                    task_id: &base_task_id,
-                    working_dir: effective_cwd,
-                    editor_cmd: None,
-                    agent_cmd: &agent_cmd_inner,
-                    log_cmd: None, // No separate log command for now
-                    split_mode: layout_split_mode,
-                    focus: params.focus(),
-                    env: env_vars.clone(),
-                };
-
-                let layout_result = match self.multiplexer.create_task_layout(&layout_config) {
-                    Ok(layout) => Ok(layout),
-                    Err(err) if !matches!(layout_config.split_mode, SplitMode::None) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %err,
-                            "Split layout failed; falling back to a new window"
-                        );
-                        let fallback_config = LayoutConfig {
-                            task_id: &base_task_id,
-                            working_dir: effective_cwd,
-                            editor_cmd: None,
-                            agent_cmd: &agent_cmd_inner,
-                            log_cmd: None,
-                            split_mode: SplitMode::None,
-                            focus: layout_config.focus,
-                            env: env_vars.clone(),
-                        };
-                        self.multiplexer.create_task_layout(&fallback_config)
-                    }
-                    Err(err) => Err(err),
-                };
-
-                match layout_result {
-                    Ok(layout_handle) => {
-                        if is_tmux {
-                            best_effort_disable_tmux_window_auto_rename(&layout_handle.window_id);
-                            // Rename the window to the human-readable task title so that
-                            // `Ctrl+B w` (tmux window list) shows meaningful descriptions
-                            // instead of generic "ah-task-..." identifiers.
-                            let window_title = params
-                                .title()
-                                .map(|t| {
-                                    // Append short task ID suffix for uniqueness when
-                                    // multiple tasks have similar descriptions.
-                                    let suffix = &session_id[session_id.len().saturating_sub(4)..];
-                                    format!("{} [{}]", t, suffix)
-                                })
-                                .unwrap_or_else(|| format!("ah-task-{}", session_id));
-                            best_effort_rename_tmux_window(&layout_handle.window_id, &window_title);
-                            // Keep blank rows visually consistent with rendered rows in agent TUIs.
-                            best_effort_set_tmux_window_background(&layout_handle.window_id);
-                            best_effort_enable_tmux_window_mouse(&layout_handle.window_id);
-                        }
-                        let agent_pane = layout_handle
-                            .panes
-                            .get(&PaneRole::Agent)
-                            .cloned()
-                            .unwrap_or_else(|| layout_handle.window_id.clone());
-                        if is_tmux {
-                            let pane_title = format!("ah-task-{}", session_id);
-                            best_effort_set_tmux_pane_title(&agent_pane, &pane_title);
-                            best_effort_tag_tmux_task_pane(&agent_pane, &base_task_id, &session_id);
-                            best_effort_set_tmux_pane_remain_on_exit(&agent_pane);
-                        }
-                        window_id = Some(layout_handle.window_id);
-                        split_source = Some(agent_pane);
-                        tracing::info!("Task launched successfully with ID: {}", session_id);
-
-                        // Now emit WorkspacePrepared event after task is created
-                        // This ensures subscribers have a chance to connect before the event is sent
-                        if params.record() {
-                            let event_senders = self.event_senders.lock().unwrap();
-                            if let Some(tx) = event_senders.get(&session_id) {
-                                let workspace_event = SessionEvent::WorkspacePrepared {
-                                    working_dir: working_dir_for_task.clone(),
-                                    working_copy: working_copy_str.clone(),
-                                    provider: provider_str.clone(),
-                                    ts: chrono::Utc::now(),
-                                };
-                                // Send the event - if no subscribers yet, it will be buffered
-                                let _ = tx.send(workspace_event);
-                                tracing::debug!(
-                                    "Emitted WorkspacePrepared event for session {}: {:?}",
-                                    session_id,
-                                    working_dir_for_task
-                                );
-                            }
-                        }
-
-                        launched_task_ids.push(session_id);
-                        launched_working_dirs.push(working_dir_for_task.clone());
-                    }
-                    Err(e) => {
-                        // Clean up broadcast channel if it was created
-                        if params.record() {
-                            let mut event_senders = self.event_senders.lock().unwrap();
-                            event_senders.remove(&session_id);
-                            let mut watchers = self.status_watchers.lock().unwrap();
-                            watchers.remove(&session_id);
-                        }
-                        tracing::error!("Task launch failed for {}: {}", session_id, e);
-                        errors.push(format!(
-                            "Failed to create task layout for {}: {}",
-                            session_id, e
-                        ));
-                    }
-                }
-                continue;
-            }
-
-            let Some(active_window) = window_id.as_ref() else {
-                errors.push(format!(
-                    "Missing multiplexer window for session {}",
-                    session_id
-                ));
-                if params.record() {
-                    let mut event_senders = self.event_senders.lock().unwrap();
-                    event_senders.remove(&session_id);
-                    let mut watchers = self.status_watchers.lock().unwrap();
-                    watchers.remove(&session_id);
-                }
-                continue;
-            };
-
-            let split_result = self.multiplexer.inner().split_pane(
-                Some(active_window),
-                split_source.as_ref(),
-                split_direction,
-                Some(50),
-                &CommandOptions {
-                    cwd: Some(effective_cwd),
-                    env: env_slice,
-                },
-                Some(&agent_cmd_inner),
-            );
-
-            match split_result {
-                Ok(pane_id) => {
-                    if is_tmux {
-                        let pane_title = format!("ah-task-{}", session_id);
-                        best_effort_set_tmux_pane_title(&pane_id, &pane_title);
-                        best_effort_tag_tmux_task_pane(&pane_id, &base_task_id, &session_id);
-                        best_effort_set_tmux_pane_remain_on_exit(&pane_id);
-                        best_effort_set_tmux_window_background(active_window);
-                        best_effort_enable_tmux_window_mouse(active_window);
-                    }
-
-                    split_source = Some(pane_id);
-                    tracing::info!("Task launched successfully with ID: {}", session_id);
-                    launched_task_ids.push(session_id);
-                }
-                Err(e) => {
-                    if params.record() {
-                        let mut event_senders = self.event_senders.lock().unwrap();
-                        event_senders.remove(&session_id);
-                    }
-                    tracing::error!("Task launch failed for {}: {}", session_id, e);
-                    errors.push(format!(
-                        "Failed to create task layout for {}: {}",
-                        session_id, e
-                    ));
-                }
-            }
-        }
-
-        // Return result based on what was launched
-        let expected_total_sessions = total_sessions;
-        let is_arena_like_launch = is_arena_like;
-
-        if launched_task_ids.is_empty() {
-            TaskLaunchResult::Failure {
-                error: format!("All task launches failed: {}", errors.join("; ")),
-            }
-        } else if is_arena_like_launch && launched_task_ids.len() != expected_total_sessions {
-            let launched = launched_task_ids.join(", ");
-            let error_details = if errors.is_empty() {
-                String::new()
-            } else {
-                format!("; errors: {}", errors.join("; "))
-            };
-            TaskLaunchResult::Failure {
-                error: format!(
-                    "Arena launch incomplete: started {}/{} session(s) ({}){}",
-                    launched_task_ids.len(),
-                    expected_total_sessions,
-                    launched,
-                    error_details
-                ),
-            }
-        } else {
-            if !errors.is_empty() {
-                tracing::warn!("Some tasks failed to launch: {}", errors.join("; "));
-            }
-            TaskLaunchResult::Success {
-                session_ids: launched_task_ids,
-                working_dirs: launched_working_dirs,
-            }
+    /// `launch_task` moved to `ah-tui-multiplexer::SessionLauncher` in
+    /// M13c. The headless `LocalTaskManager` only exposes
+    /// `prepare_session` + `register_external_session` and returns this
+    /// error to keep accidental callers visible.
+    async fn launch_task(&self, _params: TaskLaunchParams) -> TaskLaunchResult {
+        TaskLaunchResult::Failure {
+            error: "launch_task moved to ah-tui-multiplexer's SessionLauncher; \
+                    use prepare_session + register_external_session instead"
+                .to_string(),
         }
     }
 
@@ -4254,10 +3315,7 @@ fn convert_api_session_event(
     }
 }
 
-impl<M> Drop for GenericLocalTaskManager<M>
-where
-    M: Multiplexer + Send + Sync + 'static,
-{
+impl Drop for GenericLocalTaskManager {
     fn drop(&mut self) {
         // Stop the accept loop
         {
@@ -4279,8 +3337,9 @@ where
     }
 }
 
-/// Type alias for the most common usage: GenericLocalTaskManager with a dynamic multiplexer
-pub type LocalTaskManager = GenericLocalTaskManager<Box<dyn Multiplexer + Send + Sync>>;
+/// Type alias retained for callers that imported `LocalTaskManager` before
+/// the headless transition.
+pub type LocalTaskManager = GenericLocalTaskManager;
 
 #[cfg(test)]
 mod tests {
@@ -4294,11 +3353,7 @@ mod tests {
     use crate::task_manager::TaskManager;
     use crate::task_manager_wire::TaskManagerMessage;
     use ah_domain_types::TaskState;
-    use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
-    use ah_mux_core::{
-        CommandOptions, Multiplexer, MuxError, PaneId, SplitDirection, WindowId, WindowOptions,
-    };
-    use ci_skip_tracker::skip_void;
+    use ah_domain_types::{AgentChoice, AgentSoftware};
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -4307,16 +3362,6 @@ mod tests {
     struct TestLog {
         file: std::fs::File,
         path: std::path::PathBuf,
-    }
-
-    macro_rules! skip_windows_tmux_regression_tests {
-        () => {
-            if cfg!(windows) {
-                skip_void!(
-                    "tmux local task manager regression tests are not stable under Windows nextest"
-                );
-            }
-        };
     }
 
     impl TestLog {
@@ -4562,1571 +3607,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn launch_commands_render_per_model_agent_and_model() {
-        let mut log = TestLog::new("launch_commands_render_per_model_agent_and_model");
-
-        #[derive(Clone)]
-        struct DummyMultiplexer;
-
-        impl Multiplexer for DummyMultiplexer {
-            fn id(&self) -> &'static str {
-                "dummy"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("dummy".to_string())
-            }
-
-            fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                Err(MuxError::NotAvailable("dummy"))
-            }
-
-            fn split_pane(
-                &self,
-                _window: Option<&WindowId>,
-                _target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                Err(MuxError::NotAvailable("dummy"))
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Err(MuxError::NotAvailable("dummy"))
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Err(MuxError::NotAvailable("dummy"))
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Err(MuxError::NotAvailable("dummy"))
-            }
-
-            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                Ok(Vec::new())
-            }
-
-            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                Ok(Vec::new())
-            }
-        }
-
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            DummyMultiplexer,
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        let params = crate::task_manager::TaskLaunchParams::builder()
-            .starting_point(starting_point)
-            .working_copy_mode(crate::WorkingCopyMode::InPlace)
-            .description("arena test".to_string())
-            .agents(vec![
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Claude,
-                        version: "latest".to_string(),
-                    },
-                    model: "sonnet".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-            ])
-            .agent_type(AgentSoftware::Codex)
-            .split_mode(ah_mux_core::SplitMode::None)
-            .focus(false)
-            .record(false)
-            .task_id("arena-test".to_string())
-            .build()
-            .expect("build params");
-
-        let commands = manager.launch_commands(&params);
-        let _ = writeln!(log.file, "commands: {commands:#?}");
-
-        assert_eq!(
-            commands.len(),
-            2,
-            "expected 2 commands, got {}",
-            commands.len()
-        );
-
-        // Agents with direct launchers use `ah codex ...` instead of
-        // `ah agent start --agent codex ...`
-        assert!(
-            commands[0].command.contains(" codex "),
-            "command[0] should use codex launcher: {}",
-            commands[0].command
-        );
-        assert!(
-            commands[0].command.contains("--model gpt-5"),
-            "command[0] should use gpt-5 model: {}",
-            commands[0].command
-        );
-
-        assert!(
-            commands[1].command.contains(" claude "),
-            "command[1] should use claude launcher: {}",
-            commands[1].command
-        );
-        assert!(
-            commands[1].command.contains("--model sonnet"),
-            "command[1] should use sonnet model: {}",
-            commands[1].command
-        );
-    }
-
-    #[tokio::test]
-    async fn tmux_multi_session_launch_uses_dedicated_task_window() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("tmux_multi_session_launch_uses_dedicated_task_window");
-        #[cfg(unix)]
-        let (fake_tmux_log, _path_guard, _fake_tmux_dir) = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut fake_tmux_dir = std::env::temp_dir();
-            let timestamp = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("valid time")
-                .as_nanos();
-            fake_tmux_dir.push(format!(
-                "ah-core-fake-tmux-bg-{}-{}",
-                std::process::id(),
-                timestamp
-            ));
-            std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-            let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-            let fake_tmux_bin = fake_tmux_dir.join("tmux");
-            let fake_tmux_script = format!(
-                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
-                fake_tmux_log.display()
-            );
-            std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-
-            let existing_path = std::env::var("PATH").unwrap_or_default();
-            let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
-            let path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
-
-            (fake_tmux_log, path_guard, fake_tmux_dir)
-        };
-
-        #[derive(Clone, Default, Debug)]
-        struct Calls {
-            open_window_titles: Vec<Option<String>>,
-            split_dirs: Vec<SplitDirection>,
-        }
-
-        #[derive(Clone, Default)]
-        struct RecordingMux {
-            calls: std::sync::Arc<std::sync::Mutex<Calls>>,
-        }
-
-        impl RecordingMux {
-            fn calls(&self) -> Calls {
-                self.calls.lock().expect("calls lock").clone()
-            }
-        }
-
-        impl Multiplexer for RecordingMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let title = opts.title.map(|t| t.to_string());
-                self.calls.lock().expect("calls lock").open_window_titles.push(title);
-                Ok("window-1".to_string())
-            }
-
-            fn split_pane(
-                &self,
-                _window: Option<&WindowId>,
-                _target: Option<&PaneId>,
-                dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                self.calls.lock().expect("calls lock").split_dirs.push(dir);
-                Ok("pane-2".to_string())
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                Ok(Vec::new())
-            }
-
-            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                Ok(Vec::new())
-            }
-        }
-
-        let mux = RecordingMux::default();
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            mux.clone(),
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        let params = crate::task_manager::TaskLaunchParams::builder()
-            .starting_point(starting_point)
-            .working_copy_mode(crate::WorkingCopyMode::InPlace)
-            .description("arena test".to_string())
-            .agents(vec![
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Claude,
-                        version: "latest".to_string(),
-                    },
-                    model: "opus".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.1".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-            ])
-            .agent_type(AgentSoftware::Claude)
-            .split_mode(ah_mux_core::SplitMode::Vertical)
-            .focus(false)
-            .record(false)
-            .task_id("arena-test".to_string())
-            .build()
-            .expect("build params");
-
-        let result = manager.launch_task(params).await;
-        let calls = mux.calls();
-        let _ = writeln!(log.file, "calls: {calls:#?}");
-        let _ = writeln!(log.file, "result: {result:?}");
-
-        match result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                assert_eq!(session_ids.len(), 2);
-            }
-            crate::task_manager::TaskLaunchResult::Failure { error } => {
-                panic!("expected success, got failure: {error}");
-            }
-        }
-
-        assert_eq!(
-            calls.open_window_titles.iter().filter_map(|t| t.as_deref()).collect::<Vec<_>>(),
-            vec!["ah-task-arena-test"],
-            "multi-session tmux launch should use a dedicated task window"
-        );
-        assert!(
-            !calls
-                .open_window_titles
-                .iter()
-                .flatten()
-                .any(|t| t == super::TMUX_TASKS_WINDOW_TITLE),
-            "multi-session tmux launch should not use the shared tasks window"
-        );
-        assert_eq!(
-            calls.split_dirs,
-            vec![SplitDirection::Vertical],
-            "second session should split using the requested direction"
-        );
-
-        #[cfg(unix)]
-        {
-            let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-            let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
-            assert!(
-                tmux_log.contains("set-window-option -t window-1 window-style bg=colour238"),
-                "expected dedicated task window style to be set (tmux log: {})",
-                fake_tmux_log.display()
-            );
-            assert!(
-                tmux_log.contains("set-window-option -t window-1 window-active-style bg=colour238"),
-                "expected dedicated active window style to be set (tmux log: {})",
-                fake_tmux_log.display()
-            );
-        }
-    }
-
-    #[tokio::test]
-    /// With shared window mode disabled, each single-agent launch should get its own
-    /// dedicated tmux window. This test verifies that three sequential launches produce
-    /// three separate windows with no split_pane calls (each window has a single pane).
-    async fn tmux_per_task_windows_avoid_stale_split_targets() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("tmux_per_task_windows_avoid_stale_split_targets");
-
-        #[derive(Clone, Default, Debug)]
-        struct SharedState {
-            open_window_calls: usize,
-            open_window_titles: Vec<String>,
-            split_calls: usize,
-        }
-
-        #[derive(Clone, Default)]
-        struct PerTaskMux {
-            state: std::sync::Arc<std::sync::Mutex<SharedState>>,
-        }
-
-        impl PerTaskMux {
-            fn snapshot(&self) -> SharedState {
-                self.state.lock().expect("state lock").clone()
-            }
-        }
-
-        impl Multiplexer for PerTaskMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                state.open_window_calls += 1;
-                let title = opts.title.unwrap_or("").to_string();
-                state.open_window_titles.push(title);
-                Ok(format!("sess:{}", state.open_window_calls))
-            }
-
-            fn split_pane(
-                &self,
-                _window: Option<&WindowId>,
-                _target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                state.split_calls += 1;
-                Ok(format!("pane-{}", state.split_calls))
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                Ok(Vec::new())
-            }
-
-            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                Ok(vec!["pane-0".to_string()])
-            }
-        }
-
-        let mux = PerTaskMux::default();
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            mux.clone(),
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        for task_id in ["task-1", "task-2", "task-3"] {
-            let params = crate::task_manager::TaskLaunchParams::builder()
-                .starting_point(starting_point.clone())
-                .working_copy_mode(crate::WorkingCopyMode::InPlace)
-                .description("per-task window test".to_string())
-                .agents(vec![AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                }])
-                .agent_type(AgentSoftware::Codex)
-                .split_mode(ah_mux_core::SplitMode::None)
-                .focus(false)
-                .record(false)
-                .task_id(task_id.to_string())
-                .build()
-                .expect("build params");
-
-            let result = manager.launch_task(params).await;
-            let _ = writeln!(log.file, "task {} result: {result:?}", task_id);
-            match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                    assert_eq!(
-                        session_ids.len(),
-                        1,
-                        "expected one launched session for {}",
-                        task_id
-                    );
-                }
-                crate::task_manager::TaskLaunchResult::Failure { error } => {
-                    panic!(
-                        "expected success for {} but got failure: {}",
-                        task_id, error
-                    );
-                }
-            }
-        }
-
-        let snapshot = mux.snapshot();
-        let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
-        assert_eq!(
-            snapshot.open_window_calls, 3,
-            "each single-agent launch should open its own dedicated window"
-        );
-        assert_eq!(
-            snapshot.split_calls, 0,
-            "per-task windows should not require split_pane calls"
-        );
-        assert!(
-            snapshot.open_window_titles.iter().all(|title| title.starts_with("ah-task-")),
-            "per-task windows should use the ah-task-<id> naming prefix"
-        );
-    }
-
-    #[tokio::test]
-    /// With shared window mode disabled, multiple sequential single-agent launches
-    /// should each get a dedicated window. No shared window rotation should occur.
-    async fn tmux_per_task_windows_no_shared_rotation_needed() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("tmux_per_task_windows_no_shared_rotation_needed");
-
-        #[derive(Clone, Debug, Default)]
-        struct State {
-            open_window_calls: usize,
-            open_window_titles: Vec<String>,
-            split_calls: usize,
-        }
-
-        #[derive(Clone, Default)]
-        struct PerTaskMux {
-            state: std::sync::Arc<std::sync::Mutex<State>>,
-        }
-
-        impl PerTaskMux {
-            fn snapshot(&self) -> State {
-                self.state.lock().expect("state lock").clone()
-            }
-        }
-
-        impl Multiplexer for PerTaskMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                state.open_window_calls += 1;
-                let title = opts.title.unwrap_or("").to_string();
-                state.open_window_titles.push(title);
-                Ok(format!("sess:{}", state.open_window_calls))
-            }
-
-            fn split_pane(
-                &self,
-                _window: Option<&WindowId>,
-                _target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                state.split_calls += 1;
-                Ok(format!("pane-{}", state.split_calls))
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                Ok(Vec::new())
-            }
-
-            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                Ok(vec!["pane-0".to_string()])
-            }
-        }
-
-        let mux = PerTaskMux::default();
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            mux.clone(),
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        for task_id in ["rotate-1", "rotate-2"] {
-            let params = crate::task_manager::TaskLaunchParams::builder()
-                .starting_point(starting_point.clone())
-                .working_copy_mode(crate::WorkingCopyMode::InPlace)
-                .description("per-task window test".to_string())
-                .agents(vec![AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                }])
-                .agent_type(AgentSoftware::Codex)
-                .split_mode(ah_mux_core::SplitMode::None)
-                .focus(false)
-                .record(false)
-                .task_id(task_id.to_string())
-                .build()
-                .expect("build params");
-
-            let result = manager.launch_task(params).await;
-            let _ = writeln!(log.file, "task {} result: {result:?}", task_id);
-            match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                    assert_eq!(
-                        session_ids.len(),
-                        1,
-                        "expected one launched session for {}",
-                        task_id
-                    );
-                }
-                crate::task_manager::TaskLaunchResult::Failure { error } => {
-                    panic!(
-                        "expected success for {} but got failure: {}",
-                        task_id, error
-                    );
-                }
-            }
-        }
-
-        let snapshot = mux.snapshot();
-        let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
-        assert_eq!(
-            snapshot.open_window_calls, 2,
-            "each single-agent launch should open its own dedicated window"
-        );
-        assert_eq!(
-            snapshot.split_calls, 0,
-            "per-task windows should not require split_pane calls"
-        );
-        assert!(
-            snapshot.open_window_titles.iter().all(|title| title.starts_with("ah-task-")),
-            "per-task windows should use the ah-task-<id> naming prefix"
-        );
-    }
-
-    #[tokio::test]
-    async fn tmux_single_launch_succeeds_after_arena_launch() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("tmux_single_launch_succeeds_after_arena_launch");
-
-        #[derive(Clone, Debug, Default)]
-        struct State {
-            next_window: usize,
-            open_window_titles: Vec<String>,
-            split_targets: Vec<String>,
-            panes_by_window: std::collections::HashMap<String, Vec<String>>,
-            window_titles: std::collections::HashMap<String, String>,
-        }
-
-        #[derive(Clone, Default)]
-        struct SequenceMux {
-            state: std::sync::Arc<std::sync::Mutex<State>>,
-        }
-
-        impl SequenceMux {
-            fn snapshot(&self) -> State {
-                self.state.lock().expect("state lock").clone()
-            }
-        }
-
-        impl Multiplexer for SequenceMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                state.next_window += 1;
-                let window_id = format!("sess:{}", state.next_window);
-                let title = opts.title.unwrap_or("").to_string();
-                state.open_window_titles.push(title.clone());
-                state.window_titles.insert(window_id.clone(), title);
-                state
-                    .panes_by_window
-                    .insert(window_id.clone(), vec![format!("{}.0", window_id)]);
-                Ok(window_id)
-            }
-
-            fn split_pane(
-                &self,
-                window: Option<&WindowId>,
-                target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-
-                let target_spec = target
-                    .cloned()
-                    .or_else(|| window.cloned())
-                    .ok_or_else(|| MuxError::CommandFailed("missing split target".to_string()))?;
-                state.split_targets.push(target_spec.clone());
-
-                let window_id = target_spec
-                    .split_once('.')
-                    .map(|(left, _)| left.to_string())
-                    .unwrap_or(target_spec.clone());
-
-                let panes = state.panes_by_window.get_mut(&window_id).ok_or_else(|| {
-                    MuxError::CommandFailed(format!("unknown window: {}", window_id))
-                })?;
-
-                if target_spec.contains('.') && !panes.iter().any(|pane| pane == &target_spec) {
-                    return Err(MuxError::CommandFailed(format!(
-                        "unknown target pane: {}",
-                        target_spec
-                    )));
-                }
-
-                let new_pane = format!("{}.{}", window_id, panes.len());
-                panes.push(new_pane.clone());
-                Ok(new_pane)
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                let state = self.state.lock().expect("state lock");
-                let mut windows = state
-                    .window_titles
-                    .iter()
-                    .filter_map(|(window_id, title)| match title_substr {
-                        Some(substr) if !title.contains(substr) => None,
-                        _ => Some(window_id.clone()),
-                    })
-                    .collect::<Vec<_>>();
-                windows.sort();
-                Ok(windows)
-            }
-
-            fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                let window_id = window
-                    .split_once('.')
-                    .map(|(left, _)| left.to_string())
-                    .unwrap_or_else(|| window.clone());
-                let state = self.state.lock().expect("state lock");
-                Ok(state.panes_by_window.get(&window_id).cloned().unwrap_or_default())
-            }
-        }
-
-        let mux = SequenceMux::default();
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            mux.clone(),
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        // Step 1: arena launch succeeds (dedicated task window, two sessions).
-        let arena_params = crate::task_manager::TaskLaunchParams::builder()
-            .starting_point(starting_point.clone())
-            .working_copy_mode(crate::WorkingCopyMode::InPlace)
-            .description("arena sequence".to_string())
-            .agents(vec![
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Claude,
-                        version: "latest".to_string(),
-                    },
-                    model: "opus".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-            ])
-            .agent_type(AgentSoftware::Codex)
-            .split_mode(ah_mux_core::SplitMode::Vertical)
-            .focus(false)
-            .record(false)
-            .task_id("arena-sequence".to_string())
-            .build()
-            .expect("build arena params");
-
-        let arena_result = manager.launch_task(arena_params).await;
-        let _ = writeln!(log.file, "arena_result: {arena_result:?}");
-        match arena_result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                assert_eq!(
-                    session_ids.len(),
-                    2,
-                    "arena launch should start two sessions"
-                );
-            }
-            crate::task_manager::TaskLaunchResult::Failure { error } => {
-                panic!("expected arena launch success, got failure: {}", error);
-            }
-        }
-
-        // Step 2: a normal single-agent launch also succeeds afterward (shared ah-tasks window).
-        let single_params = crate::task_manager::TaskLaunchParams::builder()
-            .starting_point(starting_point)
-            .working_copy_mode(crate::WorkingCopyMode::InPlace)
-            .description("single after arena".to_string())
-            .agents(vec![AgentChoice {
-                agent: AgentSoftwareBuild {
-                    software: AgentSoftware::Codex,
-                    version: "latest".to_string(),
-                },
-                model: "gpt-5.2-codex".to_string(),
-                count: 1,
-                settings: std::collections::HashMap::new(),
-                display_name: None,
-                acp_stdio_launch_command: None,
-            }])
-            .agent_type(AgentSoftware::Codex)
-            .split_mode(ah_mux_core::SplitMode::None)
-            .focus(false)
-            .record(false)
-            .task_id("single-after-arena".to_string())
-            .build()
-            .expect("build single params");
-
-        let single_result = manager.launch_task(single_params).await;
-        let _ = writeln!(log.file, "single_result: {single_result:?}");
-        match single_result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                assert_eq!(
-                    session_ids.len(),
-                    1,
-                    "single launch after arena should start one session"
-                );
-            }
-            crate::task_manager::TaskLaunchResult::Failure { error } => {
-                panic!(
-                    "expected single launch success after arena, got failure: {}",
-                    error
-                );
-            }
-        }
-
-        let snapshot = mux.snapshot();
-        let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
-        // With shared window mode disabled, the single launch should create its own
-        // dedicated per-task window (ah-task-<id>) instead of a shared ah-tasks window.
-        assert!(
-            snapshot.open_window_titles.iter().any(|title| title.starts_with("ah-task-")),
-            "single launch after arena should create a dedicated per-task window"
-        );
-        // Arena + single = at least 2 windows (arena gets 1 dedicated, single gets 1 dedicated)
-        assert!(
-            snapshot.open_window_titles.len() >= 2,
-            "expected at least 2 windows (arena + single), got {}",
-            snapshot.open_window_titles.len()
-        );
-    }
-
-    #[tokio::test]
-    async fn tmux_repeated_single_launches_succeed_without_arena() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("tmux_repeated_single_launches_succeed_without_arena");
-        #[cfg(unix)]
-        let (fake_tmux_log, _path_guard, _fake_tmux_dir) = {
-            use std::os::unix::fs::PermissionsExt;
-
-            let mut fake_tmux_dir = std::env::temp_dir();
-            let timestamp = SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("valid time")
-                .as_nanos();
-            fake_tmux_dir.push(format!(
-                "ah-core-fake-tmux-repeat-{}-{}",
-                std::process::id(),
-                timestamp
-            ));
-            std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-            let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-            let fake_tmux_bin = fake_tmux_dir.join("tmux");
-            let fake_tmux_script = format!(
-                "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
-                fake_tmux_log.display()
-            );
-            std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-            let mut perms =
-                std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-
-            let existing_path = std::env::var("PATH").unwrap_or_default();
-            let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
-            let path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
-
-            (fake_tmux_log, path_guard, fake_tmux_dir)
-        };
-
-        #[derive(Clone, Debug, Default)]
-        struct State {
-            next_window: usize,
-            open_window_titles: Vec<String>,
-            split_targets: Vec<String>,
-            panes_by_window: std::collections::HashMap<String, Vec<String>>,
-            window_titles: std::collections::HashMap<String, String>,
-        }
-
-        #[derive(Clone, Default)]
-        struct RepeatMux {
-            state: std::sync::Arc<std::sync::Mutex<State>>,
-        }
-
-        impl RepeatMux {
-            fn snapshot(&self) -> State {
-                self.state.lock().expect("state lock").clone()
-            }
-        }
-
-        impl Multiplexer for RepeatMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                state.next_window += 1;
-                let window_id = format!("sess:{}", state.next_window);
-                let title = opts.title.unwrap_or("").to_string();
-                state.open_window_titles.push(title.clone());
-                state.window_titles.insert(window_id.clone(), title);
-                state
-                    .panes_by_window
-                    .insert(window_id.clone(), vec![format!("{}.0", window_id)]);
-                Ok(window_id)
-            }
-
-            fn split_pane(
-                &self,
-                window: Option<&WindowId>,
-                target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                let mut state = self.state.lock().expect("state lock");
-                let target_spec = target
-                    .cloned()
-                    .or_else(|| window.cloned())
-                    .ok_or_else(|| MuxError::CommandFailed("missing split target".to_string()))?;
-                state.split_targets.push(target_spec.clone());
-
-                let window_id = target_spec
-                    .split_once('.')
-                    .map(|(left, _)| left.to_string())
-                    .unwrap_or(target_spec.clone());
-                let panes = state.panes_by_window.get_mut(&window_id).ok_or_else(|| {
-                    MuxError::CommandFailed(format!("unknown window: {}", window_id))
-                })?;
-
-                let new_pane = format!("{}.{}", window_id, panes.len());
-                panes.push(new_pane.clone());
-                Ok(new_pane)
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                let state = self.state.lock().expect("state lock");
-                let mut windows = state
-                    .window_titles
-                    .iter()
-                    .filter_map(|(window_id, title)| match title_substr {
-                        Some(substr) if !title.contains(substr) => None,
-                        _ => Some(window_id.clone()),
-                    })
-                    .collect::<Vec<_>>();
-                windows.sort();
-                Ok(windows)
-            }
-
-            fn list_panes(&self, window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                let window_id = window
-                    .split_once('.')
-                    .map(|(left, _)| left.to_string())
-                    .unwrap_or_else(|| window.clone());
-                let state = self.state.lock().expect("state lock");
-                Ok(state.panes_by_window.get(&window_id).cloned().unwrap_or_default())
-            }
-        }
-
-        let mux = RepeatMux::default();
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            mux.clone(),
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        for index in 0..6 {
-            let params = crate::task_manager::TaskLaunchParams::builder()
-                .starting_point(starting_point.clone())
-                .working_copy_mode(crate::WorkingCopyMode::InPlace)
-                .description(format!("single launch {}", index))
-                .agents(vec![AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.2-codex".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                }])
-                .agent_type(AgentSoftware::Codex)
-                .split_mode(ah_mux_core::SplitMode::None)
-                .focus(false)
-                .record(false)
-                .task_id(format!("single-seq-{}", index))
-                .build()
-                .expect("build single params");
-
-            let result = manager.launch_task(params).await;
-            let _ = writeln!(log.file, "launch[{index}] -> {result:?}");
-            match result {
-                crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                    assert_eq!(
-                        session_ids.len(),
-                        1,
-                        "single launch should produce one session"
-                    );
-                }
-                crate::task_manager::TaskLaunchResult::Failure { error } => {
-                    panic!("repeated single launch {index} failed unexpectedly: {error}");
-                }
-            }
-        }
-
-        let snapshot = mux.snapshot();
-        let _ = writeln!(log.file, "snapshot: {snapshot:#?}");
-        // With shared window mode disabled, each launch should open its own dedicated window.
-        assert_eq!(
-            snapshot.open_window_titles.len(),
-            6,
-            "repeated single launches should each open a dedicated per-task window"
-        );
-        assert!(
-            snapshot.open_window_titles.iter().all(|title| title.starts_with("ah-task-")),
-            "all per-task windows should use the ah-task-<id> naming prefix"
-        );
-        // No split_pane calls should occur (each task has its own single-pane window).
-        assert!(
-            snapshot.split_targets.is_empty(),
-            "per-task windows should not require split_pane calls"
-        );
-
-        #[cfg(unix)]
-        {
-            let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-            let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
-            // Per-task windows should each have background style set.
-            assert!(
-                tmux_log.contains("window-style bg=colour238"),
-                "expected per-task window style to be set (tmux log: {})",
-                fake_tmux_log.display()
-            );
-            assert!(
-                tmux_log.contains("window-active-style bg=colour238"),
-                "expected per-task active style to be set (tmux log: {})",
-                fake_tmux_log.display()
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn arena_like_launch_fails_when_second_session_does_not_start() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("arena_like_launch_fails_when_second_session_does_not_start");
-
-        #[derive(Clone, Default)]
-        struct FailingSplitMux;
-
-        impl Multiplexer for FailingSplitMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                Ok("window-1".to_string())
-            }
-
-            fn split_pane(
-                &self,
-                _window: Option<&WindowId>,
-                _target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                _opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                Err(MuxError::CommandFailed("split failed".to_string()))
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                Ok(Vec::new())
-            }
-
-            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                Ok(Vec::new())
-            }
-        }
-
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            FailingSplitMux,
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        let params = crate::task_manager::TaskLaunchParams::builder()
-            .starting_point(starting_point)
-            .working_copy_mode(crate::WorkingCopyMode::InPlace)
-            .description("arena test".to_string())
-            .agents(vec![
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Claude,
-                        version: "latest".to_string(),
-                    },
-                    model: "opus".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.1".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-            ])
-            .agent_type(AgentSoftware::Claude)
-            .split_mode(ah_mux_core::SplitMode::Vertical)
-            .focus(false)
-            .record(false)
-            .task_id("arena-test".to_string())
-            .build()
-            .expect("build params");
-
-        let result = manager.launch_task(params).await;
-        let _ = writeln!(log.file, "result: {result:?}");
-
-        match result {
-            crate::task_manager::TaskLaunchResult::Success { session_ids, .. } => {
-                panic!("expected failure, got success: {session_ids:?}");
-            }
-            crate::task_manager::TaskLaunchResult::Failure { error } => {
-                let _ = writeln!(log.file, "error: {error}");
-                assert!(
-                    error.contains("Arena launch incomplete"),
-                    "unexpected failure message: {error}"
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn tmux_launch_injects_selected_env_vars_into_panes() {
-        skip_windows_tmux_regression_tests!();
-        let mut log = TestLog::new("tmux_launch_injects_selected_env_vars_into_panes");
-
-        let _openai_key = EnvVarGuard::new("OPENAI_API_KEY", Some("sk-test"));
-        let _ssh_sock = EnvVarGuard::new("SSH_AUTH_SOCK", Some("/tmp/ssh-agent.sock"));
-        let _ah_var = EnvVarGuard::new("AH_TEST_ENV", Some("ah-test-value"));
-        let _home = EnvVarGuard::new("HOME", Some("/tmp/ah-test-home"));
-        let _xdg_config = EnvVarGuard::new("XDG_CONFIG_HOME", Some("/tmp/ah-test-config"));
-        let _claude_var = EnvVarGuard::new("CLAUDE_TEST_ENV", Some("claude-test-value"));
-        let _dbus = EnvVarGuard::new(
-            "DBUS_SESSION_BUS_ADDRESS",
-            Some("unix:path=/tmp/ah-test-dbus"),
-        );
-        let _display = EnvVarGuard::new("DISPLAY", Some(":77"));
-
-        type CapturedEnvCell = std::sync::Arc<std::sync::Mutex<Option<Vec<(String, String)>>>>;
-
-        #[derive(Clone, Default)]
-        struct CapturedEnv {
-            window_env: CapturedEnvCell,
-            split_env: CapturedEnvCell,
-        }
-
-        #[derive(Clone, Default)]
-        struct EnvCaptureMux {
-            captured: CapturedEnv,
-        }
-
-        impl EnvCaptureMux {
-            fn captured(&self) -> CapturedEnv {
-                self.captured.clone()
-            }
-        }
-
-        impl Multiplexer for EnvCaptureMux {
-            fn id(&self) -> &'static str {
-                "tmux"
-            }
-
-            fn is_available(&self) -> bool {
-                true
-            }
-
-            fn version(&self) -> Option<String> {
-                Some("tmux-test".to_string())
-            }
-
-            fn open_window(&self, opts: &WindowOptions) -> Result<WindowId, MuxError> {
-                let snapshot = opts.env.map(|env| {
-                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
-                });
-                *self.captured.window_env.lock().expect("window_env lock") = snapshot;
-                Ok("window-1".to_string())
-            }
-
-            fn split_pane(
-                &self,
-                _window: Option<&WindowId>,
-                _target: Option<&PaneId>,
-                _dir: SplitDirection,
-                _percent: Option<u8>,
-                opts: &CommandOptions,
-                _initial_cmd: Option<&str>,
-            ) -> Result<PaneId, MuxError> {
-                let snapshot = opts.env.map(|env| {
-                    env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
-                });
-                *self.captured.split_env.lock().expect("split_env lock") = snapshot;
-                Ok("pane-2".to_string())
-            }
-
-            fn run_command(
-                &self,
-                _pane: &PaneId,
-                _cmd: &str,
-                _opts: &CommandOptions,
-            ) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-                Ok(())
-            }
-
-            fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-                Ok(Vec::new())
-            }
-
-            fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-                Ok(Vec::new())
-            }
-        }
-
-        let mux = EnvCaptureMux::default();
-        let captured = mux.captured();
-        let manager = super::GenericLocalTaskManager::new(
-            crate::AgentExecutionConfig {
-                config_file: None,
-                mcp_config_path: None,
-                recording_disabled: false,
-            },
-            mux,
-            None,
-        )
-        .await
-        .expect("create local task manager");
-
-        let cwd = std::env::current_dir().expect("current_dir");
-        let starting_point = crate::task_manager::StartingPoint::RepositoryBranch {
-            repository: cwd.to_string_lossy().to_string(),
-            branch: "main".to_string(),
-        };
-
-        let params = crate::task_manager::TaskLaunchParams::builder()
-            .starting_point(starting_point)
-            .working_copy_mode(crate::WorkingCopyMode::InPlace)
-            .description("env inject test".to_string())
-            .agents(vec![
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Claude,
-                        version: "latest".to_string(),
-                    },
-                    model: "opus".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-                AgentChoice {
-                    agent: AgentSoftwareBuild {
-                        software: AgentSoftware::Codex,
-                        version: "latest".to_string(),
-                    },
-                    model: "gpt-5.1".to_string(),
-                    count: 1,
-                    settings: std::collections::HashMap::new(),
-                    display_name: None,
-                    acp_stdio_launch_command: None,
-                },
-            ])
-            .agent_type(AgentSoftware::Claude)
-            .split_mode(ah_mux_core::SplitMode::Vertical)
-            .focus(false)
-            .record(false)
-            .task_id("env-inject-test".to_string())
-            .build()
-            .expect("build params");
-
-        let result = manager.launch_task(params).await;
-        let window_env = captured.window_env.lock().expect("window_env lock").clone();
-        let split_env = captured.split_env.lock().expect("split_env lock").clone();
-        let _ = writeln!(log.file, "result: {result:?}");
-        let _ = writeln!(log.file, "window_env: {window_env:?}");
-        let _ = writeln!(log.file, "split_env: {split_env:?}");
-
-        let contains = |env: &[(String, String)], key: &str| env.iter().any(|(k, _)| k == key);
-
-        let window_env = window_env.expect("window env should be set");
-        let split_env = split_env.expect("split env should be set");
-        assert!(
-            contains(&window_env, "OPENAI_API_KEY"),
-            "window env missing OPENAI_API_KEY"
-        );
-        assert!(
-            contains(&split_env, "OPENAI_API_KEY"),
-            "split env missing OPENAI_API_KEY"
-        );
-        assert!(
-            contains(&window_env, "SSH_AUTH_SOCK"),
-            "window env missing SSH_AUTH_SOCK"
-        );
-        assert!(
-            contains(&split_env, "SSH_AUTH_SOCK"),
-            "split env missing SSH_AUTH_SOCK"
-        );
-        assert!(
-            contains(&window_env, "AH_TEST_ENV"),
-            "window env missing AH_TEST_ENV"
-        );
-        assert!(
-            contains(&split_env, "AH_TEST_ENV"),
-            "split env missing AH_TEST_ENV"
-        );
-        assert!(contains(&window_env, "HOME"), "window env missing HOME");
-        assert!(contains(&split_env, "HOME"), "split env missing HOME");
-        assert!(
-            contains(&window_env, "XDG_CONFIG_HOME"),
-            "window env missing XDG_CONFIG_HOME"
-        );
-        assert!(
-            contains(&split_env, "XDG_CONFIG_HOME"),
-            "split env missing XDG_CONFIG_HOME"
-        );
-        assert!(
-            contains(&window_env, "CLAUDE_TEST_ENV"),
-            "window env missing CLAUDE_TEST_ENV"
-        );
-        assert!(
-            contains(&split_env, "CLAUDE_TEST_ENV"),
-            "split env missing CLAUDE_TEST_ENV"
-        );
-        assert!(
-            contains(&window_env, "DBUS_SESSION_BUS_ADDRESS"),
-            "window env missing DBUS_SESSION_BUS_ADDRESS"
-        );
-        assert!(
-            contains(&split_env, "DBUS_SESSION_BUS_ADDRESS"),
-            "split env missing DBUS_SESSION_BUS_ADDRESS"
-        );
-        assert!(
-            contains(&window_env, "DISPLAY"),
-            "window env missing DISPLAY"
-        );
-        assert!(contains(&split_env, "DISPLAY"), "split env missing DISPLAY");
-    }
-
     /// Verifies that prefer_user_bin_dirs_in_path() promotes the user's
     /// ~/.local/bin to the front of PATH.
     ///
@@ -6181,64 +3661,6 @@ mod tests {
         );
     }
 
-    #[derive(Clone, Default)]
-    struct NoopMux;
-
-    impl Multiplexer for NoopMux {
-        fn id(&self) -> &'static str {
-            "noop"
-        }
-
-        fn is_available(&self) -> bool {
-            true
-        }
-
-        fn version(&self) -> Option<String> {
-            Some("noop".to_string())
-        }
-
-        fn open_window(&self, _opts: &WindowOptions) -> Result<WindowId, MuxError> {
-            Ok("noop-window".to_string())
-        }
-
-        fn split_pane(
-            &self,
-            _window: Option<&WindowId>,
-            _target: Option<&PaneId>,
-            _dir: SplitDirection,
-            _percent: Option<u8>,
-            _opts: &CommandOptions,
-            _initial_cmd: Option<&str>,
-        ) -> Result<PaneId, MuxError> {
-            Ok("noop-pane".to_string())
-        }
-
-        fn run_command(
-            &self,
-            _pane: &PaneId,
-            _cmd: &str,
-            _opts: &CommandOptions,
-        ) -> Result<(), MuxError> {
-            Ok(())
-        }
-
-        fn focus_window(&self, _window: &WindowId) -> Result<(), MuxError> {
-            Ok(())
-        }
-
-        fn focus_pane(&self, _pane: &PaneId) -> Result<(), MuxError> {
-            Ok(())
-        }
-
-        fn list_windows(&self, _title_substr: Option<&str>) -> Result<Vec<WindowId>, MuxError> {
-            Ok(Vec::new())
-        }
-
-        fn list_panes(&self, _window: &WindowId) -> Result<Vec<PaneId>, MuxError> {
-            Ok(Vec::new())
-        }
-    }
-
     #[tokio::test]
     async fn recorder_exit_status_marks_session_completed() {
         let mut log = TestLog::new("recorder_exit_status_marks_session_completed");
@@ -6256,15 +3678,13 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
-        let handler = tokio::spawn(
-            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                Box::new(server),
-                std::sync::Arc::clone(&event_senders),
-                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-                std::sync::Arc::clone(&recorder_senders),
-                std::sync::Arc::clone(&stop_requested),
-            ),
-        );
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::clone(&stop_requested),
+        ));
 
         client
             .write_all(&(session_id.len() as u32).to_le_bytes())
@@ -6313,15 +3733,13 @@ mod tests {
                 session_id.clone(),
             ])));
 
-        let handler = tokio::spawn(
-            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                Box::new(server),
-                std::sync::Arc::clone(&event_senders),
-                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-                std::sync::Arc::clone(&recorder_senders),
-                std::sync::Arc::clone(&stop_requested),
-            ),
-        );
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::clone(&stop_requested),
+        ));
 
         client
             .write_all(&(session_id.len() as u32).to_le_bytes())
@@ -6377,15 +3795,13 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
-        let handler = tokio::spawn(
-            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                Box::new(server),
-                std::sync::Arc::clone(&event_senders),
-                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-                std::sync::Arc::clone(&recorder_senders),
-                std::sync::Arc::clone(&stop_requested),
-            ),
-        );
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::clone(&stop_requested),
+        ));
 
         // Send session ID followed by a non-zero ExitStatus (simulating a crash).
         client
@@ -6455,15 +3871,13 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
-        let handler = tokio::spawn(
-            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                Box::new(server),
-                std::sync::Arc::clone(&event_senders),
-                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-                std::sync::Arc::clone(&recorder_senders),
-                std::sync::Arc::clone(&stop_requested),
-            ),
-        );
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::clone(&stop_requested),
+        ));
 
         // Send session ID only, then immediately close the socket.
         // This simulates a recorder process being killed before it can send
@@ -6522,7 +3936,6 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux,
             None,
         )
         .await
@@ -6571,7 +3984,6 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux,
             None,
         )
         .await
@@ -6614,66 +4026,6 @@ mod tests {
         );
     }
 
-    #[test]
-    #[cfg(unix)]
-    fn tmux_mouse_enable_uses_session_for_mouse_and_window_for_history() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut log =
-            TestLog::new("tmux_mouse_enable_uses_session_for_mouse_and_window_for_history");
-        let mut fake_tmux_dir = std::env::temp_dir();
-        let timestamp = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("valid time")
-            .as_nanos();
-        fake_tmux_dir.push(format!(
-            "ah-core-fake-tmux-{}-{}",
-            std::process::id(),
-            timestamp
-        ));
-        std::fs::create_dir_all(&fake_tmux_dir).expect("create fake tmux directory");
-        let fake_tmux_log = fake_tmux_dir.join("tmux.log");
-        let fake_tmux_bin = fake_tmux_dir.join("tmux");
-        let fake_tmux_script = format!(
-            "#!/usr/bin/env bash\nprintf '%s\\n' \"$*\" >> \"{}\"\n",
-            fake_tmux_log.display()
-        );
-        std::fs::write(&fake_tmux_bin, fake_tmux_script).expect("write fake tmux script");
-        let mut perms =
-            std::fs::metadata(&fake_tmux_bin).expect("fake tmux metadata").permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_tmux_bin, perms).expect("set fake tmux permissions");
-
-        let existing_path = std::env::var("PATH").unwrap_or_default();
-        let path_with_fake_tmux = format!("{}:{existing_path}", fake_tmux_dir.display());
-        let _path_guard = EnvVarGuard::new("PATH", Some(&path_with_fake_tmux));
-
-        super::best_effort_enable_tmux_window_mouse("sess:4");
-
-        let tmux_log = std::fs::read_to_string(&fake_tmux_log).expect("read fake tmux log");
-        let _ = writeln!(log.file, "tmux log:\n{tmux_log}");
-        assert!(
-            tmux_log.contains("set-option -t sess mouse on"),
-            "expected session-target mouse enable command, got:\n{}",
-            tmux_log
-        );
-        assert!(
-            tmux_log.contains("set-window-option -t sess:4 history-limit 200000"),
-            "expected window-target history-limit command, got:\n{}",
-            tmux_log
-        );
-        assert!(
-            !tmux_log.contains("set-option -t sess:4 mouse on"),
-            "window target should not be used for mouse option, got:\n{}",
-            tmux_log
-        );
-        assert!(
-            !tmux_log.contains("set-option -t sess history-limit"),
-            "session target should not be used for history-limit option, got:\n{}",
-            tmux_log
-        );
-    }
-
     #[tokio::test]
     async fn recorder_disconnect_marks_session_failed() {
         let mut log = TestLog::new("recorder_disconnect_marks_session_failed");
@@ -6691,15 +4043,13 @@ mod tests {
             std::collections::HashSet::<String>::new(),
         ));
 
-        let handler = tokio::spawn(
-            super::GenericLocalTaskManager::<NoopMux>::handle_recorder_connection(
-                Box::new(server),
-                std::sync::Arc::clone(&event_senders),
-                std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-                std::sync::Arc::clone(&recorder_senders),
-                std::sync::Arc::clone(&stop_requested),
-            ),
-        );
+        let handler = tokio::spawn(super::GenericLocalTaskManager::handle_recorder_connection(
+            Box::new(server),
+            std::sync::Arc::clone(&event_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::clone(&stop_requested),
+        ));
 
         client
             .write_all(&(session_id.len() as u32).to_le_bytes())
@@ -8499,38 +5849,6 @@ mod tests {
         let _ = writeln!(log.file, "PASS: no oscillation after fast path Paused");
     }
 
-    // -----------------------------------------------------------------------
-    // sanitize_tmux_window_name() tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn sanitize_tmux_window_name_replaces_dot_and_colon() {
-        assert_eq!(
-            super::sanitize_tmux_window_name("fix.auth:bug"),
-            "fix_auth_bug"
-        );
-    }
-
-    #[test]
-    fn sanitize_tmux_window_name_truncates_to_40_chars() {
-        let long_name = "a".repeat(60);
-        let sanitized = super::sanitize_tmux_window_name(&long_name);
-        assert_eq!(sanitized.len(), 40);
-    }
-
-    #[test]
-    fn sanitize_tmux_window_name_preserves_normal_chars() {
-        assert_eq!(
-            super::sanitize_tmux_window_name("Fix auth bug [a3f2]"),
-            "Fix auth bug [a3f2]"
-        );
-    }
-
-    #[test]
-    fn sanitize_tmux_window_name_empty_input() {
-        assert_eq!(super::sanitize_tmux_window_name(""), "");
-    }
-
     /// DS-114: Broadcast channel capacity prevents `Lagged` errors.
     ///
     /// The broadcast channel buffer must be >= 1000 to handle high-volume
@@ -8622,7 +5940,6 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux,
             None,
         )
         .await
@@ -8650,7 +5967,7 @@ mod tests {
                 acp_stdio_launch_command: None,
             }])
             .agent_type(AgentSoftware::Codex)
-            .split_mode(ah_mux_core::SplitMode::None)
+            .split_mode(ah_domain_types::SplitMode::None)
             .focus(false)
             .record(true)
             .task_id("prepare-session-test".to_string())
@@ -8695,7 +6012,6 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux,
             None,
         )
         .await
@@ -8724,7 +6040,7 @@ mod tests {
             .description("multi-session prepare".to_string())
             .agents(vec![multi_choice])
             .agent_type(AgentSoftware::Codex)
-            .split_mode(ah_mux_core::SplitMode::None)
+            .split_mode(ah_domain_types::SplitMode::None)
             .focus(false)
             .record(false)
             .task_id("multi-session".to_string())
@@ -8754,7 +6070,6 @@ mod tests {
                 mcp_config_path: None,
                 recording_disabled: false,
             },
-            NoopMux,
             None,
         )
         .await

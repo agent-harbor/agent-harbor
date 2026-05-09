@@ -7,7 +7,7 @@ use ah_domain_types::{AgentChoice, ExperimentalFeature};
 use serde::{Deserialize, Serialize};
 
 // Import SplitMode for the configuration
-use ah_mux_core::SplitMode;
+use ah_domain_types::SplitMode;
 
 /// Root-level UI configuration that gets flattened into the main config.
 /// This contains all top-level keys related to UI and general application settings.
