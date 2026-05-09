@@ -1962,13 +1962,25 @@ on a clean checkout, with the strict anti-pattern rules below.
         Tracked separately.
       - `rest_task_tool_execution.rs` — stub tests; pre-existing
         exclusion.
-      - `crates/ah-cli/tests/acp_full_relay.rs` and
+      - ~~`crates/ah-cli/tests/acp_full_relay.rs` and
         `crates/ah-cli/tests/acp_session_joining.rs` — both carry
         `//TODO:(zah): Fix this test` markers with
         `skip_in_ci_result!("test needs to be fixed for CI
         environment")`. These are TODO-style "broken in CI" skips,
         not platform gates; the underlying test breakage needs
-        investigation before the skip can be removed.
+        investigation before the skip can be removed.~~ **Resolved
+        2026-05-09 — both skips lifted.** Investigation showed both
+        tests now run reliably end-to-end on local and CI-simulated
+        environments; the underlying breakage was already fixed by
+        prior commits (`4d7a88958` added the `server` subcommand to
+        `ah acp` invocations, `01491ff47` added `--fs-snapshots
+        disable` to prevent AgentFS from blocking the async runtime,
+        and `9c48000ef` deflaked `session_state_consistency` under
+        nextest). The skips were stale leftovers. Verified across 5
+        isolation runs each, plus full-file runs of
+        `acp_session_joining` (7 tests) in serial and parallel.
+        Commits: `779b2875b` (acp_full_relay), `a143ab30a`
+        (session_state_consistency).
       - `crates/ah-core/tests/repository_catalog_fuzz_tests.rs` —
         proptest contention under workspace-wide load
         (`skip_in_ci_result!`); needs proptest reseeding /
