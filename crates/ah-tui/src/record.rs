@@ -2046,7 +2046,8 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 Ok(TaskManagerMessage::Signal(sig)) => {
                                     let _ = signal_tx.send(sig);
                                 }
-                                Ok(TaskManagerMessage::SessionEvent(_))
+                                Ok(TaskManagerMessage::SendPrompt(_))
+                                | Ok(TaskManagerMessage::SessionEvent(_))
                                 | Ok(TaskManagerMessage::SessionEventSeq(_))
                                 | Ok(TaskManagerMessage::PtyData(_))
                                 | Ok(TaskManagerMessage::PtyResize(_))
@@ -2055,7 +2056,9 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 | Ok(TaskManagerMessage::ExitStatus(_))
                                 | Ok(TaskManagerMessage::SessionFileEvent(_))
                                 | Ok(TaskManagerMessage::RegisterSession(_)) => {
-                                    // Recorder should not receive these; ignore
+                                    // PTY recorder doesn't handle SendPrompt — that's
+                                    // for the ACP launcher's socket reader.
+                                    // Recorder should not receive the rest; ignore.
                                 }
                                 Err(e) => {
                                     warn!("Task manager socket read failed: {}", e);

@@ -2443,6 +2443,12 @@ async fn handle_recorder_connection(
                     debug!(session = %session_id, "Received SessionEventSeq with undecodable inner event");
                 }
             }
+            Ok(TaskManagerMessage::SendPrompt(_)) => {
+                // SendPrompt is task-manager → recorder/launcher. The REST
+                // executor's read half receives recorder→server frames,
+                // so we should never see SendPrompt here. Drop it.
+                debug!(session = %session_id, "Received unexpected SendPrompt on REST executor socket; ignoring");
+            }
             Err(_) => {
                 if let Ok(event) = <SessionEvent as ssz::Decode>::from_ssz_bytes(&buf) {
                     let _ = session_store.add_session_event(&session_id, event).await;

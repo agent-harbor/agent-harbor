@@ -1489,6 +1489,22 @@ pub trait TaskManager: Send + Sync {
     /// Stop a running task/session
     async fn stop_task(&self, task_id: &str) -> TaskStopResult;
 
+    /// Send a follow-up prompt to a running session.
+    ///
+    /// This injects a new user prompt mid-session so the agent can continue the
+    /// conversation. The default implementation returns an error to signal that
+    /// the concrete `TaskManager` does not yet support mid-session prompt
+    /// injection.
+    ///
+    /// `LocalTaskManager` implements this by routing the text through the
+    /// recorder/launcher's task-manager socket as `TaskManagerMessage::SendPrompt`.
+    /// `RpcTaskManager` proxies the call to the daemon, which dispatches into
+    /// the daemon's `LocalTaskManager` via the same control-plane RPC envelope
+    /// as the other task-manager methods.
+    async fn send_prompt(&self, _task_id: &str, _text: String) -> Result<(), String> {
+        Err("send_prompt not supported by this TaskManager".to_string())
+    }
+
     /// Clear/terminate a task/session.
     ///
     /// This is stronger than [`TaskManager::stop_task`]: implementations should

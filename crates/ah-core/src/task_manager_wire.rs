@@ -59,6 +59,16 @@ pub enum TaskManagerMessage {
     /// uses this for de-duplication on reconnect: events with `seq` ≤ the
     /// last seen seq for the session are silently dropped.
     SessionEventSeq(SessionEventSeqPayload),
+    /// Task manager → recorder: send a follow-up prompt to the running
+    /// ACP session. The launcher (`ah agent start --agent acp`) decodes
+    /// the UTF-8 bytes and calls `AcpAgentSession::send_prompt` to issue
+    /// a `session/prompt` JSON-RPC request to the agent.
+    ///
+    /// Unlike `InjectInput` (which writes raw bytes to the agent's PTY),
+    /// `SendPrompt` is a structured request that survives the JSON-RPC
+    /// boundary cleanly. Tests and harnesses use this to drive multi-turn
+    /// conversations without needing PTY-level access.
+    SendPrompt(Vec<u8>),
 }
 
 /// Payload for the M9 idempotent RegisterSession handshake.
@@ -324,6 +334,13 @@ mod tests {
         } else {
             panic!("expected SessionEventSeq");
         }
+
+        // SendPrompt round trip — UTF-8 bytes for an ACP follow-up prompt.
+        let send_prompt = TaskManagerMessage::SendPrompt(b"List the files".to_vec());
+        let (mut a, mut b) = duplex(1024);
+        send_prompt.write_to(&mut a).await.expect("write send_prompt");
+        let decoded = TaskManagerMessage::read_from(&mut b).await.expect("read send_prompt");
+        assert_eq!(decoded, send_prompt);
     }
 
     #[cfg(windows)]

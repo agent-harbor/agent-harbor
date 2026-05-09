@@ -13,7 +13,8 @@ use ah_core::control_plane_wire::{
     ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
     LaunchCommandsRequest, LaunchTaskRequest, OpenSessionSocketTunnelRequest,
     PrepareSessionRequest, PrepareWorkspaceRequest, RegisterExternalSessionRequest,
-    SaveDraftRequest, SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
+    SaveDraftRequest, SendPromptRequest, SetMcpConfigPathRequest, StopTaskRequest,
+    SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchCommand,
@@ -196,6 +197,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::PrepareWorkspace(r) => r.request_id,
                 ControlResponse::CleanupWorkspace(r) => r.request_id,
                 ControlResponse::OpenSessionSocketTunnel(r) => r.request_id,
+                ControlResponse::SendPrompt(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -406,6 +408,33 @@ impl TaskManager for RpcTaskManager {
             Err(e) => SaveDraftResult::Failure {
                 error: format!("RpcTaskManager: transport error: {e}"),
             },
+        }
+    }
+
+    async fn send_prompt(&self, task_id: &str, text: String) -> Result<(), String> {
+        let id = self.alloc_request_id();
+        let resp = self
+            .send_and_await(ControlRequest::SendPrompt(SendPromptRequest {
+                request_id: id,
+                task_id: task_id.as_bytes().to_vec(),
+                text: text.into_bytes(),
+            }))
+            .await
+            .map_err(|e| format!("RpcTaskManager: transport error: {e}"))?;
+        match resp {
+            ControlResponse::SendPrompt(r) => {
+                serde_json::from_slice::<Result<(), String>>(&r.result_json)
+                    .map_err(|e| format!("RpcTaskManager: decode SendPrompt result: {e}"))?
+            }
+            ControlResponse::Error(e) if e.kind == ERROR_KIND_UNIMPLEMENTED => {
+                Err(format!("Unimplemented: {}", String::from_utf8_lossy(&e.message)))
+            }
+            ControlResponse::Error(e) => Err(format!(
+                "RpcTaskManager: server error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            )),
+            other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
         }
     }
 

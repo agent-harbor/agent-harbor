@@ -11,8 +11,8 @@ use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
     OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
-    RegisterExternalSessionResponse, SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse,
-    SubscribeAckResponse, TaskEventPush,
+    RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -354,6 +354,31 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             send(
                 &writer,
                 ControlResponse::StopTask(StopTaskResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::SendPrompt(r) => {
+            let id = r.request_id;
+            let task_id = String::from_utf8_lossy(&r.task_id).to_string();
+            let text = String::from_utf8_lossy(&r.text).to_string();
+            let result: Result<(), String> = tm.send_prompt(&task_id, text).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode SendPrompt result: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::SendPrompt(SendPromptResponse {
                     request_id: id,
                     result_json,
                 }),

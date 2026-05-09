@@ -326,7 +326,9 @@ impl RecordingAggregator {
             // Server-→-recorder messages should not arrive on the
             // aggregator's listener. Log + drop rather than rejecting
             // the whole connection.
-            TaskManagerMessage::InjectInput(_) | TaskManagerMessage::Signal(_) => {
+            TaskManagerMessage::InjectInput(_)
+            | TaskManagerMessage::Signal(_)
+            | TaskManagerMessage::SendPrompt(_) => {
                 warn!(
                     session_id = %session_id,
                     "Discarding server-to-recorder frame received on task_manager_sock"
@@ -406,6 +408,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::ExitStatus(_) => "ExitStatus",
         TaskManagerMessage::SessionFileEvent(_) => "SessionFileEvent",
         TaskManagerMessage::RegisterSession(_) => "RegisterSession",
+        TaskManagerMessage::SendPrompt(_) => "SendPrompt",
     }
 }
 

@@ -2012,7 +2012,7 @@ impl AgentStartArgs {
             .context("Failed to write session ID length")?;
         socket.write_all(session_id_bytes).await.context("Failed to write session ID")?;
 
-        let (_reader, writer) = tokio::io::split(socket);
+        let (mut socket_reader, writer) = tokio::io::split(socket);
 
         // Get the ACP agent command from config
         let acp_command = config
@@ -2132,11 +2132,97 @@ impl AgentStartArgs {
         // Start the session
         info!("Starting ACP session...");
         session.start().await.context("Failed to start ACP session")?;
-        info!("ACP session started, waiting for completion...");
+        info!("ACP session started, waiting for completion or follow-up prompts...");
 
-        // Wait for the session to complete
-        session.run_until_ended().await.context("ACP session failed")?;
+        // Spawn a task that reads control frames from the task-manager socket
+        // and forwards SendPrompt requests into a channel. The launcher's main
+        // task drains the channel and dispatches into `session.send_prompt`.
+        // This is the back half of `LocalTaskManager::send_prompt` (which writes
+        // SendPrompt frames into recorder_senders) and unblocks the test harness's
+        // mid-session prompt injection path.
+        let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let session_id_for_socket_reader = session_id.clone();
+        let socket_reader_task = tokio::spawn(async move {
+            loop {
+                match TaskManagerMessage::read_from(&mut socket_reader).await {
+                    Ok(TaskManagerMessage::SendPrompt(bytes)) => {
+                        match String::from_utf8(bytes) {
+                            Ok(text) => {
+                                tracing::info!(
+                                    session_id = %session_id_for_socket_reader,
+                                    prompt_len = text.len(),
+                                    "Received SendPrompt from task manager socket"
+                                );
+                                if prompt_tx.send(text).is_err() {
+                                    tracing::debug!(
+                                        "Prompt receiver dropped; exiting socket reader"
+                                    );
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    session_id = %session_id_for_socket_reader,
+                                    error = %e,
+                                    "Discarding SendPrompt with non-UTF-8 bytes"
+                                );
+                            }
+                        }
+                    }
+                    Ok(other) => {
+                        tracing::trace!(
+                            session_id = %session_id_for_socket_reader,
+                            ?other,
+                            "Ignoring non-SendPrompt frame on launcher socket reader"
+                        );
+                    }
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                            tracing::debug!(
+                                session_id = %session_id_for_socket_reader,
+                                error = %e,
+                                "Task-manager socket reader exited"
+                            );
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Drive the session until it ends, while concurrently dispatching any
+        // SendPrompt frames that arrive from the task manager.
+        loop {
+            tokio::select! {
+                biased;
+                prompt = prompt_rx.recv() => {
+                    match prompt {
+                        Some(text) => {
+                            if let Err(e) = session.send_prompt(&text).await {
+                                tracing::error!(
+                                    session_id = %session_id,
+                                    error = %e,
+                                    "Failed to dispatch SendPrompt into ACP session"
+                                );
+                            }
+                        }
+                        None => {
+                            // Sender dropped (socket reader exited). Fall through
+                            // to wait for the session to end.
+                        }
+                    }
+                }
+                res = session.run_until_ended() => {
+                    res.context("ACP session failed")?;
+                    break;
+                }
+            }
+        }
         info!("ACP session completed");
+
+        // Stop the socket reader task — it will also exit on its own when the
+        // socket closes, but aborting ensures we don't block on it.
+        socket_reader_task.abort();
 
         // Explicitly detach sinks to close the channel sender.
         // The sinks field is Arc<Mutex<Vec<...>>> so dropping the session alone

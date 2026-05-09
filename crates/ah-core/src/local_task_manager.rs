@@ -1339,6 +1339,14 @@ pub struct GenericLocalTaskManager {
     status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
     /// Channels for sending control/input messages back to recorders
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+    /// Per-session list of "prompt subscriber" senders. The launcher
+    /// (`ah tui acp-client`) opens a side connection with a `prompt:`
+    /// session-id prefix to request SendPrompt forwarding without
+    /// hijacking the primary recorder-sender slot. `send_prompt` fans the
+    /// SendPrompt frame out to every subscriber so multi-launcher setups
+    /// (e.g. tests that spawn extra readers) see the same prompt.
+    prompt_subscribers:
+        Arc<Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>>,
     /// Tracks sessions for which a stop was requested so we can map exit into Cancelled.
     stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     /// Flag to track if the accept loop is running
@@ -1523,6 +1531,7 @@ impl GenericLocalTaskManager {
         let event_senders = Arc::new(Mutex::new(HashMap::new()));
         let status_watchers = Arc::new(Mutex::new(HashMap::new()));
         let recorder_senders = Arc::new(Mutex::new(HashMap::new()));
+        let prompt_subscribers = Arc::new(Mutex::new(HashMap::new()));
         let stop_requested_sessions = Arc::new(Mutex::new(HashSet::new()));
         let accept_loop_running = Arc::new(Mutex::new(false));
         let accept_loop_handle = Arc::new(Mutex::new(None));
@@ -1537,6 +1546,7 @@ impl GenericLocalTaskManager {
             event_senders,
             status_watchers,
             recorder_senders,
+            prompt_subscribers,
             stop_requested_sessions,
             accept_loop_running,
             accept_loop_handle,
@@ -1874,6 +1884,7 @@ impl GenericLocalTaskManager {
         let event_senders = Arc::clone(&self.event_senders);
         let status_watchers = Arc::clone(&self.status_watchers);
         let recorder_senders = Arc::clone(&self.recorder_senders);
+        let prompt_subscribers = Arc::clone(&self.prompt_subscribers);
         let stop_requested_sessions = Arc::clone(&self.stop_requested_sessions);
         let accept_loop_running = Arc::clone(&self.accept_loop_running);
 
@@ -1884,6 +1895,7 @@ impl GenericLocalTaskManager {
                 event_senders,
                 status_watchers,
                 recorder_senders,
+                prompt_subscribers,
                 stop_requested_sessions,
                 accept_loop_running,
             )
@@ -1905,6 +1917,9 @@ impl GenericLocalTaskManager {
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        prompt_subscribers: Arc<
+            Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        >,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
         accept_loop_running: Arc<Mutex<bool>>,
     ) {
@@ -1928,6 +1943,7 @@ impl GenericLocalTaskManager {
                     let event_senders = Arc::clone(&event_senders);
                     let status_watchers = Arc::clone(&status_watchers);
                     let recorder_senders = Arc::clone(&recorder_senders);
+                    let prompt_subscribers = Arc::clone(&prompt_subscribers);
                     let stop_requested_sessions = Arc::clone(&stop_requested_sessions);
 
                     // Handle this connection concurrently by spawning a new task
@@ -1936,6 +1952,7 @@ impl GenericLocalTaskManager {
                         event_senders,
                         status_watchers,
                         recorder_senders,
+                        prompt_subscribers,
                         stop_requested_sessions,
                     ));
                 }
@@ -1988,16 +2005,90 @@ impl GenericLocalTaskManager {
         event_senders: Arc<Mutex<HashMap<String, broadcast::Sender<SessionEvent>>>>,
         status_watchers: Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>>,
         recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        prompt_subscribers: Arc<
+            Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>,
+        >,
         stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     ) {
         // First, read the session ID (length-prefixed)
-        let session_id = match Self::read_session_id(&mut stream).await {
+        let raw_session_id = match Self::read_session_id(&mut stream).await {
             Ok(id) => id,
             Err(e) => {
                 tracing::warn!("Failed to read session ID from recorder: {}", e);
                 return;
             }
         };
+
+        // The launcher's SendPrompt-only side connection prefixes its session
+        // id with `"prompt:"`. Such a connection is a *prompt subscriber*: it
+        // doesn't replace the primary recorder-sender registration and its
+        // disconnect doesn't mark the session as failed. Instead it registers
+        // its own mpsc sender on `prompt_subscribers` so SendPrompt frames
+        // written by the harness or daemon are fanned out alongside the
+        // primary recorder-sender path.
+        let is_prompt_subscriber = raw_session_id.starts_with("prompt:");
+        let session_id = if is_prompt_subscriber {
+            raw_session_id["prompt:".len()..].to_string()
+        } else {
+            raw_session_id.clone()
+        };
+
+        if is_prompt_subscriber {
+            tracing::debug!(
+                session_id = %session_id,
+                "Prompt subscriber connected (will receive SendPrompt frames)"
+            );
+
+            // Set up a writer task that forwards messages to this connection.
+            let (tx, mut rx) = mpsc::unbounded_channel::<TaskManagerMessage>();
+            {
+                let mut subs = prompt_subscribers.lock().unwrap();
+                subs.entry(session_id.clone()).or_default().push(tx.clone());
+            }
+
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let writer_session = session_id.clone();
+            let writer_task = tokio::spawn(async move {
+                while let Some(msg) = rx.recv().await {
+                    if let Err(e) = msg.write_to(&mut writer).await {
+                        tracing::debug!(
+                            session_id = %writer_session,
+                            error = %e,
+                            "prompt-subscriber writer: write failed; exiting"
+                        );
+                        break;
+                    }
+                }
+            });
+
+            // Drain reads until the connection closes; we don't expect any
+            // frames from the launcher on this side-channel, but reading
+            // signals when the connection has gone away.
+            while TaskManagerMessage::read_from(&mut reader).await.is_ok() {
+                // Ignore — this is a one-way channel from the task
+                // manager's perspective.
+            }
+
+            // Connection closed: deregister this subscriber and stop the
+            // writer task. Importantly, we do NOT mark the session as failed
+            // here — prompt subscribers are auxiliary, not the primary
+            // recorder.
+            {
+                let mut subs = prompt_subscribers.lock().unwrap();
+                if let Some(list) = subs.get_mut(&session_id) {
+                    list.retain(|s| !s.same_channel(&tx));
+                    if list.is_empty() {
+                        subs.remove(&session_id);
+                    }
+                }
+            }
+            writer_task.abort();
+            tracing::debug!(
+                session_id = %session_id,
+                "Prompt subscriber disconnected"
+            );
+            return;
+        }
 
         tracing::debug!("Recorder connected for session: {}", session_id);
 
@@ -2152,6 +2243,14 @@ impl GenericLocalTaskManager {
                 Ok(TaskManagerMessage::InjectInput(_)) => {
                     tracing::warn!(
                         "Unexpected InjectInput from recorder for session {}",
+                        session_id
+                    );
+                }
+                Ok(TaskManagerMessage::SendPrompt(_)) => {
+                    // SendPrompt is task manager → recorder/launcher only.
+                    // Drop unexpected reverse traffic from the recorder.
+                    tracing::warn!(
+                        "Unexpected SendPrompt from recorder for session {}",
                         session_id
                     );
                 }
@@ -2954,6 +3053,52 @@ impl TaskManager for GenericLocalTaskManager {
         TaskStopResult::Success
     }
 
+    async fn send_prompt(&self, task_id: &str, text: String) -> Result<(), String> {
+        let bytes = text.into_bytes();
+
+        // Prefer dedicated prompt subscribers (e.g. the launcher's
+        // `ah tui acp-client` side connection). Multiple subscribers are
+        // legitimate — for instance, tests that spawn a watcher alongside
+        // the launcher — so we fan out to all of them.
+        let prompt_targets: Vec<_> = {
+            let guard = self.prompt_subscribers.lock().unwrap();
+            guard.get(task_id).cloned().unwrap_or_default()
+        };
+
+        let mut delivered = 0usize;
+        for tx in &prompt_targets {
+            if tx.send(TaskManagerMessage::SendPrompt(bytes.clone())).is_ok() {
+                delivered += 1;
+            }
+        }
+
+        if delivered > 0 {
+            return Ok(());
+        }
+
+        // Fall back to the primary recorder sender. The outer recorder
+        // (`ah agent record`) may not know how to dispatch a `SendPrompt`,
+        // but this preserves backwards compatibility for callers that
+        // reach the launcher through the recorder's own forwarding chain.
+        let sender = {
+            let guard = self.recorder_senders.lock().unwrap();
+            guard.get(task_id).cloned()
+        };
+
+        let Some(sender) = sender else {
+            return Err(format!(
+                "No recorder connection available for task {}; cannot inject prompt",
+                task_id
+            ));
+        };
+
+        sender
+            .send(TaskManagerMessage::SendPrompt(bytes))
+            .map_err(|e| format!("Failed to send SendPrompt to task {}: {}", task_id, e))?;
+
+        Ok(())
+    }
+
     async fn clear_task(&self, task_id: &str) -> TaskStopResult {
         let sender = {
             let guard = self.recorder_senders.lock().unwrap();
@@ -3683,6 +3828,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -3738,6 +3884,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -3800,6 +3947,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -3876,6 +4024,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&stop_requested),
         ));
 
@@ -4048,6 +4197,7 @@ mod tests {
             std::sync::Arc::clone(&event_senders),
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&recorder_senders),
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             std::sync::Arc::clone(&stop_requested),
         ));
 

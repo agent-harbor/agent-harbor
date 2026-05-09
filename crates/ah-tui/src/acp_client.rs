@@ -1604,13 +1604,26 @@ async fn spawn_task_event_forwarder(
     socket_path: String,
     session_id: String,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<CoreSessionEvent>> {
-    // The legacy `socket_path` argument is retained for call-site
-    // compatibility but is no longer used as a direct connection target —
-    // M13a routes events through the unified daemon's reconnect-with-resume
-    // client instead. Discovery happens via the standard PID file +
-    // control_sock pair documented in `Auto-Daemonization.md` §_Daemon
-    // identity, sockets, and discovery_.
-    let _ = socket_path;
+    // When `AH_TASK_MANAGER_DIRECT_SOCKET=1` is set (or no daemon is reachable
+    // via the standard PID file path), we bypass the M13a
+    // DaemonSessionClient routing and stream `TaskManagerMessage::SessionEvent`
+    // frames directly to the recorder/launcher's task-manager socket. This
+    // path is what `LocalTaskHarness` relies on: the harness doesn't run a
+    // daemon, it owns a `GenericLocalTaskManager` whose listener path is
+    // exported via `AH_TASK_MANAGER_SOCKET`. With M13a's daemon-only routing,
+    // the launcher's structured events never reached the harness's task
+    // manager (events went to a daemon that did not exist), so tests saw
+    // only PTY-derived `Log` events. Restoring the direct path here is purely
+    // additive — daemon-mode users hit the daemon branch below unchanged.
+    let prefer_direct = std::env::var("AH_TASK_MANAGER_DIRECT_SOCKET")
+        .ok()
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    if prefer_direct && !socket_path.is_empty() {
+        return Some(spawn_direct_socket_forwarder(socket_path, session_id).await);
+    }
+
     let pid_file_path = ah_daemon::paths::default_pid_file_path();
     let control_sock_path = ah_daemon::paths::default_control_socket_path();
     let spawn_args: Vec<std::ffi::OsString> =
@@ -1623,6 +1636,71 @@ async fn spawn_task_event_forwarder(
         Vec::new(),
     );
     Some(spawn_task_event_forwarder_with_client(client, session_id))
+}
+
+/// Stream `CoreSessionEvent`s straight to the task-manager socket (no
+/// daemon hop). Used by `LocalTaskHarness` and other in-process callers
+/// that already own a `GenericLocalTaskManager` and don't want the
+/// daemon's reconnect-with-resume loop in the middle.
+async fn spawn_direct_socket_forwarder(
+    socket_path: String,
+    session_id: String,
+) -> tokio::sync::mpsc::UnboundedSender<CoreSessionEvent> {
+    use ah_core::task_manager_ipc::connect as ipc_connect;
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    use tokio::io::AsyncWriteExt;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<CoreSessionEvent>();
+    let session_id_for_task = session_id.clone();
+    tokio::spawn(async move {
+        let socket_pathbuf = std::path::PathBuf::from(&socket_path);
+        let stream = match ipc_connect(&socket_pathbuf).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::debug!(
+                    socket = %socket_path,
+                    session_id = %session_id_for_task,
+                    error = %e,
+                    "direct socket forwarder: failed to connect"
+                );
+                return;
+            }
+        };
+        let session_id_bytes = session_id_for_task.as_bytes();
+        let session_id_len = (session_id_bytes.len() as u32).to_le_bytes();
+        let (_reader, mut writer) = tokio::io::split(stream);
+        if writer.write_all(&session_id_len).await.is_err()
+            || writer.write_all(session_id_bytes).await.is_err()
+        {
+            tracing::debug!(
+                socket = %socket_path,
+                session_id = %session_id_for_task,
+                "direct socket forwarder: handshake failed"
+            );
+            return;
+        }
+        tracing::debug!(
+            socket = %socket_path,
+            session_id = %session_id_for_task,
+            "direct socket forwarder: handshake complete"
+        );
+
+        while let Some(event) = rx.recv().await {
+            if let Some(api_event) = task_event_to_session_event(&session_id_for_task, &event) {
+                let msg = TaskManagerMessage::SessionEvent(api_event);
+                if let Err(e) = msg.write_to(&mut writer).await {
+                    tracing::debug!(
+                        socket = %socket_path,
+                        session_id = %session_id_for_task,
+                        error = %e,
+                        "direct socket forwarder: write failed; exiting"
+                    );
+                    break;
+                }
+            }
+        }
+    });
+    tx
 }
 
 /// Drive `DaemonSessionClient` from an unbounded channel of
@@ -1656,6 +1734,115 @@ fn spawn_task_event_forwarder_with_client(
     });
 
     tx
+}
+
+/// Open a side connection to the task-manager socket and forward incoming
+/// `SendPrompt` frames to `prompt_tx`.
+///
+/// `LocalTaskHarness::send_prompt` (and the eventual daemon RPC) write
+/// `TaskManagerMessage::SendPrompt(text_utf8)` to the recorder sender for
+/// the session. This reader drives the inverse path: it dials the same
+/// task-manager socket, writes the session-id handshake, then loops
+/// translating SendPrompt frames into prompts for the existing
+/// `prompt_rx` consumer in `run_acp_client`.
+///
+/// The connection is intentionally separate from the per-session recorder
+/// or `DaemonSessionClient` connections — those are one-way (recorder →
+/// task manager). This connection is purely a *reverse* listener; we never
+/// write events back over it. If the socket isn't accepting connections
+/// (no LocalTaskManager listening, e.g. when launched by the daemon's
+/// recorder pathway), we exit cleanly so the launcher's main loop is
+/// unaffected.
+async fn spawn_send_prompt_socket_reader(
+    socket_path: String,
+    session_id: String,
+    prompt_tx: tokio::sync::mpsc::UnboundedSender<String>,
+) {
+    use ah_core::task_manager_ipc::connect as ipc_connect;
+    use ah_core::task_manager_wire::TaskManagerMessage;
+    use tokio::io::AsyncWriteExt;
+
+    let socket_pathbuf = std::path::PathBuf::from(&socket_path);
+    let stream = match ipc_connect(&socket_pathbuf).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!(
+                socket = %socket_path,
+                error = %e,
+                "send-prompt reader: failed to connect; SendPrompt frames will be ignored"
+            );
+            return;
+        }
+    };
+
+    // Prefix the session-id handshake with `prompt:` so the task manager's
+    // accept loop registers this connection as a side-channel-only prompt
+    // subscriber (does not replace the primary recorder-sender slot, does
+    // not mark the session as failed on disconnect).
+    let prefixed_session_id = format!("prompt:{session_id}");
+    let session_id_bytes = prefixed_session_id.as_bytes();
+    let session_id_len = (session_id_bytes.len() as u32).to_le_bytes();
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    if writer.write_all(&session_id_len).await.is_err()
+        || writer.write_all(session_id_bytes).await.is_err()
+    {
+        tracing::debug!(
+            socket = %socket_path,
+            session_id = %session_id,
+            "send-prompt reader: handshake failed; aborting"
+        );
+        return;
+    }
+
+    tracing::debug!(
+        socket = %socket_path,
+        session_id = %session_id,
+        "send-prompt reader: connected and handshake complete"
+    );
+
+    loop {
+        match TaskManagerMessage::read_from(&mut reader).await {
+            Ok(TaskManagerMessage::SendPrompt(bytes)) => {
+                match String::from_utf8(bytes) {
+                    Ok(text) => {
+                        tracing::info!(
+                            session_id = %session_id,
+                            prompt_len = text.len(),
+                            "Received SendPrompt via task-manager socket; dispatching to ACP session"
+                        );
+                        if prompt_tx.send(text).is_err() {
+                            tracing::debug!(
+                                session_id = %session_id,
+                                "send-prompt reader: prompt receiver dropped; exiting"
+                            );
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %e,
+                            "Discarding SendPrompt with non-UTF-8 bytes"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                // Other variants are not relevant to this reader; ignore.
+            }
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                    tracing::debug!(
+                        session_id = %session_id,
+                        error = %e,
+                        "send-prompt reader: socket read failed; exiting"
+                    );
+                }
+                break;
+            }
+        }
+    }
 }
 
 /// Find the command trace shim for development builds AND production installations.
@@ -1995,7 +2182,7 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             live_activity_rx: Some(activity_rx),
             // Only provide prompt_tx if we want to show the task entry
             prompt_tx: if show_task_entry {
-                Some(prompt_tx)
+                Some(prompt_tx.clone())
             } else {
                 None
             },
@@ -2076,6 +2263,27 @@ pub async fn run_acp_client(config: AcpClientConfig) -> anyhow::Result<()> {
             socket_session_id.clone(),
         )
         .await
+    } else {
+        None
+    };
+
+    // Open a side-channel to the task-manager socket purely to receive
+    // `SendPrompt` frames. This unblocks mid-session prompt injection from
+    // tools like `LocalTaskHarness::send_prompt` and the daemon's
+    // `TaskManager::send_prompt` RPC: the harness/daemon writes
+    // `TaskManagerMessage::SendPrompt(text)` to its recorder sender, the
+    // task manager forwards it to whichever connection is registered for
+    // the session, and this side-channel reads it and feeds the launcher's
+    // existing `prompt_tx` channel. Outbound prompts share a single tokio
+    // mpsc with TUI prompts so the dispatch loop below treats both
+    // identically.
+    let _prompt_socket_reader = if let Some(socket_path) = &config.task_manager_socket {
+        let socket_path = socket_path.to_string_lossy().to_string();
+        let session_id = socket_session_id.clone();
+        let socket_prompt_tx = prompt_tx.clone();
+        Some(tokio::spawn(async move {
+            spawn_send_prompt_socket_reader(socket_path, session_id, socket_prompt_tx).await;
+        }))
     } else {
         None
     };

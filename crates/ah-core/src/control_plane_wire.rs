@@ -261,6 +261,23 @@ pub struct OpenSessionSocketTunnelResponse {
     pub error: Vec<u8>,
 }
 
+/// Send a follow-up prompt to a running session. The daemon dispatches
+/// to the underlying `TaskManager::send_prompt`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SendPromptRequest {
+    pub request_id: u64,
+    pub task_id: Vec<u8>,
+    /// UTF-8 prompt text.
+    pub text: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SendPromptResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Result<(), String>`.
+    pub result_json: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -304,6 +321,7 @@ pub enum ControlRequest {
     PrepareWorkspace(PrepareWorkspaceRequest),
     CleanupWorkspace(CleanupWorkspaceRequest),
     OpenSessionSocketTunnel(OpenSessionSocketTunnelRequest),
+    SendPrompt(SendPromptRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -330,6 +348,7 @@ pub enum ControlResponse {
     PrepareWorkspace(PrepareWorkspaceResponse),
     CleanupWorkspace(CleanupWorkspaceResponse),
     OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse),
+    SendPrompt(SendPromptResponse),
 }
 
 impl ControlRequest {
@@ -350,6 +369,7 @@ impl ControlRequest {
             ControlRequest::PrepareWorkspace(r) => r.request_id,
             ControlRequest::CleanupWorkspace(r) => r.request_id,
             ControlRequest::OpenSessionSocketTunnel(r) => r.request_id,
+            ControlRequest::SendPrompt(r) => r.request_id,
         }
     }
 
@@ -588,6 +608,21 @@ mod tests {
     async fn ping_pong_round_trip() {
         round_trip_request(ControlRequest::Ping(123)).await;
         round_trip_response(ControlResponse::Pong(123)).await;
+    }
+
+    #[tokio::test]
+    async fn send_prompt_round_trip() {
+        round_trip_request(ControlRequest::SendPrompt(SendPromptRequest {
+            request_id: 7,
+            task_id: b"task-7".to_vec(),
+            text: b"hello world".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::SendPrompt(SendPromptResponse {
+            request_id: 7,
+            result_json: b"null".to_vec(),
+        }))
+        .await;
     }
 
     #[tokio::test]
