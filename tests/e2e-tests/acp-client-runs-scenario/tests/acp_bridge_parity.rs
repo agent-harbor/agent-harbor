@@ -24,7 +24,6 @@
 use acp_client_runs_scenario::acp_client_handle::{AcpClientBuilder, DaemonizeMode};
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::prerequisites::{verify_ah_acp_available, verify_test_prerequisites};
-use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use tracing::warn;
 
@@ -165,9 +164,21 @@ fn test_prerequisites_check() {
 /// The ah binary is a project dependency built with `just build-rust`.
 #[tokio::test]
 async fn test_bridge_mode_spawn() -> anyhow::Result<()> {
-    // Skip gracefully if required binaries are not available (cross-platform compat)
-    skip_if_binary_unavailable!("ah", "Bridge mode tests require the 'ah' CLI binary");
-    skip_if_binary_unavailable!("mock-agent", "Bridge mode tests require mock-agent");
+    // The `ah` CLI is built unconditionally by the workspace
+    // (`CARGO_BUILD_RUST_TEST_BINARIES`) and `mock-agent` is also built
+    // unconditionally; both must be on PATH for this bridge-mode test.
+    // `verify_ah_acp_available()` and `verify_test_prerequisites(...)`
+    // below will propagate a clear error if either is missing.
+    assert!(
+        which::which("ah").is_ok(),
+        "the `ah` CLI must be on PATH (built unconditionally by the workspace). \
+         Run `just build-rust` or enter `nix develop` before running tests."
+    );
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent must be on PATH (built unconditionally by the workspace). \
+         Run `just build-rust` before running tests."
+    );
     verify_ah_acp_available()?;
     verify_test_prerequisites(&[AgentType::MockAgent])?;
 
