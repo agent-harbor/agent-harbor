@@ -1821,6 +1821,37 @@ on a clean checkout, with the strict anti-pattern rules below.
       are mechanical lifts identical to the pattern above; future
       driver passes can continue at roughly 7-8 commits per pass.
 
+      **Graceful-skip lift progress (2026-05-09 driver pass 5):**
+      Lifted skip macros (`skip_if_binary_unavailable!` and
+      `skip_if_path_missing!`) in eight more test files in
+      `tests/e2e-tests/acp-client-runs-scenario/`:
+      - `session_resume_from_ahr.rs` (1 `claude` skip lifted)
+      - `session_resume_verification.rs` (1 `claude` skip lifted)
+      - `session_file_ahr_agreement.rs` (3 single-binary skips lifted
+        for `claude`, `codex`, `opencode`; also refreshed the
+        "Skip behavior" docstring header to "Binary requirements")
+      - `session_format_scenarios.rs` (3 binary skips for `claude`,
+        `codex-acp`, `opencode-local` + 3 scenario-path skips lifted)
+      - `rest_harness_real_agent.rs` (5 binary skips lifted —
+        `mock-agent` ×4 and `opencode-local` ×1)
+      - `opencode_integration.rs` (5 `opencode-local` + 4
+        `llm-api-proxy` binary skips + 5 scenario-path skips lifted)
+      - `opencode_native_tui.rs` (3 `opencode-local` + 3
+        `llm-api-proxy` binary skips + 3 scenario-path skips lifted)
+      - `session_completeness_e2e.rs` (3 surviving scenario-path
+        skips lifted; binary skips lifted in pass 3)
+      File count of test files containing any skip macro dropped
+      from 37 → 29. Remaining files largely fall into three
+      categories already documented above: (a) tests using
+      `LocalTaskHarness::send_prompt` (unimplemented, blocking
+      `matrix_*_via_local_harness*` and `local_task_harness_tests`),
+      (b) `skip_in_ci_*!` gates around CI-environment limitations
+      (FUSE, btrfs, namespace ops, proptest contention), and (c)
+      `agent_session_capture_matrix.rs` which gates on a real
+      product bug. These are not mechanical lifts — they need
+      either an implementation, a CI-environment fix, or a real
+      bug fix before the skip can be removed.
+
 - [ ] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove
       the §_Note on suite gates_ caveat about deferred failures.

@@ -32,10 +32,10 @@
 //!   3. Compare tool call names and message content
 //! ```
 //!
-//! # Skip behavior
+//! # Binary requirements
 //!
-//! Each test uses `skip_if_binary_unavailable!` so tests are skipped gracefully
-//! when the agent binary is not installed.
+//! Each test asserts the required agent binary is on PATH (provided by the
+//! Nix dev-shell) and fails fast with a remediation hint if missing.
 
 use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
