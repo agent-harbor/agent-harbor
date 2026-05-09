@@ -1962,13 +1962,6 @@ on a clean checkout, with the strict anti-pattern rules below.
         Tracked separately.
       - `rest_task_tool_execution.rs` — stub tests; pre-existing
         exclusion.
-      - `live_full_stack.rs` — pre-existing exclusion; has fall-
-        through `skip!` calls inside `match` arms (not mechanical).
-      - `matrix_native_tui.rs` and `matrix_harness_parity.rs` — both
-        contain fall-through `skip!` patterns inside `match Err(e)`
-        arms that swallow harness construction errors as well as
-        mechanical guards; lifting cleanly requires reworking the
-        error-handling path, not just a regex substitution.
       - `crates/ah-cli/tests/acp_full_relay.rs` and
         `crates/ah-cli/tests/acp_session_joining.rs` — both carry
         `//TODO:(zah): Fix this test` markers with
@@ -1980,6 +1973,67 @@ on a clean checkout, with the strict anti-pattern rules below.
         proptest contention under workspace-wide load
         (`skip_in_ci_result!`); needs proptest reseeding /
         lower-iteration mode for CI rather than a skip removal.
+
+      **Resolved 2026-05-09 — fall-through `skip!` arms in three
+      acp-client-runs-scenario test files lifted.** The three files
+      previously listed under (4) as "fall-through `skip!` calls
+      inside `match` arms (not mechanical)" have been audited and
+      lifted in three separate commits (one per file):
+      - `live_full_stack.rs` — four `match Err(e)` arms in
+        `e2e_full_stack_simple_response`,
+        `e2e_full_stack_tool_calls`, `e2e_full_stack_cross_style`,
+        and `e2e_full_stack_error_propagation` that fired
+        `skip!("Binary not available...")` on substring matches for
+        `llm-api-proxy` / `mock-agent`. Both binaries are
+        workspace-built unconditionally (declared as a regular and
+        dev dependency of `acp-client-runs-scenario` respectively),
+        so the skips silently masked workspace breakage. Replaced
+        with a `require_full_stack_binaries()` helper at the top of
+        each test (asserting both binaries on PATH) and direct
+        `?`-propagation on `FullStackOrchestrator::spawn().await`.
+        Verified: 4 tests run, 4 passed.
+      - `matrix_native_tui.rs` — four `match Err => skip!` arms
+        wrapping `NativeTuiHarnessBuilder::build()` and
+        `NativeTuiHarness::send_prompt()` in
+        `test_native_tui_simple_scenario` and
+        `test_native_tui_tool_scenario`. The skip predicates checked
+        for "session watcher", "Unsupported agent type", "session
+        file", or "SessionWatcher" — but all four supported native-TUI
+        agents (OpenCode, Codex, ClaudeCode, Goose) have watchers
+        registered in `ah-agents::session_watchers`, so
+        "Unsupported agent type" is dead code; "session file" /
+        "session watcher" failures occur when the agent fails to
+        write a session file inside the 30s discovery window, which
+        is a real bug we want surfaced. Replaced with direct
+        `?`-propagation (with a best-effort `cleanup().await.ok()`
+        on the prompt path). Three legitimate `if !cfg!(unix) {
+        skip!(...) }` platform gates were kept and annotated with a
+        comment that points back at this category (1) entry
+        (portable-pty's Unix backend is only compiled on
+        Unix-likes). Verified: 7 tests run, 7 passed, 0 skipped.
+      - `matrix_harness_parity.rs` — six `match Err => skip!` arms
+        across the M5 parity tests
+        (`matrix_harness_parity_with_tool_execution`,
+        `matrix_harness_parity_terminal_execution`) and the M16
+        parity tests (`test_native_tui_acp_parity`,
+        `test_opencode_harness_parity`). The M5 tests skipped on
+        any LocalTaskHarness or RestTaskHarness build/run error;
+        both internally use `mock-agent`, which is workspace-built
+        unconditionally. The M16 tests skipped on
+        `run_harness_matrix_test` errors that contained "session
+        watcher", "Unsupported agent type", or "blocking" — but the
+        runner already records per-harness skips/failures internally
+        (`HarnessMatrixResults::failed`/`skipped`), so only top-
+        level errors land at the call site, and those are real bugs.
+        Replaced with a `require_mock_agent_binary()` helper for the
+        M5 tests and direct `?`-propagation everywhere else; the two
+        legitimate `if !cfg!(unix) { skip!(...) }` platform gates in
+        the M16 tests were kept and annotated. Verified: 22 tests
+        run, 21 passed; the single
+        `matrix_harness_parity_tool_call` failure is a pre-existing
+        parity assertion (RestTask reports 0 ToolUse events vs
+        LocalTask's 1) that reproduces against the parent commit
+        and is unrelated to this lift.
 
 - [ ] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove
