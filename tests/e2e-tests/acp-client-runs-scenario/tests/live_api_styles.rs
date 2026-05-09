@@ -49,7 +49,6 @@ use acp_client_runs_scenario::{
 use agent_client_protocol::{self as acp, Agent};
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -58,15 +57,17 @@ use tokio::sync::Mutex;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tracing::{info, warn};
 
-/// Check if required binaries are available for live E2E tests.
-async fn check_binaries_available() -> Result<()> {
-    let binaries = ["llm-api-proxy", "opencode-local"];
-    for binary in binaries {
-        if which::which(binary).is_err() {
-            anyhow::bail!("Required binary '{}' not found in PATH", binary);
-        }
-    }
-    Ok(())
+/// Assert that the binaries required by the live API style tests are available.
+/// `llm-api-proxy` is built unconditionally by the workspace
+/// (`CARGO_BUILD_RUST_TEST_BINARIES`) and resolved through
+/// `workspace_binaries::resolve_or_build_binary` inside the orchestrator;
+/// `opencode-local` is provided by the project's Nix dev-shell.
+fn assert_required_binaries() {
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
 }
 
 /// Initialize logging for tests
@@ -104,8 +105,7 @@ async fn e2e_live_openai_api_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_openai_api_style");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -262,8 +262,7 @@ async fn e2e_live_anthropic_api_style() -> Result<()> {
     init_logging();
     info!("Test: e2e_live_anthropic_api_style");
 
-    skip_if_binary_unavailable!("llm-api-proxy", "Live E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "Live E2E tests require opencode-local");
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -457,14 +456,7 @@ async fn e2e_live_api_style_tool_translation() -> Result<()> {
 }
 
 async fn e2e_live_api_style_tool_translation_once() -> Result<()> {
-    // Check if binaries are available
-    if let Err(e) = check_binaries_available().await {
-        info!(
-            "Skipping test - binaries not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
@@ -730,14 +722,7 @@ fn is_transient_initialize_failure(err: &anyhow::Error) -> bool {
 }
 
 async fn e2e_live_anthropic_thinking_blocks_once() -> Result<()> {
-    // Check if binaries are available
-    if let Err(e) = check_binaries_available().await {
-        info!(
-            "Skipping test - binaries not available: {}. This is expected in some test environments.",
-            e
-        );
-        return Ok(());
-    }
+    assert_required_binaries();
 
     // Create temporary working directory
     let temp_dir = TempDir::new().context("Failed to create temp dir")?;
