@@ -1915,23 +1915,42 @@ on a clean checkout, with the strict anti-pattern rules below.
         `skip_if_*!` / `skip_in_ci_*!` macros. The grep matches
         the macro definition site, not a test skip.
 
-      **(3) Deferred to follow-up milestone — `LocalTaskHarness::send_prompt`
-      not implemented.** These eight files all contain
-      `skip_if_path_missing!` guards that are technically mechanical
-      (the scenario YAMLs are tracked in git), but the underlying
-      tests are blocked by the unimplemented
-      `LocalTaskHarness::send_prompt` regardless. Lifting the skip
-      now would just produce a different failure shape; better to
-      lift them as part of the LocalTaskHarness implementation
-      milestone:
+      **(3) Resolved 2026-05-09 — `LocalTaskHarness::send_prompt`
+      now implemented.** The eight files below were previously blocked
+      by an unimplemented `LocalTaskHarness::send_prompt`. The
+      deferred-items continuation milestone wired up an end-to-end
+      prompt path:
+      - Added `TaskManagerMessage::SendPrompt(Vec<u8>)` to the
+        recorder ↔ task manager wire.
+      - Added `TaskManager::send_prompt(task_id, text)` (default
+        `Err("not supported")`).
+      - `LocalTaskManager::send_prompt` fans the SendPrompt frame
+        out to per-session prompt subscribers (and falls back to
+        the primary recorder sender).
+      - `RpcTaskManager::send_prompt` proxies the call to the daemon
+        via a new `ControlRequest::SendPrompt` RPC.
+      - `ah tui acp-client` opens a side-channel to the task-manager
+        socket with a `prompt:`-prefixed handshake; SendPrompt frames
+        feed its existing `prompt_rx`, dispatching to
+        `AcpAgentSession::send_prompt`.
+      - `LocalTaskHarness` keeps the `MockMultiplexer` alive for the
+        harness lifetime (so the spawned agent isn't killed when the
+        `SessionLauncher` goes out of scope), subscribes to events at
+        launch (so the initial `Status::Running` isn't dropped by the
+        broadcast channel), and sets `AH_TASK_MANAGER_DIRECT_SOCKET=1`
+        so the launcher's event forwarder writes structured events
+        directly to the harness's `GenericLocalTaskManager` instead of
+        a (non-existent) daemon.
+
+      All eight files now run their suite in full:
       - `local_task_harness_tests.rs`
       - `matrix_session.rs`
       - `matrix_permission_file.rs`
       - `matrix_agent_actions.rs`
       - `matrix_user_actions.rs`
       - `matrix_llm_response.rs`
-      - `event_capture.rs` (uses LocalTaskHarness in inner module)
-      - `session_writer.rs` (uses LocalTaskHarness in inner module)
+      - `event_capture.rs`
+      - `session_writer.rs`
 
       **(4) Deferred to follow-up — mixed harness / real product bug /
       stub tests.** These need a real fix beyond a mechanical lift:

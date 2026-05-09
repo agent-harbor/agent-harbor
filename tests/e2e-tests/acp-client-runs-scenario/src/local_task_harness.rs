@@ -160,6 +160,21 @@ pub struct LocalTaskHarness {
     /// LocalTaskManager instance (created when needed)
     task_manager: Option<GenericLocalTaskManager>,
 
+    /// MockMultiplexer kept alive for the harness lifetime so its `Drop`
+    /// impl doesn't kill the spawned agent process between launch and the
+    /// first event-collection pass. The launcher holds a clone of this
+    /// multiplexer inside its `SessionLauncher`; without keeping a copy
+    /// here, the only strong reference would be dropped at the end of
+    /// `ensure_task_launched`, which would `kill_all_processes`.
+    multiplexer: Option<MockMultiplexer>,
+
+    /// Persistent broadcast receiver subscribed once at launch so the
+    /// initial `Status::Running` event isn't lost between launch and
+    /// the first `collect_events` call. Subsequent `send_prompt` calls
+    /// continue to drain from this same receiver to preserve event
+    /// ordering across multi-turn conversations.
+    event_rx: Option<broadcast::Receiver<ah_core::task_manager::SessionEvent>>,
+
     /// Session ID from launched task
     session_id: Option<String>,
 
@@ -180,6 +195,10 @@ pub struct LocalTaskHarness {
     /// Saved value of `AH_BIN` before the harness pointed core launches at the
     /// workspace-built `ah` binary.
     original_ah_bin: Option<Option<OsString>>,
+
+    /// Saved value of `AH_TASK_MANAGER_DIRECT_SOCKET` before the harness
+    /// forced the launcher into direct-socket forwarding mode.
+    original_ah_direct_socket: Option<Option<OsString>>,
 }
 
 impl LocalTaskHarness {
@@ -209,12 +228,15 @@ impl LocalTaskHarness {
             timeout,
             idle_timeout,
             task_manager: None,
+            multiplexer: None,
+            event_rx: None,
             session_id: None,
             all_events: Vec::new(),
             last_stop_reason: None,
             original_test_home: None,
             original_ah_home: None,
             original_ah_bin: None,
+            original_ah_direct_socket: None,
         }
     }
 
@@ -265,9 +287,19 @@ impl LocalTaskHarness {
 
         Self::remember_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
         Self::remember_env_slot(&mut self.original_ah_home, "AH_HOME");
+        Self::remember_env_slot(
+            &mut self.original_ah_direct_socket,
+            "AH_TASK_MANAGER_DIRECT_SOCKET",
+        );
 
         std::env::set_var("_AH_TEST_HOME", &fake_home);
         std::env::set_var("AH_HOME", &ah_state);
+        // Force the launcher's task-event forwarder into direct-socket mode
+        // so its structured `SessionEvent`s reach this harness's
+        // `GenericLocalTaskManager` instead of being routed through a
+        // (non-existent) daemon. See `spawn_task_event_forwarder` in
+        // `ah-tui::acp_client` for the runtime branch.
+        std::env::set_var("AH_TASK_MANAGER_DIRECT_SOCKET", "1");
 
         info!(
             fake_home = %fake_home.display(),
@@ -289,8 +321,12 @@ impl LocalTaskHarness {
             "Resolved workspace binaries for LocalTaskHarness"
         );
 
-        // Create mock multiplexer (doesn't require actual terminal)
+        // Create mock multiplexer (doesn't require actual terminal). We hold
+        // onto a clone for the harness lifetime so that the spawned agent
+        // process isn't killed when the `SessionLauncher`'s copy goes out
+        // of scope at the end of this function.
         let multiplexer = MockMultiplexer::new();
+        let multiplexer_for_launcher = multiplexer.clone();
 
         // Create agent execution config
         let config = AgentExecutionConfig {
@@ -312,7 +348,8 @@ impl LocalTaskHarness {
         // `MockMultiplexer` and route the launch through
         // `launch_via_task_manager`. The headless `LocalTaskManager` no
         // longer drives the multiplexer itself after Pass B.
-        let session_launcher = ah_tui_multiplexer::SessionLauncher::new(multiplexer, None);
+        let session_launcher =
+            ah_tui_multiplexer::SessionLauncher::new(multiplexer_for_launcher, None);
 
         // Build the agent launch command for mock-agent
         // The mock-agent binary reads scenarios and replays ACP responses.
@@ -391,8 +428,18 @@ impl LocalTaskHarness {
                 let session_id = session_ids[0].clone();
                 info!("Task launched successfully with session ID: {}", session_id);
 
+                // Subscribe to events BEFORE storing the task manager so the
+                // first batch of events emitted by the launcher (notably the
+                // initial `Status::Running` from `AcpAgentSession::start`)
+                // are captured. Broadcast channels drop messages with no
+                // subscribers, so subscribing after `collect_events` would
+                // miss any events emitted between launch and the first call.
+                let event_rx = task_manager.task_events_receiver(&session_id);
+
                 self.session_id = Some(session_id);
                 self.task_manager = Some(task_manager);
+                self.multiplexer = Some(multiplexer);
+                self.event_rx = Some(event_rx);
 
                 info!(
                     total_elapsed_ms = launch_start.elapsed().as_millis(),
@@ -409,14 +456,19 @@ impl LocalTaskHarness {
 
     /// Collect events from the task's event receiver
     async fn collect_events(&mut self) -> Result<Vec<TestEvent>> {
-        let task_manager = self.task_manager.as_ref().context("Task manager not initialized")?;
+        let session_id = self.session_id.as_ref().context("Session ID not set")?.clone();
 
-        let session_id = self.session_id.as_ref().context("Session ID not set")?;
+        info!("Collecting task events for session: {}", session_id);
 
-        info!("Subscribing to task events for session: {}", session_id);
-
-        // Get the event receiver for this task
-        let mut rx = task_manager.task_events_receiver(session_id);
+        // Take ownership of the persistent receiver subscribed at launch time
+        // so events emitted before the first `send_prompt` aren't lost
+        // (broadcast channels drop messages with no subscribers). We re-store
+        // it before returning so subsequent collect_events calls see a
+        // continuous event stream across multi-turn conversations.
+        let mut rx = self
+            .event_rx
+            .take()
+            .context("Event receiver not initialized; did you call ensure_task_launched?")?;
 
         let mut events = Vec::new();
         let timeout_duration = self.timeout;
@@ -511,6 +563,10 @@ impl LocalTaskHarness {
         }
 
         info!("Collected {} events", events.len());
+
+        // Re-store the receiver so further collect_events calls continue
+        // draining the same channel without losing intermediate events.
+        self.event_rx = Some(rx);
 
         Ok(events)
     }
@@ -664,19 +720,35 @@ impl TestHarness for LocalTaskHarness {
     async fn send_prompt(&mut self, prompt: &str) -> Result<Vec<TestEvent>> {
         info!("LocalTaskHarness: send_prompt({})", prompt);
 
-        // Ensure task is launched
+        // Ensure task is launched.
         self.ensure_task_launched().await?;
 
-        // In LocalTaskManager, prompts are passed via the initial task description
-        // or would need to be injected via the task manager's input injection mechanism.
-        // For now, we collect events that occur after launch.
-        //
-        // NOTE: This is a simplified implementation. A full implementation would
-        // need to handle prompt injection through the task manager's input mechanism.
-
-        warn!(
-            "LocalTaskHarness: prompt injection not yet implemented, collecting events from initial launch"
-        );
+        // Inject the prompt through the task manager so the launcher's
+        // socket reader picks it up and dispatches via the ACP session's
+        // `session/prompt`. We retry briefly because the recorder/launcher
+        // may not have connected back to the task-manager socket yet at
+        // the moment send_prompt is first called.
+        let session_id = self.session_id.as_ref().context("Session ID not set")?.clone();
+        let task_manager = self.task_manager.as_ref().context("Task manager not initialized")?;
+        let inject_deadline = Instant::now() + self.timeout;
+        loop {
+            match task_manager.send_prompt(&session_id, prompt.to_string()).await {
+                Ok(()) => {
+                    info!("Prompt forwarded to launcher via task manager socket");
+                    break;
+                }
+                Err(e) => {
+                    if Instant::now() >= inject_deadline {
+                        anyhow::bail!(
+                            "Failed to forward prompt to launcher within {:?}: {}",
+                            self.timeout,
+                            e
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        }
 
         // Collect events from the task
         let events = self.collect_events().await?;
@@ -704,8 +776,15 @@ impl TestHarness for LocalTaskHarness {
     async fn cleanup(&mut self) -> Result<()> {
         info!("LocalTaskHarness: cleanup");
 
-        // Drop the task manager to trigger cleanup
+        // Drop the task manager to trigger cleanup. Drop the receiver
+        // first so we don't hold a reference into the broadcast channel
+        // after its sender goes away.
+        self.event_rx = None;
         self.task_manager = None;
+        // Dropping the multiplexer kills the spawned agent process via its
+        // Drop impl. Do this after task_manager so the manager has a chance
+        // to flush any final events through its socket.
+        self.multiplexer = None;
         self.session_id = None;
 
         // Restore env vars that were overridden in `ensure_task_launched()` so
@@ -715,6 +794,10 @@ impl TestHarness for LocalTaskHarness {
         Self::restore_env_slot(&mut self.original_test_home, "_AH_TEST_HOME");
         Self::restore_env_slot(&mut self.original_ah_home, "AH_HOME");
         Self::restore_env_slot(&mut self.original_ah_bin, "AH_BIN");
+        Self::restore_env_slot(
+            &mut self.original_ah_direct_socket,
+            "AH_TASK_MANAGER_DIRECT_SOCKET",
+        );
 
         Ok(())
     }

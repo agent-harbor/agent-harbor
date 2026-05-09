@@ -18,15 +18,13 @@
 //! - Mock agent binary is expected but not verified to exist
 //! - Events are collected but not validated against scenario expectations yet
 //! - Tool result injection is documented but not implemented
-//! - Prompt injection beyond initial launch is not yet supported
 //!
-//! # Future Work
+//! # Capabilities
 //!
-//! Full implementation would require:
-//! - Mock agent binary that responds to scenarios
-//! - Task manager input injection mechanism
-//! - Scenario event validation
-//! - Multi-turn conversation support
+//! - Multi-turn prompt injection works via `harness.send_prompt(text)`. The
+//!   harness routes the prompt through `TaskManager::send_prompt`, which
+//!   forwards a `TaskManagerMessage::SendPrompt` frame to the launcher's
+//!   side connection, which dispatches into `AcpAgentSession::send_prompt`.
 
 use acp_client_runs_scenario::local_task_harness::LocalTaskHarnessBuilder;
 use acp_client_runs_scenario::test_event_matcher::TestEventMatcher;
@@ -93,46 +91,49 @@ async fn test_local_task_harness_creation() -> Result<()> {
     Ok(())
 }
 
-/// Test: LocalTaskHarness send_prompt() reports infrastructure unavailability
+/// Test: LocalTaskHarness::send_prompt drives the launcher end-to-end.
 ///
-/// This test documents the current limitation: send_prompt will attempt to
-/// launch a task but will likely fail because mock-agent binary is not available.
-/// The test verifies that the error is properly reported rather than silently ignored.
+/// Verifies the SendPrompt path implemented in the deferred-items milestone:
+/// the harness writes a `TaskManagerMessage::SendPrompt(text)` frame to the
+/// task-manager socket, the launcher's side-channel reader picks it up,
+/// dispatches `AcpAgentSession::send_prompt`, and the resulting
+/// `SessionEvent`s flow back through the direct-socket forwarder.
 #[tokio::test]
 #[serial]
-async fn test_local_task_harness_send_prompt_infrastructure() -> Result<()> {
+async fn test_local_task_harness_send_prompt_round_trip() -> Result<()> {
     init_logging();
-    info!("Test: test_local_task_harness_send_prompt_infrastructure");
+    info!("Test: test_local_task_harness_send_prompt_round_trip");
 
     let temp_dir = TempDir::new()?;
-    let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
+    let scenario_path = scenarios_dir().join("event-types").join("llm-response-text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Scenario file");
+    assert!(
+        scenario_path.exists(),
+        "scenario file should exist: {}",
+        scenario_path.display()
+    );
 
     let mut harness = LocalTaskHarnessBuilder::new(scenario_path)
         .working_dir(temp_dir.path().to_path_buf())
-        .timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .idle_timeout(Duration::from_secs(2))
         .build()
         .await?;
 
-    // Attempt to send a prompt
-    // This will fail because mock-agent is not available, but it demonstrates the API
-    let result = harness.send_prompt("Say hello").await;
-
-    match result {
-        Ok(events) => {
-            info!("Received {} events", events.len());
-            // If mock-agent was available, we would validate events here
-        }
-        Err(e) => {
-            info!("Expected failure (mock-agent not available): {}", e);
-            // This is expected when mock-agent binary is not in PATH
-        }
-    }
+    // First turn: drive a prompt and assert the agent emits at least one
+    // structured event, including a Status event.
+    let events = harness.send_prompt("Say hello").await?;
+    assert!(
+        !events.is_empty(),
+        "expected at least one event from send_prompt; got none"
+    );
+    assert!(
+        events.iter().any(|e| matches!(e.event_type(), "status")),
+        "expected at least one Status event; got events: {:?}",
+        events.iter().map(|e| e.event_type()).collect::<Vec<_>>()
+    );
 
     harness.cleanup().await?;
-
-    info!("Test completed");
     Ok(())
 }
 
@@ -225,40 +226,31 @@ async fn test_local_task_harness_event_verification() -> Result<()> {
         .build()
         .await?;
 
-    // Send prompt and collect events
-    let result = harness.send_prompt("Say hello").await;
+    // Send prompt and collect events; assert end-to-end success.
+    let events = harness.send_prompt("Say hello").await?;
+    info!("Received {} events from harness", events.len());
 
-    match result {
-        Ok(events) => {
-            info!("Received {} events from harness", events.len());
+    assert!(
+        !events.is_empty(),
+        "expected harness.send_prompt to return events"
+    );
 
-            // Validate each event against scenario expectations
-            for event in &events {
-                info!("Validating event: {:?}", event.event_type());
-                if let Err(e) = matcher.match_test_event(event) {
-                    info!("Event validation warning: {}", e);
-                    // Continue validation - some mismatches may be acceptable
-                }
-            }
-
-            // Generate diagnostic report
-            let report = matcher.diagnostic_report();
-            info!("Matcher diagnostic report:\n{}", report);
-
-            // Verify we matched at least some events
-            info!(
-                "Matched {} events, {} remaining expected",
-                matcher.matched_count(),
-                matcher.remaining_expected()
-            );
-
-            // Note: Full validation would check validate_final_state()
-            // but we're lenient here since mock-agent behavior may vary
-        }
-        Err(e) => {
-            info!("Harness error: {}", e);
+    for event in &events {
+        info!("Validating event: {:?}", event.event_type());
+        if let Err(e) = matcher.match_test_event(event) {
+            info!("Event validation warning: {}", e);
+            // Some events fall outside the scenario's expected timeline
+            // (e.g., recorder PTY logs); we don't fail on those.
         }
     }
+
+    let report = matcher.diagnostic_report();
+    info!("Matcher diagnostic report:\n{}", report);
+    info!(
+        "Matched {} events, {} remaining expected",
+        matcher.matched_count(),
+        matcher.remaining_expected()
+    );
 
     harness.cleanup().await?;
 
