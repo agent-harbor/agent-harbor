@@ -231,12 +231,15 @@ end
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ci_skip_tracker::skip_if_binary_unavailable;
 
     /// Verifies that version() returns a valid version string when Neovim is available.
     #[test]
     fn test_version_returns_value() -> anyhow::Result<()> {
-        skip_if_binary_unavailable!("nvim", "Neovim binary required for mux version test");
+        assert!(
+            which::which("nvim").is_ok(),
+            "nvim must be on PATH (provided by the Nix dev-shell). \
+             Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+        );
 
         // Test that version() returns Some value when neovim is available
         // This is a simple sanity check that the function works
