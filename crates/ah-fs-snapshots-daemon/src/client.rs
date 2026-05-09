@@ -127,7 +127,7 @@ impl DaemonClient {
         let mut stream = stream;
 
         // Set timeouts to avoid hanging indefinitely on unresponsive daemons
-        let timeout = Some(std::time::Duration::from_secs(30));
+        let timeout = Some(std::time::Duration::from_secs(120));
         stream.set_read_timeout(timeout).map_err(|e| {
             DaemonError::ConnectionError(format!("Failed to set read timeout: {}", e))
         })?;

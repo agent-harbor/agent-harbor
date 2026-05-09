@@ -15,7 +15,7 @@ use agentfs_core::config::BackstoreMode;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
-use tokio::time::{Duration, Instant, sleep};
+use tokio::time::{Duration, Instant, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
@@ -39,6 +39,7 @@ const DEFAULT_RUNTIME_DIR: &str = "/tmp/agentfs-fuse-runtime";
 
 const DEFAULT_HOST_BIN: &str = "agentfs-fuse-host";
 const DEFAULT_MOUNT_TIMEOUT_MS: u32 = 15_000;
+const UNMOUNT_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -1256,19 +1257,25 @@ async fn try_unmount(path: &Path) -> Result<(), FuseError> {
 async fn run_umount(binary: &str, base_args: &[&str], mount_point: &Path) -> Result<(), FuseError> {
     let mut cmd = Command::new(binary);
     cmd.args(base_args).arg(mount_point);
-    match cmd.output().await {
-        Ok(output) if output.status.success() => Ok(()),
-        Ok(output) => {
+    cmd.kill_on_drop(true);
+    match timeout(UNMOUNT_COMMAND_TIMEOUT, cmd.output()).await {
+        Ok(Ok(output)) if output.status.success() => Ok(()),
+        Ok(Ok(output)) => {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.contains("not mounted") {
                 return Ok(());
             }
             Err(FuseError::runtime(format!(
-                "{binary} -u {} failed: {stderr}",
+                "{binary} {} failed: {stderr}",
                 mount_point.display()
             )))
         }
-        Err(err) => Err(FuseError::runtime(format!("failed to run {binary}: {err}"))),
+        Ok(Err(err)) => Err(FuseError::runtime(format!("failed to run {binary}: {err}"))),
+        Err(_) => Err(FuseError::runtime(format!(
+            "{binary} {} timed out after {:?}",
+            mount_point.display(),
+            UNMOUNT_COMMAND_TIMEOUT
+        ))),
     }
 }
 
