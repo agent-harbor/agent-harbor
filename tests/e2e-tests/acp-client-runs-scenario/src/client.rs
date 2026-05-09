@@ -678,16 +678,81 @@ fn expected_run_cmd_tool_call_id(
     };
 
     expected_agent_tools(ctx).into_iter().find_map(|tool| {
-        if tool.tool_name != "runCmd" {
-            return None;
-        }
-        let expected_command = tool.args.get("command").and_then(serde_yaml::Value::as_str)?;
-        if expected_command == command || expected_command == full_command {
-            tool.tool_call_id
-        } else {
-            None
+        match tool.tool_name.as_str() {
+            "runCmd" => {
+                let expected_command =
+                    tool.args.get("command").and_then(serde_yaml::Value::as_str)?;
+                if expected_command == command || expected_command == full_command {
+                    tool.tool_call_id.clone()
+                } else {
+                    None
+                }
+            }
+            // For Codex, the LLM proxy translates writeFile / editFile / agentEdits
+            // into a `python3 -c "<script>"` exec_command (see
+            // crates/llm-api-proxy/src/scenario/tool_profiles.rs::python_write_file_command
+            // and ::python_replace_file_command). The agent then surfaces that
+            // exec_command through ACP terminal/create. Match those terminals to the
+            // originating scenario tool by spotting the file path and content in the
+            // command/args, so the synthetic completion fires when the terminal exits.
+            "writeFile" | "editFile" | "agentEdits" => {
+                let path = tool
+                    .args
+                    .get("file_path")
+                    .or_else(|| tool.args.get("path"))
+                    .and_then(serde_yaml::Value::as_str)?;
+                let needles = python_command_needles(&tool);
+                if !full_command.contains(path) {
+                    return None;
+                }
+                if needles.iter().any(|needle| !full_command.contains(needle)) {
+                    return None;
+                }
+                tool.tool_call_id.clone()
+            }
+            _ => None,
         }
     })
+}
+
+fn python_command_needles(tool: &ExpectedAgentTool) -> Vec<String> {
+    let mut needles = Vec::new();
+    match tool.tool_name.as_str() {
+        "writeFile" => {
+            if let Some(content) = tool
+                .args
+                .get("content")
+                .or_else(|| tool.args.get("text"))
+                .and_then(serde_yaml::Value::as_str)
+            {
+                needles.push(content.to_string());
+            }
+            needles.push("path.write_text(".to_string());
+        }
+        "editFile" => {
+            for key in ["old_string", "old_str", "new_string", "new_str"] {
+                if let Some(value) = tool.args.get(key).and_then(serde_yaml::Value::as_str) {
+                    needles.push(value.to_string());
+                }
+            }
+            needles.push("text.replace(".to_string());
+        }
+        "agentEdits" => {
+            if let Some(content) = tool
+                .args
+                .get("content")
+                .or_else(|| tool.args.get("text"))
+                .and_then(serde_yaml::Value::as_str)
+            {
+                needles.push(content.to_string());
+                needles.push("path.write_text(".to_string());
+            } else {
+                needles.push("path.exists()".to_string());
+            }
+        }
+        _ => {}
+    }
+    needles
 }
 
 struct ExpectedAgentTool {
