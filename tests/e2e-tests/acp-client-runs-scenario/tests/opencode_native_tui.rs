@@ -34,7 +34,7 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
 use anyhow::Result;
-use ci_skip_tracker::{skip, skip_if_binary_unavailable, skip_if_path_missing};
+use ci_skip_tracker::skip;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -113,15 +113,22 @@ async fn test_opencode_native_tui_e2e() -> Result<()> {
     }
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
 
     // Check scenario
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     info!("Using scenario: {}", scenario_path.display());
 
@@ -250,10 +257,13 @@ async fn test_opencode_native_tui_session_file() -> Result<()> {
     }
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
 
     // OpenCode session directory
@@ -348,7 +358,11 @@ async fn test_opencode_native_tui_output_capture() -> Result<()> {
     }
 
     let scenario_path = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let temp_dir = TempDir::new()?;
 
@@ -409,14 +423,21 @@ async fn test_opencode_native_tui_tool_execution() -> Result<()> {
     }
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
 
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    skip_if_path_missing!(&scenario_path, "Multi-tool scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Multi-tool scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let temp_dir = TempDir::new()?;
 
