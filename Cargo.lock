@@ -751,6 +751,7 @@ dependencies = [
  "ah-macos-launcher",
  "ah-mux",
  "ah-mux-core",
+ "ah-passthrough-protocol",
  "ah-recorder",
  "ah-repo",
  "ah-repo-providers",
@@ -1601,6 +1602,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-passthrough-protocol"
+version = "0.2.0"
+dependencies = [
+ "ah-core",
+ "ah-rest-api-contract",
+ "ethereum_ssz",
+ "ethereum_ssz_derive",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-proc-contain"
 version = "0.2.0"
 dependencies = [
@@ -1630,6 +1644,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
+ "ah-passthrough-protocol",
  "anyhow",
  "brotli",
  "byteorder",

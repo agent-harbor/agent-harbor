@@ -1,12 +1,31 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+//! `ah show-sandbox-execution` — attach to a running recorder's session
+//! socket and bridge it to local stdio.
+//!
+//! # M13e1 protocol/transport split
+//!
+//! The CLI subcommand is now a thin wrapper:
+//!
+//! - [`ShowExecArgs::run`] resolves the UDS path, opens it, and hands the
+//!   connected stream to [`run_follower`].
+//! - [`run_follower`] drives the typed
+//!   [`ah_passthrough_protocol::ServerToFollower`] /
+//!   [`ah_passthrough_protocol::FollowerToServer`] protocol against any
+//!   `AsyncRead + AsyncWrite + Unpin + Send + 'static` stream — it is
+//!   transport-agnostic so M13e2's QUIC-tunneled stream can plug in with
+//!   no client-side branching.
+//!
+//! The selection between UDS and tunneled transport happens entirely above
+//! [`run_follower`]; the protocol code never knows the difference.
+
 use ah_core::task_manager_ipc::connect as ipc_connect;
-use ah_core::task_manager_wire::TaskManagerMessage;
+use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::signal;
 use tracing::debug;
 
@@ -34,7 +53,33 @@ pub struct ShowExecArgs {
     pub session_socket: Option<PathBuf>,
 }
 
+/// Local stdio handles forwarded by [`run_follower`] to and from the
+/// connected protocol stream.
+///
+/// Splitting these out (rather than reading `tokio::io::stdin()` /
+/// `stdout()` inside `run_follower`) keeps the function fully testable: the
+/// in-memory transport tests in `ah-passthrough-protocol` and elsewhere
+/// pass `tokio::io::duplex` halves here so they can drive both ends without
+/// touching the process stdio.
+pub struct FollowerStdio<I, O>
+where
+    I: AsyncRead + Unpin + Send + 'static,
+    O: AsyncWrite + Unpin + Send + 'static,
+{
+    /// Local input — bytes read here are forwarded as
+    /// [`FollowerToServer::Keystrokes`].
+    pub stdin: I,
+    /// Local output — bytes received as
+    /// [`ServerToFollower::PtyData`] / [`ServerToFollower::CommandChunk`]
+    /// are written here.
+    pub stdout: O,
+}
+
 impl ShowExecArgs {
+    /// Resolve the session-socket UDS path, connect, and run the
+    /// transport-agnostic [`run_follower`] driver against it. Most of the
+    /// actual protocol work lives there; this method only handles
+    /// argument/env resolution and the UDS dial.
     pub async fn run(self) -> Result<()> {
         let socket_path = if let Some(p) = self.session_socket {
             p
@@ -48,65 +93,100 @@ impl ShowExecArgs {
             .await
             .with_context(|| format!("Failed to connect to {}", socket_path.display()))?;
 
-        // Spawn reader to print PTY output
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let stdio = FollowerStdio {
+            stdin: tokio::io::stdin(),
+            stdout: tokio::io::stdout(),
+        };
 
-        let mut stdout = tokio::io::stdout();
-        let mut reader_task = tokio::spawn(async move {
-            loop {
-                match TaskManagerMessage::read_from(&mut reader).await {
-                    Ok(TaskManagerMessage::PtyData(data)) => {
-                        let _ = stdout.write_all(&data).await;
-                        let _ = stdout.flush().await;
-                    }
-                    Ok(TaskManagerMessage::PtyResize((c, r))) => {
-                        debug!(cols = c, rows = r, "session socket resize");
-                    }
-                    Ok(TaskManagerMessage::CommandChunk(chunk)) => {
-                        let _ = stdout.write_all(&chunk.data).await;
-                        let _ = stdout.flush().await;
-                    }
-                    Ok(TaskManagerMessage::PtyExit(code)) => {
-                        debug!(exit_code = code, "Received PtyExit from recorder");
-                        break;
-                    }
-                    Ok(TaskManagerMessage::ExitStatus(_)) => {
-                        break;
-                    }
-                    Ok(TaskManagerMessage::Signal(_)) => {
-                        // Signals are control plane only; ignore on follower
-                    }
-                    Ok(_) => {}
-                    Err(_) => break,
+        run_follower(stream, stdio).await
+    }
+}
+
+/// Drive the typed session-socket protocol over an arbitrary connected
+/// stream.
+///
+/// This is the **client side** of the M13e1 protocol/transport split.
+/// `stream` may be a Unix domain socket (current production use), a
+/// `tokio::io::duplex` half (in-memory tests), or — under M13e2 — a
+/// QUIC-tunneled bidirectional stream. The function does not care which.
+///
+/// Behavior matches the pre-refactor `ShowExecArgs::run` byte-for-byte:
+///
+/// - Spawns a reader task that decodes [`ServerToFollower`] frames and
+///   bridges output frames (`PtyData`, `CommandChunk`) onto `stdio.stdout`,
+///   logs `Resize` at debug level, and exits the loop on `ExitCode` /
+///   `ExitStatus`.
+/// - Spawns a writer task that reads from `stdio.stdin` in 1 KiB chunks and
+///   forwards each chunk as [`FollowerToServer::Keystrokes`].
+/// - Waits for the reader to terminate (EOF / exit frame) or SIGINT, then
+///   aborts the writer.
+pub async fn run_follower<S, I, O>(stream: S, stdio: FollowerStdio<I, O>) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    I: AsyncRead + Unpin + Send + 'static,
+    O: AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let FollowerStdio {
+        stdin: mut local_stdin,
+        stdout: mut local_stdout,
+    } = stdio;
+
+    // Reader task: decode server-to-follower frames and bridge output to
+    // the local stdout.
+    let mut reader_task = tokio::spawn(async move {
+        loop {
+            match ServerToFollower::read_from(&mut reader).await {
+                Ok(ServerToFollower::PtyData(data)) => {
+                    let _ = local_stdout.write_all(&data).await;
+                    let _ = local_stdout.flush().await;
                 }
-            }
-        });
-
-        // Forward stdin to InjectInput
-        let mut stdin = tokio::io::stdin();
-        let writer_task = tokio::spawn(async move {
-            let mut buf = [0u8; 1024];
-            loop {
-                let n = match stdin.read(&mut buf).await {
-                    Ok(0) => return,
-                    Ok(n) => n,
-                    Err(_) => return,
-                };
-                let msg = TaskManagerMessage::InjectInput(buf[..n].to_vec());
-                if msg.write_to(&mut writer).await.is_err() {
+                Ok(ServerToFollower::Resize { cols, rows }) => {
+                    debug!(cols, rows, "session socket resize");
+                }
+                Ok(ServerToFollower::CommandChunk(chunk)) => {
+                    let _ = local_stdout.write_all(&chunk.data).await;
+                    let _ = local_stdout.flush().await;
+                }
+                Ok(ServerToFollower::ExitCode(code)) => {
+                    debug!(exit_code = code, "Received PtyExit from recorder");
                     break;
                 }
+                Ok(ServerToFollower::ExitStatus(_)) => {
+                    break;
+                }
+                Ok(ServerToFollower::Other(_)) => {
+                    // Non-follower-channel frames (e.g. control-plane
+                    // signals) are ignored; matches pre-refactor behavior.
+                }
+                Err(_) => break,
             }
-        });
-
-        // Exit when socket closes or on SIGINT/SIGTERM
-        tokio::select! {
-            _ = signal::ctrl_c() => {},
-            _ = &mut reader_task => {},
         }
+    });
 
-        writer_task.abort();
-        reader_task.abort();
-        Ok(())
+    // Writer task: forward local stdin to the server as keystroke frames.
+    let writer_task = tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        loop {
+            let n = match local_stdin.read(&mut buf).await {
+                Ok(0) => return,
+                Ok(n) => n,
+                Err(_) => return,
+            };
+            let msg = FollowerToServer::Keystrokes(buf[..n].to_vec());
+            if msg.write_to(&mut writer).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Exit when the server closes the stream or on SIGINT/SIGTERM.
+    tokio::select! {
+        _ = signal::ctrl_c() => {},
+        _ = &mut reader_task => {},
     }
+
+    writer_task.abort();
+    reader_task.abort();
+    Ok(())
 }

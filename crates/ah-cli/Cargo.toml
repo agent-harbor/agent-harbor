@@ -63,6 +63,7 @@ ah-voice = { workspace = true, default-features = false }
 # UI and TUI dependencies
 ah-mux = { workspace = true, features = ["ah-native"] }
 ah-mux-core = { workspace = true }
+ah-passthrough-protocol = { workspace = true }
 ah-recorder = { workspace = true }
 ah-repo = { workspace = true }
 ah-repo-providers = { workspace = true }

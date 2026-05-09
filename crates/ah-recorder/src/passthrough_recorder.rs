@@ -78,7 +78,8 @@
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
 use crate::{AhrWriter, PtyEvent, PtyRecorder, PtyRecorderConfig, RecordingSession, WriterConfig};
 use ah_core::task_manager_wire::TaskManagerMessage;
-use ah_ipc::{BoxedIpcStream, IpcListener};
+use ah_ipc::IpcListener;
+use ah_passthrough_protocol::{FollowerToServer, ServerToFollower};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 #[cfg(unix)]
@@ -86,7 +87,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::Duration;
 use tracing::{debug, error, info, trace, warn};
@@ -157,9 +158,12 @@ impl Default for PassthroughRecorderConfig {
     }
 }
 
-/// Backlog buffer for session socket followers
+/// Backlog buffer for session socket followers.
+///
+/// Stores already-length-prefixed `TaskManagerMessage` byte frames so they
+/// can be replayed verbatim to late-joining followers without re-encoding.
 #[derive(Default)]
-struct SessionBacklog {
+pub struct SessionBacklog {
     frames: VecDeque<(Vec<u8>, usize)>,
     total_bytes: usize,
     max_frames: usize,
@@ -167,7 +171,8 @@ struct SessionBacklog {
 }
 
 impl SessionBacklog {
-    fn new(max_frames: usize, max_bytes: usize) -> Self {
+    /// Create a new backlog with the given retention limits.
+    pub fn new(max_frames: usize, max_bytes: usize) -> Self {
         Self {
             frames: VecDeque::new(),
             total_bytes: 0,
@@ -176,14 +181,18 @@ impl SessionBacklog {
         }
     }
 
-    fn push(&mut self, frame: Vec<u8>) {
+    /// Append a fully-framed (length-prefixed) byte sequence to the
+    /// backlog, evicting oldest entries to satisfy the retention limits.
+    pub fn push(&mut self, frame: Vec<u8>) {
         let len = frame.len();
         self.frames.push_back((frame, len));
         self.total_bytes = self.total_bytes.saturating_add(len);
         self.evict();
     }
 
-    fn snapshot(&self) -> Vec<Vec<u8>> {
+    /// Return a clone of all currently retained frames, in arrival order.
+    /// Used by `serve_follower` to replay the backlog to a new follower.
+    pub fn snapshot(&self) -> Vec<Vec<u8>> {
         self.frames.iter().map(|(f, _)| f.clone()).collect()
     }
 
@@ -258,7 +267,17 @@ impl SessionSocket {
                         let inject_tx = inject_tx.clone();
                         let resize_tx = resize_tx.clone();
 
-                        tokio::spawn(Self::handle_follower(
+                        // The UDS acceptor pulls a `BoxedIpcStream` (a trait
+                        // object that implements `AsyncRead + AsyncWrite +
+                        // Unpin + Send`) and hands it straight to the
+                        // transport-agnostic protocol driver. This is the
+                        // M13e1 split: the acceptor owns the listen socket;
+                        // the protocol logic lives in
+                        // [`serve_follower_inner`] (also exposed publicly as
+                        // [`serve_follower`] over a [`SessionHub`]) and is
+                        // identical across UDS and (forthcoming) tunneled
+                        // transports.
+                        tokio::spawn(serve_follower_inner(
                             stream,
                             tx_clone,
                             backlog,
@@ -282,109 +301,6 @@ impl SessionSocket {
             tx,
             _handle: handle,
         })
-    }
-
-    /// Handle a single follower connection
-    // TODO(M13e1): refactor with the session-socket protocol/transport split.
-    // This site is the FOLLOWER side of the session-socket protocol — it
-    // broadcasts PTY frames to followers and reads InjectInput/Resize from
-    // them. It is NOT a `TaskManagerMessage` producer feeding the daemon's
-    // `task_manager_sock`, so the M13b DaemonSessionClient migration does
-    // not apply.
-    async fn handle_follower(
-        stream: BoxedIpcStream,
-        tx: broadcast::Sender<Vec<u8>>,
-        backlog: Arc<Mutex<SessionBacklog>>,
-        inject_tx: mpsc::UnboundedSender<Vec<u8>>,
-        resize_tx: mpsc::UnboundedSender<(u16, u16)>,
-        send_timeout_ms: u64,
-    ) {
-        debug!("New follower connected to session socket");
-        let (mut reader, mut writer) = tokio::io::split(stream);
-
-        // Send backlog first
-        let frames = backlog.lock().ok().map(|bg| bg.snapshot()).unwrap_or_default();
-        debug!("Sending {} backlog frames to new follower", frames.len());
-        for frame in frames {
-            if writer.write_all(&frame).await.is_err() {
-                warn!("Failed to send backlog frame to follower, disconnecting");
-                return;
-            }
-        }
-        debug!("All backlog frames sent to follower");
-
-        // Subscribe for live frames
-        let mut rx = tx.subscribe();
-        debug!("Follower subscribed to broadcast channel");
-        let _writer_task = tokio::spawn(async move {
-            debug!("Follower writer task started");
-            // Drop slow followers: if they miss frames (Lagged) or cannot
-            // write within the timeout, close the connection.
-            let send_timeout = Duration::from_millis(send_timeout_ms);
-            loop {
-                match rx.recv().await {
-                    Ok(frame) => {
-                        match tokio::time::timeout(send_timeout, writer.write_all(&frame)).await {
-                            Ok(Ok(())) => {
-                                // Frame written successfully
-                            }
-                            Ok(Err(e)) => {
-                                debug!("Follower write error: {}", e);
-                                break;
-                            }
-                            Err(_) => {
-                                debug!("Follower send timeout, evicting slow follower");
-                                break;
-                            }
-                        }
-                        if let Err(e) = writer.flush().await {
-                            debug!("Follower flush failed: {}", e);
-                            break;
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(n)) => {
-                        warn!("Follower lagged by {} messages, evicting", n);
-                        break;
-                    }
-                    Err(_) => {
-                        debug!("Follower broadcast channel closed");
-                        break;
-                    }
-                }
-            }
-            debug!("Follower writer task terminated");
-        });
-
-        // Read injected input / resize instructions from follower (run concurrently with writer)
-        loop {
-            match TaskManagerMessage::read_from(&mut reader).await {
-                Ok(TaskManagerMessage::InjectInput(bytes)) => {
-                    debug!(
-                        "Received {} bytes of injected input from follower",
-                        bytes.len()
-                    );
-                    let _ = inject_tx.send(bytes);
-                }
-                Ok(TaskManagerMessage::PtyResize((c, r))) => {
-                    debug!("Received resize from follower: {}x{}", c, r);
-                    let frame = TaskManagerMessage::PtyResize((c, r)).to_length_prefixed_bytes();
-                    if let Ok(mut bg) = backlog.lock() {
-                        bg.push(frame.clone());
-                    }
-                    let _ = tx.send(frame);
-                    let _ = resize_tx.send((c, r));
-                }
-                Ok(_) => {
-                    // Ignore other message types from follower
-                }
-                Err(_) => {
-                    debug!("Follower read error, but writer continues independently");
-                    // Don't abort writer_task! The follower might just be read-only.
-                    // The writer will terminate when the broadcast channel closes or write fails.
-                    break;
-                }
-            }
-        }
     }
 
     /// Broadcast PTY data to all connected followers
@@ -428,6 +344,184 @@ impl SessionSocket {
             bg.push(framed.clone());
         }
         let _ = self.tx.send(framed);
+    }
+}
+
+/// Shared per-session state accessed by every connected follower.
+///
+/// A [`SessionHub`] couples the broadcast fan-out (PTY → followers), the
+/// rolling backlog cache (for late joiners), the input/resize back-channels
+/// to the recorder's main loop, and a per-follower send timeout. It is
+/// constructed once when the session socket starts and shared via `Arc`.
+///
+/// Decoupling the hub from the listen socket is the M13e1 split: the same
+/// hub backs UDS followers today and will back tunneled followers in M13e2.
+pub struct SessionHub {
+    /// Live PTY frame broadcast; each follower's writer task subscribes here.
+    pub tx: broadcast::Sender<Vec<u8>>,
+    /// Rolling backlog of already-framed bytes for backlog replay on connect.
+    pub backlog: Arc<Mutex<SessionBacklog>>,
+    /// Channel to the recorder's main loop carrying follower-injected input.
+    pub inject_tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// Channel to the recorder's main loop carrying follower-driven resize
+    /// requests; the recorder forwards these to the PTY master.
+    pub resize_tx: mpsc::UnboundedSender<(u16, u16)>,
+    /// Per-follower write timeout in milliseconds; followers that block for
+    /// longer than this are evicted to keep one slow client from stalling
+    /// the broadcast.
+    pub send_timeout_ms: u64,
+}
+
+/// Drive the session-socket protocol against a single connected follower
+/// stream.
+///
+/// This is the **server side** of the M13e1 protocol/transport split. It is
+/// transport-agnostic: any `AsyncRead + AsyncWrite + Unpin + Send + 'static`
+/// stream works (Unix domain socket, `tokio::io::duplex` pair, future QUIC
+/// tunnel — see M13e2). The UDS acceptor in [`SessionSocket::start`] hands
+/// off a `BoxedIpcStream` here; tests in `ah-passthrough-protocol` and the
+/// `acp_*_follow.rs` integration suite exercise it under both real and
+/// in-memory transports.
+///
+/// On entry the function:
+///
+/// 1. Snapshots and replays the per-session backlog as a sequence of
+///    already-framed bytes (preserving exact pre-refactor byte order on the
+///    wire — the backlog stores length-prefixed
+///    [`ah_passthrough_protocol::ServerToFollower`] encodings).
+/// 2. Spawns a writer task that drains the live broadcast channel onto the
+///    follower; slow followers are dropped on send timeout or `Lagged` recv.
+/// 3. Reads frames from the follower in the current task, dispatching
+///    `Keystrokes` to `hub.inject_tx` and `Resize` to `hub.resize_tx` (and
+///    rebroadcasting the resize to peers + backlog so late joiners learn
+///    the latest geometry).
+///
+/// The reader returning EOF does **not** abort the writer task — the follower
+/// may be read-only (e.g. a piped consumer) and the broadcast continues until
+/// the session ends or the write side breaks.
+pub async fn serve_follower<S>(stream: S, hub: Arc<SessionHub>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    serve_follower_inner(
+        stream,
+        hub.tx.clone(),
+        hub.backlog.clone(),
+        hub.inject_tx.clone(),
+        hub.resize_tx.clone(),
+        hub.send_timeout_ms,
+    )
+    .await
+}
+
+/// Internal entry point used both by [`serve_follower`] (public typed API)
+/// and by the UDS acceptor loop (which already has the individual handles
+/// available, so it skips constructing a [`SessionHub`]).
+async fn serve_follower_inner<S>(
+    stream: S,
+    tx: broadcast::Sender<Vec<u8>>,
+    backlog: Arc<Mutex<SessionBacklog>>,
+    inject_tx: mpsc::UnboundedSender<Vec<u8>>,
+    resize_tx: mpsc::UnboundedSender<(u16, u16)>,
+    send_timeout_ms: u64,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    debug!("New follower connected to session socket");
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    // Send backlog first. Backlog frames are stored as
+    // already-length-prefixed `TaskManagerMessage` bytes, which is exactly
+    // the [`ServerToFollower`] wire encoding — so we can write them as-is
+    // without re-encoding.
+    let frames = backlog.lock().ok().map(|bg| bg.snapshot()).unwrap_or_default();
+    debug!("Sending {} backlog frames to new follower", frames.len());
+    for frame in frames {
+        if writer.write_all(&frame).await.is_err() {
+            warn!("Failed to send backlog frame to follower, disconnecting");
+            return;
+        }
+    }
+    debug!("All backlog frames sent to follower");
+
+    // Subscribe for live frames
+    let mut rx = tx.subscribe();
+    debug!("Follower subscribed to broadcast channel");
+    let _writer_task = tokio::spawn(async move {
+        debug!("Follower writer task started");
+        // Drop slow followers: if they miss frames (Lagged) or cannot
+        // write within the timeout, close the connection.
+        let send_timeout = Duration::from_millis(send_timeout_ms);
+        loop {
+            match rx.recv().await {
+                Ok(frame) => {
+                    match tokio::time::timeout(send_timeout, writer.write_all(&frame)).await {
+                        Ok(Ok(())) => {
+                            // Frame written successfully
+                        }
+                        Ok(Err(e)) => {
+                            debug!("Follower write error: {}", e);
+                            break;
+                        }
+                        Err(_) => {
+                            debug!("Follower send timeout, evicting slow follower");
+                            break;
+                        }
+                    }
+                    if let Err(e) = writer.flush().await {
+                        debug!("Follower flush failed: {}", e);
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    warn!("Follower lagged by {} messages, evicting", n);
+                    break;
+                }
+                Err(_) => {
+                    debug!("Follower broadcast channel closed");
+                    break;
+                }
+            }
+        }
+        debug!("Follower writer task terminated");
+    });
+
+    // Read injected input / resize instructions from follower (run concurrently with writer).
+    // Using the typed [`FollowerToServer`] reader keeps framing identical
+    // to the pre-refactor `TaskManagerMessage::read_from` path.
+    loop {
+        match FollowerToServer::read_from(&mut reader).await {
+            Ok(FollowerToServer::Keystrokes(bytes)) => {
+                debug!(
+                    "Received {} bytes of injected input from follower",
+                    bytes.len()
+                );
+                let _ = inject_tx.send(bytes);
+            }
+            Ok(FollowerToServer::Resize { cols, rows }) => {
+                debug!("Received resize from follower: {}x{}", cols, rows);
+                // Re-encode through the typed protocol so the broadcast frame
+                // matches what other followers expect — byte-identical to
+                // `TaskManagerMessage::PtyResize((c, r)).to_length_prefixed_bytes()`.
+                let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
+                if let Ok(mut bg) = backlog.lock() {
+                    bg.push(frame.clone());
+                }
+                let _ = tx.send(frame);
+                let _ = resize_tx.send((cols, rows));
+            }
+            Ok(FollowerToServer::Other(_)) => {
+                // Ignore other message types from follower (matches
+                // pre-refactor behavior — frames the recorder isn't expecting
+                // are discarded but the framing stays aligned).
+            }
+            Err(_) => {
+                debug!("Follower read error, but writer continues independently");
+                // Don't abort writer_task! The follower might just be read-only.
+                // The writer will terminate when the broadcast channel closes or write fails.
+                break;
+            }
+        }
     }
 }
 

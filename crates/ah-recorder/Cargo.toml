@@ -20,6 +20,7 @@ path = "../../tests/tools/inspect_ahr.rs"
 ah-core = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-ipc = { workspace = true }
+ah-passthrough-protocol = { workspace = true }
 # Workspace dependencies
 anyhow = { workspace = true }
 
@@ -50,5 +51,6 @@ tui-textarea = { workspace = true }
 vt100 = { workspace = true }
 
 [dev-dependencies]
+ah-passthrough-protocol = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

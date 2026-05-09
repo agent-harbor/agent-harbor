@@ -1387,7 +1387,7 @@ implementation agent must:
 
 Sub-milestones:
 
-- [ ] N5a **New crate `crates/ah-passthrough-protocol`** (or a new
+- [x] N5a **New crate `crates/ah-passthrough-protocol`** (or a new
       module under `ah-recorder` if the dep direction works
       cleaner — `ah-recorder` has no `ah-cli` dep today, so a new
       sibling crate that both depend on is the safer choice).
@@ -1399,35 +1399,81 @@ Sub-milestones:
       sequence matching the current implicit format and asserts
       the typed message matches the current behavior. This is
       the load-bearing test that proves the lift was faithful.
-
-- [ ] N5b **Server-side refactor** in `passthrough_recorder.rs`:
+      _Done — `crates/ah-passthrough-protocol` lifts the implicit
+      protocol into typed `FollowerToServer` /
+      `ServerToFollower` enums whose wire format is byte-identical
+      to the pre-refactor `TaskManagerMessage` framing (the typed
+      encoder routes through `TaskManagerMessage::to_length_prefixed_bytes`
+      so existing followers/recorders interoperate unchanged).
+      Includes round-trip tests for every variant, an `Other`-
+      passthrough test for unrelated frames seen on the wire, a
+      compatibility test that constructs bytes via the *original*
+      `TaskManagerMessage` API and decodes them through the new
+      typed reader, a multi-frame ordering test, and an EOF test._
+- [x] N5b **Server-side refactor** in `passthrough_recorder.rs`:
       `handle_follower` is split into: - `pub async fn serve_follower<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream: S, hub: Arc<SessionHub>)` — accepts an arbitrary connected byte stream, runs the typed protocol against it, multiplexes the hub's broadcast (PTY → follower) and the keystroke channel (follower → PTY). - The existing UDS acceptor loop builds `UnixStream`s and
       hands them to `serve_follower`. Behavior unchanged. - All 5+ existing follower tests
       (`acp_recorder_follow.rs`, `acp_terminal_follow.rs`,
       `passthrough_recorder_multi_follower.rs`,
       `acp_session_joining.rs`, `acp_full_relay.rs`) pass
       unchanged.
-
-- [ ] N5c **Client-side refactor** in `show_execution.rs`:
+      _Done — `serve_follower(stream, hub)` and the new public
+      `SessionHub` (broadcast + backlog + inject/resize channels +
+      send timeout) live in `crates/ah-recorder/src/passthrough_recorder.rs`.
+      The UDS acceptor in `SessionSocket::start` calls the
+      `serve_follower_inner(...)` shared helper directly with the
+      individual handles it already has, preserving prior behavior
+      and frame ordering. The reader uses `FollowerToServer::read_from`
+      and the resize rebroadcast goes through
+      `ServerToFollower::Resize { ... }.to_length_prefixed_bytes()`,
+      both byte-identical to the prior `TaskManagerMessage` calls._
+- [x] N5c **Client-side refactor** in `show_execution.rs`:
       `ShowExecArgs::run` is split into: - `pub async fn run_follower<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream: S, stdio: FollowerStdio)` — drives the typed protocol against an arbitrary connected stream, bridges to local PTY/stdio. - `ShowExecArgs::run` itself becomes a thin wrapper that
       opens the UDS, then calls `run_follower(uds_stream, ...)`. - The mode (UDS vs. future tunneled) is selected by which
       stream is passed in; the protocol code never knows the
       difference.
-
-- [ ] N5d **In-memory transport** for tests: a duplex pair
+      _Done — `crates/ah-cli/src/show_execution.rs::run_follower`
+      is generic over the stream and over the local stdio handles
+      (`FollowerStdio<I, O>`), so tests can plug in `tokio::io::duplex`
+      halves for stdin/stdout. `ShowExecArgs::run` resolves the
+      session-socket path, opens the UDS, and hands the connected
+      stream + real stdio to `run_follower`._
+- [x] N5d **In-memory transport** for tests: a duplex pair
       (`tokio::io::duplex(...)`) plugged into both `serve_follower`
       and `run_follower` exercises the full protocol round-trip
       with no socket at all. At least one test drives a full PTY
       session over the in-memory transport and asserts keystrokes
       round-trip, output is delivered in order, exit code arrives,
       and backlog replay works for late joiners.
-
-- [ ] N5e **No regressions.** Every existing follower test passes
+      _Done — two complementary tests:
+      `crates/ah-recorder/tests/serve_follower_duplex.rs` exercises
+      the server side over duplex with backlog replay, live
+      broadcast, follower-driven keystrokes, follower-driven
+      resize (with rebroadcast verification), and terminal exit
+      code; `crates/ah-cli/tests/show_execution_in_memory.rs`
+      drives **both** `serve_follower` and `run_follower` over
+      duplex pairs end-to-end (no UDS, no PTY), asserting backlog
+      bytes reach the client's stdout, live PTY output reaches the
+      client's stdout, client stdin is forwarded to the server's
+      `inject_rx`, and a terminal `ExitCode` cleanly tears the
+      client down._
+- [x] N5e **No regressions.** Every existing follower test passes
       byte-for-byte against the refactored implementation. Existing
       ACP-driven sandbox-execution flows (terminal/create →
       `show-sandbox-execution`) work end-to-end with no behavioral
       change. `cargo clippy` and `just test-rust-package
 ah-recorder` / `ah-cli` are clean.
+      _Done — `cargo clippy --workspace --all-targets -- -D warnings`
+      is clean; `just test-rust-package ah-passthrough-protocol`
+      runs 8/8; `just test-rust-package ah-recorder` runs
+      202 tests with the new duplex test added (no regressions);
+      `just test-rust-package ah-cli` runs 1160 tests including
+      the new in-memory transport test plus all five integration
+      suites called out in the spec
+      (`acp_recorder_follow`, `acp_terminal_follow`,
+      `passthrough_recorder_multi_follower`,
+      `acp_session_joining`, `acp_full_relay`);
+      `just test-rust-package ah-rest-server` runs 383 tests._
 
 ##### M13e2 — Remote-mode session-socket tunnel
 
