@@ -26,7 +26,7 @@ use ah_agents::session_watchers::{
     IncrementalJsonlParser, OpenCodeSessionWatcher, SessionEntryType, SessionFileEvent,
 };
 use anyhow::Result;
-use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
+use ci_skip_tracker::skip_if_path_missing;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -39,6 +39,16 @@ fn init() {
         )
         .with_test_writer()
         .try_init();
+}
+
+/// Assert that an agent binary is available on PATH. The real-agent binaries
+/// (`claude`, `codex`, `opencode`) are provided by the project's Nix dev-shell.
+fn assert_agent_binary(name: &str) {
+    assert!(
+        which::which(name).is_ok(),
+        "{name} must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
 }
 
 /// Get the path to scenario files within this crate.
@@ -542,7 +552,7 @@ async fn session_completeness_claude_code() -> Result<()> {
     init();
     tracing::info!("Test: session_completeness_claude_code");
 
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
+    assert_agent_binary("claude");
 
     let scenario_path = scenarios_dir().join("session_format/claude_code_all_events.yaml");
     skip_if_path_missing!(
@@ -701,7 +711,7 @@ async fn session_completeness_codex() -> Result<()> {
     init();
     tracing::info!("Test: session_completeness_codex");
 
-    skip_if_binary_unavailable!("codex", "Test requires Codex binary");
+    assert_agent_binary("codex");
 
     let scenario_path = scenarios_dir().join("session_format/codex_all_events.yaml");
     skip_if_path_missing!(
@@ -841,7 +851,7 @@ async fn session_completeness_opencode() -> Result<()> {
     init();
     tracing::info!("Test: session_completeness_opencode");
 
-    skip_if_binary_unavailable!("opencode", "Test requires OpenCode binary");
+    assert_agent_binary("opencode");
 
     let scenario_path = scenarios_dir().join("session_format/opencode_all_events.yaml");
     skip_if_path_missing!(
