@@ -25,7 +25,6 @@ use acp_client_runs_scenario::port_allocator::allocate_port;
 use acp_client_runs_scenario::session_seeding::SessionSeeder;
 use ah_scenario_format::Scenario;
 use anyhow::Result;
-use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -65,7 +64,10 @@ async fn session_resume_claude_code_sends_full_history() -> Result<()> {
     init();
     tracing::info!("Test: session_resume_claude_code_sends_full_history");
 
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
+    assert!(
+        which::which("claude").is_ok(),
+        "claude required; install via nix develop or comparable"
+    );
 
     // ------------------------------------------------------------------ //
     // 1. Prepare a temp directory that acts as HOME for the test
