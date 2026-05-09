@@ -3,15 +3,16 @@
 
 //! Server side of the TaskManager RPC over the control socket.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
     ControlResponse, GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    PrepareSessionResponse, PrepareWorkspaceResponse, RegisterExternalSessionResponse,
-    SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
-    TaskEventPush,
+    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
+    RegisterExternalSessionResponse, SaveDraftResponse, SetMcpConfigPathResponse,
+    StopTaskResponse, SubscribeAckResponse, TaskEventPush,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -23,16 +24,55 @@ use ah_core::workspace_prep::{
 };
 use ah_domain_types::AgentChoice;
 use anyhow::Result;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::Mutex;
 use tokio::sync::broadcast::error::RecvError;
 use tracing::{debug, warn};
 
+/// M13e2 (N6a): callable injected at daemon startup that resolves a
+/// `(session_id, execution_id)` pair to the executor's local session-socket
+/// UDS path, or returns an error string if the executor lives behind a
+/// remote `ah serve` (in which case the daemon would need to open an HTTP
+/// CONNECT tunnel — stubbed today). The resolver is kept generic so tests
+/// can inject an in-memory map without depending on a full
+/// `LocalTaskManager`.
+pub type SessionSocketResolver = Arc<
+    dyn Fn(&str, &str) -> std::pin::Pin<Box<
+            dyn std::future::Future<Output = Result<PathBuf, String>> + Send,
+        >>
+        + Send
+        + Sync
+        + 'static,
+>;
+
 #[cfg(unix)]
 pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
     task_manager: Arc<TM>,
     stream: UnixStream,
+) -> Result<()> {
+    serve_control_socket_with_tunnel(task_manager, stream, None).await
+}
+
+/// M13e2 (N6a): same as [`serve_control_socket`] but with an optional
+/// `SessionSocketResolver` injected. When the resolver is `None`, an
+/// `OpenSessionSocketTunnel` request is rejected with
+/// `"session-socket tunnel resolver not configured"`. When present, the
+/// daemon resolves the session-socket UDS path, sends the OK response,
+/// reassembles the original stream, and bridges bytes between the
+/// (now-raw) control stream and the resolved UDS until either side closes.
+///
+/// **Connection-per-tunnel.** A tunnel hijacks the entire UDS stream that
+/// carried the request — once the OK response is on the wire, the framing
+/// flips to raw bytes and no further `ControlRequest`s are accepted. Clients
+/// that want a tunnel MUST open a fresh control-plane connection for it
+/// (the client side does this in
+/// [`crate::rpc::client::open_session_socket_tunnel_via_daemon`]).
+#[cfg(unix)]
+pub async fn serve_control_socket_with_tunnel<TM: TaskManager + ?Sized + 'static>(
+    task_manager: Arc<TM>,
+    stream: UnixStream,
+    resolver: Option<SessionSocketResolver>,
 ) -> Result<()> {
     let (mut reader, writer) = stream.into_split();
     let writer = Arc::new(Mutex::new(writer));
@@ -50,6 +90,108 @@ pub async fn serve_control_socket<TM: TaskManager + ?Sized + 'static>(
                 return Ok(());
             }
         };
+
+        // M13e2 (N6a): tunnel requests hijack the stream. After the response
+        // is written, we reunite reader+writer and bridge raw bytes against
+        // the resolved session-socket UDS until either side closes. The
+        // outer `loop` exits because no further `ControlRequest`s are
+        // expected on this connection.
+        if let ControlRequest::OpenSessionSocketTunnel(r) = req {
+            let id = r.request_id;
+            let session_id = String::from_utf8_lossy(&r.session_id).to_string();
+            let execution_id = String::from_utf8_lossy(&r.execution_id).to_string();
+
+            let resolve_result: Result<PathBuf, String> = match &resolver {
+                Some(resolve) => resolve(&session_id, &execution_id).await,
+                None => Err("session-socket tunnel resolver not configured".to_string()),
+            };
+
+            match resolve_result {
+                Ok(uds_path) => {
+                    // Tell the client we're switching to tunnel mode. We
+                    // must finish writing this response *before* releasing
+                    // the writer and reuniting the stream halves.
+                    send(
+                        &writer,
+                        ControlResponse::OpenSessionSocketTunnel(
+                            OpenSessionSocketTunnelResponse {
+                                request_id: id,
+                                ok: true,
+                                error: Vec::new(),
+                            },
+                        ),
+                    )
+                    .await;
+
+                    // Drop the Arc<Mutex<_>> wrapping the writer so we can
+                    // unwrap to the raw `OwnedWriteHalf` and reunite with
+                    // the reader. There are no outstanding clones of
+                    // `writer` because `OpenSessionSocketTunnel` is
+                    // dispatched inline (no spawned subscription tasks
+                    // share the writer at this point in the loop).
+                    let writer = match Arc::try_unwrap(writer) {
+                        Ok(mu) => mu.into_inner(),
+                        Err(_arc) => {
+                            warn!(
+                                "session-socket tunnel: writer Arc has outstanding clones; aborting tunnel handoff"
+                            );
+                            return Ok(());
+                        }
+                    };
+                    let control_stream = match reader.reunite(writer) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(?err, "failed to reunite control-stream halves for tunnel");
+                            return Ok(());
+                        }
+                    };
+
+                    // Open the executor's session-socket and bridge bytes.
+                    // Either direction closing tears down the tunnel.
+                    let uds = match UnixStream::connect(&uds_path).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(
+                                ?err,
+                                path = %uds_path.display(),
+                                "session-socket tunnel: failed to connect to executor UDS"
+                            );
+                            return Ok(());
+                        }
+                    };
+
+                    let (mut ctrl_r, mut ctrl_w) = tokio::io::split(control_stream);
+                    let (mut uds_r, mut uds_w) = tokio::io::split(uds);
+
+                    let c_to_u = async move {
+                        let _ = tokio::io::copy(&mut ctrl_r, &mut uds_w).await;
+                        let _ = uds_w.shutdown().await;
+                    };
+                    let u_to_c = async move {
+                        let _ = tokio::io::copy(&mut uds_r, &mut ctrl_w).await;
+                        let _ = ctrl_w.shutdown().await;
+                    };
+
+                    tokio::join!(c_to_u, u_to_c);
+                    return Ok(());
+                }
+                Err(err) => {
+                    send(
+                        &writer,
+                        ControlResponse::OpenSessionSocketTunnel(
+                            OpenSessionSocketTunnelResponse {
+                                request_id: id,
+                                ok: false,
+                                error: err.into_bytes(),
+                            },
+                        ),
+                    )
+                    .await;
+                    // On failure the connection stays in SSZ mode; loop.
+                    continue;
+                }
+            }
+        }
 
         dispatch(
             req,
@@ -518,6 +660,24 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     request_id: id,
                     result_json,
                 }),
+            )
+            .await;
+        }
+        ControlRequest::OpenSessionSocketTunnel(r) => {
+            // M13e2 (N6a): handled inline by `serve_control_socket_with_tunnel`
+            // before dispatch. Reaching here means the caller used the
+            // tunnel-less wrapper (`serve_control_socket`) — return a clear
+            // unimplemented error so the client sees a typed response.
+            let id = r.request_id;
+            send(
+                &writer,
+                ControlResponse::OpenSessionSocketTunnel(
+                    OpenSessionSocketTunnelResponse {
+                        request_id: id,
+                        ok: false,
+                        error: b"session-socket tunnel resolver not configured".to_vec(),
+                    },
+                ),
             )
             .await;
         }

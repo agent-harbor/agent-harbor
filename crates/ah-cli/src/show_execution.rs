@@ -40,17 +40,36 @@ pub struct ShowExecArgs {
     #[arg(long, default_value_t = false, hide = true)]
     pub follow: bool,
 
-    /// Execution id (telemetry only)
+    /// Execution id (telemetry only, except in `--remote-via-daemon` mode
+    /// where it identifies the execution to tunnel to).
     #[arg(long, value_name = "ID")]
     pub id: Option<String>,
 
-    /// Session id (telemetry only)
+    /// Session id (telemetry only, except in `--remote-via-daemon` mode
+    /// where it identifies the session whose recorder owns the
+    /// session-socket the daemon should tunnel to).
     #[arg(long, value_name = "SESSION")]
     pub session: Option<String>,
 
-    /// Path to the session socket (Unix domain)
+    /// Path to the session socket (Unix domain). Ignored when
+    /// `--remote-via-daemon` is set.
     #[arg(long, value_name = "PATH")]
     pub session_socket: Option<PathBuf>,
+
+    /// M13e2 (N6c): instead of opening the session-socket UDS directly,
+    /// open a tunnel through the local `ah daemon`'s control socket. The
+    /// daemon resolves the session-socket path (or, in remote mode,
+    /// CONNECTs to the executor's daemon — stubbed today) and bridges
+    /// bytes between this follower and the recorder. Requires `--id` and
+    /// `--session` to identify the target.
+    #[arg(long, default_value_t = false)]
+    pub remote_via_daemon: bool,
+
+    /// Path to the daemon control socket. Used only when
+    /// `--remote-via-daemon` is set; defaults to `AH_DAEMON_SOCKET` env var
+    /// or the standard daemon discovery path.
+    #[arg(long, value_name = "PATH")]
+    pub daemon_socket: Option<PathBuf>,
 }
 
 /// Local stdio handles forwarded by [`run_follower`] to and from the
@@ -80,7 +99,45 @@ impl ShowExecArgs {
     /// transport-agnostic [`run_follower`] driver against it. Most of the
     /// actual protocol work lives there; this method only handles
     /// argument/env resolution and the UDS dial.
+    ///
+    /// When `--remote-via-daemon` is set, the UDS dial is replaced with a
+    /// daemon tunnel handshake (M13e2 N6c) — the resulting stream is still
+    /// `AsyncRead + AsyncWrite + Unpin + Send + 'static` so [`run_follower`]
+    /// runs unchanged.
     pub async fn run(self) -> Result<()> {
+        let stdio = FollowerStdio {
+            stdin: tokio::io::stdin(),
+            stdout: tokio::io::stdout(),
+        };
+
+        if self.remote_via_daemon {
+            let session = self
+                .session
+                .as_deref()
+                .context("--remote-via-daemon requires --session")?;
+            let execution = self
+                .id
+                .as_deref()
+                .context("--remote-via-daemon requires --id")?;
+            let daemon_sock = if let Some(p) = self.daemon_socket {
+                p
+            } else if let Ok(env) = std::env::var("AH_DAEMON_SOCKET") {
+                PathBuf::from(env)
+            } else {
+                anyhow::bail!(
+                    "--remote-via-daemon: daemon socket path not provided and AH_DAEMON_SOCKET missing"
+                );
+            };
+            let stream = ah_daemon::rpc::client::open_session_socket_tunnel_via_daemon(
+                &daemon_sock,
+                session,
+                execution,
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("opening session-socket tunnel via daemon: {e}"))?;
+            return run_follower(stream, stdio).await;
+        }
+
         let socket_path = if let Some(p) = self.session_socket {
             p
         } else {
@@ -92,11 +149,6 @@ impl ShowExecArgs {
         let stream = ipc_connect(&socket_path)
             .await
             .with_context(|| format!("Failed to connect to {}", socket_path.display()))?;
-
-        let stdio = FollowerStdio {
-            stdin: tokio::io::stdin(),
-            stdout: tokio::io::stdout(),
-        };
 
         run_follower(stream, stdio).await
     }

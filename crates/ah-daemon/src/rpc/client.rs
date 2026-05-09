@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest, ClearTaskRequest, ControlRequest,
     ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest,
-    LaunchCommandsRequest, LaunchTaskRequest, PrepareSessionRequest, PrepareWorkspaceRequest,
-    RegisterExternalSessionRequest, SaveDraftRequest, SetMcpConfigPathRequest, StopTaskRequest,
-    SubscribeTaskEventsRequest,
+    LaunchCommandsRequest, LaunchTaskRequest, OpenSessionSocketTunnelRequest,
+    PrepareSessionRequest, PrepareWorkspaceRequest, RegisterExternalSessionRequest,
+    SaveDraftRequest, SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchCommand,
@@ -195,6 +195,7 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::LaunchCommands(r) => r.request_id,
                 ControlResponse::PrepareWorkspace(r) => r.request_id,
                 ControlResponse::CleanupWorkspace(r) => r.request_id,
+                ControlResponse::OpenSessionSocketTunnel(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -696,5 +697,62 @@ impl TaskManager for RpcTaskManager {
             )),
             other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
         }
+    }
+}
+
+/// M13e2 (N6a): open a fresh control-plane UDS connection to the daemon,
+/// issue a single [`OpenSessionSocketTunnelRequest`], and on success return
+/// the underlying [`UnixStream`] in raw byte mode (no further `ControlRequest`
+/// framing).
+///
+/// The returned stream implements `AsyncRead + AsyncWrite + Unpin + Send +
+/// 'static`, so it can be passed straight to M13e1's
+/// `ah_cli::show_execution::run_follower` — the protocol code never knows it's
+/// tunneled.
+///
+/// Use a *fresh* control-plane connection per call: the tunnel hijacks the
+/// stream after the response, so this connection cannot be reused for further
+/// RPCs. The shared [`RpcTaskManager`] connection is unaffected.
+pub async fn open_session_socket_tunnel_via_daemon(
+    control_sock_path: &std::path::Path,
+    session_id: &str,
+    execution_id: &str,
+) -> std::result::Result<tokio::net::UnixStream, String> {
+    let mut stream = tokio::net::UnixStream::connect(control_sock_path)
+        .await
+        .map_err(|e| {
+            format!(
+                "connect daemon control socket {}: {e}",
+                control_sock_path.display()
+            )
+        })?;
+    let request_id: u64 = 1;
+    let req = ControlRequest::OpenSessionSocketTunnel(OpenSessionSocketTunnelRequest {
+        request_id,
+        session_id: session_id.as_bytes().to_vec(),
+        execution_id: execution_id.as_bytes().to_vec(),
+    });
+    req.write_to(&mut stream)
+        .await
+        .map_err(|e| format!("write OpenSessionSocketTunnel: {e}"))?;
+    let resp = ControlResponse::read_from(&mut stream)
+        .await
+        .map_err(|e| format!("read OpenSessionSocketTunnel response: {e}"))?;
+    match resp {
+        ControlResponse::OpenSessionSocketTunnel(r) if r.ok && r.request_id == request_id => {
+            Ok(stream)
+        }
+        ControlResponse::OpenSessionSocketTunnel(r) => Err(format!(
+            "daemon refused tunnel: {}",
+            String::from_utf8_lossy(&r.error)
+        )),
+        ControlResponse::Error(e) => Err(format!(
+            "daemon error (kind={}): {}",
+            e.kind,
+            String::from_utf8_lossy(&e.message)
+        )),
+        other => Err(format!(
+            "unexpected reply to OpenSessionSocketTunnel: {other:?}"
+        )),
     }
 }

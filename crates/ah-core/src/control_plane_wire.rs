@@ -223,6 +223,44 @@ pub struct CleanupWorkspaceResponse {
     pub result_json: Vec<u8>,
 }
 
+/// M13e2 (N6a): request the daemon open a bidirectional byte tunnel to the
+/// session-socket UDS for the given `(session_id, execution_id)`. After the
+/// daemon replies with `OpenSessionSocketTunnel(... ok=true)`, the
+/// control-plane UDS stream that carried this request transitions out of
+/// the SSZ-framed `ControlRequest`/`ControlResponse` protocol and into
+/// raw byte mode: every subsequent byte the client writes is forwarded
+/// verbatim to the executor's session-socket, and every byte received from
+/// the session-socket is written back to the client.
+///
+/// Because the connection mode flips after the response, a client that
+/// wants to issue further `ControlRequest`s must open a fresh control
+/// stream — the tunnel "consumes" this one. This matches HTTP CONNECT
+/// semantics over a single TCP connection.
+///
+/// Local-mode resolution uses an injected resolver that maps
+/// `(session_id, execution_id)` to a local UDS path. Remote-mode (where
+/// the executor lives behind a remote `ah serve`) is stubbed today: the
+/// daemon returns `ok=false` with a "remote tunnel not yet implemented"
+/// error. The local-mode path is sufficient for N6a–N6e.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OpenSessionSocketTunnelRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+    pub execution_id: Vec<u8>,
+}
+
+/// Response to [`OpenSessionSocketTunnelRequest`]. When `ok` is true,
+/// the control stream becomes a raw byte tunnel immediately after the
+/// response is fully written/read; the client must not send any further
+/// `ControlRequest`s on the same stream. When `ok` is false, `error`
+/// carries a UTF-8 reason and the stream remains in SSZ framing mode.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct OpenSessionSocketTunnelResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub error: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -265,6 +303,7 @@ pub enum ControlRequest {
     LaunchCommands(LaunchCommandsRequest),
     PrepareWorkspace(PrepareWorkspaceRequest),
     CleanupWorkspace(CleanupWorkspaceRequest),
+    OpenSessionSocketTunnel(OpenSessionSocketTunnelRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -290,6 +329,7 @@ pub enum ControlResponse {
     LaunchCommands(LaunchCommandsResponse),
     PrepareWorkspace(PrepareWorkspaceResponse),
     CleanupWorkspace(CleanupWorkspaceResponse),
+    OpenSessionSocketTunnel(OpenSessionSocketTunnelResponse),
 }
 
 impl ControlRequest {
@@ -309,6 +349,7 @@ impl ControlRequest {
             ControlRequest::LaunchCommands(r) => r.request_id,
             ControlRequest::PrepareWorkspace(r) => r.request_id,
             ControlRequest::CleanupWorkspace(r) => r.request_id,
+            ControlRequest::OpenSessionSocketTunnel(r) => r.request_id,
         }
     }
 
@@ -665,6 +706,34 @@ mod tests {
             CleanupWorkspaceResponse {
                 request_id: 601,
                 result_json: b"{\"Ok\":null}".to_vec(),
+            },
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn open_session_socket_tunnel_round_trip() {
+        round_trip_request(ControlRequest::OpenSessionSocketTunnel(
+            OpenSessionSocketTunnelRequest {
+                request_id: 701,
+                session_id: b"sess-tunnel".to_vec(),
+                execution_id: b"exec-tunnel".to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::OpenSessionSocketTunnel(
+            OpenSessionSocketTunnelResponse {
+                request_id: 701,
+                ok: true,
+                error: Vec::new(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::OpenSessionSocketTunnel(
+            OpenSessionSocketTunnelResponse {
+                request_id: 702,
+                ok: false,
+                error: b"remote tunnel not yet implemented".to_vec(),
             },
         ))
         .await;

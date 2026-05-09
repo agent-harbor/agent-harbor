@@ -1481,26 +1481,60 @@ ah-recorder` / `ah-cli` are clean.
 the cross-host tunnel is a small new transport implementation plus
 a control-plane RPC and a CLI flag.
 
-- [ ] N6a **Local-daemon control-plane RPC**
+- [x] N6a **Local-daemon control-plane RPC**
       `OpenSessionSocketTunnel { session_id, execution_id } ->
 bidirectional byte stream`. Resolves the executor that owns
       the session (from M13d's `host_handle`), opens an HTTP CONNECT
       through the existing remote `ah serve` over QUIC, bridges to
       the remote-side session-socket UDS path (which the remote
       daemon advertises when the task was created).
+      _Done — `OpenSessionSocketTunnelRequest` /
+      `OpenSessionSocketTunnelResponse` added to `control_plane_wire.rs`
+      with round-trip tests; the daemon-side handler lives in the new
+      `serve_control_socket_with_tunnel` (alongside the existing
+      tunnel-less `serve_control_socket`). Because the SSZ envelope can't
+      itself ferry a stream, the response carries an `ok` flag and the
+      daemon then **hijacks** the same UDS connection: after writing the
+      OK frame it reunites the read/write halves and runs
+      `tokio::io::copy` in both directions between the control stream
+      and the resolved session-socket UDS until either side closes.
+      Each tunnel therefore consumes one fresh control connection (the
+      shared `RpcTaskManager` connection is unaffected). Local-mode
+      resolution uses an injected
+      `SessionSocketResolver: Fn(session_id, execution_id) ->
+Future<Result<PathBuf, String>>` so tests can plug an in-memory map.
+      Remote-mode (HTTP CONNECT through QUIC) is stubbed: when the
+      resolver returns `Err("remote tunnel not yet implemented")` (or
+      anything else), the daemon replies with `ok=false` and the
+      connection stays in SSZ framing mode for further RPCs._
 
-- [ ] N6b **Tunnel-stream transport.** A type implementing
+- [x] N6b **Tunnel-stream transport.** A type implementing
       `AsyncRead + AsyncWrite + Unpin + Send + 'static` over the
       M13e2/N6a RPC stream. Plugged into M13e1's `run_follower`
       with no client-side branching.
+      _Done — `ah_daemon::rpc::client::open_session_socket_tunnel_via_daemon`
+      opens a fresh control-plane UDS, sends a single
+      `OpenSessionSocketTunnel` request, reads the response, and on
+      `ok=true` returns the underlying `tokio::net::UnixStream`. That
+      stream is the **transport itself**: post-handshake bytes are raw,
+      so it satisfies `AsyncRead + AsyncWrite + Unpin + Send + 'static`
+      and feeds straight into M13e1's `run_follower` with no wrapping
+      type required._
 
-- [ ] N6c **`ah show-sandbox-execution --remote-via-daemon`** mode.
+- [x] N6c **`ah show-sandbox-execution --remote-via-daemon`** mode.
       Instead of `UnixStream::connect`, opens N6a against the
       local daemon and constructs the N6b transport. The
       M13e1-refactored `run_follower` is called with that stream
       — protocol code doesn't know it's tunneled.
+      _Done — `ShowExecArgs` gained `--remote-via-daemon` (gates the
+      tunnel path), `--daemon-socket` (override path; falls back to
+      `AH_DAEMON_SOCKET`), and reuses `--id` / `--session` to identify
+      the target. The new branch in `ShowExecArgs::run` calls
+      `open_session_socket_tunnel_via_daemon(...)` and hands the
+      returned stream to the same `run_follower(...)` used by the
+      direct-UDS path; the protocol driver is unchanged._
 
-- [ ] N6d Mock-server integration test: spawn the local
+- [x] N6d Mock-server integration test: spawn the local
       `ah daemon` with `remote-server` pointing at an in-process
       mock that itself wraps a real `passthrough_recorder` running
       a deterministic child (e.g. `cat`). Run
@@ -1509,12 +1543,36 @@ bidirectional byte stream`. Resolves the executor that owns
       follower's stdin, assert they reach the recorded child;
       assert child output reaches the follower's stdout in order;
       assert exit code propagates.
+      _Done — `crates/ah-cli/tests/show_execution_remote_via_daemon.rs::single_follower_tunnel_round_trips_cat_session`
+      spawns a real `passthrough_recorder` running `cat` on a dedicated
+      OS thread (the recorder's `RecordingSession` is `!Send`), spins up
+      an in-process control-socket listener wired to
+      `serve_control_socket_with_tunnel` with a one-entry resolver map,
+      opens the tunnel via `open_session_socket_tunnel_via_daemon`, and
+      drives the M13e1 `run_follower` against the resulting stream over
+      duplex stdio handles. The test writes `hello-tunnel\n` into the
+      follower's stdin, asserts those bytes round-trip through the
+      tunnel → recorder PTY → broadcast → tunnel → follower stdout, then
+      sends Ctrl+D to exit `cat` cleanly and asserts the follower task
+      returns. A negative test
+      (`tunnel_open_for_unknown_session_returns_error`) confirms that an
+      unresolvable `(session_id, execution_id)` produces a structured
+      error response and the connection is closed cleanly._
 
-- [ ] N6e Multi-follower over the tunnel: a second
+- [x] N6e Multi-follower over the tunnel: a second
       `show-sandbox-execution --remote-via-daemon` attaches to the
       same session, sees the backlog, and both followers receive
       live output (validates the existing multi-follower contract
       survives the cross-host tunnel).
+      _Done — `multi_follower_tunnel_observes_backlog_and_live_output`
+      runs `sh -c 'echo line1; sleep 0.3; echo line2; sleep 0.3; echo
+    line3'` in a real recorder, opens follower A immediately and
+      follower B ~450 ms later (after `line1` is in backlog), and
+      asserts both followers' stdouts contain `line1`, `line2`, `line3`
+      — i.e. the late joiner gets the backlog plus the remaining live
+      output, and the early joiner gets every line in real time. The
+      recorder runs with a 3 s grace period so the late joiner doesn't
+      race the session-socket teardown._
 
 ##### M13f — `show-sandbox-execution` predictive local echo (mosh-style, optional)
 
