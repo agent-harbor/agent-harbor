@@ -14,11 +14,22 @@
 //! - `e2e_orchestrator_cleanup`: Verifies process cleanup works correctly
 
 use acp_client_runs_scenario::orchestrator::TestOrchestrator;
-use ci_skip_tracker::skip_if_binary_unavailable;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
 use tracing::info;
+
+/// Assert that the binaries required by the orchestrator tests are available.
+/// `llm-api-proxy` is built unconditionally by the workspace
+/// (`CARGO_BUILD_RUST_TEST_BINARIES`); `opencode-local` is provided by the
+/// project's Nix dev-shell. Both must be on PATH for these tests to run.
+fn assert_binary_on_path(name: &str) {
+    assert!(
+        which::which(name).is_ok(),
+        "{name} must be on PATH (provided by the Nix dev-shell or workspace build). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
+}
 
 /// Initialize logging for tests
 fn init_logging() {
@@ -52,10 +63,7 @@ fn scenarios_dir() -> PathBuf {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
     init_logging();
-    skip_if_binary_unavailable!(
-        "llm-api-proxy",
-        "Live orchestrator tests require llm-api-proxy"
-    );
+    assert_binary_on_path("llm-api-proxy");
     info!("Testing proxy spawning");
 
     // Create orchestrator with working directory
@@ -116,10 +124,7 @@ async fn e2e_orchestrator_spawn_proxy() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_orchestrator_spawn_agent() -> anyhow::Result<()> {
     init_logging();
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "Live orchestrator tests require opencode-local"
-    );
+    assert_binary_on_path("opencode-local");
     info!("Testing agent spawning");
 
     // Create orchestrator with working directory
@@ -172,10 +177,7 @@ async fn e2e_orchestrator_spawn_agent() -> anyhow::Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_orchestrator_connect_acp() -> anyhow::Result<()> {
     init_logging();
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "Live orchestrator tests require opencode-local"
-    );
+    assert_binary_on_path("opencode-local");
     info!("Testing ACP connection establishment");
 
     // Create orchestrator with working directory
