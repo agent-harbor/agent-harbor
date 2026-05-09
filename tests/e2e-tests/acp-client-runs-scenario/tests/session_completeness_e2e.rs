@@ -26,7 +26,6 @@ use ah_agents::session_watchers::{
     IncrementalJsonlParser, OpenCodeSessionWatcher, SessionEntryType, SessionFileEvent,
 };
 use anyhow::Result;
-use ci_skip_tracker::skip_if_path_missing;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tracing_subscriber::{EnvFilter, fmt::Subscriber as FmtSubscriber};
@@ -555,8 +554,8 @@ async fn session_completeness_claude_code() -> Result<()> {
     assert_agent_binary("claude");
 
     let scenario_path = scenarios_dir().join("session_format/claude_code_all_events.yaml");
-    skip_if_path_missing!(
-        &scenario_path,
+    assert!(
+        scenario_path.exists(),
         "Session format scenario file not found: claude_code_all_events.yaml"
     );
 
@@ -714,8 +713,8 @@ async fn session_completeness_codex() -> Result<()> {
     assert_agent_binary("codex");
 
     let scenario_path = scenarios_dir().join("session_format/codex_all_events.yaml");
-    skip_if_path_missing!(
-        &scenario_path,
+    assert!(
+        scenario_path.exists(),
         "Session format scenario file not found: codex_all_events.yaml"
     );
 
@@ -854,8 +853,8 @@ async fn session_completeness_opencode() -> Result<()> {
     assert_agent_binary("opencode");
 
     let scenario_path = scenarios_dir().join("session_format/opencode_all_events.yaml");
-    skip_if_path_missing!(
-        &scenario_path,
+    assert!(
+        scenario_path.exists(),
         "Session format scenario file not found: opencode_all_events.yaml"
     );
 
