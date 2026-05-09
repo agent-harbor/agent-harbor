@@ -355,7 +355,15 @@ async fn pid_file_carries_task_manager_sock() {
         env.task_manager_sock,
         "daemon.pid.task_manager_sock must match the bound path"
     );
-    assert!(env.task_manager_sock.exists(), "tm sock should be bound");
+    // The PID file is written before the daemon's listener loop binds the UDS
+    // socket. Under parallel load the OS may not have created the socket inode
+    // yet by the time we inspected the PID file, so poll for the socket inode
+    // instead of asserting it exists synchronously.
+    assert!(
+        wait_for_path(&env.task_manager_sock, Duration::from_secs(5)).await,
+        "tm sock should be bound at {} within 5s of PID file write",
+        env.task_manager_sock.display()
+    );
 
     handle.abort();
     let _ = handle.await;
