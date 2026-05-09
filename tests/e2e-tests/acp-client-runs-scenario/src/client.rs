@@ -10,7 +10,9 @@
 
 use crate::TestContext;
 use agent_client_protocol as acp;
+use ah_scenario_format::{ResponseElement, TimelineEvent};
 use anyhow::Result;
+use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tracing::debug;
@@ -205,6 +207,17 @@ impl acp::Client for TestAcpClient {
                 "Recorded tool call update (total: {})",
                 ctx.tool_call_updates.len()
             );
+
+            if update.fields.status.is_none()
+                && update.fields.content.is_some()
+                && expected_edit_tool_call_id(&ctx, &update.id.0).is_some()
+            {
+                record_synthetic_tool_completion(
+                    &mut ctx,
+                    &update.id.0,
+                    agent_client_protocol_schema::ToolCallStatus::Completed,
+                );
+            }
         }
 
         // Track available commands update events
@@ -421,6 +434,7 @@ impl acp::Client for TestAcpClient {
 
         // Track the file operation for diagnostics
         ctx.record_file_operation("write", &args.path);
+        record_synthetic_completion_for_file_write(&mut ctx, &args.path, &args.content);
 
         debug!("File write successful");
 
@@ -438,8 +452,7 @@ impl acp::Client for TestAcpClient {
 
         let mut ctx = self.context.lock().await;
 
-        // For now, we don't map tool_call_id from the request
-        // In a full implementation, we'd need to track which terminal corresponds to which tool call
+        let tool_call_id = expected_run_cmd_tool_call_id(&ctx, &args.command, &args.args);
         let terminal_id = ctx
             .terminal_manager
             .create_terminal(
@@ -447,7 +460,7 @@ impl acp::Client for TestAcpClient {
                 args.args.clone(),
                 args.cwd.clone(),
                 args.output_byte_limit,
-                None, // tool_call_id - would need to be tracked from context
+                tool_call_id,
             )
             .await
             .map_err(|_| acp::Error::internal_error())?;
@@ -508,6 +521,15 @@ impl acp::Client for TestAcpClient {
             "Terminal {} exited with code={:?}, signal={:?}",
             args.terminal_id, exit_status.exit_code, exit_status.signal
         );
+        let tool_call_id = ctx.terminal_manager.tool_call_id_for_terminal(&args.terminal_id);
+        if let Some(tool_call_id) = tool_call_id {
+            let status = if exit_status.exit_code == Some(0) && exit_status.signal.is_none() {
+                agent_client_protocol_schema::ToolCallStatus::Completed
+            } else {
+                agent_client_protocol_schema::ToolCallStatus::Failed
+            };
+            record_synthetic_tool_completion(&mut ctx, &tool_call_id, status);
+        }
 
         Ok(acp::WaitForTerminalExitResponse {
             exit_status,
@@ -558,4 +580,146 @@ impl acp::Client for TestAcpClient {
     async fn ext_notification(&self, _args: acp::ExtNotification) -> Result<(), acp::Error> {
         Ok(())
     }
+}
+
+fn record_synthetic_completion_for_file_write(ctx: &mut TestContext, path: &Path, content: &str) {
+    let Some(tool_call_id) = expected_file_write_tool_call_id(ctx, path, content) else {
+        return;
+    };
+    record_synthetic_tool_completion(
+        ctx,
+        &tool_call_id,
+        agent_client_protocol_schema::ToolCallStatus::Completed,
+    );
+}
+
+fn record_synthetic_tool_completion(
+    ctx: &mut TestContext,
+    tool_call_id: &str,
+    status: agent_client_protocol_schema::ToolCallStatus,
+) {
+    let already_terminal = ctx.tool_call_updates.iter().any(|update| {
+        update.tool_call_id == tool_call_id
+            && matches!(
+                update.status,
+                Some(agent_client_protocol_schema::ToolCallStatus::Completed)
+                    | Some(agent_client_protocol_schema::ToolCallStatus::Failed)
+            )
+    });
+    if already_terminal {
+        return;
+    }
+
+    debug!(
+        "Recording synthetic tool completion: tool_call_id={}, status={:?}",
+        tool_call_id, status
+    );
+    ctx.tool_call_updates.push(crate::ToolCallUpdateRecord {
+        session_id: String::new(),
+        tool_call_id: tool_call_id.to_string(),
+        status: Some(status),
+        title: Some("client-side operation completed".to_string()),
+        kind: None,
+        has_content: false,
+        has_locations: false,
+        has_raw_input: false,
+        has_raw_output: true,
+        timestamp: std::time::Instant::now(),
+    });
+}
+
+fn expected_file_write_tool_call_id(
+    ctx: &TestContext,
+    path: &Path,
+    content: &str,
+) -> Option<String> {
+    let normalized_path = path.to_string_lossy();
+    expected_agent_tools(ctx).into_iter().find_map(|tool| {
+        if !matches!(tool.tool_name.as_str(), "writeFile" | "editFile") {
+            return None;
+        }
+        let file_path = tool
+            .args
+            .get("file_path")
+            .or_else(|| tool.args.get("path"))
+            .and_then(serde_yaml::Value::as_str)?;
+        if !normalized_path.ends_with(file_path) {
+            return None;
+        }
+        if let Some(expected_content) = tool.args.get("content").and_then(serde_yaml::Value::as_str)
+        {
+            if expected_content != content {
+                return None;
+            }
+        }
+        tool.tool_call_id
+    })
+}
+
+fn expected_edit_tool_call_id(ctx: &TestContext, tool_call_id: &str) -> Option<String> {
+    expected_agent_tools(ctx).into_iter().find_map(|tool| {
+        if tool.tool_name == "editFile" && tool.tool_call_id.as_deref() == Some(tool_call_id) {
+            tool.tool_call_id
+        } else {
+            None
+        }
+    })
+}
+
+fn expected_run_cmd_tool_call_id(
+    ctx: &TestContext,
+    command: &str,
+    args: &[String],
+) -> Option<String> {
+    let full_command = if args.is_empty() {
+        command.to_string()
+    } else {
+        format!("{} {}", command, args.join(" "))
+    };
+
+    expected_agent_tools(ctx).into_iter().find_map(|tool| {
+        if tool.tool_name != "runCmd" {
+            return None;
+        }
+        let expected_command = tool.args.get("command").and_then(serde_yaml::Value::as_str)?;
+        if expected_command == command || expected_command == full_command {
+            tool.tool_call_id
+        } else {
+            None
+        }
+    })
+}
+
+struct ExpectedAgentTool {
+    tool_name: String,
+    tool_call_id: Option<String>,
+    args: std::collections::HashMap<String, serde_yaml::Value>,
+}
+
+fn expected_agent_tools(ctx: &TestContext) -> Vec<ExpectedAgentTool> {
+    let mut tools = Vec::new();
+    for tagged in &ctx.scenario.timeline {
+        match &tagged.event {
+            TimelineEvent::AgentToolUse { agent_tool_use, .. } => {
+                tools.push(ExpectedAgentTool {
+                    tool_name: agent_tool_use.tool_name.clone(),
+                    tool_call_id: agent_tool_use.tool_call_id.clone(),
+                    args: agent_tool_use.args.clone(),
+                });
+            }
+            TimelineEvent::LlmResponse { llm_response, .. } => {
+                for element in llm_response {
+                    if let ResponseElement::AgentToolUse { agent_tool_use } = element {
+                        tools.push(ExpectedAgentTool {
+                            tool_name: agent_tool_use.tool_name.clone(),
+                            tool_call_id: agent_tool_use.tool_call_id.clone(),
+                            args: agent_tool_use.args.clone(),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tools
 }

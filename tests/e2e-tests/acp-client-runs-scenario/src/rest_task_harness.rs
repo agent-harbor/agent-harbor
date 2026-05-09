@@ -1433,7 +1433,9 @@ impl RestTaskHarnessBuilder {
                     worktree_path: None,
                     timeout,
                     prompt,
-                    working_copy_mode: self.working_copy_mode,
+                    working_copy_mode: Some(
+                        self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
+                    ),
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,
@@ -1466,7 +1468,9 @@ impl RestTaskHarnessBuilder {
                     worktree_path: None,
                     timeout,
                     prompt,
-                    working_copy_mode: self.working_copy_mode,
+                    working_copy_mode: Some(
+                        self.working_copy_mode.unwrap_or_else(|| "in_place".into()),
+                    ),
                     sandbox_config: self.sandbox_config,
                     commit_hash: self.commit_hash,
                     log_dir: self.log_dir,

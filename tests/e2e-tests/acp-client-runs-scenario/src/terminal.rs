@@ -67,6 +67,9 @@ struct TerminalProcess {
     /// Scenario execution data (for generating output)
     execution_data: Option<ToolExecution>,
 
+    /// Scenario tool call ID associated with this terminal, when known.
+    tool_call_id: Option<String>,
+
     /// Current event index in execution timeline
     current_event_index: usize,
 }
@@ -136,6 +139,7 @@ impl TerminalManager {
             exited: false,
             exit_status: None,
             execution_data,
+            tool_call_id,
             current_event_index: 0,
         };
 
@@ -206,6 +210,13 @@ impl TerminalManager {
         term.exit_status
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Terminal exited without exit status"))
+    }
+
+    /// Return the scenario tool call ID associated with a terminal, if known.
+    pub fn tool_call_id_for_terminal(&self, terminal_id: &TerminalId) -> Option<String> {
+        self.terminals
+            .get(terminal_id.0.as_ref())
+            .and_then(|terminal| terminal.tool_call_id.clone())
     }
 
     /// Kill a running terminal

@@ -190,7 +190,10 @@ async fn create_task(
         },
         workspace: None,
         workspace_path: Some(workspace_path.to_string_lossy().to_string()),
-        working_copy_mode: None,
+        // This test verifies the REST -> ACP -> mock-agent loop, not workspace
+        // isolation. Keep it in-place so full-suite load does not route the
+        // mock-agent binary through an unrelated AgentFS cow-overlay workspace.
+        working_copy_mode: Some("in_place".to_string()),
         sandbox: None,
         agents: vec![agent_choice],
         llm_provider: None,

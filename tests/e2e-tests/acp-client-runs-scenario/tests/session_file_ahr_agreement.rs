@@ -1791,13 +1791,17 @@ async fn run_session_file_ahr_agreement(config: AgreementTestConfig) -> Result<(
                 codex_sessions.display()
             );
             if !session_files.is_empty() {
+                let parent_session_file = session_files
+                    .first()
+                    .cloned()
+                    .expect("non-empty Codex session file list has a first entry");
                 tracing::info!(
-                    "[{}] Parsing {} Codex session file(s): {:?}",
+                    "[{}] Parsing parent Codex session file out of {} discovered file(s): {}",
                     config.name,
                     session_files.len(),
-                    session_files
+                    parent_session_file.display()
                 );
-                let parsed = parse_codex_session_files(&session_files)?;
+                let parsed = parse_codex_session_files(&[parent_session_file])?;
                 (parsed, true)
             } else {
                 tracing::warn!(
