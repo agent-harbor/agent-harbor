@@ -45,7 +45,6 @@ use ah_agents::opencode_session::OpenCodeSessionWriter;
 use ah_core::AgentSessionWriter;
 use ah_scenario_format::Scenario;
 use anyhow::{Context, Result};
-use ci_skip_tracker::{skip_if_binary_unavailable, skip_if_path_missing};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -97,9 +96,9 @@ async fn e2e_opencode_acp_initialization() -> Result<()> {
     tracing::info!("Test: e2e_opencode_acp_initialization");
 
     // Check if OpenCode is available (with tracked skip if missing)
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
 
     let temp_dir = TempDir::new()?;
@@ -149,17 +148,24 @@ async fn e2e_opencode_acp_handshake() -> Result<()> {
     tracing::info!("Test: e2e_opencode_acp_handshake");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
 
     let temp_dir = TempDir::new()?;
 
     // Get a simple scenario for testing
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
+    assert!(
+        scenario_file.exists(),
+        "Test scenario file not found: {}",
+        scenario_file.display()
+    );
 
     // Allocate port dynamically
     let port = allocate_port().await?;
@@ -276,16 +282,23 @@ async fn e2e_opencode_simple_prompt_response() -> Result<()> {
     tracing::info!("Test: e2e_opencode_simple_prompt_response");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
 
     let temp_dir = TempDir::new()?;
 
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
+    assert!(
+        scenario_file.exists(),
+        "Test scenario file not found: {}",
+        scenario_file.display()
+    );
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port: {}", port);
@@ -415,17 +428,24 @@ async fn e2e_opencode_tool_execution() -> Result<()> {
     tracing::info!("Test: e2e_opencode_tool_execution");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
 
     let temp_dir = TempDir::new()?;
 
     // Use a scenario with tool calls
     let scenario_file = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    skip_if_path_missing!(&scenario_file, "Multi-tool scenario file not found");
+    assert!(
+        scenario_file.exists(),
+        "Multi-tool scenario file not found: {}",
+        scenario_file.display()
+    );
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port: {}", port);
@@ -542,17 +562,24 @@ async fn e2e_opencode_real_agent_structural_match() -> Result<()> {
     tracing::info!("Test: e2e_opencode_real_agent_structural_match");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
 
     let temp_dir = TempDir::new()?;
     let launcher = AgentLauncher::new(temp_dir.path());
 
     let scenario_path = scenarios_dir().join("basic").join("multi_tool_sequential.yaml");
-    skip_if_path_missing!(&scenario_path, "Multi-tool scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Multi-tool scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port {} for proxy", port);
@@ -637,16 +664,23 @@ async fn e2e_opencode_acp_event_capture() -> Result<()> {
     tracing::info!("Test: e2e_opencode_acp_event_capture");
 
     // Check required binaries (with tracked skip if missing)
-    skip_if_binary_unavailable!(
-        "opencode-local",
-        "OpenCode E2E tests require opencode-local"
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local required; install via nix develop or comparable"
     );
-    skip_if_binary_unavailable!("llm-api-proxy", "E2E tests require llm-api-proxy");
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy required; install via nix develop or comparable"
+    );
 
     let temp_dir = TempDir::new()?;
 
     let scenario_file = scenarios_dir().join("basic").join("simple_text_short.yaml");
-    skip_if_path_missing!(&scenario_file, "Test scenario file not found");
+    assert!(
+        scenario_file.exists(),
+        "Test scenario file not found: {}",
+        scenario_file.display()
+    );
 
     let port = allocate_port().await?;
     tracing::info!("Allocated port: {}", port);
