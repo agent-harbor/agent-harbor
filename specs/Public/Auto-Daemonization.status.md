@@ -1769,6 +1769,24 @@ on a clean checkout, with the strict anti-pattern rules below.
       Each O4.x entry is ticked when the corresponding test passes
       reliably AND the fix is a real fix (no skips, no ignores).
 
+      **Graceful-skip lift progress (2026-05-09 driver pass 2):**
+      Lifted `skip_if_binary_unavailable!` graceful skips in four
+      additional test files in `tests/e2e-tests/acp-client-runs-scenario/`:
+      - `expected_events.rs` (4 tests; also resolved llm-api-proxy
+        through workspace_binaries instead of bare PATH)
+      - `live_translation.rs` (4 tests)
+      - `acp_harness_tests.rs` (3 tests; redundant ah/mock-agent
+        skip pair removed where verify_test_prerequisites already
+        fail-fasts on the same condition)
+      - `live_simple.rs` (3 tests)
+      All four files now `assert!(which::which("opencode-local"))`
+      with a remediation hint pointing at `nix develop`. Many more
+      similar lifts remain (>70 graceful-skip macro uses workspace-
+      wide); the surviving ones predominantly cover external agent
+      binaries (`claude`, `codex`, `goose`, `opencode`) that are
+      provided by the Nix dev-shell but not yet asserted, and a
+      smaller residue around platform-specific FUSE/macOS gates.
+
 - [ ] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove
       the §_Note on suite gates_ caveat about deferred failures.
