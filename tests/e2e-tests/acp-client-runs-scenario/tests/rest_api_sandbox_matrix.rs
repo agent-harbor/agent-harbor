@@ -1847,9 +1847,10 @@ async fn test_real_agents_via_acp_with_proxy() -> Result<()> {
     use tokio::task::LocalSet;
 
     init_tracing();
-    ci_skip_tracker::skip_if_binary_unavailable!(
-        "llm-api-proxy",
-        "Requires llm-api-proxy for LLM response simulation"
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH (built unconditionally by the workspace test runner). \
+         Enter the dev-shell with `nix develop` or run via `just test-rust`."
     );
 
     // Verify capabilities
@@ -2197,9 +2198,10 @@ fn test_real_agents_via_rest_api() {
 }
 
 async fn test_real_agents_via_rest_api_inner() -> Result<()> {
-    ci_skip_tracker::skip_if_binary_unavailable!(
-        "llm-api-proxy",
-        "Requires llm-api-proxy for LLM response simulation"
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH (built unconditionally by the workspace test runner). \
+         Enter the dev-shell with `nix develop` or run via `just test-rust`."
     );
     // Verify capabilities
     let caps = TestFilesystemCapabilities::detect();
