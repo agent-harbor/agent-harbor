@@ -21,11 +21,32 @@
 use acp_client_runs_scenario::full_stack_orchestrator::FullStackOrchestrator;
 use acp_client_runs_scenario::short_tmpdir;
 use anyhow::{Context, Result, bail};
-use ci_skip_tracker::{skip, skip_if_path_missing};
+use ci_skip_tracker::skip_if_path_missing;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tracing::{debug, info};
+
+/// Assert that the binaries required by the full-stack orchestrator are present.
+///
+/// `llm-api-proxy` and `mock-agent` are both workspace dev/dependencies built
+/// unconditionally by the workspace test runner (the `acp-client-runs-scenario`
+/// crate depends on `llm-api-proxy = { workspace = true }` and dev-depends on
+/// `mock-agent = { workspace = true }`). Silently skipping when these are
+/// missing would mask workspace breakage; instead we hard-assert that they are
+/// on PATH.
+fn require_full_stack_binaries() {
+    assert!(
+        which::which("llm-api-proxy").is_ok(),
+        "llm-api-proxy must be on PATH (built unconditionally by the workspace test runner). \
+         Enter the dev-shell with `nix develop` or run via `just test-rust`."
+    );
+    assert!(
+        which::which("mock-agent").is_ok(),
+        "mock-agent must be on PATH (built unconditionally by the workspace test runner). \
+         Enter the dev-shell with `nix develop` or run via `just test-rust`."
+    );
+}
 
 /// Initialize test tracing
 fn init() {
@@ -117,6 +138,7 @@ async fn drain_until_prompt_response(
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_full_stack_simple_response() -> Result<()> {
     init();
+    require_full_stack_binaries();
     info!("Test: e2e_full_stack_simple_response");
 
     // Create temporary directory
@@ -131,23 +153,13 @@ async fn e2e_full_stack_simple_response() -> Result<()> {
         scenario_path.display()
     );
 
-    // Spawn full stack
-    let mut orchestrator = match FullStackOrchestrator::builder()
+    // Spawn full stack — binaries are guaranteed by `require_full_stack_binaries()`,
+    // so any spawn error here is a real failure (not a missing-binary skip).
+    let mut orchestrator = FullStackOrchestrator::builder()
         .scenario_file(&scenario_path)
         .working_dir(tmpdir.path())
         .spawn()
-        .await
-    {
-        Ok(orch) => orch,
-        Err(e) => {
-            // Check if this is a binary not found error
-            let err_str = format!("{:?}", e);
-            if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                skip!("Binary not available - test would pass if binaries were available");
-            }
-            return Err(e);
-        }
-    };
+        .await?;
 
     info!(
         "Full stack started - access-point: {:?}",
@@ -291,6 +303,7 @@ async fn e2e_full_stack_simple_response() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_full_stack_tool_calls() -> Result<()> {
     init();
+    require_full_stack_binaries();
     info!("Test: e2e_full_stack_tool_calls");
 
     // Create temporary directory
@@ -302,22 +315,12 @@ async fn e2e_full_stack_tool_calls() -> Result<()> {
 
     info!("Starting full stack with tool call scenario");
 
-    // Spawn full stack
-    let mut orchestrator = match FullStackOrchestrator::builder()
+    // Spawn full stack — binaries are guaranteed by `require_full_stack_binaries()`.
+    let mut orchestrator = FullStackOrchestrator::builder()
         .scenario_file(&scenario_path)
         .working_dir(tmpdir.path())
         .spawn()
-        .await
-    {
-        Ok(orch) => orch,
-        Err(e) => {
-            let err_str = format!("{:?}", e);
-            if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                skip!("Binary not available - test would pass if binaries were available");
-            }
-            return Err(e);
-        }
-    };
+        .await?;
 
     info!("Full stack started");
 
@@ -451,6 +454,7 @@ async fn e2e_full_stack_tool_calls() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_full_stack_cross_style() -> Result<()> {
     init();
+    require_full_stack_binaries();
     info!("Test: e2e_full_stack_cross_style");
 
     // Create temporary directory
@@ -462,24 +466,14 @@ async fn e2e_full_stack_cross_style() -> Result<()> {
 
     info!("Starting full stack with cross-style translation (backend: anthropic)");
 
-    // Spawn full stack with Anthropic backend style
-    // This tests that the proxy correctly translates between API styles
-    let mut orchestrator = match FullStackOrchestrator::builder()
+    // Spawn full stack with Anthropic backend style.
+    // Binaries are guaranteed by `require_full_stack_binaries()`.
+    let mut orchestrator = FullStackOrchestrator::builder()
         .scenario_file(&scenario_path)
         .working_dir(tmpdir.path())
         .backend_style("anthropic")
         .spawn()
-        .await
-    {
-        Ok(orch) => orch,
-        Err(e) => {
-            let err_str = format!("{:?}", e);
-            if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                skip!("Binary not available - test would pass if binaries were available");
-            }
-            return Err(e);
-        }
-    };
+        .await?;
 
     info!("Full stack started with cross-style translation");
 
@@ -591,6 +585,7 @@ async fn e2e_full_stack_cross_style() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn e2e_full_stack_error_propagation() -> Result<()> {
     init();
+    require_full_stack_binaries();
     info!("Test: e2e_full_stack_error_propagation");
 
     // Create temporary directory
@@ -604,22 +599,12 @@ async fn e2e_full_stack_error_propagation() -> Result<()> {
 
     info!("Starting full stack for error propagation test");
 
-    // Spawn full stack
-    let mut orchestrator = match FullStackOrchestrator::builder()
+    // Spawn full stack — binaries are guaranteed by `require_full_stack_binaries()`.
+    let mut orchestrator = FullStackOrchestrator::builder()
         .scenario_file(&scenario_path)
         .working_dir(tmpdir.path())
         .spawn()
-        .await
-    {
-        Ok(orch) => orch,
-        Err(e) => {
-            let err_str = format!("{:?}", e);
-            if err_str.contains("llm-api-proxy") || err_str.contains("mock-agent") {
-                skip!("Binary not available - test would pass if binaries were available");
-            }
-            return Err(e);
-        }
-    };
+        .await?;
 
     info!("Full stack started");
 
