@@ -401,12 +401,36 @@ pub struct BranchPointsArgs {
 }
 
 /// Send an SSE event through the unnamed pipe
-async fn send_sse_event(sender: &mut Option<OwnedWriteHalf>, event: SessionEvent) -> Result<()> {
-    if let Some(sender) = sender {
-        let msg = TaskManagerMessage::SessionEvent(event);
-        msg.write_to(sender).await?;
+/// Open a `DaemonSessionClient` for routing `SessionEvent`s to the unified
+/// daemon's `events.ahr` (M13b). Mirrors the M13a pattern: discovery via the
+/// standard PID file + control_sock; the legacy `task_manager_socket` arg is
+/// retained at the call site for non-event PTY framing.
+fn open_daemon_session_client(session_id: &str) -> ah_daemon::recorder::DaemonSessionClient {
+    let pid_file_path = ah_daemon::paths::default_pid_file_path();
+    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let spawn_args: Vec<std::ffi::OsString> =
+        vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
+    ah_daemon::recorder::DaemonSessionClient::open(
+        session_id.to_string(),
+        pid_file_path,
+        control_sock_path,
+        spawn_args,
+        Vec::new(),
+    )
+}
+
+async fn send_sse_event(
+    daemon_client: &mut Option<ah_daemon::recorder::DaemonSessionClient>,
+    event: SessionEvent,
+) -> Result<()> {
+    if let Some(client) = daemon_client {
+        // M9 client owns reconnect-with-resume; surface non-fatal errors at
+        // warn level rather than failing the whole recorder pipeline.
+        if let Err(err) = client.send(event).await {
+            warn!(error = %err, "DaemonSessionClient::send failed");
+        }
     } else {
-        debug!("send_sse_event: no sender available, event not sent");
+        debug!("send_sse_event: no daemon client available, event not sent");
     }
     Ok(())
 }
@@ -1161,57 +1185,25 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         }
     }
 
-    // Connect to task manager socket to send status events.
-    // Without this, the REST server won't know when the task completes.
-    let mut events_sender: Option<OwnedWriteHalf> =
-        if let Some(ref task_manager_socket) = args.task_manager_socket {
-            debug!(
-                "Passthrough: connecting to task manager socket: {}",
-                task_manager_socket
-            );
-            match ipc_connect(std::path::Path::new(task_manager_socket)).await {
-                Ok(stream) => {
-                    let session_id = args.session_id.as_deref().unwrap_or("unknown");
-                    let session_id_bytes = session_id.as_bytes();
-                    let session_id_len = session_id_bytes.len() as u32;
-                    let len_bytes = session_id_len.to_le_bytes();
-
-                    let (_reader, mut writer) = tokio::io::split(stream);
-
-                    if let Err(e) = writer.write_all(&len_bytes).await {
-                        warn!("Failed to send session ID length: {}", e);
-                        None
-                    } else if let Err(e) = writer.write_all(session_id_bytes).await {
-                        warn!("Failed to send session ID: {}", e);
-                        None
-                    } else {
-                        info!(
-                            "Passthrough: connected to task manager socket, session_id={}",
-                            session_id
-                        );
-                        Some(writer)
-                    }
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to connect to task manager socket {}: {}",
-                        task_manager_socket, e
-                    );
-                    None
-                }
-            }
+    // M13b: route SessionEvents through `DaemonSessionClient` so they
+    // reach the unified daemon's `events.ahr` with reconnect-with-resume.
+    // The legacy `task_manager_socket` argument no longer carries
+    // SessionEvents in passthrough mode (no PTY framing is sent here).
+    let mut daemon_client: Option<ah_daemon::recorder::DaemonSessionClient> =
+        if args.task_manager_socket.is_some() {
+            let session_id = args.session_id.as_deref().unwrap_or("unknown");
+            Some(open_daemon_session_client(session_id))
         } else {
             None
         };
 
     // Send "running" status event
-    if let Some(ref mut sender) = events_sender {
+    if let Some(ref mut client) = daemon_client {
         let event = SessionEvent::status(
             ah_rest_api_contract::types::SessionStatus::Running,
             chrono::Utc::now().timestamp_millis() as u64,
         );
-        let msg = TaskManagerMessage::SessionEvent(event);
-        if let Err(e) = msg.write_to(sender).await {
+        if let Err(e) = client.send(event).await {
             warn!("Failed to send running status event: {}", e);
         }
     }
@@ -1238,7 +1230,7 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
             .context("Failed to execute child process")?;
 
         // Send terminal status event
-        if let Some(ref mut sender) = events_sender {
+        if let Some(ref mut client) = daemon_client {
             let terminal_status = if status.success() {
                 ah_rest_api_contract::types::SessionStatus::Completed
             } else {
@@ -1248,10 +1240,12 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
                 terminal_status,
                 chrono::Utc::now().timestamp_millis() as u64,
             );
-            let msg = TaskManagerMessage::SessionEvent(event);
-            if let Err(e) = msg.write_to(sender).await {
+            if let Err(e) = client.send(event).await {
                 warn!("Failed to send terminal status event: {}", e);
             }
+        }
+        if let Some(client) = daemon_client.take() {
+            let _ = client.close().await;
         }
 
         info!(
@@ -1312,15 +1306,17 @@ pub async fn execute_with_passthrough_api(args: RecordArgs) -> Result<()> {
         let result = recorder.run().await?;
 
         // Send "completed" status event
-        if let Some(ref mut sender) = events_sender {
+        if let Some(ref mut client) = daemon_client {
             let event = SessionEvent::status(
                 ah_rest_api_contract::types::SessionStatus::Completed,
                 chrono::Utc::now().timestamp_millis() as u64,
             );
-            let msg = TaskManagerMessage::SessionEvent(event);
-            if let Err(e) = msg.write_to(sender).await {
+            if let Err(e) = client.send(event).await {
                 warn!("Failed to send completed status event: {}", e);
             }
+        }
+        if let Some(client) = daemon_client.take() {
+            let _ = client.close().await;
         }
 
         info!(
@@ -1992,7 +1988,22 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
         }
     }
 
-    // TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
+    // M13b: SessionEvent traffic routes through a DaemonSessionClient
+    // (constructed below) for daemon-mediated `events.ahr` aggregation
+    // with reconnect-with-resume. The legacy `task_manager_socket`
+    // connection below is retained for non-event traffic only:
+    // PtyData/PtyResize/ExitStatus framing fanned out by the REST
+    // server's TaskSocketHub for terminal followers, plus inbound
+    // InjectInput / Signal messages from the task manager.
+    let mut daemon_client: Option<ah_daemon::recorder::DaemonSessionClient> =
+        if args.task_manager_socket.is_some() {
+            let session_id =
+                args.session_id.as_ref().cloned().unwrap_or_else(|| "unknown".to_string());
+            Some(open_daemon_session_client(&session_id))
+        } else {
+            None
+        };
+
     let mut events_sender: Option<OwnedWriteHalf> = if let Some(task_manager_socket) =
         args.task_manager_socket.as_ref()
     {
@@ -2608,7 +2619,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     });
 
     // Send initial status event if SSE streaming is enabled
-    if events_sender.is_some() {
+    if daemon_client.is_some() {
         use ah_domain_types::TaskState;
         use ah_rest_api_contract::types::SessionEvent;
         let status_event = SessionEvent::status(
@@ -2616,10 +2627,10 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
             chrono::Utc::now().timestamp() as u64,
         );
         debug!(
-            "Sending initial status event via task manager socket: {:?}",
+            "Sending initial status event via DaemonSessionClient: {:?}",
             status_event
         );
-        if let Err(e) = send_sse_event(&mut events_sender, status_event).await {
+        if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
             warn!("Failed to send initial status event: {}", e);
         }
     }
@@ -3450,7 +3461,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                         }
 
                         // Send exit status event if SSE streaming is enabled
-                        if events_sender.is_some() {
+                        if daemon_client.is_some() {
                             use ah_rest_api_contract::types::SessionEvent;
                             use ah_domain_types::TaskState;
                             let status = if code == Some(0) {
@@ -3462,7 +3473,7 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
                                 status.into(),
                                 chrono::Utc::now().timestamp() as u64,
                             );
-                            if let Err(e) = send_sse_event(&mut events_sender, status_event).await {
+                            if let Err(e) = send_sse_event(&mut daemon_client, status_event).await {
                                 warn!("Failed to send exit status event: {}", e);
                             }
                         }
@@ -4053,6 +4064,11 @@ pub async fn execute(deps: TuiDependencies, args: RecordArgs) -> Result<()> {
     }
 
     info!(ahr_file = ?out_file, "Recording complete");
+
+    // Drain any pending SessionEvents to the daemon before returning.
+    if let Some(client) = daemon_client.take() {
+        let _ = client.close().await;
+    }
 
     if !exited {
         anyhow::bail!("Process did not exit cleanly");
@@ -5671,5 +5687,183 @@ mod headless_pane_filter_tests {
             result, expected,
             "realistic startup should strip alt screen and mouse sequences"
         );
+    }
+}
+
+#[cfg(test)]
+mod daemon_session_client_migration_tests {
+    //! N2b coverage: the migrated `send_sse_event` routes `SessionEvent`s
+    //! through the M9 `DaemonSessionClient` and the events land in the
+    //! daemon's `events.ahr`. Reverting the migration breaks this test
+    //! because the legacy code path bypasses the daemon entirely.
+
+    use super::send_sse_event;
+    use ah_daemon::client::EnsureDaemonOptions;
+    use ah_daemon::pidfile::{DaemonPidFile, write_pid_file_atomic};
+    use ah_daemon::recorder::{DaemonSessionClient, RecordingAggregator};
+    use ah_rest_api_contract::types::{SessionEvent, SessionStatus};
+    use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+    use chrono::Utc;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    struct InProcDaemon {
+        _tmp: tempfile::TempDir,
+        pid_file: PathBuf,
+        control_sock: PathBuf,
+        task_manager_sock: PathBuf,
+        recordings_dir: PathBuf,
+    }
+
+    impl InProcDaemon {
+        fn new() -> Self {
+            let tmp = tempfile::tempdir().expect("tmpdir");
+            let pid_file = tmp.path().join("daemon.pid");
+            let control_sock = tmp.path().join("daemon.sock");
+            let task_manager_sock = tmp.path().join("tm.sock");
+            let recordings_dir = tmp.path().join("recordings");
+            std::fs::create_dir_all(&recordings_dir).expect("recordings dir");
+            Self {
+                _tmp: tmp,
+                pid_file,
+                control_sock,
+                task_manager_sock,
+                recordings_dir,
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct InProcDaemonHandles {
+        pid_file: PathBuf,
+        control_sock: PathBuf,
+        task_manager_sock: PathBuf,
+        recordings_dir: PathBuf,
+    }
+
+    impl From<&InProcDaemon> for InProcDaemonHandles {
+        fn from(d: &InProcDaemon) -> Self {
+            Self {
+                pid_file: d.pid_file.clone(),
+                control_sock: d.control_sock.clone(),
+                task_manager_sock: d.task_manager_sock.clone(),
+                recordings_dir: d.recordings_dir.clone(),
+            }
+        }
+    }
+
+    async fn run_inproc_daemon(env: InProcDaemonHandles) -> anyhow::Result<()> {
+        let InProcDaemonHandles {
+            pid_file,
+            control_sock,
+            task_manager_sock,
+            recordings_dir,
+        } = env;
+        let aggregator = RecordingAggregator::new(recordings_dir);
+        let control_listener = tokio::net::UnixListener::bind(&control_sock)?;
+        let tm_listener = tokio::net::UnixListener::bind(&task_manager_sock)?;
+        let pid_contents = DaemonPidFile {
+            pid: std::process::id(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            started_at: Utc::now().to_rfc3339(),
+            control_sock: control_sock.clone(),
+            rest: None,
+            acp_sock: None,
+            task_manager_sock: Some(task_manager_sock.clone()),
+        };
+        write_pid_file_atomic(&pid_file, &pid_contents)?;
+
+        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tm_listener.accept().await {
+                let agg = aggregator.clone();
+                tokio::spawn(async move {
+                    let _ = agg.handle_connection(stream).await;
+                });
+            }
+        });
+
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(())
+    }
+
+    fn make_inproc_client(env: &InProcDaemon, session_id: &str) -> DaemonSessionClient {
+        let handles = InProcDaemonHandles::from(env);
+        DaemonSessionClient::open_for_tests(
+            session_id.to_string(),
+            env.pid_file.clone(),
+            env.control_sock.clone(),
+            move |_opts: EnsureDaemonOptions| {
+                let handles = handles.clone();
+                Box::pin(async move {
+                    let _ = run_inproc_daemon(handles).await;
+                    Ok(())
+                })
+            },
+        )
+    }
+
+    async fn wait_for_event_count(
+        events_path: &std::path::Path,
+        expected: usize,
+        timeout: Duration,
+    ) -> Vec<SessionEvent> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if events_path.exists() {
+                if let Ok(events) = reconstruct_session_events(events_path) {
+                    if events.len() >= expected {
+                        return events;
+                    }
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                let got = if events_path.exists() {
+                    reconstruct_session_events(events_path).unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                panic!(
+                    "timed out waiting for {expected} events at {}; got {} so far",
+                    events_path.display(),
+                    got.len()
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn record_send_sse_event_routes_status_into_daemon_events_ahr() {
+        let env = InProcDaemon::new();
+        let session_id = "sess-record-1";
+        let mut client = Some(make_inproc_client(&env, session_id));
+
+        let status_event =
+            SessionEvent::status(SessionStatus::Running, Utc::now().timestamp_millis() as u64);
+        send_sse_event(&mut client, status_event).await.expect("send");
+
+        let completed_event = SessionEvent::status(
+            SessionStatus::Completed,
+            Utc::now().timestamp_millis() as u64,
+        );
+        send_sse_event(&mut client, completed_event).await.expect("send");
+
+        // Drain pending events to disk.
+        if let Some(c) = client.take() {
+            c.close().await.expect("close");
+        }
+
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = wait_for_event_count(&events_path, 2, Duration::from_secs(10)).await;
+        assert_eq!(events.len(), 2, "expected exactly two status events");
+        match (&events[0], &events[1]) {
+            (SessionEvent::Status(first), SessionEvent::Status(second)) => {
+                assert_eq!(first.status, SessionStatus::Running);
+                assert_eq!(second.status, SessionStatus::Completed);
+            }
+            other => panic!("unexpected event variants: {other:?}"),
+        }
     }
 }

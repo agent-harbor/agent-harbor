@@ -285,7 +285,12 @@ impl SessionSocket {
     }
 
     /// Handle a single follower connection
-    // TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
+    // TODO(M13e1): refactor with the session-socket protocol/transport split.
+    // This site is the FOLLOWER side of the session-socket protocol — it
+    // broadcasts PTY frames to followers and reads InjectInput/Resize from
+    // them. It is NOT a `TaskManagerMessage` producer feeding the daemon's
+    // `task_manager_sock`, so the M13b DaemonSessionClient migration does
+    // not apply.
     async fn handle_follower(
         stream: BoxedIpcStream,
         tx: broadcast::Sender<Vec<u8>>,

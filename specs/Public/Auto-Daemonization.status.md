@@ -937,14 +937,57 @@ test-rust-package ah-tui` 1670 passed / 13 failed / 10 skipped, with
 
 Apply the M13a pattern to:
 
-- [ ] N2a `acp_client::spawn_command_trace_forwarder`
-- [ ] N2b `record::run_record` (the events_sender path)
-- [ ] N2c `passthrough_recorder::handle_follower`
-- [ ] N2d `executor::handle_recorder_connection`
+- [x] N2a `acp_client::spawn_command_trace_forwarder`
+- [x] N2b `record::run_record` (the events_sender path)
+- [x] N2c `passthrough_recorder::handle_follower` — **reclassified, not
+      a TaskManagerMessage producer.** This site is the FOLLOWER side of
+      the session-socket protocol
+      (`crates/ah-recorder/src/passthrough_recorder.rs:289`): it
+      broadcasts captured PTY frames to followers via a
+      `broadcast::Sender<Vec<u8>>` and reads `InjectInput`/`Resize`
+      messages from them. It does not write `SessionEvent`s into a
+      daemon's `task_manager_sock`, so the M13b
+      `DaemonSessionClient` migration does not apply. The
+      `TODO(M9-followup)` marker has been retargeted to
+      `TODO(M13e1)` (session-socket protocol/transport split).
+- [x] N2d `executor::handle_recorder_connection` — **reclassified,
+      consumer side, not a producer.** This is the REST executor's
+      recorder accept loop
+      (`crates/ah-rest-server/src/executor.rs:2330`): it READS
+      `TaskManagerMessage` frames from a recorder connection and
+      dispatches them to `session_store.add_session_event(...)` for
+      `SessionEvent`s and to `TaskSocketHub::record(...)` for
+      `PtyData`/`PtyResize`/`CommandChunk`/`PtyExit`/etc. It is the
+      symmetric consumer of M7's `RecordingAggregator` from the REST
+      server's angle, not a producer feeding a daemon. The
+      `TODO(M9-followup)` marker has been replaced with a
+      consumer-side annotation.
 
-Each site removes its `TODO(M9-followup)` marker. Per-site
-integration test confirms events flow into the daemon's
-`events.ahr`. Existing tests remain green.
+Migration notes for the two genuine sites:
+
+- N2a (`spawn_command_trace_forwarder`) is structurally identical to
+  N1a: pure `SessionEvent` producer routed through a single broadcast
+  receiver. The new `spawn_command_trace_forwarder_with_client` accepts
+  a caller-injected `DaemonSessionClient` so the integration test
+  `command_trace_forwarder_routes_status_into_daemon_events_ahr` can
+  drive it against an in-process daemon and assert via
+  `reconstruct_session_events`.
+- N2b (`record::execute` /
+  `record::execute_with_passthrough_api`) is mixed-purpose:
+  the legacy `task_manager_socket` carries
+  `SessionEvent`s **plus** `PtyData`/`PtyResize`/`ExitStatus`/
+  `InjectInput`/`Signal` framing. The migration moves only
+  `SessionEvent`s through a new `daemon_client:
+Option<DaemonSessionClient>`; the legacy socket is retained for the
+  PTY framing fanned out to terminal followers and for inbound
+  inject/signal messages. `send_sse_event` was refactored to take
+  `&mut Option<DaemonSessionClient>` so all SessionEvent emit sites
+  route through the unified daemon. Integration test
+  `record_send_sse_event_routes_status_into_daemon_events_ahr` drives
+  two synthetic status events and asserts variant + content in
+  `events.ahr` via `reconstruct_session_events`.
+
+After M13b: zero `TODO(M9-followup)` markers remain in `crates/`.
 
 ##### M13c — Move multiplexer ownership to `ah-tui`; TUI uses `RpcTaskManager`
 

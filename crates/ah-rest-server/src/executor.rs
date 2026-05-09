@@ -2320,7 +2320,13 @@ impl TaskExecutor {
 }
 
 /// Handle a single recorder connection for the task manager socket.
-// TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
+// (consumer side — see M7's RecordingAggregator for the symmetric
+// implementation in `crates/ah-daemon/src/recorder.rs`.) This function is
+// the REST executor's recorder accept loop: it READS frames from the wire
+// and routes them into `session_store` (SessionEvent) and
+// `TaskSocketHub` (PtyData/PtyResize/CommandChunk/PtyExit). The M13b
+// DaemonSessionClient migration applies to PRODUCERS that write into a
+// task_manager_sock, not to consumers like this one.
 async fn handle_recorder_connection(
     stream: BoxedIpcStream,
     recorder_senders: Arc<Mutex<HashMap<String, mpsc::UnboundedSender<TaskManagerMessage>>>>,

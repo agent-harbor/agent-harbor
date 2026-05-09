@@ -48,8 +48,6 @@ use ah_core::task_manager::{
     SaveDraftResult, SessionEvent as CoreSessionEvent, TaskLaunchParams, TaskLaunchResult,
     TaskManager, TaskStopResult,
 };
-use ah_core::task_manager_ipc::connect as ipc_connect;
-use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::task::{TaskInfo, ToolStatus};
 use ah_domain_types::{AcpLaunchCommand, LogLevel, TaskExecution, TaskState};
 use ah_rest_api_contract::types::{
@@ -58,7 +56,6 @@ use ah_rest_api_contract::types::{
 #[cfg(unix)]
 use libc;
 use std::collections::HashMap;
-use tokio::io::AsyncWriteExt;
 use tokio::time::Duration;
 use uuid::Uuid;
 
@@ -1843,70 +1840,74 @@ async fn setup_command_tracing() -> anyhow::Result<(
     Ok((Some(bridge), shim_vars, Some(event_rx), Some(temp_dir)))
 }
 
-/// Spawn a forwarder task that forwards CommandTrace events to the task manager socket.
+/// Spawn a forwarder task that forwards CommandTrace events to the daemon.
 ///
-/// This function follows the same pattern as spawn_task_event_forwarder but for
-/// command trace events from the shim.
-// TODO(M9-followup): migrate to DaemonSessionClient for restart resilience
+/// Routes through the M9 `DaemonSessionClient` for reconnect-with-resume,
+/// matching the pattern established by `spawn_task_event_forwarder` (M13a).
 fn spawn_command_trace_forwarder(
-    mut event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
+    event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
     socket_path: String,
     session_id: String,
 ) -> tokio::task::JoinHandle<()> {
+    // The legacy `socket_path` argument is retained for call-site
+    // compatibility; M13b routes events through the unified daemon's
+    // reconnect-with-resume client instead.
+    let _ = socket_path;
+    let pid_file_path = ah_daemon::paths::default_pid_file_path();
+    let control_sock_path = ah_daemon::paths::default_control_socket_path();
+    let spawn_args: Vec<std::ffi::OsString> =
+        vec![std::env::current_exe().unwrap_or_else(|_| PathBuf::from("ah")).into()];
+    let client = ah_daemon::recorder::DaemonSessionClient::open(
+        session_id.clone(),
+        pid_file_path,
+        control_sock_path,
+        spawn_args,
+        Vec::new(),
+    );
+    spawn_command_trace_forwarder_with_client(client, event_rx, session_id)
+}
+
+/// Drive `DaemonSessionClient` from a broadcast stream of `SessionEvent`s.
+/// Caller-injected client lets tests substitute an in-process daemon.
+fn spawn_command_trace_forwarder_with_client(
+    mut client: ah_daemon::recorder::DaemonSessionClient,
+    mut event_rx: tokio::sync::broadcast::Receiver<ah_core::task_manager::SessionEvent>,
+    session_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tracing::debug!(
+        session_id = %session_id,
+        "command-trace forwarder: routing through DaemonSessionClient"
+    );
     tokio::spawn(async move {
-        match ipc_connect(std::path::Path::new(&socket_path)).await {
-            Ok(stream) => {
-                let (mut reader, mut writer) = tokio::io::split(stream);
-
-                // Send session ID handshake
-                let len = session_id.len() as u32;
-                if writer.write_all(&len.to_le_bytes()).await.is_err()
-                    || writer.write_all(session_id.as_bytes()).await.is_err()
-                {
-                    tracing::warn!("command-trace forwarder failed to send session id handshake");
-                    return;
-                }
-
-                // Spawn reader task to handle server responses
-                tokio::spawn(async move {
-                    loop {
-                        match TaskManagerMessage::read_from(&mut reader).await {
-                            Ok(_) => continue,
-                            Err(err) => {
-                                tracing::debug!(
-                                    error = %err,
-                                    "command-trace forwarder reader ended"
-                                );
-                                break;
-                            }
-                        }
-                    }
-                });
-
-                // Forward events from command trace bridge to task manager
-                while let Ok(core_event) = event_rx.recv().await {
-                    // Convert CoreSessionEvent to ah_rest_api_contract SessionEvent
+        loop {
+            match event_rx.recv().await {
+                Ok(core_event) => {
                     if let Some(session_event) =
                         task_event_to_session_event(&session_id, &core_event)
                     {
-                        let msg = TaskManagerMessage::SessionEvent(session_event);
-                        if let Err(err) = msg.write_to(&mut writer).await {
-                            tracing::warn!(error = %err, "failed to forward command trace event");
-                            break;
+                        if let Err(err) = client.send(session_event).await {
+                            tracing::warn!(
+                                error = %err,
+                                "DaemonSessionClient::send failed (command trace forwarder)"
+                            );
                         }
                     }
                 }
-
-                tracing::debug!("Command trace forwarder ended");
-            }
-            Err(err) => {
-                tracing::warn!(
-                    path = %socket_path,
-                    error = %err,
-                    "command-trace forwarder could not connect to task manager socket"
-                );
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(
+                        skipped = n,
+                        "command-trace forwarder lagged; dropping frames"
+                    );
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    break;
+                }
             }
         }
+        if let Err(err) = client.close().await {
+            tracing::debug!(error = %err, "DaemonSessionClient::close errored (command trace)");
+        }
+        tracing::debug!("Command trace forwarder ended");
     })
 }
 
@@ -2472,6 +2473,43 @@ mod tests {
         match &events[0] {
             SessionEvent::Status(ev) => {
                 assert_eq!(ev.status, SessionStatus::Paused);
+            }
+            other => panic!("unexpected event variant: {other:?}"),
+        }
+    }
+
+    /// N2a: a `Status` event broadcast through the command-trace forwarder
+    /// flows through the M9 `DaemonSessionClient` and lands in the daemon-
+    /// hosted `events.ahr`. Reverting the M13b migration breaks this test
+    /// because the legacy code path bypasses the daemon entirely.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn command_trace_forwarder_routes_status_into_daemon_events_ahr() {
+        let env = InProcDaemon::new();
+        let session_id = "sess-cmdtrace-1";
+        let client = make_inproc_client(&env, session_id);
+        let (tx, rx) = tokio::sync::broadcast::channel::<CoreSessionEvent>(16);
+        let handle =
+            super::spawn_command_trace_forwarder_with_client(client, rx, session_id.to_string());
+
+        tx.send(CoreSessionEvent::Status {
+            status: TaskState::Running,
+            ts: Utc::now(),
+        })
+        .expect("broadcast send");
+
+        // Drop the broadcaster so the forwarder closes the channel and
+        // drains pending events into the daemon.
+        drop(tx);
+        // Bound the join to keep the test deterministic if the forwarder
+        // misbehaves. 10s mirrors `wait_for_event_count`.
+        let _ = tokio::time::timeout(Duration::from_secs(10), handle).await;
+
+        let events_path = events_ahr_path(&env.recordings_dir, session_id);
+        let events = wait_for_event_count(&events_path, 1, Duration::from_secs(10)).await;
+        assert_eq!(events.len(), 1, "expected exactly one event");
+        match &events[0] {
+            SessionEvent::Status(ev) => {
+                assert_eq!(ev.status, SessionStatus::Running);
             }
             other => panic!("unexpected event variant: {other:?}"),
         }
