@@ -1407,9 +1407,9 @@ Sub-milestones:
       so existing followers/recorders interoperate unchanged).
       Includes round-trip tests for every variant, an `Other`-
       passthrough test for unrelated frames seen on the wire, a
-      compatibility test that constructs bytes via the *original*
+      compatibility test that constructs bytes via the \_original_
       `TaskManagerMessage` API and decodes them through the new
-      typed reader, a multi-frame ordering test, and an EOF test._
+      typed reader, a multi-frame ordering test, and an EOF test.\_
 - [x] N5b **Server-side refactor** in `passthrough_recorder.rs`:
       `handle_follower` is split into: - `pub async fn serve_follower<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(stream: S, hub: Arc<SessionHub>)` — accepts an arbitrary connected byte stream, runs the typed protocol against it, multiplexes the hub's broadcast (PTY → follower) and the keystroke channel (follower → PTY). - The existing UDS acceptor loop builds `UnixStream`s and
       hands them to `serve_follower`. Behavior unchanged. - All 5+ existing follower tests
@@ -1566,7 +1566,7 @@ Future<Result<PathBuf, String>>` so tests can plug an in-memory map.
       survives the cross-host tunnel).
       _Done — `multi_follower_tunnel_observes_backlog_and_live_output`
       runs `sh -c 'echo line1; sleep 0.3; echo line2; sleep 0.3; echo
-    line3'` in a real recorder, opens follower A immediately and
+line3'` in a real recorder, opens follower A immediately and
       follower B ~450 ms later (after `line1` is in backlog), and
       asserts both followers' stdouts contain `line1`, `line2`, `line3`
       — i.e. the late joiner gets the backlog plus the remaining live
@@ -1689,9 +1689,19 @@ on a clean checkout, with the strict anti-pattern rules below.
 - [ ] O4 Each previously-failing test gets a one-line entry in
       this checklist with its real fix described:
 
-      - [ ] O4.1 `acp_models_merge::access_point_merges_models_with_prefixes`
+      - [x] O4.1 `acp_models_merge::access_point_merges_models_with_prefixes`
             — timing/leaked-handle race fixed at root cause; test
-            passes 5/5 in parallel mode.
+            passes 5/5 in parallel mode. Fix: replaced
+            `scopeguard::defer { start_kill() }` with `kill_on_drop(true)`
+            + awaited `wait()` so neither the `ah agent access-point`
+            parent nor its spawned `mock-agent`/`opencode-local`
+            children outlive the test boundary; removed the
+            `if !which("opencode-local") { return Ok(()) }` graceful
+            skip in favour of an `assert!(which(...))` that fails
+            the test (with a remediation hint) when the dev-shell
+            is not active. Also added `mock-agent` to
+            `CARGO_BUILD_RUST_TEST_BINARIES` so the binary is built
+            unconditionally before the suite starts.
       - [ ] O4.2 `daemon_recording::pid_file_carries_task_manager_sock`
             — same parallel-load race; isolated per-test paths +
             no shared listener state.
