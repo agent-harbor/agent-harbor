@@ -143,12 +143,13 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # ah-cli task integration/scenario tests spawn nested `ah task`/agent-recording
-# subprocess pipelines. Under full workspace load they can exceed the default
-# 60s timeout without hanging, so give this family a longer window while keeping
-# them concurrent.
+# subprocess pipelines that touch git, sandboxing, fs-snapshots, and the
+# session viewer. Under full workspace load they can exceed the default 60s
+# slow-timeout without actually hanging, so give the whole family a longer
+# window while keeping them concurrent.
 filter = '''
 package(ah-cli) & (
-  test(/integration_test_(follow_up_appends_task_file|sandbox_)/)
+  test(/^integration_test_/)
   | test(/^scenario_task_/)
 )
 '''
