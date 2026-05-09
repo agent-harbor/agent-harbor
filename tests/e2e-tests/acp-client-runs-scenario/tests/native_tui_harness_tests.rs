@@ -32,7 +32,6 @@ use acp_client_runs_scenario::agent_types::AgentType;
 use acp_client_runs_scenario::native_tui_harness::NativeTuiHarnessBuilder;
 use acp_client_runs_scenario::test_harness::TestHarness;
 use anyhow::Result;
-use ci_skip_tracker::skip_if_path_missing;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -74,7 +73,11 @@ async fn test_native_tui_harness_creation() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::OpenCode)
@@ -104,7 +107,11 @@ async fn test_native_tui_harness_cleanup() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::OpenCode)
@@ -134,7 +141,11 @@ async fn test_native_tui_harness_stop_reason_tracking() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::OpenCode)
@@ -161,7 +172,11 @@ async fn test_native_tui_harness_rejects_mock_agent() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::MockAgent)
@@ -203,7 +218,11 @@ async fn test_native_tui_harness_builder_configuration() -> Result<()> {
     let temp_dir = TempDir::new()?;
     let scenario_path = scenarios_dir().join("e2e").join("simple_text.yaml");
 
-    skip_if_path_missing!(&scenario_path, "Test scenario file not found");
+    assert!(
+        scenario_path.exists(),
+        "Test scenario file not found: {}",
+        scenario_path.display()
+    );
 
     // Test with all builder options
     let harness = NativeTuiHarnessBuilder::new(scenario_path)
