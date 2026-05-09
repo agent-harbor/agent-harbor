@@ -58,7 +58,6 @@ use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
 use chrono::Utc;
-use ci_skip_tracker::skip_if_binary_unavailable;
 use futures::StreamExt;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -89,6 +88,24 @@ fn find_mock_agent_binary() -> Option<PathBuf> {
         return Some(debug_bin);
     }
     which::which("mock-agent").ok()
+}
+
+/// Assert that the mock-agent binary is built. Built by `just build-rust`
+/// (workspace `cargo build`).
+fn assert_mock_agent_binary() -> PathBuf {
+    find_mock_agent_binary().expect(
+        "mock-agent binary must be built. Run `just build-rust` (or `cargo build -p mock-agent`) \
+         from a Nix dev-shell before executing tests.",
+    )
+}
+
+/// Assert that an agent binary is available on PATH (provided by Nix dev-shell).
+fn assert_agent_binary(name: &str) {
+    assert!(
+        which::which(name).is_ok(),
+        "{name} must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
 }
 
 /// Scenario files for the capture phase.
@@ -729,12 +746,8 @@ async fn resume_from_ahr_claude_code() -> Result<()> {
     init();
     tracing::info!("Test: resume_from_ahr_claude_code");
 
-    skip_if_binary_unavailable!("claude", "Test requires Claude Code binary");
-
-    if find_mock_agent_binary().is_none() {
-        tracing::warn!("SKIP: mock-agent binary not found");
-        return Ok(());
-    }
+    assert_agent_binary("claude");
+    let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
     // Phase 1: Record session via REST server + mock-agent
@@ -931,12 +944,8 @@ async fn resume_from_ahr_codex() -> Result<()> {
     init();
     tracing::info!("Test: resume_from_ahr_codex");
 
-    skip_if_binary_unavailable!("codex", "Test requires Codex binary");
-
-    if find_mock_agent_binary().is_none() {
-        tracing::warn!("SKIP: mock-agent binary not found");
-        return Ok(());
-    }
+    assert_agent_binary("codex");
+    let _ = assert_mock_agent_binary();
 
     // ------------------------------------------------------------------ //
     // Phase 1: Record session via REST server + mock-agent
