@@ -920,6 +920,19 @@ impl TaskExecutor {
 
         let mut env_vars: Vec<(String, String)> = Vec::new();
 
+        // Tell the launcher's task-event forwarder to stream structured
+        // `SessionEvent`s directly to our `task_manager_socket_path` instead of
+        // routing them through `DaemonSessionClient` (which would auto-spawn
+        // the unified daemon and write events to a separate `events.ahr` we
+        // never read). Without this, ToolUse / ToolResult / Thought / Log
+        // events emitted by the inner ACP launcher (`acp_client.rs`) reach the
+        // daemon but never the REST server's `session_store`, so SSE
+        // subscribers see only the status/workspace events that the executor
+        // emits directly. Mirrors the LocalTaskHarness flow which sets the
+        // same env var. See `spawn_task_event_forwarder` in
+        // `crates/ah-tui/src/acp_client.rs` for the runtime branch.
+        env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
+
         // Add ACP launch command if specified in the agent configuration.
         // This allows REST API clients to specify a custom ACP agent command like:
         //   --acp-agent-cmd "mock-agent --scenario /path/to/scenario.yaml"
