@@ -319,7 +319,6 @@
 use agent_client_protocol as acp;
 use agent_client_protocol::{Agent, ClientSideConnection};
 use anyhow::{Context, Result, bail};
-use ci_skip_tracker::skip_in_ci_result;
 use serde_json::json;
 use std::{
     collections::HashMap,
@@ -1591,9 +1590,6 @@ async fn multi_follower_session_observation() -> Result<()> {
 /// 5. Verify clients 2 and 3 received the same notifications
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_state_consistency() -> Result<()> {
-    //TODO:(zah): Fix this test
-    skip_in_ci_result!("test needs to be fixed for CI environment");
-
     let mut ctx = TestContext::spawn("acp_round_trip", "session_state_consistency").await?;
 
     // Client 1: Create session and run to completion
