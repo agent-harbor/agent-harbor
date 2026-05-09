@@ -26,8 +26,8 @@ final-status-level = "skip"
 # Mark tests "slow" after 30s and kill them after 2 periods (60s),
 # with a 10s grace period before SIGKILL (Unix).
 slow-timeout = { period = "30s", terminate-after = 2, grace-period = "10s" }
-# Increased from 15m to 45m to accommodate serialized FSKit tests (~12s each × 171 tests)
-# plus matrix tests that run across multiple agents (4 agents × ~2min each)
+# Keep enough room for matrix tests that run across multiple agents
+# (4 agents × ~2min each) and high-concurrency shared-component tests.
 global-timeout = "45m"
 
 # Emit JUnit XML report for every nextest run.
@@ -39,23 +39,11 @@ report-name = "agent-harbor-tests"
 store-success-output = false
 store-failure-output = true
 
-# Serialize AgentFS tests across all crates to prevent daemon contention.
-# The #[serial_test::file_serial(agentfs)] attribute only works within a single
-# test binary, but nextest runs multiple binaries in parallel. This test-group
-# ensures only one AgentFS test runs at a time across the entire workspace.
-#
 # Filter syntax: https://nexte.st/book/filter-expressions
 [test-groups]
-# Serialize tests that contend on the AgentFS daemon (interpose mode creates fresh
-# mounts through the daemon).
-agentfs-daemon = { max-threads = 1 }
 # Cap parallelism for FUSE/FSKit tests sharing a pre-existing mount.
 # Each test gets its own subdirectory so there's no data conflict.
 agentfs-shared-mount = { max-threads = 8 }
-# Serialize tests that spawn access-point daemons to prevent resource contention
-# under high parallel test load. These tests create UDS sockets and spawn child
-# processes that can conflict when running concurrently.
-access-point-daemons = { max-threads = 1 }
 # Serialize tests that invoke nested Cargo/Just commands at runtime. These tests
 # contend on Cargo cache and build-directory locks under workspace-wide load.
 nested-cargo = { max-threads = 1 }
@@ -79,16 +67,10 @@ windows-sandbox-e2e = { max-threads = 1 }
 # stdout pipe buffering issues (server doesn't report its port in time).
 browser-credentials-e2e = { max-threads = 1 }
 # PTY and terminal backend tests allocate scarce host PTY devices and often spawn
-# terminal multiplexer/GUI control processes. Serialize this whole family and
-# reserve all global nextest scheduler slots while one is running. Test groups
-# only constrain tests inside the group; threads-required prevents unrelated
-# subprocess-heavy tests from running beside the active PTY test and exhausting
-# macOS /dev/pty devices or per-user process slots.
+# terminal multiplexer/GUI control processes. Serialize this family with a
+# group-local cap so one PTY-heavy test runs at a time without blocking unrelated
+# tests from using the rest of nextest's scheduler.
 pty-terminal-sessions = { max-threads = 1 }
-# Serialize transient macOS FSKit mount creators. These tests attach sparse
-# disk images and start ExtensionKit workers; concurrent setup is slow and can
-# leave mounted devices behind if nextest kills a timed-out process.
-agentfs-fskit = { max-threads = 1 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -100,61 +82,11 @@ test-group = 'agentfs-shared-mount'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 
 [[profile.default.overrides]]
-# Serialize tests that contend on the AgentFS daemon. This covers:
-# - Interpose tests (case_1_interpose) which create fresh mounts through the daemon
-# - Tests with "agentfs" in the name in other packages (smoke tests, etc.)
-# - Tests with "winfsp" in the name (covers case_4_winfsp variants that mount drive letters)
-# - Provider core behavior tests, snapshot tests, external YAML tests
-filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
-test-group = 'agentfs-daemon'
-
-[[profile.default.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
 | package(ah-cli) & binary(sandbox_workspace_agentfs)
 '''
-test-group = 'agentfs-fskit'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
-
-[[profile.default.overrides]]
-# Match tests that spawn access-point daemons and ACP proxies.
-# These tests compete for system resources (ports, processes, UDS sockets) and
-# fail unpredictably under high concurrent load. Serialize them to ensure stability.
-# Includes:
-# - ah-cli tests that spawn access-point daemons
-# - acp-client-runs-scenario E2E tests that spawn proxy + agent combinations:
-#   - e2e_live_* (live tests with mock LLM)
-#   - e2e_translation_* (API translation tests)
-#   - e2e_codex_* (Codex agent tests)
-#   - e2e_claude_code_* (Claude Code agent tests)
-#   - e2e_goose_* (Goose agent tests)
-#   - e2e_access_point_* (direct access-point mode tests - M31)
-#   - e2e_acp_client_* (ah acp client tests - M32)
-#   - e2e_full_stack_* (full Agent Harbor + LLM Proxy integration tests - M33)
-#   - e2e_m[4678]_* (real agent integration milestone tests M4/M6/M7/M8)
-#   - e2e_all_agents_* (combined real agent tests)
-#   - rest_workspace_modes binary (REST workspace mode tests - all tests in this binary)
-# PTY/local-harness matrix, native-TUI, session-recording, and sandboxed-matrix
-# suites also spawn ACP/proxy infrastructure, but they are assigned to
-# pty-terminal-sessions so they cannot run concurrently with terminal tests in a
-# separate serial group.
-filter = '''
-test(access_point_merges_models_with_prefixes)
-| test(acp_daemon_auto_spawns_and_routes)
-| package(acp-client-runs-scenario) & test(/^e2e_live_/)
-| package(acp-client-runs-scenario) & test(/^e2e_translation_/)
-| package(acp-client-runs-scenario) & test(/^e2e_codex_/)
-| package(acp-client-runs-scenario) & test(/^e2e_claude_code_/)
-| package(acp-client-runs-scenario) & test(/^e2e_goose_/)
-| package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
-| package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
-| package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
-| package(acp-client-runs-scenario) & test(/^e2e_m[4678]_/)
-| package(acp-client-runs-scenario) & test(/^e2e_all_agents_/)
-| package(acp-client-runs-scenario) & binary(rest_workspace_modes)
-| package(acp-client-runs-scenario) & test(/^test_real_agents_/)
-'''
-test-group = 'access-point-daemons'
 
 [[profile.default.overrides]]
 # Match sandboxed matrix tests that run across multiple working copy modes and sandbox profiles.
@@ -208,6 +140,19 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # 60s timeout. Give these tests a longer window.
 filter = 'package(ah-cli) & test(/^health_/)'
 slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
+
+[[profile.default.overrides]]
+# ah-cli task integration/scenario tests spawn nested `ah task`/agent-recording
+# subprocess pipelines. Under full workspace load they can exceed the default
+# 60s timeout without hanging, so give this family a longer window while keeping
+# them concurrent.
+filter = '''
+package(ah-cli) & (
+  test(/integration_test_(follow_up_appends_task_file|sandbox_)/)
+  | test(/^scenario_task_/)
+)
+'''
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # The acp_round_trip_recording test uses a 60s internal watchdog
@@ -269,35 +214,11 @@ filter = 'package(agentfs) & test(/case_[2345]_/)'
 test-group = 'agentfs-shared-mount'
 
 [[profile.single.overrides]]
-filter = 'package(agentfs) & test(interpose) | test(agentfs) | test(interpose) | test(winfsp) | test(provider_core_behavior_agentfs) | package(loop-driver-poc) & test(snapshot) | test(/^ext::agentfs_/)'
-test-group = 'agentfs-daemon'
-
-[[profile.single.overrides]]
 filter = '''
 package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)
 | package(ah-cli) & binary(sandbox_workspace_agentfs)
 '''
-test-group = 'agentfs-fskit'
 slow-timeout = { period = "120s", terminate-after = 3, grace-period = "20s" }
-
-[[profile.single.overrides]]
-filter = '''
-test(access_point_merges_models_with_prefixes)
-| test(acp_daemon_auto_spawns_and_routes)
-| package(acp-client-runs-scenario) & test(/^e2e_live_/)
-| package(acp-client-runs-scenario) & test(/^e2e_translation_/)
-| package(acp-client-runs-scenario) & test(/^e2e_codex_/)
-| package(acp-client-runs-scenario) & test(/^e2e_claude_code_/)
-| package(acp-client-runs-scenario) & test(/^e2e_goose_/)
-| package(acp-client-runs-scenario) & test(/^e2e_access_point_/)
-| package(acp-client-runs-scenario) & test(/^e2e_acp_client_/)
-| package(acp-client-runs-scenario) & test(/^e2e_full_stack_/)
-| package(acp-client-runs-scenario) & test(/^e2e_m[4678]_/)
-| package(acp-client-runs-scenario) & test(/^e2e_all_agents_/)
-| package(acp-client-runs-scenario) & binary(rest_workspace_modes)
-| package(acp-client-runs-scenario) & test(/^test_real_agents_/)
-'''
-test-group = 'access-point-daemons'
 
 [[profile.single.overrides]]
 filter = 'package(ah-command-trace-e2e-tests) & not binary(shim_injection_smoke) & not binary(passthrough_recorder)'
@@ -374,7 +295,6 @@ package(ah-mux) & (
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
 test-group = 'pty-terminal-sessions'
-threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
@@ -421,9 +341,8 @@ test-group = 'windows-sandbox-e2e'
 [[profile.default.overrides]]
 # PTY and terminal-session tests allocate scarce host PTY devices and often
 # spawn terminal multiplexer/GUI control processes. The in-crate serial
-# annotations only coordinate individual test binaries; this override also
-# reserves every global scheduler slot so unrelated subprocess-heavy tests cannot
-# run beside the active PTY test and exhaust the host PTY/process pool.
+# annotations only coordinate individual test binaries; this group coordinates
+# all known PTY-heavy tests under workspace-wide nextest scheduling.
 filter = '''
 package(ah-mux) & (
   test(/^(iterm2|kitty|screen|tmux|wezterm|zellij)::tests::/)
@@ -467,5 +386,4 @@ package(ah-mux) & (
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
 test-group = 'pty-terminal-sessions'
-threads-required = "num-test-threads"
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }

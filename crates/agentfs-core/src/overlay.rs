@@ -20,7 +20,6 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     let mut normal_components = 0usize;
     let is_absolute = path.is_absolute();
 
-
     for component in path.components() {
         match component {
             Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),

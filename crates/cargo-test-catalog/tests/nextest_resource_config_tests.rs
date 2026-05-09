@@ -18,7 +18,6 @@ use std::time::Duration;
 use cargo_test_catalog::yaml::parse_timeout_duration;
 
 const PTY_GROUP: &str = "pty-terminal-sessions";
-const FSKIT_GROUP: &str = "agentfs-fskit";
 const COMMAND_TRACE_PASSTHROUGH_SELECTOR: &str =
     "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)";
 const AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER: &str = concat!(
@@ -473,7 +472,7 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
             !filter.is_empty(),
             "profile.{profile} must assign tests to {PTY_GROUP}"
         );
-        assert_group_reserves_all_nextest_threads(&config, profile, PTY_GROUP);
+        assert_group_does_not_reserve_all_nextest_threads(&config, profile, PTY_GROUP);
 
         for fragment in REQUIRED_FILTER_FRAGMENTS {
             assert!(
@@ -496,33 +495,29 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
 }
 
 #[test]
-fn transient_fskit_mount_creators_are_serialized_and_have_extended_timeout() {
+fn shared_components_and_isolated_daemons_are_not_serialized_by_nextest() {
     let root = workspace_root();
     let config = read_nextest_config(&root);
 
-    let max_threads = config
-        .get("test-groups")
-        .and_then(toml::Value::as_table)
-        .and_then(|groups| groups.get(FSKIT_GROUP))
-        .and_then(toml::Value::as_table)
-        .and_then(|group| group.get("max-threads"))
-        .and_then(toml::Value::as_integer);
-    assert_eq!(
-        max_threads,
-        Some(1),
-        "{FSKIT_GROUP} must serialize transient FSKit mount creators"
-    );
+    for group in ["agentfs-daemon", "agentfs-fskit", "access-point-daemons"] {
+        let max_threads = config
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .and_then(|groups| groups.get(group))
+            .and_then(toml::Value::as_table)
+            .and_then(|group| group.get("max-threads"))
+            .and_then(toml::Value::as_integer);
+        assert_eq!(
+            max_threads, None,
+            "{group} must not be serialized by nextest. Shared components should \
+             tolerate concurrent clients, and per-test daemon instances should \
+             isolate their own ports, socket paths, logs, and temporary files."
+        );
 
-    for profile in ["default", "single"] {
-        let filter = filter_for_group(&config, profile, FSKIT_GROUP);
-        for fragment in [
-            "package(fs-snapshots-test-harness) & binary(smoke) & test(agentfs_fskit_provider_matrix_runs_successfully)",
-            "package(ah-cli) & binary(sandbox_workspace_agentfs)",
-        ] {
+        for profile in ["default", "single"] {
             assert!(
-                filter.contains(fragment),
-                "profile.{profile} {FSKIT_GROUP} filter is missing required fragment:\n\
-                 {fragment}\n\nCurrent filter:\n{filter}"
+                overrides_for_group(&config, profile, group).is_empty(),
+                "profile.{profile} must not assign tests to serialized group {group}"
             );
         }
     }
@@ -748,7 +743,11 @@ fn filter_for_group(config: &toml::Value, profile: &str, group: &str) -> String 
         .join("\n")
 }
 
-fn assert_group_reserves_all_nextest_threads(config: &toml::Value, profile: &str, group: &str) {
+fn assert_group_does_not_reserve_all_nextest_threads(
+    config: &toml::Value,
+    profile: &str,
+    group: &str,
+) {
     let overrides = overrides_for_group(config, profile, group);
     assert!(
         !overrides.is_empty(),
@@ -757,13 +756,13 @@ fn assert_group_reserves_all_nextest_threads(config: &toml::Value, profile: &str
 
     for override_table in overrides {
         let threads_required = override_table.get("threads-required").and_then(toml::Value::as_str);
-        assert_eq!(
+        assert_ne!(
             threads_required,
             Some("num-test-threads"),
-            "profile.{profile} {group} overrides must reserve all global nextest \
-             scheduler slots. Test groups only limit tests inside the group; PTY \
-             tests need global exclusivity so unrelated subprocess-heavy tests \
-             cannot exhaust host PTY devices while they run.\n\nOverride:\n{override_table:#?}"
+            "profile.{profile} {group} overrides must not reserve every global \
+             nextest scheduler slot. Group-local serialization is enough to limit \
+             PTY-heavy tests to one active test while allowing unrelated tests to \
+             keep running.\n\nOverride:\n{override_table:#?}"
         );
     }
 }

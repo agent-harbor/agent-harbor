@@ -1,7 +1,43 @@
 # How to Solve Test Concurrency Issues
 
-When tests spawn daemons that bind to TCP ports, running them in parallel can
-cause port collisions. This guide documents the preferred solution.
+When tests spawn daemons or shared infrastructure, running them in parallel can
+expose two different classes of concurrency problems. Treat them differently:
+
+1. **Per-test resource collisions.** Some tests genuinely need isolated
+   instances of a component, but those instances accidentally fight over ports,
+   Unix-domain socket paths, log paths, temporary directories, config files, or
+   similar per-test resources. Fix these tests by using dynamic resource
+   allocation. Dynamic port allocation is the common example, but the same
+   pattern applies to socket paths, log files, and directories: allocate a
+   unique resource for the test, have the component announce or return the
+   actual resource, and have the harness consume that value.
+2. **Shared component load failures.** Some tests intentionally exercise the
+   same shared component concurrently, such as an FS snapshots daemon. If that
+   shared component flakes, crashes, leaks resources, or corrupts state under
+   concurrent users, treat that as a bug in the component or its test harness.
+   Do not hide it with serialization unless you have a documented short-term
+   quarantine while the underlying bug is being fixed.
+
+The concrete examples below focus on TCP ports because they are the most common
+collision, but the policy is broader: prefer per-test isolation for per-test
+resources, and fix shared components that fail under load.
+
+## Shared components that must handle concurrency
+
+Some components are shared services or host integrations by design. Tests that
+stress them with concurrent clients are valuable because they model real use.
+Failures under concurrent test load should normally be fixed in the component,
+not avoided by serializing the tests.
+
+Known examples:
+
+- FS snapshots daemon.
+- FUSE and WinFSP hosts.
+- AgentFS interpose daemon.
+
+Keep this list current as new shared components are added. If a test exposes a
+concurrency failure in one of these components, either fix the component in the
+same change or document a short-term quarantine with a clear follow-up issue.
 
 ## The problem
 
@@ -16,14 +52,22 @@ This is a classic **TOCTOU (Time-Of-Check-Time-Of-Use)** race. The
 `allocate_port()` function in `port_allocator.rs` documents this caveat
 explicitly.
 
-## The solution: dynamic port allocation via stdout announcement
+## The solution: dynamic resource allocation
+
+For per-test resource collisions, make each test instance use resources that
+cannot collide with other concurrently running tests. For files and directories,
+prefer `tempfile` or a test-specific path that includes a unique ID. For Unix
+sockets, create the socket under a unique temporary directory. For logs, write to
+a unique per-test log file. For ports, use the stdout-announcement pattern below.
+
+### Dynamic port allocation via stdout announcement
 
 Instead of pre-allocating a port and hoping it stays free, let the daemon
 itself bind to port 0 (OS picks an ephemeral port) and **announce** the
 assigned port on stdout. The test harness reads stdout and discovers the
 actual port.
 
-### Daemon side
+#### Daemon side
 
 Every daemon that supports dynamic port allocation must:
 
@@ -57,7 +101,7 @@ Both `llm-api-proxy` and `ah-rest-server` follow this convention. When adding
 a new daemon, define your own `PORT_ANNOUNCEMENT_PREFIX` constant and print
 it to stdout after binding.
 
-### Test side
+#### Test side
 
 The test spawns the daemon with port 0, captures stdout, and scans for the
 announcement:
@@ -94,14 +138,20 @@ let port = timeout(Duration::from_secs(10), discover_port(stdout))
 
 ## When to use nextest serialization instead
 
-Dynamic port allocation is the **first choice** for port contention. Reserve
-nextest test-group serialization (`max-threads = 1` in `.config/nextest.toml`)
-for cases where:
+Dynamic resource allocation is the **first choice** for per-test resource
+collisions. Reserve nextest test-group serialization (`max-threads = 1` in
+`.config/nextest.toml`) for cases where:
 
-- Tests contend on **non-port resources** (UDS sockets, file locks, KVM
-  devices, Cargo build locks).
+- Tests contend on host-global resources that cannot reasonably be isolated
+  per test, such as KVM devices, scarce PTY devices, or Cargo build locks.
 - The daemon doesn't support port 0 and can't be modified (third-party binary).
 - Tests share **global mutable state** like a singleton config file or database.
+
+Do not serialize tests just because they put load on a shared component. If a
+shared component is expected to serve concurrent users in production, concurrency
+failures in tests should drive a component fix: add locking, eliminate global
+state, isolate request state, improve cleanup, make resource ownership explicit,
+or add focused stress/regression coverage for the bug.
 
 See `.config/nextest.toml` for existing test-group definitions and the comments
 explaining why each group exists.
