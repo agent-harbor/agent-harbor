@@ -95,6 +95,10 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
     info!("Test: test_native_tui_simple_scenario");
 
     // Check prerequisites
+    // Legitimate platform gate: portable-pty's Unix backend (used by
+    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
+    // test cannot run on Windows. Documented under M14 category (1) as a
+    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
     }
@@ -116,48 +120,26 @@ async fn test_native_tui_simple_scenario() -> Result<()> {
     let temp_dir = TempDir::new()?;
     info!("Working directory: {}", temp_dir.path().display());
 
-    // Build and run the NativeTuiHarness
-    let harness_result = NativeTuiHarnessBuilder::new(scenario_path)
+    // Build and run the NativeTuiHarness. With binaries asserted above, any
+    // build error here is a real failure (not a "skip in some environments").
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::OpenCode)
         .working_dir(temp_dir.path().to_path_buf())
         .timeout(Duration::from_secs(60))
         .idle_timeout(Duration::from_secs(10))
         .build()
-        .await;
-
-    let mut harness = match harness_result {
-        Ok(h) => h,
-        Err(e) => {
-            // Harness creation may fail for various reasons - handle gracefully
-            skip!(&format!(
-                "NativeTuiHarness creation failed (expected in some environments): {}",
-                e
-            ));
-        }
-    };
+        .await?;
 
     info!("NativeTuiHarness created successfully");
 
-    // Send the prompt - this is where initialization happens and may fail due to
-    // session watcher issues
+    // Send the prompt — initialization (session-watcher startup) happens
+    // inside `send_prompt`. Errors are real failures (e.g., the agent failed
+    // to write a session file within the watcher's 30s discovery window,
+    // which is a real bug we want surfaced rather than silently skipped).
+    // Best-effort cleanup runs before propagating the error.
     let events = match harness.send_prompt("What is 2+2?").await {
         Ok(e) => e,
         Err(e) => {
-            // Session watcher creation may fail if session file doesn't exist yet
-            // This is a known limitation - skip gracefully
-            let err_msg = format!("{:?}", e);
-            if err_msg.contains("session watcher")
-                || err_msg.contains("Unsupported agent type")
-                || err_msg.contains("session file")
-                || err_msg.contains("SessionWatcher")
-            {
-                // Try to cleanup
-                harness.cleanup().await.ok();
-                skip!(&format!(
-                    "Session watcher setup failed (expected in some environments): {}",
-                    e
-                ));
-            }
             harness.cleanup().await.ok();
             return Err(e);
         }
@@ -206,6 +188,10 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
     info!("Test: test_native_tui_tool_scenario");
 
     // Check prerequisites
+    // Legitimate platform gate: portable-pty's Unix backend (used by
+    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
+    // test cannot run on Windows. Documented under M14 category (1) as a
+    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
     }
@@ -230,48 +216,31 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
     // Create a test file for the read operation
     std::fs::write(temp_dir.path().join("example.txt"), "Initial content")?;
 
-    // Build and run the NativeTuiHarness
-    let harness_result = NativeTuiHarnessBuilder::new(scenario_path)
+    // Build and run the NativeTuiHarness. With binaries asserted above, any
+    // build error here is a real failure (not a "skip in some environments").
+    let mut harness = NativeTuiHarnessBuilder::new(scenario_path)
         .agent_type(AgentType::OpenCode)
         .working_dir(temp_dir.path().to_path_buf())
         .timeout(Duration::from_secs(90))
         .idle_timeout(Duration::from_secs(15))
         .build()
-        .await;
-
-    let mut harness = match harness_result {
-        Ok(h) => h,
-        Err(e) => {
-            skip!(&format!(
-                "NativeTuiHarness creation failed (expected in some environments): {}",
-                e
-            ));
-        }
-    };
+        .await?;
 
     info!("NativeTuiHarness created for tool scenario");
 
-    // Send the prompt that triggers tool use - initialization happens here
-    let events =
-        match harness.send_prompt("Read the file, then edit it, then execute a command").await {
-            Ok(e) => e,
-            Err(e) => {
-                let err_msg = format!("{:?}", e);
-                if err_msg.contains("session watcher")
-                    || err_msg.contains("Unsupported agent type")
-                    || err_msg.contains("session file")
-                    || err_msg.contains("SessionWatcher")
-                {
-                    harness.cleanup().await.ok();
-                    skip!(&format!(
-                        "Session watcher setup failed (expected in some environments): {}",
-                        e
-                    ));
-                }
-                harness.cleanup().await.ok();
-                return Err(e);
-            }
-        };
+    // Send the prompt that triggers tool use — initialization (session-watcher
+    // startup) happens inside `send_prompt`. Errors are real failures we want
+    // surfaced. Best-effort cleanup runs before propagating the error.
+    let events = match harness
+        .send_prompt("Read the file, then edit it, then execute a command")
+        .await
+    {
+        Ok(e) => e,
+        Err(e) => {
+            harness.cleanup().await.ok();
+            return Err(e);
+        }
+    };
 
     info!("Collected {} events from tool scenario", events.len());
 
@@ -320,6 +289,10 @@ async fn test_native_tui_multi_agent() -> Result<()> {
     info!("Test: test_native_tui_multi_agent");
 
     // Check prerequisites
+    // Legitimate platform gate: portable-pty's Unix backend (used by
+    // NativeTuiHarness for PTY I/O) is only compiled on Unix-likes, so this
+    // test cannot run on Windows. Documented under M14 category (1) as a
+    // platform-gated skip in specs/Public/Auto-Daemonization.status.md.
     if !cfg!(unix) {
         skip!("PTY support requires Unix-like platform");
     }
