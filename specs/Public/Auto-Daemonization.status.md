@@ -1787,6 +1787,40 @@ on a clean checkout, with the strict anti-pattern rules below.
       provided by the Nix dev-shell but not yet asserted, and a
       smaller residue around platform-specific FUSE/macOS gates.
 
+      **Graceful-skip lift progress (2026-05-09 driver pass 3):**
+      Lifted `skip_if_binary_unavailable!` graceful skips in seven
+      more test files in `tests/e2e-tests/acp-client-runs-scenario/`:
+      - `live_orchestrator.rs` (3 tests; verified 7/7 passing in
+        isolation with `AH_TEST_RESOURCE_GUARD=1 cargo nextest run`)
+      - `live_advanced.rs` (6 skip pairs lifted; uses common
+        `assert_required_binaries()` helper)
+      - `live_api_styles.rs` (2 macro skip pairs + 2 helper-based
+        silent skips lifted; removed dead `check_binaries_available()`
+        helper that returned `Ok(())` to silently skip)
+      - `live_multi_turn.rs` (3 skip pairs lifted)
+      - `live_tools.rs` (4 skip pairs lifted)
+      - `acp_bridge_parity.rs` (1 ah+mock-agent skip pair lifted;
+        replaced with explicit `assert!(which::which(...).is_ok())`
+        with `just build-rust` remediation hint)
+      - `real_agent_integration.rs` (5 single-binary skips lifted
+        for `claude`, `codex-acp` (×2), `goose`, `opencode-local`
+        via shared `assert_agent_binary(name)` helper)
+      - `session_completeness_e2e.rs` (3 single-binary skips
+        lifted for `claude`, `codex`, `opencode`)
+      Surviving graceful-skip surface area is now concentrated in
+      `interrupted_subagent_resume.rs`, `resume_from_ahr_matrix.rs`,
+      `matrix_*.rs`, `opencode_integration.rs`, `opencode_native_tui.rs`,
+      `rest_api_sandbox_matrix.rs`, `matrix_native_tui.rs`,
+      `rest_task_tool_execution.rs`, `matrix_harness_parity.rs`,
+      and a small residue under `crates/ah-mux`,
+      `crates/ah-devcontainer`, `crates/ah-cli/tests/acp_*.rs`,
+      `crates/ah-agents/tests/sandbox_integration_tests.rs`,
+      `crates/ah-command-trace-e2e-tests/`,
+      `crates/ah-core/tests/repository_catalog_fuzz_tests.rs`, and
+      `tests/fs-snapshots-test-harness/tests/smoke.rs`. Most of those
+      are mechanical lifts identical to the pattern above; future
+      driver passes can continue at roughly 7-8 commits per pass.
+
 - [ ] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
       represent the strict gate (full suite passing) and remove
       the §_Note on suite gates_ caveat about deferred failures.
