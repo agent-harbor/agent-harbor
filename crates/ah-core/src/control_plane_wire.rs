@@ -134,6 +134,53 @@ pub struct RegisterExternalSessionResponse {
     pub error: Vec<u8>,
 }
 
+/// Prepare a session without spawning the agent. M13c (N3e):
+/// the TUI calls this to pre-allocate a session id and obtain the
+/// agent argv + env it needs to spawn the agent locally in a
+/// multiplexer pane.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PrepareSessionRequest {
+    pub request_id: u64,
+    /// JSON-encoded `TaskLaunchParams`.
+    pub params_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct PrepareSessionResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Result<PreparedSession, String>`.
+    pub result_json: Vec<u8>,
+}
+
+/// Clean up an arena workspace for the given session. M13c (N3e).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct CleanupArenaWorkspaceRequest {
+    pub request_id: u64,
+    pub session_id: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct CleanupArenaWorkspaceResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Result<(), String>`.
+    pub result_json: Vec<u8>,
+}
+
+/// Compute the launch command lines for the provided params. M13c (N3e).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchCommandsRequest {
+    pub request_id: u64,
+    /// JSON-encoded `TaskLaunchParams`.
+    pub params_json: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct LaunchCommandsResponse {
+    pub request_id: u64,
+    /// JSON-encoded `Vec<TaskLaunchCommand>`.
+    pub commands_json: Vec<u8>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
 pub struct SubscribeAckResponse {
     pub request_id: u64,
@@ -171,6 +218,9 @@ pub enum ControlRequest {
     SubscribeTaskEvents(SubscribeTaskEventsRequest),
     Ping(u64),
     RegisterExternalSession(RegisterExternalSessionRequest),
+    PrepareSession(PrepareSessionRequest),
+    CleanupArenaWorkspace(CleanupArenaWorkspaceRequest),
+    LaunchCommands(LaunchCommandsRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -191,6 +241,9 @@ pub enum ControlResponse {
     /// `SubscribeTaskEventsAck`.
     TaskEvent(TaskEventPush),
     RegisterExternalSession(RegisterExternalSessionResponse),
+    PrepareSession(PrepareSessionResponse),
+    CleanupArenaWorkspace(CleanupArenaWorkspaceResponse),
+    LaunchCommands(LaunchCommandsResponse),
 }
 
 impl ControlRequest {
@@ -205,6 +258,9 @@ impl ControlRequest {
             ControlRequest::SubscribeTaskEvents(r) => r.request_id,
             ControlRequest::Ping(id) => *id,
             ControlRequest::RegisterExternalSession(r) => r.request_id,
+            ControlRequest::PrepareSession(r) => r.request_id,
+            ControlRequest::CleanupArenaWorkspace(r) => r.request_id,
+            ControlRequest::LaunchCommands(r) => r.request_id,
         }
     }
 
@@ -473,6 +529,52 @@ mod tests {
                 error: b"agent_pid is zero".to_vec(),
             },
         ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn prepare_session_round_trip() {
+        round_trip_request(ControlRequest::PrepareSession(PrepareSessionRequest {
+            request_id: 401,
+            params_json: b"{\"task_id\":\"x\"}".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::PrepareSession(PrepareSessionResponse {
+            request_id: 401,
+            result_json: b"{\"Ok\":{\"session_id\":\"x\"}}".to_vec(),
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_arena_workspace_round_trip() {
+        round_trip_request(ControlRequest::CleanupArenaWorkspace(
+            CleanupArenaWorkspaceRequest {
+                request_id: 402,
+                session_id: b"sess-arena".to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::CleanupArenaWorkspace(
+            CleanupArenaWorkspaceResponse {
+                request_id: 402,
+                result_json: b"{\"Ok\":null}".to_vec(),
+            },
+        ))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn launch_commands_round_trip() {
+        round_trip_request(ControlRequest::LaunchCommands(LaunchCommandsRequest {
+            request_id: 403,
+            params_json: b"{\"task_id\":\"y\"}".to_vec(),
+        }))
+        .await;
+        round_trip_response(ControlResponse::LaunchCommands(LaunchCommandsResponse {
+            request_id: 403,
+            commands_json: b"[]".to_vec(),
+        }))
         .await;
     }
 

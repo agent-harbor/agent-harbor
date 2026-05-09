@@ -853,7 +853,9 @@ pub enum TaskLaunchResult {
 }
 
 /// Debug information about the command used to launch a task session.
-#[derive(Debug, Clone, PartialEq, Eq)]
+// WHY: Serialize/Deserialize required so the daemon control-plane RPC
+// (M13c N3e) can ferry this over a JSON-in-SSZ wire envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLaunchCommand {
     /// Session ID associated with this command line.
     pub session_id: String,

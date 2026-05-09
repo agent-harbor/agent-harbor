@@ -9,14 +9,16 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
-    ClearTaskRequest, ControlRequest, ControlResponse, ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED,
-    GetInitialTasksRequest, LaunchTaskRequest, RegisterExternalSessionRequest, SaveDraftRequest,
+    CleanupArenaWorkspaceRequest, ClearTaskRequest, ControlRequest, ControlResponse,
+    ERROR_KIND_LAGGED, ERROR_KIND_UNIMPLEMENTED, GetInitialTasksRequest, LaunchCommandsRequest,
+    LaunchTaskRequest, PrepareSessionRequest, RegisterExternalSessionRequest, SaveDraftRequest,
     SetMcpConfigPathRequest, StopTaskRequest, SubscribeTaskEventsRequest,
 };
 use ah_core::task_manager::{
-    SaveDraftResult, SessionEvent, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+    PreparedSession, SaveDraftResult, SessionEvent, TaskLaunchCommand, TaskLaunchParams,
+    TaskLaunchResult, TaskManager, TaskStopResult,
 };
-use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo};
+use ah_domain_types::{AgentChoice, TaskExecution, TaskInfo, TaskState};
 use anyhow::Result;
 use async_trait::async_trait;
 use tokio::net::UnixStream;
@@ -49,8 +51,15 @@ impl Pending {
 }
 
 struct EventRoutes {
-    by_subscription: StdMutex<HashMap<u64, broadcast::Sender<SessionEvent>>>,
+    by_subscription: StdMutex<HashMap<u64, SubscriptionRoute>>,
     by_task: StdMutex<HashMap<String, broadcast::Sender<SessionEvent>>>,
+    status_watchers: StdMutex<HashMap<String, tokio::sync::watch::Sender<TaskState>>>,
+}
+
+#[derive(Clone)]
+struct SubscriptionRoute {
+    sender: broadcast::Sender<SessionEvent>,
+    task_id: String,
 }
 
 impl EventRoutes {
@@ -58,6 +67,7 @@ impl EventRoutes {
         Self {
             by_subscription: StdMutex::new(HashMap::new()),
             by_task: StdMutex::new(HashMap::new()),
+            status_watchers: StdMutex::new(HashMap::new()),
         }
     }
 }
@@ -128,16 +138,27 @@ impl RpcTaskManager {
 fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<EventRoutes>) {
     match resp {
         ControlResponse::TaskEvent(push) => {
-            let sender_opt = events
+            let route_opt = events
                 .by_subscription
                 .lock()
                 .expect("by_subscription lock")
                 .get(&push.subscription_id)
                 .cloned();
-            if let Some(sender) = sender_opt {
+            if let Some(route) = route_opt {
                 match serde_json::from_slice::<SessionEvent>(&push.event_json) {
                     Ok(event) => {
-                        let _ = sender.send(event);
+                        if let SessionEvent::Status { status, .. } = &event {
+                            let watcher_opt = events
+                                .status_watchers
+                                .lock()
+                                .expect("status_watchers lock")
+                                .get(&route.task_id)
+                                .cloned();
+                            if let Some(watcher) = watcher_opt {
+                                let _ = watcher.send(*status);
+                            }
+                        }
+                        let _ = route.sender.send(event);
                     }
                     Err(err) => {
                         warn!(?err, "RpcTaskManager: failed to decode pushed SessionEvent");
@@ -167,6 +188,9 @@ fn route_response(resp: ControlResponse, pending: &Arc<Pending>, events: &Arc<Ev
                 ControlResponse::Pong(id) => *id,
                 ControlResponse::Error(e) => e.request_id,
                 ControlResponse::RegisterExternalSession(r) => r.request_id,
+                ControlResponse::PrepareSession(r) => r.request_id,
+                ControlResponse::CleanupArenaWorkspace(r) => r.request_id,
+                ControlResponse::LaunchCommands(r) => r.request_id,
                 ControlResponse::TaskEvent(_) => unreachable!(),
             };
             if let Some(tx) = pending.take(id) {
@@ -255,7 +279,7 @@ impl TaskManager for RpcTaskManager {
         let id = self.next_request_id.fetch_add(1, Ordering::SeqCst);
         let req = ControlRequest::SubscribeTaskEvents(SubscribeTaskEventsRequest {
             request_id: id,
-            task_id: task_id_owned.into_bytes(),
+            task_id: task_id_owned.clone().into_bytes(),
         });
 
         let pending = self.pending.clone();
@@ -264,6 +288,11 @@ impl TaskManager for RpcTaskManager {
 
         let (tx_resp, rx_resp) = oneshot::channel();
         pending.insert(id, tx_resp);
+
+        let route = SubscriptionRoute {
+            sender,
+            task_id: task_id_owned,
+        };
 
         tokio::spawn(async move {
             {
@@ -279,7 +308,7 @@ impl TaskManager for RpcTaskManager {
                         .by_subscription
                         .lock()
                         .expect("by_subscription lock")
-                        .insert(ack.subscription_id, sender);
+                        .insert(ack.subscription_id, route);
                 }
                 Ok(other) => {
                     warn!(
@@ -294,6 +323,18 @@ impl TaskManager for RpcTaskManager {
         });
 
         receiver
+    }
+
+    fn task_status_watcher(
+        &self,
+        task_id: &str,
+    ) -> Option<tokio::sync::watch::Receiver<TaskState>> {
+        let mut watchers = self.events.status_watchers.lock().expect("status_watchers lock");
+        let sender = watchers.entry(task_id.to_string()).or_insert_with(|| {
+            let (tx, _) = tokio::sync::watch::channel(TaskState::Running);
+            tx
+        });
+        Some(sender.subscribe())
     }
 
     async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
@@ -432,15 +473,58 @@ impl TaskManager for RpcTaskManager {
         "rpc (over daemon control socket)"
     }
 
-    fn launch_commands(
-        &self,
-        _params: &TaskLaunchParams,
-    ) -> Vec<ah_core::task_manager::TaskLaunchCommand> {
-        // TODO(M5/M6/M7): launch_commands is a debugging surface used by
-        // the TUI's "what would you launch?" inspector. Implementing it
-        // requires shipping rendered command lines back from the daemon;
-        // deferred to a later milestone.
-        Vec::new()
+    fn launch_commands(&self, params: &TaskLaunchParams) -> Vec<TaskLaunchCommand> {
+        let params_json = match serde_json::to_vec(params) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(
+                    ?err,
+                    "RpcTaskManager: encode TaskLaunchParams for launch_commands"
+                );
+                return Vec::new();
+            }
+        };
+        let id = self.alloc_request_id();
+        let req = ControlRequest::LaunchCommands(LaunchCommandsRequest {
+            request_id: id,
+            params_json,
+        });
+        let resp = match tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(self.send_and_await(req))
+        }) {
+            Ok(resp) => resp,
+            Err(err) => {
+                warn!(?err, "RpcTaskManager: launch_commands transport error");
+                return Vec::new();
+            }
+        };
+        match resp {
+            ControlResponse::LaunchCommands(r) => serde_json::from_slice::<Vec<TaskLaunchCommand>>(
+                &r.commands_json,
+            )
+            .unwrap_or_else(|err| {
+                warn!(
+                    ?err,
+                    "RpcTaskManager: decode launch commands response failed"
+                );
+                Vec::new()
+            }),
+            ControlResponse::Error(e) => {
+                warn!(
+                    kind = e.kind,
+                    message = %String::from_utf8_lossy(&e.message),
+                    "RpcTaskManager: launch_commands server error"
+                );
+                Vec::new()
+            }
+            other => {
+                warn!(
+                    ?other,
+                    "RpcTaskManager: unexpected reply to launch_commands"
+                );
+                Vec::new()
+            }
+        }
     }
 
     async fn register_external_session(
@@ -486,11 +570,54 @@ impl TaskManager for RpcTaskManager {
         }
     }
 
-    // prepare_session, task_status_watcher, and cleanup_arena_workspace
-    // fall back to trait defaults. prepare_session is intentionally
-    // stubbed in Pass A — Pass C is the natural place to wire it through
-    // the control socket once the TUI's task-launch flow needs it.
-    //
-    // TODO(M5/M6/M7): wire task_status_watcher and cleanup_arena_workspace
-    // through the control socket once the TUI consumers need them remotely.
+    async fn prepare_session(&self, params: TaskLaunchParams) -> Result<PreparedSession, String> {
+        let id = self.alloc_request_id();
+        let params_json =
+            serde_json::to_vec(&params).map_err(|e| format!("encode TaskLaunchParams: {e}"))?;
+        let resp = self
+            .send_and_await(ControlRequest::PrepareSession(PrepareSessionRequest {
+                request_id: id,
+                params_json,
+            }))
+            .await
+            .map_err(|e| format!("RpcTaskManager: transport error: {e}"))?;
+        match resp {
+            ControlResponse::PrepareSession(r) => {
+                serde_json::from_slice::<Result<PreparedSession, String>>(&r.result_json)
+                    .map_err(|e| format!("RpcTaskManager: decode PreparedSession result: {e}"))?
+            }
+            ControlResponse::Error(e) => Err(format!(
+                "RpcTaskManager: server error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            )),
+            other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
+        }
+    }
+
+    async fn cleanup_arena_workspace(&self, session_id: &str) -> Result<(), String> {
+        let id = self.alloc_request_id();
+        let resp = self
+            .send_and_await(ControlRequest::CleanupArenaWorkspace(
+                CleanupArenaWorkspaceRequest {
+                    request_id: id,
+                    session_id: session_id.as_bytes().to_vec(),
+                },
+            ))
+            .await
+            .map_err(|e| format!("RpcTaskManager: transport error: {e}"))?;
+        match resp {
+            ControlResponse::CleanupArenaWorkspace(r) => {
+                serde_json::from_slice::<Result<(), String>>(&r.result_json).map_err(|e| {
+                    format!("RpcTaskManager: decode cleanup_arena_workspace result: {e}")
+                })?
+            }
+            ControlResponse::Error(e) => Err(format!(
+                "RpcTaskManager: server error (kind={}): {}",
+                e.kind,
+                String::from_utf8_lossy(&e.message)
+            )),
+            other => Err(format!("RpcTaskManager: unexpected reply: {other:?}")),
+        }
+    }
 }

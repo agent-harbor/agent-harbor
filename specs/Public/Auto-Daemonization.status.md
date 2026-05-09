@@ -1126,13 +1126,21 @@ instead")` and removed the `multiplexer: AwMultiplexer<M>` field
       and now drive `launch_via_task_manager` against a headless
       `GenericLocalTaskManager`. `sanitize_tmux_window_name` tests
       moved into the `session_launcher` unit-test module.
-- [ ] N3c **`ah-tui` constructs `RpcTaskManager` for local mode.**
-      `crates/ah-cli/src/tui.rs:2589`'s call to
-      `create_local_task_manager_with_multiplexer` is replaced with
-      `ah_daemon::ensure_daemon_running(...)` followed by
-      `RpcTaskManager::connect(stream)`. The `Arc<dyn TaskManager>`
-      passed to the dashboard is transparent — the dashboard sees no
-      change.
+- [x] N3c **`ah-tui` constructs `RpcTaskManager` for local mode.**
+      Pass C landed: `crates/ah-cli/src/tui.rs`'s local-mode branch now
+      calls `ah_daemon::ensure_daemon_running(opts)` and wraps the
+      returned stream with `RpcTaskManager::connect(stream)`. The
+      `Arc<dyn TaskManager>` passed to the dashboard is the
+      `RpcTaskManager`; the dashboard renders and navigates as before
+      because every method the TUI invokes is covered by N3e. The
+      `set_mcp_config_path` configured by `Settings` is forwarded to
+      the daemon over the same RPC connection. The remote-mode path
+      (`GenericRestTaskManager` over REST) is unchanged. Pass D
+      rewires the actual launch button onto a locally-constructed
+      `SessionLauncher`; for Pass C the dashboard renders correctly
+      and the launch button is allowed to surface a "launch_task
+      moved" failure (this is what the headless `LocalTaskManager`
+      returns by design after Pass B).
 - [ ] N3d **TUI task-launch flow.** Pane creation is always local
       (the multiplexer is the user's local tmux/zellij/screen). What
       runs in the pane differs by mode:
@@ -1173,14 +1181,34 @@ instead")` and removed the `multiplexer: AwMultiplexer<M>` field
       happen there. The local daemon's role in remote mode is
       byte-tunnel + control-plane proxy.
 
-- [ ] N3e **`RpcTaskManager` covers what the TUI actually calls.**
-      Audit the TUI's `Arc<dyn TaskManager>` usage and ensure every
-      method the TUI invokes is implemented end-to-end in
-      `RpcTaskManager` (M4 stubbed several with `Unimplemented`).
-      `task_status_watcher`, the arena-mode helpers, and any
-      session-event subscription that the dashboard relies on must
-      work over RPC. Wire format additions live in
-      `control_plane_wire.rs`.
+- [x] N3e **`RpcTaskManager` covers what the TUI actually calls.**
+      Pass C landed: the TUI's `Arc<dyn TaskManager>` callsites
+      (`launch_task`, `prepare_session`, `register_external_session`,
+      `task_events_receiver`, `task_status_watcher`,
+      `get_initial_tasks`, `save_draft_task`, `stop_task`,
+      `clear_task`, `cleanup_arena_workspace`, `set_mcp_config_path`,
+      `description`, `launch_commands`) are all covered end-to-end in
+      `RpcTaskManager`. Three new request/response pairs landed in
+      `crates/ah-core/src/control_plane_wire.rs` —
+      `PrepareSession{Request,Response}`,
+      `CleanupArenaWorkspace{Request,Response}`, and
+      `LaunchCommands{Request,Response}` — each with a round-trip test
+      and server-side dispatch in `crates/ah-daemon/src/rpc/server.rs`.
+      `task_status_watcher` is synthesized client-side: the
+      `RpcTaskManager` maintains a `tokio::sync::watch::Sender` per
+      task id that's updated whenever an inbound `SessionEvent::Status`
+      arrives on a subscription, mirroring the
+      `GenericLocalTaskManager` semantics. `description()` is the
+      hardcoded `"rpc (over daemon control socket)"` string.
+      `launch_commands` is a sync trait method that dispatches the
+      RPC via `tokio::task::block_in_place` +
+      `Handle::current().block_on`, matching the existing pattern for
+      sync trait calls in async TUI context. Integration tests in
+      `crates/ah-cli/tests/daemon_rpc.rs` drive each newly-RPC'd
+      method end-to-end against an in-process daemon and assert
+      correctness, not just wire-format round-trips. `TaskLaunchCommand`
+      gained `Serialize`/`Deserialize` so it ferries through the
+      JSON-in-SSZ envelope.
 - [ ] N3f **Daemon binary no longer links multiplexer code.** A
       build-time check (`cargo tree -p ah-daemon | grep -i tmux`
       etc., or — more robustly — a `compile_error!`-gated module

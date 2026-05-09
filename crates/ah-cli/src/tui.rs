@@ -2586,26 +2586,44 @@ controlling TTY is available for tmux.",
                 }
             };
 
-            #[allow(clippy::disallowed_methods)]
-            let task_manager = ah_tui_multiplexer::create_local_task_manager_with_multiplexer(
-                ah_tui_multiplexer::TaskManagerConfig {
-                    recording_disabled,
-                    config_file: None, // Use default configuration
-                    mcp_config_path,
-                    tui_user_shell: tui_config.editor.clone(),
-                    snapshot_provider: None,
-                },
-                multiplexer_preference,
-            )
-            .await
-            .unwrap_or_else(|e| {
-                // Handle multi-line error messages properly by printing each line
-                eprintln!("Failed to create local task manager:");
-                for line in e.split('\n') {
-                    eprintln!("  {}", line);
-                }
-                std::process::exit(1);
-            });
+            let _ = recording_disabled;
+            let _ = multiplexer_preference;
+
+            let pid_file_path = ah_daemon::paths::default_pid_file_path();
+            let control_sock_path = ah_daemon::paths::default_control_socket_path();
+            let exe =
+                std::env::current_exe().context("locating current executable for daemon spawn")?;
+            let log_file = ah_logging::get_standard_log_path_for_component("daemon");
+            if let Some(parent) = log_file.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let spawn_args: Vec<std::ffi::OsString> = vec![
+                exe.into(),
+                "--log-file".into(),
+                log_file.into(),
+                "daemon".into(),
+                "serve".into(),
+                "--daemon-child".into(),
+            ];
+            let spawn_env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+                std::env::vars_os().collect();
+            let opts = ah_daemon::client::EnsureDaemonOptions {
+                pid_file_path,
+                control_sock_path,
+                spawn_args,
+                spawn_env,
+                overall_timeout: std::time::Duration::from_secs(10),
+            };
+            let stream = ah_daemon::ensure_daemon_running(opts)
+                .await
+                .context("ensuring unified daemon is running")?;
+            let rpc = ah_daemon::rpc::client::RpcTaskManager::connect(stream)
+                .await
+                .context("connecting RpcTaskManager to daemon control socket")?;
+            let task_manager: Arc<dyn ah_core::TaskManager> = rpc;
+            if mcp_config_path.is_some() {
+                task_manager.set_mcp_config_path(mcp_config_path);
+            }
 
             // Create local enumerators for local mode. This wires local provider discovery
             // into dashboard startup so scan_paths/scan_on_startup are honored.

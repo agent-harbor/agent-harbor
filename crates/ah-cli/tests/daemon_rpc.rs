@@ -26,14 +26,14 @@ use ah_core::control_plane_wire::{
 };
 use ah_core::local_task_manager::GenericLocalTaskManager;
 use ah_core::task_manager::{
-    SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchParams, TaskLaunchResult, TaskManager,
-    TaskStopResult,
+    PreparedSession, SaveDraftResult, SessionEvent, StartingPoint, TaskLaunchCommand,
+    TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
 };
 use ah_core::{AgentExecutionConfig, WorkingCopyMode};
 use ah_daemon::rpc::client::RpcTaskManager;
 use ah_daemon::rpc::server::serve_control_socket;
 use ah_domain_types::{
-    AgentChoice, AgentSoftware, AgentSoftwareBuild, SplitMode, TaskExecution, TaskInfo,
+    AgentChoice, AgentSoftware, AgentSoftwareBuild, SplitMode, TaskExecution, TaskInfo, TaskState,
 };
 use async_trait::async_trait;
 use tokio::net::{UnixListener, UnixStream};
@@ -342,10 +342,9 @@ async fn register_external_session_round_trip_through_rpc() {
 
 /// D2: a server-emitted `Unimplemented` error frame decodes cleanly through
 /// the wire format without panicking. The current `RpcTaskManager` does not
-/// surface unimplemented errors to its clients (M4 implements every RPC
-/// method on the wire), so we exercise the decoder via a manually-injected
-/// frame. M5+ will surface real `Unimplemented` replies for `task_status_watcher`
-/// and `cleanup_arena_workspace` once those gain RPC variants.
+/// surface unimplemented errors to its clients (M4 + M13c Pass C cover the
+/// full TUI surface on the wire), so we exercise the decoder via a manually-
+/// injected frame.
 #[tokio::test]
 async fn unimplemented_error_decodes_without_panic() {
     use tokio::io::duplex;
@@ -377,4 +376,281 @@ async fn unimplemented_error_decodes_without_panic() {
         request_id: 0,
         result_json: b"{}".to_vec(),
     });
+}
+
+/// M13c N3e: `prepare_session` round-trips through the RPC and reaches the
+/// daemon-hosted `LocalTaskManager`. The headless `LocalTaskManager` returns
+/// a `PreparedSession` with the requested session id and a non-empty argv.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn prepare_session_round_trip_through_rpc() {
+    let tm = GenericLocalTaskManager::new(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+    )
+    .await
+    .expect("create LocalTaskManager");
+    let tm = Arc::new(tm);
+
+    let harness = spawn_server(tm.clone()).await;
+    let client = connect_client(&harness).await;
+
+    let cwd = std::env::current_dir().expect("cwd");
+    let params = TaskLaunchParams::builder()
+        .starting_point(StartingPoint::RepositoryBranch {
+            repository: cwd.to_string_lossy().to_string(),
+            branch: "main".to_string(),
+        })
+        .working_copy_mode(WorkingCopyMode::InPlace)
+        .description("daemon rpc prepare_session test".to_string())
+        .agents(vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Codex,
+                version: "latest".to_string(),
+            },
+            model: "gpt-test".to_string(),
+            count: 1,
+            settings: std::collections::HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+        }])
+        .agent_type(AgentSoftware::Codex)
+        .split_mode(SplitMode::None)
+        .focus(false)
+        .record(true)
+        .task_id("rpc-prepare-test".to_string())
+        .build()
+        .expect("build prepare-session params");
+
+    let prepared: PreparedSession = timeout(
+        Duration::from_secs(10),
+        client.prepare_session(params.clone()),
+    )
+    .await
+    .expect("prepare_session timed out")
+    .expect("prepare_session must succeed against headless LocalTaskManager");
+
+    assert_eq!(
+        prepared.session_id, "rpc-prepare-test",
+        "session id must match the one we requested"
+    );
+    assert!(
+        !prepared.agent_argv.is_empty(),
+        "agent_argv must be non-empty for a real agent invocation"
+    );
+    assert!(
+        !prepared.recorder_socket_path.as_os_str().is_empty(),
+        "recorder_socket_path must be set"
+    );
+
+    // Agent argv carries --task-manager-socket pointing at the recorder
+    // socket the prepared session reports.
+    let argv_strs: Vec<String> =
+        prepared.agent_argv.iter().map(|s| s.to_string_lossy().to_string()).collect();
+    let task_socket_str = prepared.recorder_socket_path.to_string_lossy().to_string();
+    assert!(
+        argv_strs.iter().any(|a| a.contains(&task_socket_str)),
+        "agent argv must reference the recorder socket: argv={argv_strs:?}, socket={task_socket_str}"
+    );
+}
+
+/// M13c N3e: `launch_commands` round-trips through the RPC and returns the
+/// rendered command lines computed by the daemon-hosted `LocalTaskManager`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn launch_commands_round_trip_through_rpc() {
+    let tm = GenericLocalTaskManager::new(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+    )
+    .await
+    .expect("create LocalTaskManager");
+    let tm = Arc::new(tm);
+
+    let harness = spawn_server(tm.clone()).await;
+    let client = connect_client(&harness).await;
+
+    let cwd = std::env::current_dir().expect("cwd");
+    let params = build_launch_params("rpc-launch-cmds", &cwd.to_string_lossy(), "main");
+
+    let direct: Vec<TaskLaunchCommand> = tm.launch_commands(&params);
+    assert!(
+        !direct.is_empty(),
+        "GenericLocalTaskManager must produce at least one launch command for the test params"
+    );
+
+    let via_rpc: Vec<TaskLaunchCommand> = tokio::task::spawn_blocking({
+        let client = client.clone();
+        let params = params.clone();
+        move || client.launch_commands(&params)
+    })
+    .await
+    .expect("blocking task panicked");
+
+    assert_eq!(
+        via_rpc, direct,
+        "RPC launch_commands must match the direct LocalTaskManager output"
+    );
+}
+
+/// M13c N3e: `cleanup_arena_workspace` round-trips through the RPC. The
+/// default headless `LocalTaskManager` has no arena state for an unknown
+/// session id, but the call must reach it and return successfully.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn cleanup_arena_workspace_round_trip_through_rpc() {
+    let tm = GenericLocalTaskManager::new(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+    )
+    .await
+    .expect("create LocalTaskManager");
+    let tm = Arc::new(tm);
+
+    let harness = spawn_server(tm.clone()).await;
+    let client = connect_client(&harness).await;
+
+    timeout(
+        Duration::from_secs(5),
+        client.cleanup_arena_workspace("nonexistent-session"),
+    )
+    .await
+    .expect("cleanup_arena_workspace timed out")
+    .expect("cleanup_arena_workspace must reach the daemon and return Ok for unknown session");
+}
+
+/// M13c N3e: `task_status_watcher` returns a `watch::Receiver` that observes
+/// `SessionEvent::Status` events delivered through the inbound subscription
+/// stream — proving the client maintains a local watch channel that mirrors
+/// the daemon-hosted task state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn task_status_watcher_synthesizes_from_status_events() {
+    struct ChannelTaskManager {
+        senders: StdMutex<std::collections::HashMap<String, broadcast::Sender<SessionEvent>>>,
+    }
+
+    impl ChannelTaskManager {
+        fn new() -> Self {
+            Self {
+                senders: StdMutex::new(std::collections::HashMap::new()),
+            }
+        }
+        fn sender_for(&self, task_id: &str) -> broadcast::Sender<SessionEvent> {
+            let mut guard = self.senders.lock().unwrap();
+            guard
+                .entry(task_id.to_string())
+                .or_insert_with(|| broadcast::channel(64).0)
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl TaskManager for ChannelTaskManager {
+        fn set_mcp_config_path(&self, _: Option<String>) {}
+        async fn launch_task(&self, _: TaskLaunchParams) -> TaskLaunchResult {
+            TaskLaunchResult::Success {
+                session_ids: vec!["watcher-test".to_string()],
+                working_dirs: vec![std::env::current_dir().unwrap_or_default()],
+            }
+        }
+        fn task_events_receiver(&self, task_id: &str) -> broadcast::Receiver<SessionEvent> {
+            self.sender_for(task_id).subscribe()
+        }
+        async fn get_initial_tasks(&self) -> (Vec<TaskInfo>, Vec<TaskExecution>) {
+            (Vec::new(), Vec::new())
+        }
+        async fn save_draft_task(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[AgentChoice],
+        ) -> SaveDraftResult {
+            SaveDraftResult::Success
+        }
+        async fn stop_task(&self, _: &str) -> TaskStopResult {
+            TaskStopResult::Success
+        }
+        fn description(&self) -> &str {
+            "test channel task manager"
+        }
+    }
+
+    let tm = Arc::new(ChannelTaskManager::new());
+    let harness = spawn_server(tm.clone()).await;
+    let client = connect_client(&harness).await;
+
+    // Subscribe via the RPC client so the inbound TaskEvent stream is wired up,
+    // and obtain a watch receiver. The watcher's initial value defaults to
+    // Running (consistent with LocalTaskManager).
+    let _events_rx = client.task_events_receiver("watcher-test");
+    let mut status_rx = client
+        .task_status_watcher("watcher-test")
+        .expect("task_status_watcher must return Some over RPC");
+    assert_eq!(*status_rx.borrow_and_update(), TaskState::Running);
+
+    // Wait for the server-side broadcast::Sender to have at least one receiver
+    // (the RPC server's forwarder).
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let n = tm.sender_for("watcher-test").receiver_count();
+        if n >= 1 {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!("timed out waiting for RPC subscription to attach (receiver_count={n})");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // Publish a Status event with a non-default state.
+    let event = SessionEvent::Status {
+        status: TaskState::Completed,
+        ts: chrono::Utc::now(),
+    };
+    let _ = tm.sender_for("watcher-test").send(event);
+
+    // The watch channel must reflect the new status.
+    timeout(Duration::from_secs(2), status_rx.changed())
+        .await
+        .expect("status watcher did not observe the Status event in time")
+        .expect("status watcher closed unexpectedly");
+    assert_eq!(*status_rx.borrow(), TaskState::Completed);
+}
+
+/// M13c N3e: `description()` is a sync trait method that the RPC client
+/// answers locally (no round-trip).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn description_is_static_string() {
+    let tm = GenericLocalTaskManager::new(
+        AgentExecutionConfig {
+            config_file: None,
+            mcp_config_path: None,
+            recording_disabled: false,
+        },
+        None,
+    )
+    .await
+    .expect("create LocalTaskManager");
+    let tm = Arc::new(tm);
+
+    let harness = spawn_server(tm.clone()).await;
+    let client = connect_client(&harness).await;
+
+    assert_eq!(client.description(), "rpc (over daemon control socket)");
 }

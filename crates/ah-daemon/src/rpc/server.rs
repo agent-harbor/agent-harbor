@@ -7,12 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
-    ClearTaskResponse, ControlRequest, ControlResponse, GetInitialTasksResponse,
-    LaunchTaskResponse, RegisterExternalSessionResponse, SaveDraftResponse,
-    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse, TaskEventPush,
+    CleanupArenaWorkspaceResponse, ClearTaskResponse, ControlRequest, ControlResponse,
+    GetInitialTasksResponse, LaunchCommandsResponse, LaunchTaskResponse, PrepareSessionResponse,
+    RegisterExternalSessionResponse, SaveDraftResponse, SetMcpConfigPathResponse, StopTaskResponse,
+    SubscribeAckResponse, TaskEventPush,
 };
 use ah_core::task_manager::{
-    SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager, TaskStopResult,
+    PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
+    TaskStopResult,
 };
 use ah_domain_types::AgentChoice;
 use anyhow::Result;
@@ -336,6 +338,104 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                 ControlResponse::RegisterExternalSession(RegisterExternalSessionResponse {
                     request_id: id,
                     error: error_bytes,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::PrepareSession(r) => {
+            let id = r.request_id;
+            let params: TaskLaunchParams = match serde_json::from_slice(&r.params_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode TaskLaunchParams: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let result: Result<PreparedSession, String> = tm.prepare_session(params).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode PreparedSession result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::PrepareSession(PrepareSessionResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::CleanupArenaWorkspace(r) => {
+            let id = r.request_id;
+            let session_id = String::from_utf8_lossy(&r.session_id).to_string();
+            let result: Result<(), String> = tm.cleanup_arena_workspace(&session_id).await;
+            let result_json = match serde_json::to_vec(&result) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(
+                            id,
+                            &format!("encode cleanup_arena_workspace result: {e}"),
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::CleanupArenaWorkspace(CleanupArenaWorkspaceResponse {
+                    request_id: id,
+                    result_json,
+                }),
+            )
+            .await;
+        }
+        ControlRequest::LaunchCommands(r) => {
+            let id = r.request_id;
+            let params: TaskLaunchParams = match serde_json::from_slice(&r.params_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::decode_error(id, &format!("decode TaskLaunchParams: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            let commands = tm.launch_commands(&params);
+            let commands_json = match serde_json::to_vec(&commands) {
+                Ok(v) => v,
+                Err(e) => {
+                    send(
+                        &writer,
+                        ControlResponse::internal(id, &format!("encode launch commands: {e}")),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            send(
+                &writer,
+                ControlResponse::LaunchCommands(LaunchCommandsResponse {
+                    request_id: id,
+                    commands_json,
                 }),
             )
             .await;
