@@ -16,19 +16,27 @@ Workflow rules (per the conversation that produced this plan):
   own commit before the next fix begins.
 
 **Note on "`just check` and `just test-rust` pass" gates** (A5, B8, C6, D5,
-E5, F4, G4, H5, I4, J4, K3, etc.): in practice, every milestone's review
-agent ran `cargo clippy --all-targets -- -D warnings` against the affected
-crates and the relevant `just test-rust-package <pkg>` suites, but
-deliberately did **not** run the full `just test-rust` suite — the M2
-review established that ~9 pre-existing failures unrelated to daemon work
-exist in the tree (agentfs-interpose, codex/goose/opencode launchers,
-snapshot-indicator tests, recording-replay) and would otherwise be re-
-litigated each milestone. These boxes are ticked when the milestone's
-review confirmed clippy-clean + relevant package suites green + no new
-failures attributable to that milestone. The full-suite gate as written
-("`just test-rust` passes") is technically not satisfied as long as those
-pre-existing failures sit in the tree; the spirit of the gate (no daemon-
-work regressions) is satisfied.
+E5, F4, G4, H5, I4, J4, K3, etc.):
+
+Through M11/M13a these were ticked under a "no daemon-work regressions"
+interpretation: review agents ran `cargo clippy` and the relevant
+`just test-rust-package <pkg>` suites, but deliberately skipped the full
+`just test-rust` suite because ~9 pre-existing failures in unrelated
+areas (`agentfs-interpose`, `codex/goose/opencode` launchers,
+`snapshot_indicator_*`, `recording_replay`, `verify_docs_links`,
+`*_parity_test`, `dashboard_integration_tests`,
+`remote_smoke_tests::manual_remote_smoke_rest`, etc.) sat in the tree.
+
+**Policy change (2026-05-03):** the user has tightened the gate. The
+final state when M-milestone work is "complete" is **the full
+`just test-rust` suite passing cleanly** — no `#[ignore]`, no
+`#[should_panic]` masking real failures, no `if available { test } else
+{ skip }` graceful-skip patterns, no weakened assertions. Pre-existing
+failures must be diagnosed and fixed properly, not waved through. This
+work is captured in the new **M14** milestone below; until M14 lands,
+A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 are **not** truly satisfied. The
+existing `[x]` ticks represent the "no daemon-work regressions"
+interpretation only and forward-reference M14 for the strict gate.
 
 ### Milestones
 
@@ -1278,3 +1286,109 @@ What's in scope:
   of state-based diffs aren't worth the protocol complexity.
 - Tab-completion prediction. Mosh doesn't really do this either;
   it's left to the remote shell.
+
+#### M14 — Final `just test-rust` gate (full suite passes, no escape hatches)
+
+**Status (2026-05-03):** newly added per user directive. M14 runs
+**after every other milestone** (M13b–M13f and M12a–M12h, as far as
+those are taken). Its job is to make `just test-rust` pass cleanly
+on a clean checkout, with the strict anti-pattern rules below.
+
+**Hard rules (no exceptions):**
+
+- No `#[ignore]` on tests that previously ran. If a test currently
+  needs an environment setup (binary present, network, FS feature),
+  M14 wires that setup into the test harness so the test runs for
+  real on every invocation.
+- No `#[should_panic]` masking unintended panics. `should_panic`
+  is acceptable only when the test is asserting a specific panic
+  message and the panic is the documented behavior.
+- No `if cfg!(...) || skip!()` / `if Path::new("/bin/foo").exists()
+{ ... } else { return Ok(()); }` graceful-skip patterns. Tests
+  must execute and assert.
+- No weakened assertions: `assert!(maybe_truthy)` becomes a real
+  predicate; `assert_eq!(count, ?)` becomes the right number;
+  range-only checks like "rate ∈ [0, ∞)" must become tight bounds.
+- No `cfg!(target_os = ...)`-gated test bodies that silently no-op
+  on other platforms, unless the platform genuinely cannot host
+  the underlying API (in which case the test is split into
+  platform-specific test files, not gated bodies).
+- Real flakes get root-cause fixes, not retry loops. Timing flakes
+  are fixed by removing the race; resource-bind flakes by
+  per-test isolation.
+
+**Acceptance criteria:**
+
+- [ ] O1 `just test-rust` exits 0 on a clean checkout
+      (`git clean -fdx` then build) on Linux x86_64.
+- [ ] O2 No `#[ignore]` attribute introduced or remaining on any
+      test in `crates/` or `tests/` that previously ran.
+      `grep -rn "#\[ignore\]" crates/ tests/` must return only
+      tests that were already explicitly `#[ignore]` before this
+      branch's work — and even those need a written justification
+      in the status doc.
+- [ ] O3 No graceful-skip patterns: `grep -rn 'if .*\.exists().*\{[^}]*return Ok'`
+      and similar in test files yield zero new occurrences vs.
+      the pre-M14 baseline; existing ones are either fixed or
+      explicitly justified.
+- [ ] O4 Each previously-failing test gets a one-line entry in
+      this checklist with its real fix described:
+
+      - [ ] O4.1 `acp_models_merge::access_point_merges_models_with_prefixes`
+            — timing/leaked-handle race fixed at root cause; test
+            passes 5/5 in parallel mode.
+      - [ ] O4.2 `daemon_recording::pid_file_carries_task_manager_sock`
+            — same parallel-load race; isolated per-test paths +
+            no shared listener state.
+      - [ ] O4.3 `agentfs_fuse_provider_matrix_linux` — FUSE/
+            agentfs-interpose env wired into the test harness;
+            test runs the real FUSE provider matrix.
+      - [ ] O4.4 `test_concurrent_fd_ops::case_1_interpose`,
+            `test_symlink_parent_traversal_ops::case_1_interpose`
+            — agentfs-interpose env auto-set up; tests run
+            real interpose behavior.
+      - [ ] O4.5 `test_codex_basic_launcher`,
+            `test_init_files_visible_in_sandbox` — required
+            agent binaries (codex/goose/opencode) installed
+            into the test harness via Nix or a fixture script;
+            launchers run real commands.
+      - [ ] O4.6 `snapshot_indicator_claude_code`,
+            `snapshot_indicator_gutter_line_correspondence` —
+            TUI snapshot tests fixed; whatever the snapshot
+            drifted on is reconciled or the test is rewritten
+            to be deterministic.
+      - [ ] O4.7 `test_recording_replay_pipeline` — recording
+            replay end-to-end test passes against the
+            daemon-mediated flow.
+      - [ ] O4.8 `verify_docs_links` — docs link-checker passes;
+            broken links in docs/ either fixed or the link
+            target updated.
+      - [ ] O4.9 `*_parity_test` (mock-agent help-output drift)
+            — parity baseline regenerated and the source-of-truth
+            mechanism documented so it doesn't drift again.
+      - [ ] O4.10 `dashboard_integration_tests` (12 tests) —
+            `mock-tui-dashboard` binary added as a build-time
+            test dep so it is always present when the integration
+            tests run.
+      - [ ] O4.11 `remote_smoke_tests::manual_remote_smoke_rest`
+            — harness fixtures (`manual-test-remote.py` and
+            related) brought in-tree or replaced with an
+            in-process mock so the test runs unconditionally.
+
+      Each O4.x entry is ticked when the corresponding test passes
+      reliably AND the fix is a real fix (no skips, no ignores).
+
+- [ ] O5 After M14: re-tick A5/B8/C6/D5/E5/F4/G4/H5/I4/J4/K3 to
+      represent the strict gate (full suite passing) and remove
+      the §_Note on suite gates_ caveat about deferred failures.
+
+- [ ] O6 No new `#[cfg(skip_in_ci)]` / `cfg(test_env)` gates that
+      let CI skip work locally fails; the test must run on every
+      invocation.
+
+**Workflow:** M14 is the only milestone allowed to touch tests it
+didn't author, since by definition it's resolving pre-existing
+failures. Each O4.x entry should be its own commit (per the
+"one commit per fix" rule), with a review agent verifying the fix
+is real (not an `#[ignore]` reframed as a `#[cfg(slow)]`, etc.) and
+that the test now exercises the documented behavior.
