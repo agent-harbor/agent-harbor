@@ -26,7 +26,18 @@
 
 use agent_client_protocol::{self as acp, Agent};
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
+/// Assert that the binaries required by the ACP harness tests are available.
+/// `llm-api-proxy` and `mock-agent` are built unconditionally by the workspace
+/// (`CARGO_BUILD_RUST_TEST_BINARIES`); `opencode-local` is provided by the
+/// project's Nix dev-shell. Per M14 strict-test rules we assert (rather than
+/// skip) when any required binary is missing.
+fn assert_required_binaries() {
+    assert!(
+        which::which("opencode-local").is_ok(),
+        "opencode-local must be on PATH (provided by the Nix dev-shell). \
+         Enter the dev-shell with `nix develop` or `direnv allow` before running tests."
+    );
+}
 use serial_test::serial;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -71,9 +82,7 @@ async fn test_acp_harness_simple_text() -> Result<()> {
     init_logging();
     info!("Test: test_acp_harness_simple_text");
 
-    // Check if binaries are available
-    skip_if_binary_unavailable!("llm-api-proxy", "ACP harness tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "ACP harness tests require opencode-local");
+    assert_required_binaries();
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("simple_text.yaml");
@@ -261,9 +270,7 @@ async fn test_acp_harness_tool_call() -> Result<()> {
     init_logging();
     info!("Test: test_acp_harness_tool_call");
 
-    // Check if binaries are available
-    skip_if_binary_unavailable!("llm-api-proxy", "ACP harness tests require llm-api-proxy");
-    skip_if_binary_unavailable!("opencode-local", "ACP harness tests require opencode-local");
+    assert_required_binaries();
 
     // Get scenario file
     let scenario_file = scenarios_dir().join("e2e").join("tool_read_file.yaml");
@@ -655,17 +662,11 @@ mod bridge_mode_tests {
     async fn test_bridge_mode_spawn_with_mock_agent() -> anyhow::Result<()> {
         init_logging();
 
-        // Skip gracefully if required binaries are not available (cross-platform compat)
-        ci_skip_tracker::skip_if_binary_unavailable!(
-            "ah",
-            "Bridge mode tests require the 'ah' CLI binary"
-        );
-        ci_skip_tracker::skip_if_binary_unavailable!(
-            "mock-agent",
-            "Bridge mode tests require mock-agent"
-        );
-
-        // Fail-fast if prerequisites not met
+        // `ah` and `mock-agent` are built unconditionally by the workspace
+        // test pipeline (`CARGO_BUILD_RUST_TEST_BINARIES`); the prerequisite
+        // helpers below resolve them through the workspace target tree, so
+        // PATH lookups are not relied on. Per M14 strict-test rules,
+        // missing binaries are now asserted rather than gracefully skipped.
         verify_ah_acp_available()?;
         verify_test_prerequisites(&[AgentType::MockAgent])?;
 
