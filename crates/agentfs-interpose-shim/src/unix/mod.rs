@@ -2507,8 +2507,12 @@ mod interpose {
 
     /// Receive a response message along with a file descriptor via SCM_RIGHTS.
     /// Returns the message buffer and the received fd (-1 if no fd was passed).
-    fn receive_fd_response(stream: &UnixStream) -> Result<(Vec<u8>, RawFd), String> {
+    fn receive_fd_response(
+        stream: &UnixStream,
+        timeout: Duration,
+    ) -> Result<(Vec<u8>, RawFd), String> {
         use std::os::unix::io::AsRawFd;
+        use std::time::Instant;
 
         // First, read the message length (4 bytes) and then the message
         // We use recvmsg to get both the data and the ancillary fd
@@ -2533,13 +2537,48 @@ mod interpose {
         msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = cmsg_buf.len() as _;
 
-        let bytes_received = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, 0) };
-        if bytes_received < 0 {
-            return Err(format!(
-                "recvmsg failed: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
+        let fd = stream.as_raw_fd();
+        let deadline = Instant::now() + timeout;
+        let bytes_received = loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err("recvmsg timed out waiting for fd response".to_string());
+            }
+
+            let remaining_ms = (deadline - now).as_millis() as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let poll_result = unsafe { libc::poll(&mut pfd, 1, remaining_ms) };
+            if poll_result < 0 {
+                return Err(format!(
+                    "poll before recvmsg failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if poll_result == 0 {
+                return Err("recvmsg timed out waiting for fd response".to_string());
+            }
+
+            let received = unsafe { libc::recvmsg(fd, &mut msg, 0) };
+            if received >= 0 {
+                break received;
+            }
+
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(errno)
+                    if errno == libc::EINTR
+                        || errno == libc::EAGAIN
+                        || errno == libc::EWOULDBLOCK =>
+                {
+                    continue;
+                }
+                _ => return Err(format!("recvmsg failed: {error}")),
+            }
+        };
 
         if bytes_received < 4 {
             return Err(format!(
@@ -2623,20 +2662,25 @@ mod interpose {
         let ssz_bytes = encode_ssz(&request);
         let ssz_len = ssz_bytes.len() as u32;
 
-        // Send request with explicit flush to ensure data reaches daemon
-        {
-            let mut stream_guard = stream_arc.lock().unwrap();
-            stream_guard
-                .write_all(&ssz_len.to_le_bytes())
-                .and_then(|_| stream_guard.write_all(&ssz_bytes))
-                .and_then(|_| stream_guard.flush())
-                .map_err(|e| format!("send fd_open request: {e}"))?;
-        }
-
-        // Receive response with fd via SCM_RIGHTS using recvmsg
+        // Hold the stream lock for the entire request-response cycle. Releasing
+        // it between the fd_open write and SCM_RIGHTS recvmsg lets another hook
+        // request interleave on the same socket and consume the wrong response.
+        //
+        // Send request with explicit flush to ensure data reaches daemon.
         let (msg_buf, received_fd) = {
-            let stream_guard = stream_arc.lock().unwrap();
-            receive_fd_response(&stream_guard)?
+            let mut stream_guard = stream_arc.lock().unwrap();
+            write_all_with_timeout(
+                &mut stream_guard,
+                &ssz_len.to_le_bytes(),
+                Duration::from_millis(500),
+            )
+            .and_then(|_| {
+                write_all_with_timeout(&mut stream_guard, &ssz_bytes, Duration::from_millis(1000))
+            })
+            .and_then(|_| stream_guard.flush())
+            .map_err(|e| format!("send fd_open request: {e}"))?;
+
+            receive_fd_response(&stream_guard, Duration::from_millis(1000))?
         };
 
         // Decode the response
