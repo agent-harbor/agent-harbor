@@ -49,24 +49,31 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "test(/terminal_executor::tests::/)",
     "test(/terminal_interceptor::tests::/)",
     AH_AGENTS_SANDBOX_TERMINAL_TESTS_FILTER,
-    "package(launcher-commands-e2e)",
     "package(mock-agent) & binary(acp_integration)",
     "package(acp-client-runs-scenario)",
     "binary(/native_tui/)",
+    "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
+    "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
+];
+
+// Filter fragments that must live in the `acp-spawn-heavy` group: tests that
+// fork LLM proxy + agent subprocess pipelines but do not allocate host PTYs.
+// The group caps concurrent forks without serializing the whole family.
+const ACP_SPAWN_HEAVY_FILTER_FRAGMENTS: &[&str] = &[
+    "package(launcher-commands-e2e)",
+    "package(acp-client-runs-scenario)",
     "binary(/sandboxed_matrix/)",
-    "agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
+    "binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)",
     "test(/^matrix_/)",
     "test(/via_local_harness/)",
     "test(/local_task_harness/)",
     "test(/_combined_/)",
-    "test(/native_tui/)",
     "test(/e2e_acp_/)",
     "test(/e2e_session_file_/)",
     "test(/e2e_mock_agent_session_/)",
     "test(/e2e_expected_events_/)",
     "test(/e2e_proxy_chain_expected_events_/)",
     "package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
-    "package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)",
 ];
 
 const ACCESS_POINT_MASKING_FRAGMENTS: &[&str] = &[
@@ -85,6 +92,14 @@ const ACCESS_POINT_MASKING_FRAGMENTS: &[&str] = &[
     "binary(/sandboxed_matrix/)",
 ];
 
+// Source-level markers that indicate a test allocates real host PTY devices or
+// drives a terminal multiplexer. Tests matching any of these need to live in
+// the `pty-terminal-sessions` group.
+//
+// Notably absent: `recordings_dir: Some(`. Configuring a recordings directory
+// only sets up file-based session capture and does not, on its own, require
+// PTY isolation — many spawn-heavy tests pass that field while running on
+// plain stdio pipes.
 const PTY_SOURCE_MARKERS: &[&str] = &[
     "TestedTerminalProgram::new(",
     "expectrl::session::Session",
@@ -98,7 +113,6 @@ const PTY_SOURCE_MARKERS: &[&str] = &[
     "PassthroughRecorder::from_pty_master(",
     "NativeTuiHarnessBuilder",
     ".arg(\"--passthrough\")",
-    "recordings_dir: Some(",
 ];
 
 const TERMINAL_EXECUTOR_CREATE_TERMINAL_MARKERS: &[&str] =
@@ -274,38 +288,10 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(acp-client-runs-scenario)", "binary(/native_tui/)"],
     },
     CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/agent_session_capture_matrix.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "agent_session_capture_matrix|cross_client_resume|event_capture",
-        ],
-    },
-    CoveredPtySource {
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/matrix_harness_parity.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/cross_client_resume.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "agent_session_capture_matrix|cross_client_resume|event_capture",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/interrupted_subagent_resume.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/sandboxed_matrix_fs_isolation.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "binary(/sandboxed_matrix/)",
+            "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
         ],
     },
     CoveredPtySource {
@@ -324,63 +310,7 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "tests/e2e-tests/acp-client-runs-scenario/tests/opencode_native_tui.rs",
         filter_fragments: &[
             "package(acp-client-runs-scenario)",
-            "interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/resume_from_ahr_matrix.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_file_ahr_agreement.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_recording_e2e.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/e2e-tests/acp-client-runs-scenario/tests/session_resume_from_ahr.rs",
-        filter_fragments: &[
-            "package(acp-client-runs-scenario)",
-            "session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/unified-e2e/tests/recording_replay_e2e.rs",
-        filter_fragments: &[
-            "package(unified-e2e)",
-            "binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/unified-e2e/tests/full_e2e.rs",
-        filter_fragments: &[
-            "package(unified-e2e)",
-            "binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
-        ],
-    },
-    CoveredPtySource {
-        path: "tests/unified-e2e/tests/ultimate_e2e.rs",
-        filter_fragments: &[
-            "package(unified-e2e)",
-            "binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)",
+            "binary(/^(matrix_harness_parity|opencode_native_tui)$/)",
         ],
     },
 ];
@@ -489,6 +419,42 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
                 "profile.{profile} access-point-daemons filter masks PTY-heavy selector \
                  before {PTY_GROUP} can assign it:\n{fragment}\n\nCurrent access-point filter:\n\
                  {access_point_filter}"
+            );
+        }
+    }
+}
+
+#[test]
+fn acp_spawn_heavy_group_caps_concurrency_and_has_required_selectors() {
+    let root = workspace_root();
+    let config = read_nextest_config(&root);
+
+    let max_threads = config
+        .get("test-groups")
+        .and_then(toml::Value::as_table)
+        .and_then(|groups| groups.get("acp-spawn-heavy"))
+        .and_then(toml::Value::as_table)
+        .and_then(|group| group.get("max-threads"))
+        .and_then(toml::Value::as_integer)
+        .expect("acp-spawn-heavy group must declare max-threads");
+    assert!(
+        max_threads >= 2,
+        "acp-spawn-heavy must allow at least two tests to run concurrently \
+         (got max-threads={max_threads}); the whole point of the group is to \
+         retire serialization for these tests"
+    );
+
+    for profile in ["default"] {
+        let filter = filter_for_group(&config, profile, "acp-spawn-heavy");
+        assert!(
+            !filter.is_empty(),
+            "profile.{profile} must assign tests to acp-spawn-heavy"
+        );
+        for fragment in ACP_SPAWN_HEAVY_FILTER_FRAGMENTS {
+            assert!(
+                filter.contains(fragment),
+                "profile.{profile} acp-spawn-heavy filter is missing required \
+                 fragment:\n{fragment}\n\nCurrent filter:\n{filter}"
             );
         }
     }

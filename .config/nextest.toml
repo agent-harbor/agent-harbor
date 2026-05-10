@@ -71,6 +71,12 @@ browser-credentials-e2e = { max-threads = 1 }
 # group-local cap so one PTY-heavy test runs at a time without blocking unrelated
 # tests from using the rest of nextest's scheduler.
 pty-terminal-sessions = { max-threads = 1 }
+# acp-client-runs-scenario E2E tests that spawn LLM proxy + agent subprocess
+# pipelines but do NOT allocate host PTY devices. Each test isolates ports,
+# socket paths, and AH_HOME, so several can run concurrently without colliding
+# - we just cap parallelism so the host is not flooded with proxy/agent forks
+# during the full-workspace run.
+acp-spawn-heavy = { max-threads = 4 }
 
 [[profile.default.overrides]]
 # FUSE and FSKit tests in the agentfs package use pre-existing mounts with isolated
@@ -275,17 +281,31 @@ package(ah-mux) & (
   | test(/terminal_interceptor::tests::/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
 )
-| package(launcher-commands-e2e)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
-  | binary(/sandboxed_matrix/)
-  | binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)
+  | binary(/^(matrix_harness_parity|opencode_native_tui)$/)
+)
+| package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
+'''
+test-group = 'pty-terminal-sessions'
+slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
+
+# acp-client-runs-scenario tests that spawn LLM proxy + agent subprocess pipelines
+# without allocating host PTY devices. Each test isolates its ports, socket
+# paths, AH_HOME, and recordings dir, so several can safely run in parallel —
+# the cap on `acp-spawn-heavy` just keeps host fork load manageable. unified-e2e
+# binaries and launcher-commands-e2e join this group for the same reason.
+[[profile.default.overrides]]
+filter = '''
+package(launcher-commands-e2e)
+| package(acp-client-runs-scenario) & (
+  binary(/sandboxed_matrix/)
+  | binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)
   | test(/^matrix_/)
   | test(/via_local_harness/)
   | test(/local_task_harness/)
   | test(/_combined_/)
-  | test(/native_tui/)
   | test(/e2e_acp_/)
   | test(/e2e_session_file_/)
   | test(/e2e_mock_agent_session_/)
@@ -293,9 +313,8 @@ package(ah-mux) & (
   | test(/e2e_proxy_chain_expected_events_/)
 )
 | package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
-| package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
-test-group = 'pty-terminal-sessions'
+test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 
 # Override for matrix, native TUI, and real-agent tests - these need longer timeouts.
@@ -366,24 +385,11 @@ package(ah-mux) & (
   | test(/terminal_interceptor::tests::/)
   | binary(sandbox_integration_tests) & test(/^(test_backward_compatibility_no_sandbox|test_sandboxed_terminal_network_isolation|test_terminal_executor_sandbox_enforcement|test_sandboxed_terminal_with_network_enabled)$/)
 )
-| package(launcher-commands-e2e)
 | package(mock-agent) & binary(acp_integration)
 | package(acp-client-runs-scenario) & (
   binary(/native_tui/)
-  | binary(/sandboxed_matrix/)
-  | binary(/^(agent_session_capture_matrix|cross_client_resume|event_capture|interrupted_subagent_resume|matrix_harness_parity|opencode_native_tui|rest_api_sandbox_matrix|resume_from_ahr_matrix|session_file_ahr_agreement|session_recording_e2e|session_resume_from_ahr)$/)
-  | test(/^matrix_/)
-  | test(/via_local_harness/)
-  | test(/local_task_harness/)
-  | test(/_combined_/)
-  | test(/native_tui/)
-  | test(/e2e_acp_/)
-  | test(/e2e_session_file_/)
-  | test(/e2e_mock_agent_session_/)
-  | test(/e2e_expected_events_/)
-  | test(/e2e_proxy_chain_expected_events_/)
+  | binary(/^(matrix_harness_parity|opencode_native_tui)$/)
 )
-| package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
 | package(ah-command-trace-e2e-tests) & binary(passthrough_recorder)
 '''
 test-group = 'pty-terminal-sessions'
