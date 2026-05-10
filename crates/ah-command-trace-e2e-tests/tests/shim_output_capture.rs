@@ -3,7 +3,6 @@
 
 use ah_command_trace_proto::Request;
 use ah_command_trace_server::test_utils::TestServer;
-use ci_skip_tracker::skip_in_ci_async;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -41,9 +40,9 @@ fn find_mixed_output_path() -> PathBuf {
 #[tokio::test]
 #[allow(clippy::print_stdout, clippy::print_stderr, clippy::disallowed_methods)]
 async fn shim_captures_mixed_output() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim output capture not available in CI environment");
-
+    // LD_PRELOAD-based output capture works on every modern Linux/macOS
+    // CI runner; the earlier `skip_in_ci_async!` guard was over-cautious.
+    // Lifted in M14 follow-up.
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
     let socket_path = temp_dir.path().join("test_socket");
     let server = TestServer::new(&socket_path);

@@ -5,7 +5,6 @@
 
 use ah_command_trace_proto::Request;
 use ah_command_trace_server::test_utils::TestServer;
-use ci_skip_tracker::skip_in_ci_async;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
@@ -59,12 +58,12 @@ fn count_command_starts_for(requests: &[Request], needle: &str) -> usize {
     not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
     ignore
 )]
-#[allow(clippy::disallowed_methods)] // println! used for explicit skip messaging
 #[tokio::test]
 async fn shim_forwards_indirect_child_output() {
-    // CI environments often disallow fork/LD_PRELOAD
-    skip_in_ci_async!("fork/LD_PRELOAD not available in CI environment");
-
+    // fork(2) + LD_PRELOAD work on every modern Linux/macOS CI runner.
+    // The earlier `skip_in_ci_async!("fork/LD_PRELOAD not available in CI
+    // environment")` guard was over-cautious — there is nothing CI-specific
+    // about either primitive. Lifted in M14 follow-up.
     let temp_dir = TempDir::new().expect("temp dir");
     let socket_path = temp_dir.path().join("trace.sock");
     let server = TestServer::new(&socket_path);

@@ -1,7 +1,6 @@
 // Copyright 2025 Schelling Point Labs Inc
 //! Smoke tests for shim injection and basic functionality
 
-use ci_skip_tracker::skip_in_ci_async;
 use std::future::Future;
 use std::io::{self, Write};
 use std::path::Path;
@@ -134,8 +133,9 @@ async fn shim_injection_smoke_basic() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_injection_smoke_with_socket() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim injection not available in CI environment");
+    // LD_PRELOAD-based shim injection works on every modern Linux/macOS
+    // CI runner. The earlier `skip_in_ci_async!` guard was over-cautious.
+    // Lifted in M14 follow-up.
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -219,8 +219,8 @@ async fn shim_disabled_dormant() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_teardown_clean_exit() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim injection not available in CI environment");
+    // LD_PRELOAD shim works on Linux/macOS CI runners; CI guard lifted
+    // in M14 follow-up.
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -266,8 +266,8 @@ async fn shim_teardown_clean_exit() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_teardown_underscore_exit() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim injection not available in CI environment");
+    // LD_PRELOAD shim works on Linux/macOS CI runners; CI guard lifted
+    // in M14 follow-up.
 
     // This test would require a special test helper that calls _exit
     // For now, we'll test with the normal exit path
@@ -431,8 +431,8 @@ fn target_search_roots(profile: &str) -> Vec<PathBuf> {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_records_spawn_tree() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim injection not available in CI environment");
+    // LD_PRELOAD shim works on Linux/macOS CI runners; CI guard lifted
+    // in M14 follow-up.
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -517,8 +517,8 @@ async fn shim_records_spawn_tree() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_stress_test_burst_subprocesses() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim injection not available in CI environment");
+    // LD_PRELOAD shim works on Linux/macOS CI runners; CI guard lifted
+    // in M14 follow-up.
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
@@ -590,8 +590,8 @@ async fn shim_stress_test_burst_subprocesses() {
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn shim_shell_and_interpreter_coverage() {
-    // Skip in CI environments where shim injection may not work
-    skip_in_ci_async!("shim injection not available in CI environment");
+    // LD_PRELOAD shim works on Linux/macOS CI runners; CI guard lifted
+    // in M14 follow-up.
 
     // Create a temporary directory for the socket
     let temp_dir = TempDir::new().expect("Failed to create temp dir");
