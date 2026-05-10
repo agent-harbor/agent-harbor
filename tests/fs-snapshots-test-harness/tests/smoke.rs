@@ -198,8 +198,10 @@ fn harness_driver_reports_unsupported() -> anyhow::Result<()> {
 /// Verifies Git snapshot creation and readonly mount work correctly.
 #[test]
 fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
-    // Skip in CI
-    skip_in_ci_result!("git snapshot provider not available in CI");
+    // The earlier `skip_in_ci_result!("git snapshot provider not
+    // available in CI")` was over-cautious — git is available on every
+    // standard CI runner and the body already has a `git_available()`
+    // probe below as a final safety net. Lifted in M14 follow-up.
 
     if !ah_repo::test_helpers::git_available() {
         info!("Skipping Git snapshot scenario: git command not available");
@@ -241,8 +243,9 @@ fn git_snapshot_scenario_runs_successfully() -> anyhow::Result<()> {
 /// Tests Git provider against the full provider-matrix test suite.
 #[test]
 fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
-    // Skip in CI
-    skip_in_ci_result!("git snapshot provider not available in CI");
+    // CI guard lifted in M14 follow-up — git works on standard CI
+    // runners and the `git_available()` probe below is the genuine
+    // safety net.
 
     if !ah_repo::test_helpers::git_available() {
         info!("Skipping Git provider matrix: git command not available");
@@ -276,8 +279,9 @@ fn git_provider_matrix_runs_successfully() -> anyhow::Result<()> {
 /// Verifies Git snapshot scenario passes legacy snapshot validation checks.
 #[test]
 fn git_snapshot_scenario_matches_legacy_checks() -> anyhow::Result<()> {
-    // Skip in CI
-    skip_in_ci_result!("git snapshot provider not available in CI");
+    // CI guard lifted in M14 follow-up — git works on standard CI
+    // runners and the `git_available()` probe below is the genuine
+    // safety net.
 
     if !ah_repo::test_helpers::git_available() {
         info!("Skipping Git snapshot scenario: git command not available");
