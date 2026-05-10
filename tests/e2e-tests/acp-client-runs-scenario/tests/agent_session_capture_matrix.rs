@@ -37,7 +37,8 @@ use ah_rest_server::Server;
 use ah_rest_server::config::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
 use anyhow::{Context, Result};
-use ci_skip_tracker::skip_if_binary_unavailable;
+// Real-agent tests below assert binary presence (rather than gracefully skipping).
+// The Nix devshell guarantees `claude`, `codex`, and `opencode` are on PATH.
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
@@ -1356,7 +1357,10 @@ async fn run_real_agent_session_capture(config: RealAgentTestConfig) -> Result<(
 /// writes AHR files through the full pipeline.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_real_claude_code() -> Result<()> {
-    skip_if_binary_unavailable!("claude", "Requires Claude Code");
+    assert!(
+        which::which("claude").is_ok(),
+        "claude binary must be on PATH (provided by the Nix devshell)"
+    );
     run_real_agent_session_capture(RealAgentTestConfig {
         name: "claude_code",
         scenario: "claude_code_all_events.yaml",
@@ -1374,7 +1378,10 @@ async fn agent_session_capture_real_claude_code() -> Result<()> {
 /// writes AHR files through the full pipeline.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_real_codex() -> Result<()> {
-    skip_if_binary_unavailable!("codex", "Requires Codex");
+    assert!(
+        which::which("codex").is_ok(),
+        "codex binary must be on PATH (provided by the Nix devshell)"
+    );
     run_real_agent_session_capture(RealAgentTestConfig {
         name: "codex",
         scenario: "codex_all_events.yaml",
@@ -1392,7 +1399,10 @@ async fn agent_session_capture_real_codex() -> Result<()> {
 /// writes AHR files through the full pipeline.
 #[tokio::test(flavor = "multi_thread")]
 async fn agent_session_capture_real_opencode() -> Result<()> {
-    skip_if_binary_unavailable!("opencode", "Requires OpenCode");
+    assert!(
+        which::which("opencode").is_ok(),
+        "opencode binary must be on PATH (provided by the Nix devshell)"
+    );
     run_real_agent_session_capture(RealAgentTestConfig {
         name: "opencode",
         scenario: "opencode_all_events.yaml",
