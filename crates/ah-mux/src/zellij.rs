@@ -1370,10 +1370,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).expect("create fake zellij dir");
 
-        let mut script = std::fs::File::create(&fake_zellij).expect("create fake zellij");
-        writeln!(
-            script,
-            r#"#!/bin/sh
+        {
+            let mut script = std::fs::File::create(&fake_zellij).expect("create fake zellij");
+            writeln!(
+                script,
+                r#"#!/bin/sh
 printf '%s\n' "$*" >> "$FAKE_ZELLIJ_LOG"
 case "$*" in
   "list-sessions --short")
@@ -1389,8 +1390,17 @@ case "$*" in
     exit 64
     ;;
 esac"#
-        )
-        .expect("write fake zellij");
+            )
+            .expect("write fake zellij");
+            // Explicitly close the writable handle before chmod + exec.
+            // On Linux, an open writable fd to a file makes subsequent
+            // execve fail with ETXTBSY ("Text file busy"). Without this
+            // explicit drop, `Command::new("zellij")` below races against
+            // the implicit drop at end-of-scope and intermittently fails
+            // before the fake script ever runs, leaving FAKE_ZELLIJ_LOG
+            // unwritten.
+            script.sync_all().expect("sync fake zellij");
+        }
         let mut permissions =
             std::fs::metadata(&fake_zellij).expect("fake zellij metadata").permissions();
         permissions.set_mode(0o755);
