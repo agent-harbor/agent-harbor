@@ -343,6 +343,23 @@ async fn idle_since_ms_set_when_no_active_sessions() {
 
     let url = format!("http://{}:{}/api/v1/metrics/tokens", rest.host, rest.port);
 
+    // Pre-warm the reqwest client BEFORE writing any SessionEvent. The
+    // first `reqwest::get` in this test process pays a one-time
+    // ~500 ms cost on macOS for TLS / native-cert / DNS init even
+    // though the URL is plain http. With the H3 active threshold set
+    // to 200 ms, that init cost would otherwise tick the
+    // `last_activity_ms - now_ms` clock past the threshold before the
+    // very first snapshot runs, so the predicate (`active_agents ==
+    // 1`) could never become true. After this warm-up, all subsequent
+    // GETs in this process are fast (a few ms) and the assertions
+    // below see a faithful snapshot.
+    {
+        let response = reqwest::get(&url).await.expect("warm-up GET");
+        let _ = read_first_sse_frame(response, Duration::from_secs(5))
+            .await
+            .expect("warm-up first frame");
+    }
+
     // Phase 1: drive activity through one session, then poll until
     // the SSE feed reflects it.
     let mut s = open_recorder(&env.task_manager_sock, "h3-sess").await;
