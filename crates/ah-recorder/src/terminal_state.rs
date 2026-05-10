@@ -784,7 +784,8 @@ impl TerminalState {
     /// Check whether a line's content starts with a tool-use marker.
     ///
     /// Currently recognises:
-    /// - `⏺` (U+23FA) — Claude Code tool blocks
+    /// - `⏺` (U+23FA) and `●` (U+25CF) — Claude Code tool blocks
+    ///   (older Claude builds used U+23FA; Claude Code 2.1.77+ emits U+25CF)
     /// - `→`, `←`, and `✱` — OpenCode read/write/edit/grep tool rows
     /// - `exec` and `collab: ...` — Codex non-interactive tool rows
     /// - known `• <Label>` rows rendered by the regular Codex TUI for
@@ -810,12 +811,23 @@ impl TerminalState {
     }
 
     /// Return true for Claude Code rows that describe actual tool activity.
-    /// Claude also prefixes ordinary assistant narration with `⏺`; those rows
-    /// are intentionally excluded so snapshot indicators do not drift to
-    /// prose between tool operations.
+    /// Claude also prefixes ordinary assistant narration with the same bullet
+    /// glyph (historically `⏺` U+23FA, currently `●` U+25CF in Claude Code
+    /// 2.1.77+); those narrative rows are intentionally excluded by the label
+    /// allowlist so snapshot indicators do not drift to prose between tool
+    /// operations.
     pub fn is_claude_code_tool_marker(line: &str) -> bool {
         let trimmed = line.trim_start();
-        let Some(rest) = trimmed.strip_prefix("\u{23FA} ") else {
+        // Accept both the historical U+23FA (BLACK CIRCLE FOR RECORD) and the
+        // current U+25CF (BLACK CIRCLE) glyphs Claude Code uses to introduce
+        // tool rows. The label allowlist below distinguishes tool rows from
+        // ordinary assistant narration so the U+25CF acceptance does not
+        // collide with Copilot's `● <Create/Edit/Delete> ... +N` or
+        // `● <command> (shell)` rows, which use disjoint suffixes.
+        let rest = trimmed
+            .strip_prefix("\u{23FA} ")
+            .or_else(|| trimmed.strip_prefix("\u{25CF} "));
+        let Some(rest) = rest else {
             return false;
         };
 
@@ -848,6 +860,8 @@ impl TerminalState {
             "Updating ",
             "Deleted ",
             "Running ",
+            "Searched ",
+            "Searching ",
         ];
 
         EXACT_LABELS.contains(&rest) || PREFIX_LABELS.iter().any(|label| rest.starts_with(label))
@@ -2785,6 +2799,7 @@ mod tests {
 
     #[test]
     fn test_claude_code_tool_marker_patterns_reject_assistant_rows() {
+        // Historical U+23FA glyph (older Claude Code builds).
         assert!(TerminalState::is_claude_code_tool_marker(
             "\u{23FA} Update(src/utils.rs)"
         ));
@@ -2803,6 +2818,52 @@ mod tests {
         ));
         assert!(!TerminalState::is_claude_code_tool_marker(
             "\u{23FA} Added module documentation with an example."
+        ));
+
+        // Current U+25CF glyph (Claude Code 2.1.77+).
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Update(src/utils.rs)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Bash(cargo test)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Write(src/utils.rs)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Agent(Create unit tests for src/utils.rs)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Read 1 file (ctrl+o to expand)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Searched for 1 pattern (ctrl+o to expand)"
+        ));
+        assert!(TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Searching for 1 pattern\u{2026} (ctrl+o to expand)"
+        ));
+
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} I'll inspect the project first."
+        ));
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Added module documentation with an example."
+        ));
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Found existing public functions. Let me check the full"
+        ));
+
+        // Copilot rows (also `●` U+25CF prefix) must not be misidentified as
+        // Claude Code tool markers — the disjoint label allowlist enforces
+        // this even though both agents share the bullet glyph.
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Create test.txt +1"
+        ));
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} Edit test.txt +1 -1"
+        ));
+        assert!(!TerminalState::is_claude_code_tool_marker(
+            "\u{25CF} git status --short (shell)"
         ));
     }
 
