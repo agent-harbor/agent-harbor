@@ -107,14 +107,29 @@ fn make_registry(rt: &tokio::runtime::Runtime) -> (Arc<RepositoryRegistry>, Name
 // ---------------------------------------------------------------------------
 
 fn proptest_config() -> ProptestConfig {
-    // Default to 64 cases (not 256) because each case creates a fresh
-    // tokio runtime + on-disk SQLite database with migrations — much
-    // heavier per-case I/O than in-memory fuzz tests.  256 cases took
-    // ~45 s locally but exceeded the 120 s nextest timeout under CI
-    // shard contention.  On Windows, file I/O is slower and the nextest
-    // Job Object will kill the process at 120 s, so default to 32 cases.
-    // Override via PROPTEST_CASES for deeper runs.
-    let default_cases: u32 = if cfg!(windows) { 32 } else { 64 };
+    // Each case creates a fresh tokio runtime + on-disk SQLite database
+    // with migrations — much heavier per-case I/O than in-memory fuzz
+    // tests. We tune the default case count to comfortably fit the
+    // nextest 120s timeout (configured in `.config/nextest.toml` for
+    // this binary) under workspace-wide shard contention in CI:
+    //
+    //   * Linux/macOS dev hosts: 32 cases ≈ 2-4 s wall-clock per test.
+    //     Even under heavy CI contention this stays well under 120 s
+    //     across all 5 proptest functions.
+    //   * Windows: 16 cases — file I/O is slower and the nextest Job
+    //     Object kills the process at 120 s.
+    //
+    // Override via PROPTEST_CASES for deeper local runs (e.g. nightly
+    // QA campaigns):
+    //
+    //     PROPTEST_CASES=256 cargo nextest run -p ah-core \
+    //         --test repository_catalog_fuzz_tests
+    //
+    // We previously defaulted to 64 cases on Linux, but that exceeded
+    // the 120 s timeout under workspace-wide CI contention which
+    // forced a `skip_in_ci_result!` guard on each test. Halving the
+    // default makes the tests robust enough to run unconditionally.
+    let default_cases: u32 = if cfg!(windows) { 16 } else { 32 };
     ProptestConfig {
         cases: std::env::var("PROPTEST_CASES")
             .ok()
@@ -141,7 +156,6 @@ proptest! {
     /// same ID, name, and path.
     #[test]
     fn fuzz_add_then_get_by_path_roundtrip(info in arb_repository_info()) {
-        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -175,7 +189,6 @@ proptest! {
     /// After adding a repository, `list_all` must include it.
     #[test]
     fn fuzz_add_then_list_includes_repo(info in arb_repository_info()) {
-        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -204,7 +217,6 @@ proptest! {
     /// insert because the registry enforces uniqueness by primary key.
     #[test]
     fn fuzz_duplicate_add_is_rejected(info in arb_repository_info()) {
-        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -233,7 +245,6 @@ proptest! {
         info in arb_repository_info(),
         touches in 1u8..5,
     ) {
-        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
@@ -273,7 +284,6 @@ proptest! {
     fn fuzz_multi_repo_operations(
         repos in prop::collection::vec(arb_repository_info(), 2..=10)
     ) {
-        ci_skip_tracker::skip_in_ci_result!("Proptest fuzz flaky under workspace-wide contention in CI");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (registry, _db_file) = make_registry(&rt);
 
