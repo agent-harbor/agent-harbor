@@ -25,8 +25,14 @@
 //!
 //! # Requirements
 //!
-//! - mock-agent binary must be available in PATH
-//! - Tests will gracefully skip if mock-agent is not available
+//! - mock-agent binary must be available in PATH (workspace test runner builds it)
+//!
+//! NOTE: An earlier draft of this file documented these tests as ignored
+//! pending a session-centric API rewrite of `RestTaskHarness`. That blocker
+//! is gone — `RestTaskHarness` now drives the task via `create_task` and
+//! collects events through the task-manager broadcast channel, which is
+//! sufficient for the assertions below. The tests run in the regular
+//! `cargo nextest run` set.
 
 use acp_client_runs_scenario::rest_task_harness::RestTaskHarnessBuilder;
 use acp_client_runs_scenario::test_harness::{TestEvent, TestHarness};
@@ -74,10 +80,6 @@ fn scenarios_dir() -> PathBuf {
 ///
 /// The test creates an actual file on the filesystem BEFORE the scenario runs,
 /// then verifies that the agent was able to read the correct content from it.
-///
-/// NOTE: This test is ignored because the task endpoints are now stubs that return
-/// NotImplemented. The loop driver now manages tasks at a higher layer.
-/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
 async fn test_rest_harness_file_read_execution() -> Result<()> {
@@ -213,10 +215,6 @@ async fn test_rest_harness_file_read_execution() -> Result<()> {
 ///
 /// This is the key M4 requirement: the test asserts on REAL filesystem state
 /// after the scenario completes, not just on events.
-///
-/// NOTE: This test is ignored because the task endpoints are now stubs that return
-/// NotImplemented. The loop driver now manages tasks at a higher layer.
-/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
 async fn test_rest_harness_file_write_execution() -> Result<()> {
@@ -351,10 +349,6 @@ async fn test_rest_harness_file_write_execution() -> Result<()> {
 ///
 /// The test uses `echo "hello" > file.txt` as the command, then verifies
 /// that the file was actually created and contains the expected content.
-///
-/// NOTE: This test is ignored because the task endpoints are now stubs that return
-/// NotImplemented. The loop driver now manages tasks at a higher layer.
-/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
 async fn test_rest_harness_terminal_execution() -> Result<()> {
@@ -487,10 +481,6 @@ async fn test_rest_harness_terminal_execution() -> Result<()> {
 /// propagated through the REST->ACP pipeline, without requiring real
 /// filesystem side-effects. This provides a lower bar for verification
 /// that the pipeline is working.
-///
-/// NOTE: This test is ignored because the task endpoints are now stubs that return
-/// NotImplemented. The loop driver now manages tasks at a higher layer.
-/// TODO: Update RestTaskHarness to use the session-centric API.
 #[tokio::test]
 #[serial]
 async fn test_rest_harness_event_content() -> Result<()> {
