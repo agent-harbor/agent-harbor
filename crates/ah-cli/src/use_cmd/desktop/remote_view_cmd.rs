@@ -67,7 +67,14 @@ fn default_host_id() -> String {
 
 /// Path to a JSON file that persists the provider state between CLI
 /// invocations.  This is intentionally simple: one global session at a time.
+///
+/// Honour `AH_REMOTE_VIEW_STATE_PATH` so concurrent test processes (nextest
+/// runs each test in its own process, so `serial_test::serial` cannot
+/// coordinate across them) can each redirect to a unique file.
 fn state_path() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("AH_REMOTE_VIEW_STATE_PATH") {
+        return std::path::PathBuf::from(path);
+    }
     std::env::temp_dir().join("ah-remote-view-state.json")
 }
 
@@ -312,9 +319,46 @@ mod tests {
         assert_eq!(loaded_config, config);
     }
 
+    /// Drop guard that points `AH_REMOTE_VIEW_STATE_PATH` at a per-test temp
+    /// file. Without this each parallel test process would share
+    /// `/tmp/ah-remote-view-state.json` and race on save/load/clear.
+    struct StatePathGuard {
+        _temp_dir: tempfile::TempDir,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl StatePathGuard {
+        fn new() -> Self {
+            let temp_dir = tempfile::tempdir().expect("create remote-view test temp dir");
+            let previous = std::env::var_os("AH_REMOTE_VIEW_STATE_PATH");
+            unsafe {
+                std::env::set_var(
+                    "AH_REMOTE_VIEW_STATE_PATH",
+                    temp_dir.path().join("ah-remote-view-state.json"),
+                );
+            }
+            Self {
+                _temp_dir: temp_dir,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for StatePathGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.previous {
+                    Some(value) => std::env::set_var("AH_REMOTE_VIEW_STATE_PATH", value),
+                    None => std::env::remove_var("AH_REMOTE_VIEW_STATE_PATH"),
+                }
+            }
+        }
+    }
+
     #[test]
     #[serial_test::serial(remote_view_state)]
     fn test_load_state_returns_none_when_missing() {
+        let _guard = StatePathGuard::new();
         // Ensure the file doesn't exist.
         let _ = std::fs::remove_file(state_path());
         assert!(load_state().is_none());
@@ -323,6 +367,7 @@ mod tests {
     #[test]
     #[serial_test::serial(remote_view_state)]
     fn test_remote_view_start_stop_preserves_session_identity() {
+        let _guard = StatePathGuard::new();
         // Simulate the start -> status -> stop lifecycle.
         let config = RemoteViewConfig {
             provider: RemoteViewProvider::Rustdesk,
