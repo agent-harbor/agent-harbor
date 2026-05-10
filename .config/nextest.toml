@@ -272,7 +272,7 @@ package(ah-mux) & (
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
-  binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower)$/)
+  binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon)$/)
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
 )
@@ -376,7 +376,7 @@ package(ah-mux) & (
   | test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)
 )
 | package(ah-cli) & (
-  binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower)$/)
+  binary(/^(acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon)$/)
   | test(integration_test_agent_start_with_screenshots)
   | test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)
 )

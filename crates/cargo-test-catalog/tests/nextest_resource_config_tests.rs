@@ -42,7 +42,7 @@ const REQUIRED_FILTER_FRAGMENTS: &[&str] = &[
     "dashboard_integration_tests|pty_input_integration_tests|scenario_render|snapshot_indicator_integration",
     "test(/session_viewer_model::tests::dashboard_switch_(command_resolves_target_and_uses_explicit_client|ignores_stale_session_option)$/)",
     "package(ah-cli)",
-    "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower",
+    "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
     "test(integration_test_agent_start_with_screenshots)",
     "test(create_and_enter_multiplexer_session_inside_tmux_uses_named_session_target)",
     "package(ah-agents)",
@@ -248,7 +248,14 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         path: "crates/ah-cli/tests/passthrough_recorder_multi_follower.rs",
         filter_fragments: &[
             "package(ah-cli)",
-            "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower",
+            "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
+        ],
+    },
+    CoveredPtySource {
+        path: "crates/ah-cli/tests/show_execution_remote_via_daemon.rs",
+        filter_fragments: &[
+            "package(ah-cli)",
+            "acp_full_relay|acp_record_smoke|acp_round_trip_e2e|acp_session_joining|passthrough_recorder_multi_follower|show_execution_remote_via_daemon",
         ],
     },
     CoveredPtySource {
