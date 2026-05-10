@@ -83,34 +83,137 @@ where
     run_multi(vec![listener], config.idle_timeout).await
 }
 
+/// A single UDS listener that has been bound but is not yet accepting.
+/// Returned by [`bind_paths`] alongside its [`SocketCleanup`] guard.
 #[cfg(unix)]
-pub async fn run_multi(listeners: Vec<DaemonListener>, idle_timeout: Duration) -> Result<()> {
-    if listeners.is_empty() {
-        anyhow::bail!("run_multi requires at least one listener");
+pub struct PreBoundListener {
+    pub socket_path: PathBuf,
+    pub listener: UnixListener,
+}
+
+/// Result of [`bind_paths`]: every UDS listener has been bound (so the
+/// kernel will queue connections), but no handlers are attached yet and
+/// no accept loop is running. Cleanup guards are owned here and unlink
+/// their socket files when dropped.
+///
+/// This split exists so callers like the unified daemon can write their
+/// PID file (or any other "the listeners are live" beacon) immediately
+/// after binds succeed — closing the race where a fast observer sees
+/// the PID file before [`UnixListener::bind`] has taken hold — and only
+/// THEN spend time constructing expensive dependencies (e.g. the local
+/// `TaskManager`) before attaching handlers and entering the accept
+/// loop. The PID file therefore serves as a tight "binds done" beacon,
+/// not "binds done plus everything else also wired up" — which is
+/// exactly the invariant integration tests rely on.
+#[cfg(unix)]
+pub struct PreBoundListeners {
+    pub listeners: Vec<PreBoundListener>,
+    /// Cleanup guards for the bound socket paths. Held only for their
+    /// `Drop` side effect (unlink the socket file), so dead-code lint
+    /// warnings against this field are silenced.
+    #[allow(dead_code)]
+    cleanups: Vec<SocketCleanup>,
+}
+
+#[cfg(unix)]
+impl PreBoundListeners {
+    /// Take the inner [`UnixListener`]s out, leaving only the cleanup
+    /// guards. The returned vec preserves input order. The cleanup
+    /// guards remain owned by `self` until it is dropped, which keeps
+    /// socket files alive while accepting.
+    pub fn take_listeners(&mut self) -> Vec<PreBoundListener> {
+        std::mem::take(&mut self.listeners)
+    }
+}
+
+/// Phase 1a: pre-bind every UDS listener path synchronously, returning
+/// the bound handles plus a cleanup-guard set. Returns an error if any
+/// bind fails — in that case all already-bound sockets are dropped (and
+/// unlinked by [`SocketCleanup`]) before the error propagates.
+///
+/// Caller is expected to:
+/// - write a PID/discovery beacon now (binds are guaranteed live), and
+/// - construct any expensive runtime state (task manager, recorder,
+///   etc.), then
+/// - pair each bound listener with its handler closure and call
+///   [`run_bound_with_handlers`].
+#[cfg(unix)]
+pub fn bind_paths(paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
+    if paths.is_empty() {
+        anyhow::bail!("bind_paths requires at least one path");
     }
 
-    let mut bound: Vec<(UnixListener, std::sync::Arc<DaemonListener>)> =
-        Vec::with_capacity(listeners.len());
-    let mut cleanups: Vec<SocketCleanup> = Vec::with_capacity(listeners.len());
+    let mut listeners: Vec<PreBoundListener> = Vec::with_capacity(paths.len());
+    let mut cleanups: Vec<SocketCleanup> = Vec::with_capacity(paths.len());
 
-    for listener_cfg in listeners {
-        ensure_parent_dir(&listener_cfg.socket_path)?;
-        if listener_cfg.socket_path.exists() {
-            let _ = tokio::fs::remove_file(&listener_cfg.socket_path).await;
+    for path in paths {
+        ensure_parent_dir(&path)?;
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
         }
-        let l = UnixListener::bind(&listener_cfg.socket_path)?;
-        let _ = std::fs::set_permissions(
-            &listener_cfg.socket_path,
-            std::fs::Permissions::from_mode(0o600),
-        );
-        cleanups.push(SocketCleanup(listener_cfg.socket_path.clone()));
-        bound.push((l, std::sync::Arc::new(listener_cfg)));
+        let l = UnixListener::bind(&path)?;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        cleanups.push(SocketCleanup(path.clone()));
+        listeners.push(PreBoundListener {
+            socket_path: path,
+            listener: l,
+        });
     }
+
+    Ok(PreBoundListeners {
+        listeners,
+        cleanups,
+    })
+}
+
+/// A bound listener paired with the handler that will dispatch its
+/// accepted connections. Built by callers between [`bind_paths`] and
+/// [`run_bound_with_handlers`].
+#[cfg(unix)]
+pub struct BoundListenerWithHandler {
+    pub socket_path: PathBuf,
+    pub listener: UnixListener,
+    pub accept_handler: AcceptHandler,
+}
+
+#[cfg(unix)]
+impl BoundListenerWithHandler {
+    pub fn new<F, Fut>(pre: PreBoundListener, handler: F) -> Self
+    where
+        F: Fn(UnixStream) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        Self {
+            socket_path: pre.socket_path,
+            listener: pre.listener,
+            accept_handler: Box::new(move |stream| Box::pin(handler(stream))),
+        }
+    }
+}
+
+/// Phase 2: run the accept loop on already-bound listeners until the
+/// idle timer fires. The caller must keep the [`PreBoundListeners`]
+/// alive for the duration of the call (its cleanup guards unlink the
+/// socket files when dropped after this returns).
+#[cfg(unix)]
+pub async fn run_bound_with_handlers(
+    handlers: Vec<BoundListenerWithHandler>,
+    cleanups: PreBoundListeners,
+    idle_timeout: Duration,
+) -> Result<()> {
+    if handlers.is_empty() {
+        anyhow::bail!("run_bound_with_handlers requires at least one listener");
+    }
+
+    let bound: Vec<(UnixListener, std::sync::Arc<AcceptHandler>)> = handlers
+        .into_iter()
+        .map(|h| (h.listener, std::sync::Arc::new(h.accept_handler)))
+        .collect();
 
     let idle = tokio::time::sleep(idle_timeout);
     tokio::pin!(idle);
 
-    loop {
+    let result: Result<()> = loop {
         let mut accept_futures = Vec::with_capacity(bound.len());
         for (i, (l, _)) in bound.iter().enumerate() {
             accept_futures.push(Box::pin(async move { (i, l.accept().await) }));
@@ -119,22 +222,55 @@ pub async fn run_multi(listeners: Vec<DaemonListener>, idle_timeout: Duration) -
 
         tokio::select! {
             ((idx, res), _, _) = any_accept => {
-                let (stream, _) = res?;
+                let (stream, _) = match res {
+                    Ok(v) => v,
+                    Err(e) => break Err(e.into()),
+                };
                 idle.as_mut().reset(Instant::now() + idle_timeout);
-                let cfg = bound[idx].1.clone();
+                let handler = bound[idx].1.clone();
                 tokio::spawn(async move {
-                    (cfg.accept_handler)(stream).await;
+                    (handler)(stream).await;
                 });
             }
             _ = &mut idle => {
                 warn!("daemon idle timeout reached; shutting down");
-                break;
+                break Ok(());
             }
         }
+    };
+
+    // Cleanup guards in `cleanups` are dropped here, removing socket
+    // files. Holding them until this point ensures the sockets stay on
+    // disk for the entire accept window (matters for shutdown logs and
+    // for clients that may still be probing).
+    drop(cleanups);
+    result
+}
+
+/// Backwards-compatible single-step API for callers that don't need a
+/// "binds succeeded" checkpoint between bind and accept. Equivalent to
+/// [`bind_paths`] + [`run_bound_with_handlers`] threaded together.
+#[cfg(unix)]
+pub async fn run_multi(listeners: Vec<DaemonListener>, idle_timeout: Duration) -> Result<()> {
+    if listeners.is_empty() {
+        anyhow::bail!("run_multi requires at least one listener");
     }
 
-    drop(cleanups);
-    Ok(())
+    let paths: Vec<PathBuf> = listeners.iter().map(|l| l.socket_path.clone()).collect();
+    let mut bound = bind_paths(paths)?;
+    let pre_listeners = bound.take_listeners();
+
+    let handlers: Vec<BoundListenerWithHandler> = listeners
+        .into_iter()
+        .zip(pre_listeners.into_iter())
+        .map(|(cfg, pre)| BoundListenerWithHandler {
+            socket_path: pre.socket_path,
+            listener: pre.listener,
+            accept_handler: cfg.accept_handler,
+        })
+        .collect();
+
+    run_bound_with_handlers(handlers, bound, idle_timeout).await
 }
 
 #[cfg(not(unix))]
@@ -149,6 +285,29 @@ where
 #[cfg(not(unix))]
 pub async fn run_multi(_listeners: Vec<()>, _idle_timeout: Duration) -> Result<()> {
     anyhow::bail!("ah-daemon lifecycle::run_multi is not supported on this platform")
+}
+
+#[cfg(not(unix))]
+pub struct PreBoundListeners;
+
+#[cfg(not(unix))]
+pub struct PreBoundListener;
+
+#[cfg(not(unix))]
+pub struct BoundListenerWithHandler;
+
+#[cfg(not(unix))]
+pub fn bind_paths(_paths: Vec<PathBuf>) -> Result<PreBoundListeners> {
+    anyhow::bail!("ah-daemon lifecycle::bind_paths is not supported on this platform")
+}
+
+#[cfg(not(unix))]
+pub async fn run_bound_with_handlers(
+    _handlers: Vec<BoundListenerWithHandler>,
+    _cleanups: PreBoundListeners,
+    _idle_timeout: Duration,
+) -> Result<()> {
+    anyhow::bail!("ah-daemon lifecycle::run_bound_with_handlers is not supported on this platform")
 }
 
 #[cfg(all(test, unix))]

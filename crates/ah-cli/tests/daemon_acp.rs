@@ -103,6 +103,23 @@ async fn wait_for_path(path: &std::path::Path, timeout: Duration) -> bool {
     false
 }
 
+/// Wait for the PID file to appear and parse cleanly. The unified daemon
+/// writes the PID file ONLY after every UDS listener has been bound, so
+/// this poll is the canonical "daemon is fully up" signal — including
+/// for the `--no-acp` variant which advertises only `control_sock`.
+async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<DaemonPidFile> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
+                return Some(parsed);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
 /// F1 + PID file: cold-start `ah acp server` flow through the unified
 /// daemon. The test:
 ///   1. Starts a WebSocket echo server (the upstream the daemon's ACP
@@ -307,16 +324,20 @@ async fn no_acp_flag_skips_acp_listener() {
 
     let handle = tokio::spawn(args.run());
 
-    // Wait for the control socket; PID file appears once it is bound.
-    assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(2)).await,
-        "control socket should appear"
-    );
-    let raw = std::fs::read_to_string(&env.pid_file).expect("PID file present");
-    let parsed: DaemonPidFile = serde_json::from_str(&raw).unwrap();
+    // The unified daemon now writes its PID file only after every UDS
+    // listener has been bound. So the PID file's appearance is the
+    // canonical "daemon is fully up" signal; once we see it, the
+    // control socket is guaranteed to exist on disk too.
+    let parsed = wait_for_pid_file(&env.pid_file, Duration::from_secs(5))
+        .await
+        .expect("PID file should appear");
     assert!(
         parsed.acp_sock.is_none(),
         "daemon.pid.acp_sock must be unset when --no-acp is given"
+    );
+    assert!(
+        env.control_sock.exists(),
+        "control socket should be bound by the time the PID file is visible"
     );
     assert!(
         !env.acp_sock.exists(),

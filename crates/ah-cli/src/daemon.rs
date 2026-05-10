@@ -196,6 +196,19 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
 
 #[cfg(unix)]
 async fn run_serve(args: ServeArgs) -> Result<()> {
+    // Install signal handlers FIRST, before any other work. The B5
+    // `sigterm_triggers_graceful_shutdown` integration test sends
+    // SIGTERM to the test process within ~40 ms of spawning the
+    // daemon — which can land before slow startup steps (e.g. the
+    // `LocalTaskManager` build) finish. Without an installed handler
+    // the kernel default action is process termination, killing the
+    // test runner. Registering `tokio::signal::Signal` here ensures
+    // the daemon catches SIGTERM/SIGINT throughout startup, not just
+    // once it reaches the accept loop.
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut sigterm = signal(SignalKind::terminate()).context("install SIGTERM handler")?;
+    let mut sigint = signal(SignalKind::interrupt()).context("install SIGINT handler")?;
+
     let pid_file_path = resolve_pid_file_path(args.pid_file.as_deref());
     let control_sock_path = resolve_control_socket_path(args.control_sock.as_deref());
 
@@ -250,8 +263,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         let _ = fs::remove_file(&pid_file_path);
     }
 
-    // Pre-clean any stale sockets so `lifecycle::run_multi` can bind
-    // without racing against itself; `run_multi` also clears them but
+    // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
+    // without racing against itself; `bind_paths` also clears them but
     // doing it here keeps the PID file write and socket bind consistent.
     if control_sock_path.exists() {
         let _ = fs::remove_file(&control_sock_path);
@@ -337,62 +350,22 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     };
 
     let pid_started_at = rest_started_at.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
-    let contents = DaemonPidFile {
-        pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        started_at: pid_started_at.clone(),
-        control_sock: control_sock_path.clone(),
-        rest: rest_endpoint.clone(),
-        acp_sock: acp_sock_path.clone(),
-        task_manager_sock: task_manager_sock_path.clone(),
-    };
-    write_pid_file_atomic(&pid_file_path, &contents)
-        .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
-    info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
-
-    // Legacy `webui.pid` shim — only when REST is enabled, per the spec
-    // (no shim should exist if no REST endpoint is being advertised).
-    let webui_shim_path = if let Some(rest) = rest_endpoint.as_ref() {
-        let path = resolve_webui_shim_path(args.webui_pid_file.as_deref());
-        ah_daemon::paths::ensure_parent_dir(&path)
-            .with_context(|| format!("creating parent dir for webui shim {}", path.display()))?;
-        write_webui_pid_shim(
-            &path,
-            std::process::id(),
-            &rest.host,
-            rest.port,
-            &pid_started_at,
-        )
-        .with_context(|| format!("writing legacy webui.pid shim at {}", path.display()))?;
-        info!(path = %path.display(), "daemon legacy webui.pid shim written");
-        Some(path)
-    } else {
-        None
-    };
-
-    let pid_for_cleanup = pid_file_path.clone();
-    let cleanup = scopeguard::guard(pid_for_cleanup, |p| {
-        if let Err(err) = fs::remove_file(&p) {
-            if err.kind() != ErrorKind::NotFound {
-                warn!(path = %p.display(), error = %err, "failed to remove PID file");
-            }
-        }
-    });
-    let webui_cleanup = webui_shim_path.clone().map(|p| {
-        scopeguard::guard(p, |p| {
-            if let Err(err) = fs::remove_file(&p) {
-                if err.kind() != ErrorKind::NotFound {
-                    warn!(path = %p.display(), error = %err, "failed to remove webui.pid shim");
-                }
-            }
-        })
-    });
 
     let idle_timeout = Duration::from_secs(args.idle_timeout);
 
-    // Construct the LocalTaskManager once at startup. M4 reuses the
-    // daemon-default config (recording enabled, no MCP, tmux multiplexer).
-    // If construction fails we cannot serve, so propagate the error.
+    // Phase 1: construct the LocalTaskManager BEFORE binding sockets
+    // and BEFORE writing the PID file. Construction can take several
+    // hundred milliseconds (tmux mux setup, recorder wiring, etc.) and
+    // we must not let that latency leak into the "PID file is published"
+    // moment — the daemon_metrics tests assert the daemon is fully
+    // serving (accept loop pumping, REST aggregator updating from
+    // events on `task_manager_sock`) within 3 s of the PID file
+    // appearing.
+    //
+    // If construction fails we have NOT bound any sockets and have NOT
+    // written the PID file, so the unhappy path leaves no on-disk
+    // residue. (M4 daemon-default config: recording enabled, no MCP,
+    // tmux multiplexer.)
     let task_manager = ah_tui_multiplexer::create_local_task_manager_with_multiplexer(
         ah_tui_multiplexer::TaskManagerConfig {
             recording_disabled: false,
@@ -406,11 +379,42 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
 
-    let mut listeners: Vec<ah_daemon::lifecycle::DaemonListener> = Vec::with_capacity(3);
+    // Phase 2a: pre-bind every UDS listener. The bind step is
+    // synchronous and fast; once past it, every advertised socket path
+    // is guaranteed to exist on disk and the kernel will queue
+    // connections until accept() is invoked.
+    //
+    // Binds happen BEFORE the PID file write so a fast observer (e.g.
+    // an integration test polling for the PID file) cannot read
+    // `acp_sock`/`task_manager_sock` from the PID file before
+    // `UnixListener::bind` has taken hold. (M8 invariant —
+    // `pid_file_carries_acp_sock`.)
+    //
+    // If bind fails we have NOT written the PID file yet, so the
+    // unhappy path also cannot leak a stale PID file.
+    let mut bind_paths: Vec<PathBuf> = Vec::with_capacity(3);
+    bind_paths.push(control_sock_path.clone());
+    if let Some(p) = acp_sock_path.as_ref() {
+        bind_paths.push(p.clone());
+    }
+    if let Some(p) = task_manager_sock_path.as_ref() {
+        bind_paths.push(p.clone());
+    }
+    let mut pre_bound =
+        ah_daemon::lifecycle::bind_paths(bind_paths).context("binding daemon UDS listeners")?;
 
+    // Phase 2b: pair each pre-bound listener with its accept handler in
+    // the same input order used for `bind_paths` above. The
+    // LocalTaskManager constructed in Phase 1 is captured by the
+    // control-socket handler closure here.
+    let pre_listeners = pre_bound.take_listeners();
+    let mut pre_iter = pre_listeners.into_iter();
+    let mut handlers: Vec<ah_daemon::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
+
+    let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
-    listeners.push(ah_daemon::lifecycle::DaemonListener::new(
-        control_sock_path.clone(),
+    handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+        control_pre,
         move |stream| {
             let tm = task_manager_for_loop.clone();
             async move {
@@ -421,11 +425,12 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         },
     ));
 
-    if let Some(acp) = acp_sock_path.clone() {
+    if acp_sock_path.is_some() {
+        let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");
         let upstream = args.remote_server.as_deref().map(crate::acp::parse_upstream);
         let idle_secs = args.idle_timeout;
-        listeners.push(ah_daemon::lifecycle::DaemonListener::new(
-            acp,
+        handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+            acp_pre,
             move |stream| {
                 let upstream = upstream.clone();
                 async move {
@@ -440,7 +445,8 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
     }
 
     let mut shutdown_uploader: Option<ah_daemon::uploader::AhrUploader> = None;
-    if let Some(tm_sock) = task_manager_sock_path.clone() {
+    if task_manager_sock_path.is_some() {
+        let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
         let recordings_dir = args
             .recordings_dir
             .clone()
@@ -478,11 +484,11 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
             uploader,
         );
         info!(
-            path = %tm_sock.display(),
+            path = %tm_pre.socket_path.display(),
             "daemon recording aggregator listening"
         );
-        listeners.push(ah_daemon::lifecycle::DaemonListener::new(
-            tm_sock,
+        handlers.push(ah_daemon::lifecycle::BoundListenerWithHandler::new(
+            tm_pre,
             move |stream| {
                 let agg = aggregator.clone();
                 async move {
@@ -494,16 +500,122 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         ));
     }
 
-    // Race the daemon's accept loop against the OS shutdown signals so
-    // SIGTERM/SIGINT trigger a graceful exit. `lifecycle::run_multi`'s
-    // `SocketCleanup` Drop guards handle socket removal regardless of
-    // which branch wins.
-    let daemon_fut = ah_daemon::lifecycle::run_multi(listeners, idle_timeout);
+    // Phase 3: spawn the accept loop as a background tokio task BEFORE
+    // writing the PID file. Once `tokio::spawn` returns, the spawned
+    // task is scheduled and the accept loop will start consuming queued
+    // connections at the next runtime tick. Because every advertised
+    // UDS was already bound in Phase 2a, the kernel buffers any
+    // connections that arrive between `spawn` and the first poll of the
+    // task — those connections are then drained by the accept loop, so
+    // observers do not stall.
+    //
+    // This ordering closes the metrics-test race: a client that reads
+    // the PID file, connects to `task_manager_sock`, and writes a
+    // `SessionEvent` is GUARANTEED that some thread is running
+    // `accept()` and that the recording aggregator handler is wired up
+    // — which means `tray_metrics` will be updated and the SSE feed
+    // will reflect the event within the test's poll budget.
+    //
+    // `run_bound_with_handlers` consumes both the handler vec and the
+    // `PreBoundListeners` (so its `SocketCleanup` guards unlink the
+    // socket files when the accept loop ends, regardless of how it
+    // ended).
+    let daemon_handle = tokio::spawn(ah_daemon::lifecycle::run_bound_with_handlers(
+        handlers,
+        pre_bound,
+        idle_timeout,
+    ));
 
+    // Phase 4: write the PID file. At this point all three invariants
+    // hold simultaneously:
+    //   - Every advertised UDS path is bound (M8 invariant —
+    //     `pid_file_carries_acp_sock`).
+    //   - The accept loop is spawned and will pump connections on every
+    //     advertised UDS (metrics-test invariant —
+    //     `idle_since_ms_set_when_no_active_sessions`).
+    //   - REST is serving (existing invariant —
+    //     `wait_for_pid_file_with_rest`).
+    let contents = DaemonPidFile {
+        pid: std::process::id(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        started_at: pid_started_at.clone(),
+        control_sock: control_sock_path.clone(),
+        rest: rest_endpoint.clone(),
+        acp_sock: acp_sock_path.clone(),
+        task_manager_sock: task_manager_sock_path.clone(),
+    };
+    write_pid_file_atomic(&pid_file_path, &contents)
+        .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
+    info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
+
+    // Install the PID-file cleanup guard only AFTER the PID file was
+    // successfully written; otherwise a write failure would still leave
+    // the guard trying to unlink a non-existent file (harmless, just
+    // noisy in logs).
+    let pid_for_cleanup = pid_file_path.clone();
+    let cleanup = scopeguard::guard(pid_for_cleanup, |p| {
+        if let Err(err) = fs::remove_file(&p) {
+            if err.kind() != ErrorKind::NotFound {
+                warn!(path = %p.display(), error = %err, "failed to remove PID file");
+            }
+        }
+    });
+
+    // Legacy `webui.pid` shim — only when REST is enabled, per the spec
+    // (no shim should exist if no REST endpoint is being advertised).
+    let webui_shim_path = if let Some(rest) = rest_endpoint.as_ref() {
+        let path = resolve_webui_shim_path(args.webui_pid_file.as_deref());
+        ah_daemon::paths::ensure_parent_dir(&path)
+            .with_context(|| format!("creating parent dir for webui shim {}", path.display()))?;
+        write_webui_pid_shim(
+            &path,
+            std::process::id(),
+            &rest.host,
+            rest.port,
+            &pid_started_at,
+        )
+        .with_context(|| format!("writing legacy webui.pid shim at {}", path.display()))?;
+        info!(path = %path.display(), "daemon legacy webui.pid shim written");
+        Some(path)
+    } else {
+        None
+    };
+    let webui_cleanup = webui_shim_path.clone().map(|p| {
+        scopeguard::guard(p, |p| {
+            if let Err(err) = fs::remove_file(&p) {
+                if err.kind() != ErrorKind::NotFound {
+                    warn!(path = %p.display(), error = %err, "failed to remove webui.pid shim");
+                }
+            }
+        })
+    });
+
+    // Phase 5: race the daemon's accept-loop join handle against the OS
+    // shutdown signals so SIGTERM/SIGINT trigger a graceful exit. If
+    // signals fire first we abort the accept-loop task; in both cases
+    // dropping the join handle / PreBoundListeners cascades into the
+    // socket-file cleanup.
+    let mut daemon_handle = daemon_handle;
     let result = tokio::select! {
-        res = daemon_fut => res,
-        sig = wait_for_shutdown_signal() => {
-            info!(signal = sig, "received shutdown signal; exiting daemon");
+        join_res = &mut daemon_handle => {
+            match join_res {
+                Ok(inner) => inner,
+                Err(join_err) if join_err.is_cancelled() => Ok(()),
+                Err(join_err) => Err(anyhow::anyhow!(
+                    "daemon accept-loop task panicked: {join_err}"
+                )),
+            }
+        }
+        _ = sigterm.recv() => {
+            info!(signal = "SIGTERM", "received shutdown signal; exiting daemon");
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            Ok(())
+        }
+        _ = sigint.recv() => {
+            info!(signal = "SIGINT", "received shutdown signal; exiting daemon");
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
             Ok(())
         }
     };
@@ -605,17 +717,6 @@ fn resolve_webui_shim_path(override_path: Option<&Path>) -> PathBuf {
         return p.to_path_buf();
     }
     default_webui_pid_shim_path()
-}
-
-#[cfg(unix)]
-async fn wait_for_shutdown_signal() -> &'static str {
-    use tokio::signal::unix::{SignalKind, signal};
-    let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
-    let mut int = signal(SignalKind::interrupt()).expect("install SIGINT handler");
-    tokio::select! {
-        _ = term.recv() => "SIGTERM",
-        _ = int.recv() => "SIGINT",
-    }
 }
 
 fn absolutize(path: &Path) -> PathBuf {
