@@ -965,9 +965,13 @@ impl TestMultiplexer for WezTermMultiplexer {
         // Give it a moment to clean up
         std::thread::sleep(std::time::Duration::from_millis(500));
 
-        // Kill the mux-server daemon process
-        // This ensures a clean shutdown for headless testing
-        let _ = Command::new("pkill").args(["-f", "wezterm-mux-server"]).output();
+        // Intentionally do NOT pkill -f wezterm-mux-server here. The session's
+        // own windows have already been killed above, so this server has no
+        // outstanding test state, and a global pkill would also tear down any
+        // wezterm-mux-server the user had running outside of tests (and any
+        // mux-server a parallel test in another group started for itself).
+        // Leaving the daemon idle between tests is cheap; the next test that
+        // needs it will reuse it via the `already_running` short-circuit.
     }
 }
 
