@@ -619,6 +619,15 @@ fn run_nextest_test_group_semantics_check(
 ) -> io::Result<Output> {
     let manifest_path = root.join("Cargo.toml");
 
+    // `--offline` is critical here: without it `cargo nextest show-config`
+    // performs a workspace-wide cargo metadata + stale-artifact probe that
+    // takes 50+ seconds in isolation and competes with the outer
+    // `just test-rust` build for cache locks under load, blowing past the
+    // nested-cargo slow-timeout budget.  `--offline` skips the probe (the
+    // outer build has already populated `target/`) and brings the call to
+    // ~1 s, which is well within budget regardless of contention.  The
+    // assertions below still validate the live nextest config because
+    // show-config reads `.config/nextest.toml` independent of build state.
     Command::new("cargo")
         .current_dir(root)
         .env("CARGO_INCREMENTAL", "0")
@@ -628,6 +637,7 @@ fn run_nextest_test_group_semantics_check(
             "test-groups",
             "--cargo-quiet",
             "--no-pager",
+            "--offline",
             "--groups",
             PTY_GROUP,
             "--manifest-path",
@@ -657,8 +667,8 @@ fn write_nextest_semantics_log(root: &Path, profile: &str, output: &io::Result<O
 
     writeln!(
         file,
-        "command: cargo nextest show-config test-groups --cargo-quiet --no-pager --groups \
-         {PTY_GROUP} --manifest-path <workspace>/Cargo.toml -P {profile} \
+        "command: cargo nextest show-config test-groups --cargo-quiet --no-pager --offline \
+         --groups {PTY_GROUP} --manifest-path <workspace>/Cargo.toml -P {profile} \
          -p ah-command-trace-e2e-tests --test passthrough_recorder -E \
          {COMMAND_TRACE_PASSTHROUGH_SELECTOR:?}"
     )
