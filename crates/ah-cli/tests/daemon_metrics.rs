@@ -276,24 +276,31 @@ async fn tokens_per_sec_within_tolerance() {
             .await
             .expect("write s2");
     }
-    // Flush the writes by shutting down the writer half — the daemon
-    // continues reading until EOF, but we don't actually need EOF here;
-    // the events are already buffered in the kernel and processed in
-    // order. To be safe, give the daemon a moment to read the frames.
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
+    // Don't rely on a fixed sleep to assume the daemon has read the
+    // socket: under workspace-wide load the recorder→aggregator
+    // dispatch can lag the test's `write_to(...)` calls by several
+    // hundred ms. Poll the SSE feed until the daemon has actually
+    // processed all 12 events (active_agents == 2 AND
+    // tokens_per_sec is within the documented ±10 % band around
+    // 600/30 = 20 t/s). The bounded deadline keeps a real product
+    // regression observable: if the snapshot never reaches the
+    // expected state, `read_frame_until` reports the last frame it
+    // saw.
     let url = format!("http://{}:{}/api/v1/metrics/tokens", rest.host, rest.port);
-    let response = reqwest::get(&url).await.expect("connect /metrics/tokens");
-    let frame = read_first_sse_frame(response, Duration::from_secs(3))
-        .await
-        .expect("first SSE frame");
-    let parsed: TrayActivityFrame =
-        serde_json::from_str(&frame).expect("frame is valid TrayActivity JSON");
-
-    assert_eq!(parsed.active_agents, 2, "two active sessions");
     let expected = 600.0 / 30.0;
     let lower = expected * 0.9;
     let upper = expected * 1.1;
+    let parsed = read_frame_until(
+        &url,
+        std::time::Instant::now() + Duration::from_secs(10),
+        |f| {
+            f.active_agents == 2 && f.tokens_per_sec >= lower && f.tokens_per_sec <= upper
+        },
+    )
+    .await
+    .expect("snapshot should reflect both sessions and ~20 t/s within budget");
+
+    assert_eq!(parsed.active_agents, 2, "two active sessions");
     assert!(
         parsed.tokens_per_sec >= lower && parsed.tokens_per_sec <= upper,
         "tokens_per_sec {} should be within ±10% of {} ([{}, {}])",
