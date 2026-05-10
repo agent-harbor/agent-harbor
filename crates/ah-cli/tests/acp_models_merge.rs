@@ -29,6 +29,24 @@ fn ah_bin() -> PathBuf {
     assert_cmd::cargo::cargo_bin("ah")
 }
 
+/// Send SIGKILL to an entire process group on Unix. We make `ap_child` the
+/// group leader (`process_group(0)`) so that the access-point and every
+/// upstream agent it `fork+exec`'d (mock-agent, opencode-local, plus any
+/// shell-wrapper grandchildren) are reaped together. Plain `Child::kill()`
+/// only SIGKILLs the access-point itself; its children are reparented to
+/// `init` and survive past the test boundary, where nextest correctly flags
+/// them as a leak and where they go on to starve subsequent parallel runs
+/// of FDs and ports.
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    // Negative target = process group (see kill(2)). `pid` is the PGID
+    // because we passed `process_group(0)` at spawn time, making the child
+    // the leader of a brand-new group equal to its own PID.
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
 /// Tests access-point merges models from multiple agents with prefixes.
 ///
 /// This test requires `opencode-local` and `mock-agent` on `PATH`. The
@@ -90,8 +108,20 @@ timeline: []
     // panics before we explicitly wait. Without this, the access-point's
     // spawned upstream children (mock-agent, opencode-local) leak between
     // tests and starve later parallel runs of file descriptors.
+    //
+    // `process_group(0)` makes the access-point the leader of a brand-new
+    // process group. Combined with the `killpg` cleanup below, this lets
+    // us SIGKILL every descendant — including grandchildren spawned by
+    // bash wrappers like `opencode-local` — in one atomic step. Without
+    // this, `Child::kill()` only signals the access-point process itself,
+    // its mock-agent / opencode-local children get reparented to init,
+    // and nextest detects them as leaked subprocesses (and the next test
+    // in parallel mode can collide with the still-bound UDS listener).
     ap.kill_on_drop(true);
+    #[cfg(unix)]
+    ap.process_group(0);
     let mut ap_child = ap.spawn()?;
+    let ap_pgid = ap_child.id().expect("access-point child has a pid");
 
     // Wait for socket - longer timeout for concurrent test scenarios
     // Under high parallel test load, daemon startup can be significantly slower
@@ -119,7 +149,10 @@ timeline: []
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     ah.kill_on_drop(true);
+    #[cfg(unix)]
+    ah.process_group(0);
     let mut ah_child = ah.spawn()?;
+    let ah_pgid = ah_child.id().expect("ah child has a pid");
     let ah_stdin = ah_child.stdin.take().expect("ah stdin");
     let ah_stdout = ah_child.stdout.take().expect("ah stdout");
 
@@ -186,17 +219,29 @@ timeline: []
         })
         .await;
 
-    // Explicit, awaited cleanup of both child processes. Earlier this test used
-    // `scopeguard::defer { start_kill() }`, which only sent SIGKILL but never
-    // awaited the child's exit. The leaked process kept the access-point UDS
-    // listener bound and held FDs into mock-agent/opencode-local subprocesses,
-    // causing parallel-load races where a follow-up test would observe a stale
-    // socket or hit FD-limit errors. With `kill_on_drop(true)` set above, the
-    // child is reaped on panic; on the happy path we wait synchronously here
-    // so that no upstream child outlives the test boundary.
-    let _ = ah_child.start_kill();
+    // Explicit, awaited cleanup of both process groups. Earlier this test used
+    // `scopeguard::defer { start_kill() }`, which only sent SIGKILL to the
+    // access-point process and never awaited any child's exit. The follow-up
+    // fix added `kill_on_drop` + an awaited `wait()` on `ap_child`, which
+    // closed the test-process leak but still left the access-point's
+    // *grandchildren* (mock-agent, opencode-local, plus opencode-local's
+    // bash-wrapper exec'd `opencode` binary) reparented to `init` once the
+    // access-point itself died from SIGKILL. Those orphans kept holding the
+    // UDS listener and FDs they had inherited; nextest reported them as
+    // leaks and parallel-load runs flaked on a follow-up test that observed
+    // a stale socket or hit the per-process FD limit.
+    //
+    // `killpg` here signals the entire process group we created at spawn
+    // time, so every descendant gets SIGKILL atomically. We then `wait()`
+    // the direct child so its exit status is reaped (preventing zombies)
+    // and so the test itself doesn't return until the kernel has finished
+    // tearing the whole group down.
+    #[cfg(unix)]
+    {
+        kill_process_group(ah_pgid);
+        kill_process_group(ap_pgid);
+    }
     let _ = ah_child.wait().await;
-    let _ = ap_child.start_kill();
     let _ = ap_child.wait().await;
 
     result
