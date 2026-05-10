@@ -152,11 +152,14 @@ slow-timeout = { period = "60s", terminate-after = 3, grace-period = "10s" }
 # subprocess pipelines that touch git, sandboxing, fs-snapshots, and the
 # session viewer. Under full workspace load they can exceed the default 60s
 # slow-timeout without actually hanging, so give the whole family a longer
-# window while keeping them concurrent.
+# window while keeping them concurrent. The regex must match anywhere in the
+# fully-qualified test path (e.g. `task::tests::integration_test_*`); a `^`
+# anchor would only match the bare stem and miss every test that lives inside
+# a nested module.
 filter = '''
 package(ah-cli) & (
-  test(/^integration_test_/)
-  | test(/^scenario_task_/)
+  test(/integration_test_/)
+  | test(/scenario_task_/)
 )
 '''
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
