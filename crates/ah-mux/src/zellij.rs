@@ -2055,37 +2055,54 @@ esac"#
 
         let session_name = format!("test-auto-create-run-{}", std::process::id());
 
-        if let Ok(mux) = ZellijMultiplexer::new() {
-            let cmd_opts = CommandOptions {
-                cwd: None,
-                env: None,
-            };
+        // Pin the test to its own socket directory so concurrent
+        // workspace-wide nextest shards don't share zellij server
+        // state with us. The other auto-create tests in this file
+        // already do this; the original implementation relied on the
+        // generic NEXTEST fallback, which produced
+        // `/tmp/zt-nx-{pid}` — that directory is shared across
+        // every zellij test in this binary and intermittently caused
+        // `wait_for_session_ready` to time out when a sibling
+        // test had a stale session lingering on the same daemon.
+        setup_test_socket_dir(&session_name);
 
-            // Use a pane ID that will derive to the session name.
-            // The pane_to_session_name function extracts the part before the dot.
-            let pane_id = format!("{}.0", session_name);
-            let result = mux.run_command(&pane_id, "echo 'test'", &cmd_opts);
-            info!("result: {:?}", result);
-            let listed_sessions = mux.list_windows(Some(&session_name));
+        // Lift the previous `if let Ok(mux) = ZellijMultiplexer::new()
+        // { ... }` graceful-skip pattern: M14 forbids silent skips, and
+        // `skip_in_ci!` above already accounts for the only environment
+        // where `zellij --version` legitimately fails. In dev shells
+        // (Linux/macOS) the binary is provided by Nix so this expect
+        // either succeeds or surfaces a real environment problem.
+        let mux =
+            ZellijMultiplexer::new().expect("zellij must be available in non-CI dev shells");
+        let cmd_opts = CommandOptions {
+            cwd: None,
+            env: None,
+        };
 
-            // Clean up the auto-created session before assertions so failures
-            // do not leave isolated Zellij servers behind.
-            kill_zellij_session(&session_name);
+        // Use a pane ID that will derive to the session name.
+        // The pane_to_session_name function extracts the part before the dot.
+        let pane_id = format!("{}.0", session_name);
+        let result = mux.run_command(&pane_id, "echo 'test'", &cmd_opts);
+        info!("result: {:?}", result);
+        let listed_sessions = mux.list_windows(Some(&session_name));
 
-            // The session should be auto-created and the command should succeed.
-            assert!(
-                result.is_ok(),
-                "Expected success after auto-creating session, got: {:?}",
-                result
-            );
-            let listed_sessions = listed_sessions.expect("created session should be listable");
-            assert!(
-                listed_sessions.iter().any(|session| session == &session_name),
-                "created session '{}' not found in {:?}",
-                session_name,
-                listed_sessions
-            );
-        }
+        // Clean up the auto-created session before assertions so failures
+        // do not leave isolated Zellij servers behind.
+        kill_zellij_session(&session_name);
+
+        // The session should be auto-created and the command should succeed.
+        assert!(
+            result.is_ok(),
+            "Expected success after auto-creating session, got: {:?}",
+            result
+        );
+        let listed_sessions = listed_sessions.expect("created session should be listable");
+        assert!(
+            listed_sessions.iter().any(|session| session == &session_name),
+            "created session '{}' not found in {:?}",
+            session_name,
+            listed_sessions
+        );
     }
 
     /// Verifies basic text sending to a pane.
