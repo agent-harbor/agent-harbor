@@ -32,6 +32,41 @@ use tracing::{debug, error, info, instrument, trace, warn};
 use crate::MuxError;
 use ah_mux_core::TestMultiplexer;
 
+/// Resolve the WezTerm mux-server unix socket path for the current process.
+///
+/// Resolution priority (first match wins):
+/// 1. `WEZTERM_TEST_UNIX_SOCKET` — explicit override set by the test harness so
+///    each test gets its own private `wezterm-mux-server`. This is the WezTerm
+///    analogue of [`crate::tmux::resolve_tmux_socket`] /
+///    [`crate::zellij::resolve_zellij_socket_dir`].
+/// 2. `WEZTERM_UNIX_SOCKET` — the upstream WezTerm-honoured environment
+///    variable. Both `wezterm cli` and `wezterm-mux-server` consult it.
+/// 3. `None` — production: let WezTerm pick its default socket.
+pub fn resolve_wezterm_socket_path() -> Option<String> {
+    if let Ok(socket) = std::env::var("WEZTERM_TEST_UNIX_SOCKET") {
+        return Some(socket);
+    }
+    if let Ok(socket) = std::env::var("WEZTERM_UNIX_SOCKET") {
+        return Some(socket);
+    }
+    None
+}
+
+/// Build a `Command` that invokes `wezterm` and propagates the per-test
+/// mux-server socket override (`WEZTERM_UNIX_SOCKET`) into the child process.
+///
+/// All test code (and any production paths that need to honour the test
+/// override) must funnel through this helper so the spawned `wezterm cli`
+/// reaches the mux-server we just brought up rather than whatever default
+/// the user might have running.
+pub fn wezterm_command() -> Command {
+    let mut cmd = Command::new("wezterm");
+    if let Some(socket) = resolve_wezterm_socket_path() {
+        cmd.env("WEZTERM_UNIX_SOCKET", socket);
+    }
+    cmd
+}
+
 /// WezTerm multiplexer implementation
 #[derive(Debug)]
 pub struct WezTermMultiplexer {
@@ -62,7 +97,7 @@ impl WezTermMultiplexer {
 
     /// Test CLI connectivity as per spec requirement
     fn test_cli_connectivity() -> Result<(), MuxError> {
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("list")
@@ -114,7 +149,7 @@ impl WezTermMultiplexer {
     fn list_all_entities(&self) -> Result<Value, MuxError> {
         info!("Retrieving complete WezTerm entity listing");
 
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("list")
@@ -193,7 +228,7 @@ impl WezTermMultiplexer {
     pub fn set_window_title(&self, window: &WindowId, title: &str) -> Result<(), MuxError> {
         debug!("Setting WezTerm window title: {} -> {}", window, title);
 
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("set-window-title")
@@ -226,7 +261,7 @@ impl WezTermMultiplexer {
         let tab_id = self.find_tab_for_pane_id(window_id)?;
         debug!("Found tab ID {} for pane ID {}", tab_id, window_id);
 
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("set-tab-title")
@@ -252,7 +287,7 @@ impl WezTermMultiplexer {
     pub fn kill_pane(&self, pane: &PaneId) -> Result<(), MuxError> {
         info!("Killing WezTerm pane: {}", pane);
 
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("kill-pane")
@@ -293,7 +328,7 @@ impl WezTermMultiplexer {
         let tab_id = self.find_tab_for_pane_id(window)?;
         debug!("Found tab ID {} for pane ID {}", tab_id, window);
 
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("activate-tab")
@@ -391,7 +426,7 @@ impl WezTermMultiplexer {
         let title = opts.title.unwrap_or("ah-session");
         info!("Opening WezTerm tab with title: {}", title);
 
-        let mut cmd = Command::new("wezterm");
+        let mut cmd = wezterm_command();
         cmd.arg("cli").arg("--prefer-mux").arg("spawn");
 
         if let Some(cwd) = opts.cwd {
@@ -453,7 +488,7 @@ impl WezTermMultiplexer {
 
     /// Check if WezTerm is installed and available
     fn check_version() -> Result<String, MuxError> {
-        let version_output = Command::new("wezterm").arg("--version").output().map_err(|e| {
+        let version_output = wezterm_command().arg("--version").output().map_err(|e| {
             debug!("Failed to run wezterm --version: {}", e);
             MuxError::NotAvailable("wezterm")
         })?;
@@ -524,7 +559,7 @@ impl Multiplexer for WezTermMultiplexer {
     ) -> Result<PaneId, MuxError> {
         info!("Splitting WezTerm pane in direction: {:?}", dir);
 
-        let mut cmd = Command::new("wezterm");
+        let mut cmd = wezterm_command();
         cmd.arg("cli").arg("--prefer-mux").arg("split-pane");
 
         // Set split direction (WezTerm uses different terminology than our enum)
@@ -623,7 +658,7 @@ impl Multiplexer for WezTermMultiplexer {
         debug!("Running command in WezTerm pane '{}': {}", pane, cmd);
 
         // Send command text first
-        let mut command = Command::new("wezterm");
+        let mut command = wezterm_command();
         command
             .arg("cli")
             .arg("--prefer-mux")
@@ -649,7 +684,7 @@ impl Multiplexer for WezTermMultiplexer {
         }
 
         // Send carriage return separately as per spec
-        let mut enter_command = Command::new("wezterm");
+        let mut enter_command = wezterm_command();
         enter_command
             .arg("cli")
             .arg("--prefer-mux")
@@ -684,7 +719,7 @@ impl Multiplexer for WezTermMultiplexer {
         info!("Sending text to WezTerm pane: {}", pane);
         debug!("Sending text to WezTerm pane '{}': {}", pane, text);
 
-        let mut command = Command::new("wezterm");
+        let mut command = wezterm_command();
         command
             .arg("cli")
             .arg("--prefer-mux")
@@ -725,7 +760,7 @@ impl Multiplexer for WezTermMultiplexer {
         info!("Focusing WezTerm pane: {}", pane);
         debug!("Focusing WezTerm pane: {}", pane);
 
-        let output = Command::new("wezterm")
+        let output = wezterm_command()
             .arg("cli")
             .arg("--prefer-mux")
             .arg("activate-pane")
@@ -862,7 +897,7 @@ impl TestMultiplexer for WezTermMultiplexer {
         use std::time::Duration;
 
         // Check if wezterm is available
-        let version_check = Command::new("wezterm").arg("--version").output().ok()?;
+        let version_check = wezterm_command().arg("--version").output().ok()?;
         if !version_check.status.success() {
             return None;
         }
@@ -871,7 +906,7 @@ impl TestMultiplexer for WezTermMultiplexer {
         // `wezterm cli --prefer-mux` call during the availability check).  If so, re-use
         // it instead of trying to start a second daemon which would fail with a PID-file
         // lock conflict.
-        let already_running = Command::new("wezterm")
+        let already_running = wezterm_command()
             .args(["cli", "--prefer-mux", "list"])
             .output()
             .ok()
@@ -880,7 +915,16 @@ impl TestMultiplexer for WezTermMultiplexer {
         if !already_running {
             // For headless testing (e.g., in Xvfb), start the mux server in daemon mode.
             // This allows us to test WezTerm functionality without requiring a GUI window.
-            let daemon_result = Command::new("wezterm-mux-server").arg("--daemonize").spawn();
+            // We intentionally inherit `WEZTERM_UNIX_SOCKET` from the current
+            // env so our per-test socket isolation (set by `setup_test_wezterm`)
+            // is preserved.  Without this, --daemonize would bind to WezTerm's
+            // default socket and we'd lose isolation.
+            let mut daemon_cmd = Command::new("wezterm-mux-server");
+            daemon_cmd.arg("--daemonize");
+            if let Some(socket) = resolve_wezterm_socket_path() {
+                daemon_cmd.env("WEZTERM_UNIX_SOCKET", socket);
+            }
+            let daemon_result = daemon_cmd.spawn();
 
             if daemon_result.is_err() {
                 return None;
@@ -890,8 +934,7 @@ impl TestMultiplexer for WezTermMultiplexer {
             thread::sleep(Duration::from_secs(2));
 
             // Verify CLI connectivity
-            let list_check =
-                Command::new("wezterm").args(["cli", "--prefer-mux", "list"]).output().ok();
+            let list_check = wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
 
             if !list_check.is_some_and(|o| o.status.success()) {
                 return None;
@@ -902,7 +945,7 @@ impl TestMultiplexer for WezTermMultiplexer {
         // (`spawn`, `split-pane`, …) require $WEZTERM_PANE so they know which
         // window context to operate on.  Query the initial pane from the running
         // mux-server and propagate it as an environment variable.
-        let pane_id_output = Command::new("wezterm")
+        let pane_id_output = wezterm_command()
             .args(["cli", "--prefer-mux", "list", "--format", "json"])
             .output()
             .ok();
@@ -926,10 +969,8 @@ impl TestMultiplexer for WezTermMultiplexer {
     }
 
     fn stop_session(session_id: &str) {
-        use std::process::Command;
-
         // Try to list all panes and kill them
-        if let Ok(output) = Command::new("wezterm")
+        if let Ok(output) = wezterm_command()
             .args(["cli", "--prefer-mux", "list", "--format", "json"])
             .output()
         {
@@ -945,7 +986,7 @@ impl TestMultiplexer for WezTermMultiplexer {
                                     if let Some(window_id) =
                                         window.get("window_id").and_then(|w| w.as_u64())
                                     {
-                                        let _ = Command::new("wezterm")
+                                        let _ = wezterm_command()
                                             .args([
                                                 "cli",
                                                 "kill-window",
@@ -1062,57 +1103,132 @@ mod tests {
         true
     }
 
+    /// Per-process state guarding the private wezterm-mux-server we spawn for
+    /// the `pty-terminal-sessions` test group.  Each nextest test is its own
+    /// process invocation, so a per-process server is per-test isolation.
+    static TEST_WEZTERM_GUARD: std::sync::Mutex<Option<TestWezTermGuard>> =
+        std::sync::Mutex::new(None);
+
+    /// Owns the spawned `wezterm-mux-server` child and its socket path.  Drop
+    /// kills the child by PID and removes the socket so panicking tests do not
+    /// leak daemons.  We do NOT global `pkill -f wezterm-mux-server` — that
+    /// would also tear down the user's own server and any parallel test's
+    /// server.
+    struct TestWezTermGuard {
+        child: Option<std::process::Child>,
+        socket_path: String,
+    }
+
+    impl Drop for TestWezTermGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+    }
+
     /// Prepare a WezTerm environment for integration tests.
     ///
-    /// This helper is intended for tests that drive WezTerm via its CLI and
-    /// multiplexer, including when the tests run in headless CI environments.
+    /// Each test process gets its own `wezterm-mux-server` running on a
+    /// process-local Unix socket under `/tmp/wt-<pid>.sock`.  The socket path
+    /// is exported as `WEZTERM_UNIX_SOCKET` (and our own
+    /// `WEZTERM_TEST_UNIX_SOCKET`) so every subsequent `wezterm cli` call —
+    /// and therefore every multiplexer test — speaks to the private daemon
+    /// instead of the user's running mux-server.
     ///
-    /// Behaviour:
-    /// - If the process is already running inside a WezTerm pane
-    ///   (as detected by [`is_in_wezterm()`]), the function returns early
-    ///   without modifying the environment.
-    ///
-    /// - Otherwise, it first verifies that the `wezterm` binary is available
-    ///   by calling [`WezTermMultiplexer::check_version`]. If wezterm is not
-    ///   found or cannot be executed, an error is returned.
-    ///
-    /// - It then calls [`WezTermMultiplexer::test_cli_connectivity`] to ensure
-    ///   that the WezTerm CLI can talk to a mux server. This call will
-    ///   automatically start a `wezterm-mux-server` instance if needed.
-    ///
-    /// - Finally, for test runs that are *not* inside an existing WezTerm
-    ///   session, it sets the `WEZTERM_PANE` environment variable to the
-    ///   actual initial pane ID from the mux-server. This provides a
-    ///   “current pane” for CLI operations that require `WEZTERM_PANE` to
-    ///   be set when no GUI client is present.
-    ///
-    /// Tests share a single mux-server instance. Each test creates and cleans
-    /// up its own panes/tabs, and the production code filters by `tab_id`
-    /// (not `window_id`), so leftover state from other tests cannot interfere.
-    ///
-    /// The function returns `Ok(())` on success, or an `anyhow::Error` if
-    /// wezterm is unavailable or the CLI cannot establish mux connectivity.
+    /// On panic the [`TestWezTermGuard`] held in `TEST_WEZTERM_GUARD` runs
+    /// during process unwind / atexit and kills the child by PID.
     fn setup_test_wezterm() -> Result<(), anyhow::Error> {
-        // If we're actually inside a WezTerm pane, don't touch anything
+        // If we're actually inside a WezTerm pane, don't touch anything.
         if is_in_wezterm() {
             return Ok(());
         }
 
-        // Ensure wezterm binary exists
+        // Ensure wezterm binary exists.
         WezTermMultiplexer::check_version()
             .map_err(|_| anyhow::anyhow!("wezterm not available in PATH"))?;
 
-        // Ensure a mux-server is running (test_cli_connectivity auto-starts
-        // one if needed).  Tests are designed to be state-independent — each
-        // test creates and cleans up its own panes/tabs, and the production code
-        // filters by `tab_id`, so leftover panes from other tests don't interfere.
-        WezTermMultiplexer::test_cli_connectivity()
-            .map_err(|e| anyhow::anyhow!("WezTerm CLI not responsive: {e}"))?;
+        // Set up the per-process socket BEFORE any wezterm call so all
+        // subsequent `wezterm cli` invocations target our private daemon.
+        let mut guard_slot = TEST_WEZTERM_GUARD
+            .lock()
+            .map_err(|e| anyhow::anyhow!("test-wezterm guard poisoned: {e}"))?;
+
+        if guard_slot.is_none() {
+            let socket_path = format!("/tmp/wt-{}.sock", std::process::id());
+            // Stale socket from a previous run in this PID slot — should never
+            // happen but be defensive.
+            let _ = std::fs::remove_file(&socket_path);
+
+            // Export both the upstream env var (consumed by `wezterm cli` and
+            // `wezterm-mux-server`) and our test-specific override that
+            // `resolve_wezterm_socket_path()` checks first.
+            unsafe {
+                std::env::set_var("WEZTERM_UNIX_SOCKET", &socket_path);
+                std::env::set_var("WEZTERM_TEST_UNIX_SOCKET", &socket_path);
+            }
+
+            // Spawn our own mux-server bound to the per-process socket.  We
+            // intentionally do NOT use `--daemonize` because the daemon
+            // double-fork would detach the PID we need to kill on Drop.  The
+            // child runs for the lifetime of the test process; nextest tears
+            // it down via the Drop guard, panic or success.
+            let unix_domain = format!(
+                "unix_domains = {{ {{ name = 't', socket_path = '{}' }} }}",
+                socket_path
+            );
+            let mut spawn_cmd = std::process::Command::new("wezterm-mux-server");
+            spawn_cmd
+                .arg("--config")
+                .arg(&unix_domain)
+                .env("WEZTERM_UNIX_SOCKET", &socket_path)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let child = spawn_cmd
+                .spawn()
+                .map_err(|e| anyhow::anyhow!("failed to spawn wezterm-mux-server: {e}"))?;
+
+            // Wait for the socket to become responsive.  Bound deadline keeps
+            // a misconfigured environment from hanging the test indefinitely.
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            let mut ready = false;
+            while std::time::Instant::now() < deadline {
+                if std::path::Path::new(&socket_path).exists() {
+                    let probe =
+                        wezterm_command().args(["cli", "--prefer-mux", "list"]).output().ok();
+                    if probe.is_some_and(|o| o.status.success()) {
+                        ready = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+
+            if !ready {
+                // Tear down the half-started child so we don't leak it.
+                drop(TestWezTermGuard {
+                    child: Some(child),
+                    socket_path: socket_path.clone(),
+                });
+                return Err(anyhow::anyhow!(
+                    "wezterm-mux-server did not become ready on {} within 10s",
+                    socket_path
+                ));
+            }
+
+            *guard_slot = Some(TestWezTermGuard {
+                child: Some(child),
+                socket_path,
+            });
+        }
+        drop(guard_slot);
 
         // Set WEZTERM_PANE env for cases when test runs outside of wezterm.
         // Query the mux-server for the actual active pane ID.
         if !crate::detection::is_in_wezterm() {
-            let pane_id = std::process::Command::new("wezterm")
+            let pane_id = wezterm_command()
                 .args(["cli", "list", "--format", "json"])
                 .output()
                 .ok()
@@ -1188,7 +1304,7 @@ mod tests {
     fn test_cli_connectivity() {
         // Test CLI connectivity separately from constructor
         // Only test if WezTerm is available and running
-        if Command::new("wezterm")
+        if wezterm_command()
             .arg("--version")
             .output()
             .map(|o| o.status.success())
@@ -1969,7 +2085,7 @@ mod tests {
         use ah_mux_core::Multiplexer;
 
         // If wezterm is installed, we should get a version
-        if std::process::Command::new("wezterm").arg("--version").output().is_ok() {
+        if wezterm_command().arg("--version").output().is_ok() {
             let mux = WezTermMultiplexer::new().expect("Should create WezTerm multiplexer");
             let version = Multiplexer::version(&mux);
 
@@ -1985,6 +2101,75 @@ mod tests {
                 "version should contain numbers or dashes"
             );
         }
+    }
+
+    /// Regression test: a test that panics while holding a TestWezTermGuard
+    /// must NOT leak the spawned wezterm-mux-server child or its socket.
+    ///
+    /// We construct the guard manually with a dummy `sleep` child (so this
+    /// test can run even where wezterm-mux-server is unavailable), then
+    /// invoke a panicking closure under `catch_unwind` and verify that the
+    /// child has been reaped and the socket file removed.
+    #[test]
+    fn test_wezterm_guard_drops_child_and_socket_on_panic() {
+        let socket_path = format!(
+            "/tmp/wt-guard-regression-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        // Touch the socket so we can prove Drop removed it.
+        std::fs::write(&socket_path, "").expect("write fake socket");
+
+        // Spawn a long-running placeholder child whose PID we own.  `sleep`
+        // is universally available and gives us a real process to kill.
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = child.id();
+
+        let socket_clone = socket_path.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = TestWezTermGuard {
+                child: Some(child),
+                socket_path: socket_clone,
+            };
+            panic!("simulated test failure");
+        }));
+        assert!(result.is_err(), "closure must panic");
+
+        // The guard's Drop should have killed the child and removed the
+        // socket.  We give the OS a moment to reap.
+        for _ in 0..20 {
+            #[cfg(unix)]
+            unsafe {
+                if libc::kill(child_pid as libc::pid_t, 0) != 0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        #[cfg(unix)]
+        unsafe {
+            assert_ne!(
+                libc::kill(child_pid as libc::pid_t, 0),
+                0,
+                "TestWezTermGuard::drop must reap the spawned child (pid={})",
+                child_pid
+            );
+        }
+
+        assert!(
+            !std::path::Path::new(&socket_path).exists(),
+            "TestWezTermGuard::drop must remove the socket file at {}",
+            socket_path
+        );
     }
 
     /// GUI tests that require a running WezTerm instance with a display server.

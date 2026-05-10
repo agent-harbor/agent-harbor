@@ -67,10 +67,13 @@ windows-sandbox-e2e = { max-threads = 1 }
 # stdout pipe buffering issues (server doesn't report its port in time).
 browser-credentials-e2e = { max-threads = 1 }
 # PTY and terminal backend tests allocate scarce host PTY devices and often spawn
-# terminal multiplexer/GUI control processes. Serialize this family with a
-# group-local cap so one PTY-heavy test runs at a time without blocking unrelated
-# tests from using the rest of nextest's scheduler.
-pty-terminal-sessions = { max-threads = 1 }
+# terminal multiplexer/GUI control processes. Each multiplexer test now spawns
+# its own private daemon/socket (TMUX_TEST_SOCKET, ZELLIJ_TEST_SOCKET_DIR,
+# WEZTERM_TEST_UNIX_SOCKET, KITTY_TEST_LISTEN_ON, SCREEN_TEST_DIR) so several can
+# run concurrently without sharing state. The group-local cap keeps PTY device
+# usage manageable while exploiting per-test isolation. iTerm2 tests stay
+# serialized inside the binary because iTerm2 is a singleton GUI app.
+pty-terminal-sessions = { max-threads = 4 }
 # acp-client-runs-scenario E2E tests that spawn LLM proxy + agent subprocess
 # pipelines but do NOT allocate host PTY devices. Each test isolates ports,
 # socket paths, and AH_HOME, so several can run concurrently without colliding

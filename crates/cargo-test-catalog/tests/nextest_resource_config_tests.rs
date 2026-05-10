@@ -356,9 +356,22 @@ fn e2e_pty_terminal_nextest_group_semantics_resolve_command_trace_passthrough_re
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
+        // Milestone #5 raised the cap from 1 → 4 (per-test multiplexer
+        // socket isolation gives every nextest process its own
+        // tmux/zellij/wezterm/kitty/screen daemon).  Match whatever the
+        // current config declares so this assertion automatically tracks
+        // future bumps without further wholesale edits.
+        let pty_group_max_threads = read_nextest_config(&root)
+            .get("test-groups")
+            .and_then(toml::Value::as_table)
+            .and_then(|groups| groups.get(PTY_GROUP))
+            .and_then(toml::Value::as_table)
+            .and_then(|group| group.get("max-threads"))
+            .and_then(toml::Value::as_integer)
+            .expect("pty-terminal-sessions max-threads must be set");
         assert_output_contains(
             &stdout,
-            "group: pty-terminal-sessions (max threads = 1)",
+            &format!("group: pty-terminal-sessions (max threads = {pty_group_max_threads})"),
             profile,
             &log,
         );
@@ -397,10 +410,17 @@ fn pty_terminal_nextest_group_is_serial_and_has_required_selectors() {
         .and_then(toml::Value::as_table)
         .and_then(|group| group.get("max-threads"))
         .and_then(toml::Value::as_integer);
-    assert_eq!(
-        max_threads,
-        Some(1),
-        "{PTY_GROUP} must serialize PTY/terminal-heavy tests"
+    let max_threads_value = max_threads
+        .unwrap_or_else(|| panic!("{PTY_GROUP} must declare max-threads in .config/nextest.toml"));
+    // Per-test multiplexer socket isolation (Milestone #5) lifted this group
+    // from max-threads = 1 to 4.  The cap stays bounded because PTY device
+    // pressure on macOS still escalates above ~4 concurrent terminal-heavy
+    // tests.  If a future milestone proves we can go higher, raise the upper
+    // bound here in lock-step.
+    assert!(
+        (2..=4).contains(&max_threads_value),
+        "{PTY_GROUP} max-threads must be in 2..=4 (got {max_threads_value}); \
+         lower than 2 negates Milestone #5, higher than 4 risks PTY exhaustion"
     );
 
     for profile in ["default", "single"] {

@@ -30,6 +30,44 @@ use crate::MuxError;
 
 static INIT: Once = Once::new();
 
+/// Resolve the directory the test harness wants `screen` to use for its
+/// per-user socket.
+///
+/// GNU Screen places its session sockets under `$SCREENDIR` (falling back to
+/// `/var/run/screen` or `~/.screen` otherwise).  By switching `SCREENDIR` to
+/// a private temp directory per test process, two parallel multiplexer tests
+/// cannot see each other's sessions even if they happen to choose the same
+/// session name.
+///
+/// Resolution priority:
+/// 1. `SCREEN_TEST_DIR` — explicit override the test harness sets.
+/// 2. `SCREENDIR` — already exported by the user / harness; honour it.
+/// 3. `None` — production: fall back to GNU Screen's default.
+pub fn resolve_screen_dir() -> Option<String> {
+    if let Ok(dir) = std::env::var("SCREEN_TEST_DIR") {
+        return Some(dir);
+    }
+    if let Ok(dir) = std::env::var("SCREENDIR") {
+        return Some(dir);
+    }
+    None
+}
+
+/// Build a `Command` for `screen` that propagates the per-test `SCREENDIR`
+/// override so the spawned screen client/server pair lives in our private
+/// directory and cannot collide with other tests.
+///
+/// All test code that drives `screen` directly should funnel through this
+/// helper instead of `Command::new("screen")` so per-test isolation is
+/// preserved.
+pub fn screen_command() -> Command {
+    let mut cmd = Command::new("screen");
+    if let Some(dir) = resolve_screen_dir() {
+        cmd.env("SCREENDIR", dir);
+    }
+    cmd
+}
+
 /// GNU Screen multiplexer implementation
 #[derive(Debug)]
 pub struct ScreenMultiplexer;
@@ -41,7 +79,7 @@ impl ScreenMultiplexer {
         debug!("Checking GNU Screen availability");
 
         // Check if screen is available
-        let output = Command::new("screen").arg("--version").output().map_err(|e| {
+        let output = screen_command().arg("--version").output().map_err(|e| {
             error!(error = %e, component = "ah-mux", "Failed to run screen --version");
             MuxError::Other(format!("Failed to run screen --version: {}", e))
         })?;
@@ -77,7 +115,7 @@ impl ScreenMultiplexer {
 
         // Create agent-harbor layout
         // screen -S <session_name> -X layout new agent-harbor
-        let output = Command::new("screen")
+        let output = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
@@ -96,7 +134,7 @@ impl ScreenMultiplexer {
 
         // Select window 0 (original agent-harbor-tui)
         // screen -S <session_name> -X select 0
-        let output = Command::new("screen")
+        let output = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
@@ -127,7 +165,7 @@ impl Multiplexer for ScreenMultiplexer {
         fields(component = "ah-mux", operation = "check_availability")
     )]
     fn is_available(&self) -> bool {
-        let available = Command::new("screen")
+        let available = screen_command()
             .arg("--version")
             .output()
             .map(|output| output.status.success())
@@ -140,7 +178,7 @@ impl Multiplexer for ScreenMultiplexer {
     fn version(&self) -> Option<String> {
         // Run screen --version to get version
         // Output is like "Screen version 4.09.00 (GNU) 30-Jan-22" or "Screen version 5.0.1 (GNU) 01-Dec-24"
-        Command::new("screen").arg("--version").output().ok().and_then(|output| {
+        screen_command().arg("--version").output().ok().and_then(|output| {
             if output.status.success() {
                 let version_str = String::from_utf8_lossy(&output.stdout);
                 // Extract version number from "Screen version X.Y.Z"
@@ -182,7 +220,7 @@ impl Multiplexer for ScreenMultiplexer {
 
         // Create a new layout for this task
         // screen -S <session_name> -X layout new <task_name>
-        let _split_layout_cmd = Command::new("screen")
+        let _split_layout_cmd = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
@@ -193,7 +231,7 @@ impl Multiplexer for ScreenMultiplexer {
 
         // Create a new window within this layout with the task name as its title
         // screen -S <session_name> -X screen -t <task_name>
-        let _screen_cmd = Command::new("screen")
+        let _screen_cmd = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
@@ -223,7 +261,7 @@ impl Multiplexer for ScreenMultiplexer {
         let session_name = std::env::var("STY").unwrap_or_default();
         match window {
             Some(w) => {
-                let _select_window_cmd = Command::new("screen")
+                let _select_window_cmd = screen_command()
                     .arg("-S")
                     .arg(&session_name)
                     .arg("-X")
@@ -250,7 +288,7 @@ impl Multiplexer for ScreenMultiplexer {
         debug!(direction = ?dir, focus_dir = %focus_dir, "Executing split command");
 
         // screen -S <session_name> -X split (or split -v for vertical)
-        let mut split_cmd = Command::new("screen");
+        let mut split_cmd = screen_command();
         split_cmd.arg("-S").arg(&session_name).arg("-X").arg("split");
         if let SplitDirection::Vertical = dir {
             split_cmd.arg("-v");
@@ -258,7 +296,7 @@ impl Multiplexer for ScreenMultiplexer {
         let _split_result = split_cmd.output();
 
         // screen -S <session_name> -X focus <direction>
-        let _focus_cmd = Command::new("screen")
+        let _focus_cmd = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
@@ -267,15 +305,11 @@ impl Multiplexer for ScreenMultiplexer {
             .output();
 
         // screen -S <session_name> -X screen
-        let _screen_cmd = Command::new("screen")
-            .arg("-S")
-            .arg(&session_name)
-            .arg("-X")
-            .arg("screen")
-            .output();
+        let _screen_cmd =
+            screen_command().arg("-S").arg(&session_name).arg("-X").arg("screen").output();
         // -- Finish split --
 
-        let mut stuff_command = Command::new("screen");
+        let mut stuff_command = screen_command();
         stuff_command.arg("-S").arg(&session_name).arg("-X").arg("stuff");
 
         if let Some(cwd) = opts.cwd {
@@ -345,7 +379,7 @@ impl Multiplexer for ScreenMultiplexer {
         // Send the command as text input to the focused window (region)
         let stuff_command = format!("{}\n", cmd);
 
-        let mut command = Command::new("screen");
+        let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(stuff_command);
 
         let output = command.output().map_err(|e| {
@@ -374,7 +408,7 @@ impl Multiplexer for ScreenMultiplexer {
         let session_name = std::env::var("STY").unwrap_or_default();
 
         // Use screen's stuff command to send text
-        let mut command = Command::new("screen");
+        let mut command = screen_command();
         command.arg("-S").arg(&session_name).arg("-X").arg("stuff").arg(text);
 
         let output = command.output().map_err(|e| {
@@ -407,7 +441,7 @@ impl Multiplexer for ScreenMultiplexer {
 
         // Use screen -X select to switch to a window by title
         // Screen can select by window title using the select command
-        let output = Command::new("screen")
+        let output = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-X")
@@ -451,7 +485,7 @@ impl Multiplexer for ScreenMultiplexer {
         debug!(session_name = %session_name, filter = ?title_substr, "Listing Screen windows");
 
         // screen -S <session_name> -Q windows
-        let output = Command::new("screen")
+        let output = screen_command()
             .arg("-S")
             .arg(&session_name)
             .arg("-Q")
@@ -532,8 +566,7 @@ impl Multiplexer for ScreenMultiplexer {
             if let Some(cmd_str) = command {
                 debug!(command = %cmd_str, "Sending command to current session");
                 let stuff_text = format!("{}\n", cmd_str);
-                let send_status =
-                    Command::new("screen").args(["-X", "stuff", &stuff_text]).status();
+                let send_status = screen_command().args(["-X", "stuff", &stuff_text]).status();
 
                 match send_status {
                     Ok(s) if s.success() => {
@@ -554,7 +587,7 @@ impl Multiplexer for ScreenMultiplexer {
         // ── Check whether the target session already exists ─────────
         // `screen -list` exits 0 when there are matching sessions and
         // non-zero otherwise. We parse stdout to confirm the session exists.
-        let has_session = Command::new("screen")
+        let has_session = screen_command()
             .args(["-list", session_name])
             .output()
             .map(|o| {
@@ -572,7 +605,7 @@ impl Multiplexer for ScreenMultiplexer {
             // GNU Screen doesn't have a built-in cwd flag for `-d -m`, but we
             // can set the working directory by spawning the child process in
             // the desired directory.
-            let mut cmd = Command::new("screen");
+            let mut cmd = screen_command();
             cmd.args(args);
             if let Some(cwd) = opts.cwd {
                 cmd.current_dir(cwd);
@@ -592,7 +625,7 @@ impl Multiplexer for ScreenMultiplexer {
             // If an initial command was provided, send it via `stuff`.
             if let Some(cmd_str) = command {
                 let stuff_text = format!("{}\n", cmd_str);
-                let send_status = Command::new("screen")
+                let send_status = screen_command()
                     .args(["-S", session_name, "-X", "stuff", &stuff_text])
                     .status();
 
@@ -617,7 +650,7 @@ impl Multiplexer for ScreenMultiplexer {
         // `-d -r` first detaches the session from any other terminal, then
         // reattaches here. Using `-d -r` is safer for concurrent use.
         info!("Reattaching to screen session (blocking until detach)");
-        let status = Command::new("screen")
+        let status = screen_command()
             .args(["-d", "-r", session_name])
             .status()
             .map_err(MuxError::Io)?;
@@ -702,10 +735,10 @@ impl TestMultiplexer for ScreenMultiplexer {
     fn start_session(name: &str) -> Option<(String, Vec<(String, String)>)> {
         // Implementation is in the tests module but we need it here
         // Inline the implementation
-        use std::{process::Command, thread, time::Duration};
+        use std::{thread, time::Duration};
 
         // 1) Check if screen is runnable at all
-        let version_output = Command::new("screen").arg("--version").output().ok()?;
+        let version_output = screen_command().arg("--version").output().ok()?;
         debug!(
             "screen --version: status={:?}, stdout={}, stderr={}",
             version_output.status,
@@ -718,7 +751,7 @@ impl TestMultiplexer for ScreenMultiplexer {
         }
 
         // 2) Try to start a detached session
-        let start_output = Command::new("screen").args(["-d", "-m", "-S", name]).output().ok()?;
+        let start_output = screen_command().args(["-d", "-m", "-S", name]).output().ok()?;
         debug!(
             "screen -d -m -S {}: status={:?}, stdout={}, stderr={}",
             name,
@@ -736,7 +769,7 @@ impl TestMultiplexer for ScreenMultiplexer {
         thread::sleep(Duration::from_millis(500));
 
         // 4) Verify the session exists
-        let ls_output = Command::new("screen").arg("-ls").output().ok()?;
+        let ls_output = screen_command().arg("-ls").output().ok()?;
         debug!(
             "screen -ls: status={:?}, stdout={}, stderr={}",
             ls_output.status,
@@ -768,7 +801,7 @@ impl TestMultiplexer for ScreenMultiplexer {
     }
 
     fn stop_session(session_id: &str) {
-        let _ = Command::new("screen").args(["-S", session_id, "-X", "quit"]).status();
+        let _ = screen_command().args(["-S", session_id, "-X", "quit"]).status();
     }
 }
 
@@ -798,6 +831,72 @@ mod tests {
         });
     }
 
+    /// Set up an isolated `SCREENDIR` for the lifetime of this test process.
+    ///
+    /// GNU Screen places its socket files under `$SCREENDIR`, so two tests
+    /// that pick the same session name still cannot collide as long as their
+    /// `SCREENDIR` differs.  We use a per-PID tempdir created with mode 0700
+    /// (Screen rejects looser permissions with "Directory ... must have mode
+    /// 700"), and tear it down via [`ScreenDirGuard::drop`] on success or
+    /// panic.
+    ///
+    /// This is the screen analogue of `setup_test_socket_dir` in
+    /// `crates/ah-mux/src/zellij.rs`.  Setting the env var in the parent
+    /// process means every subsequent `screen_command()` and child `screen`
+    /// process inherits it.
+    pub(crate) struct ScreenDirGuard {
+        pub(crate) path: std::path::PathBuf,
+        original: Option<std::ffi::OsString>,
+        original_test: Option<std::ffi::OsString>,
+    }
+
+    impl ScreenDirGuard {
+        pub(crate) fn install() -> Self {
+            // Path must stay short — Unix domain sockets are limited to ~108
+            // bytes and Screen appends `<pid>.<sty>` inside the directory.
+            let path = std::path::PathBuf::from(format!("/tmp/scr-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&path);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
+            }
+            let original = std::env::var_os("SCREENDIR");
+            let original_test = std::env::var_os("SCREEN_TEST_DIR");
+            std::env::set_var("SCREENDIR", &path);
+            std::env::set_var("SCREEN_TEST_DIR", &path);
+            Self {
+                path,
+                original,
+                original_test,
+            }
+        }
+    }
+
+    impl Drop for ScreenDirGuard {
+        fn drop(&mut self) {
+            // Try to quit any sessions we created so the screen daemon also
+            // exits before we remove the directory.  Best effort — failures
+            // are expected if the test never created a session.
+            if let Ok(entries) = std::fs::read_dir(&self.path) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        let _ = screen_command().args(["-S", name, "-X", "quit"]).output();
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&self.path);
+            match &self.original {
+                Some(v) => std::env::set_var("SCREENDIR", v),
+                None => std::env::remove_var("SCREENDIR"),
+            }
+            match &self.original_test {
+                Some(v) => std::env::set_var("SCREEN_TEST_DIR", v),
+                None => std::env::remove_var("SCREEN_TEST_DIR"),
+            }
+        }
+    }
+
     /// Verifies that version() returns a valid version string when screen is available.
     #[test]
     fn test_version_returns_value() {
@@ -805,7 +904,7 @@ mod tests {
         // This is a simple sanity check that the function works
 
         // If screen is installed, we should get a version
-        if Command::new("screen").arg("--version").output().is_ok() {
+        if screen_command().arg("--version").output().is_ok() {
             if let Ok(mux) = ScreenMultiplexer::new() {
                 let version = mux.version();
                 assert!(
@@ -823,13 +922,29 @@ mod tests {
         }
     }
 
+    /// Ensure a per-process `SCREENDIR` is set before any test interacts
+    /// with `screen`.  We hold the guard in a process-wide static so it lives
+    /// for the whole test binary; nextest runs each `#[test]` as its own
+    /// process, so this naturally gives each test its own `SCREENDIR`.
+    fn ensure_test_screendir() {
+        use std::sync::OnceLock;
+        static GUARD: OnceLock<std::sync::Mutex<Option<ScreenDirGuard>>> = OnceLock::new();
+        let slot = GUARD.get_or_init(|| std::sync::Mutex::new(None));
+        let mut slot = slot.lock().unwrap();
+        if slot.is_none() {
+            *slot = Some(ScreenDirGuard::install());
+        }
+    }
+
     /// Start a detached screen session and return its session name (STY)
     /// Returns None if screen is not available or fails to start
     pub(crate) fn start_session(name: &str) -> Option<String> {
-        use std::{process::Command, thread, time::Duration};
+        use std::{thread, time::Duration};
+
+        ensure_test_screendir();
 
         // 1) Check if screen is runnable at all
-        let version_output = Command::new("screen").arg("--version").output().ok()?;
+        let version_output = screen_command().arg("--version").output().ok()?;
         debug!(
             "screen --version: status={:?}, stdout={}, stderr={}",
             version_output.status,
@@ -842,7 +957,7 @@ mod tests {
         }
 
         // 2) Try to start a detached session
-        let start_output = Command::new("screen").args(["-d", "-m", "-S", name]).output().ok()?;
+        let start_output = screen_command().args(["-d", "-m", "-S", name]).output().ok()?;
         debug!(
             "screen -d -m -S {}: status={:?}, stdout={}, stderr={}",
             name,
@@ -860,7 +975,7 @@ mod tests {
         thread::sleep(Duration::from_millis(500));
 
         // 4) Verify the session exists
-        let ls_output = Command::new("screen").arg("-ls").output().ok()?;
+        let ls_output = screen_command().arg("-ls").output().ok()?;
         debug!(
             "screen -ls: status={:?}, stdout={}, stderr={}",
             ls_output.status,
@@ -896,7 +1011,7 @@ mod tests {
 
     /// Stop and kill the screen session
     pub(crate) fn stop_session(sty: &str) {
-        let _ = Command::new("screen").args(["-S", sty, "-X", "quit"]).status();
+        let _ = screen_command().args(["-S", sty, "-X", "quit"]).status();
     }
 
     /// Verifies that id() returns "screen" for the multiplexer.
@@ -2143,7 +2258,7 @@ mod tests {
 
         // Verify cleanup
         thread::sleep(Duration::from_millis(200));
-        let output = Command::new("screen").arg("-ls").output().unwrap();
+        let output = screen_command().arg("-ls").output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(!stdout.contains(&sty));
     }
@@ -2174,7 +2289,7 @@ mod tests {
         let session_name = format!("test-ss-scrn-{}", ts);
 
         // Ensure clean slate.
-        let _ = Command::new("screen").args(["-S", &session_name, "-X", "quit"]).output();
+        let _ = screen_command().args(["-S", &session_name, "-X", "quit"]).output();
 
         let name_for_thread = session_name.clone();
         let handle = thread::spawn(move || {
@@ -2190,7 +2305,7 @@ mod tests {
         let mut found = false;
         for _ in 0..25 {
             thread::sleep(Duration::from_millis(200));
-            let ls = Command::new("screen").arg("-list").output();
+            let ls = screen_command().arg("-list").output();
             if let Ok(output) = ls {
                 let stdout = String::from_utf8_lossy(&output.stdout);
                 if stdout.contains(&session_name) {
@@ -2206,7 +2321,7 @@ mod tests {
         );
 
         // Clean up: kill session to unblock the thread.
-        let _ = Command::new("screen").args(["-S", &session_name, "-X", "quit"]).output();
+        let _ = screen_command().args(["-S", &session_name, "-X", "quit"]).output();
 
         let _ = handle.join().expect("start_session thread must not panic");
     }
@@ -2234,7 +2349,7 @@ mod tests {
         // Count how many sessions match our name.
         let count_sessions = || -> usize {
             let name = session_name.clone();
-            Command::new("screen")
+            screen_command()
                 .arg("-list")
                 .output()
                 .map(|o| {
@@ -2288,7 +2403,7 @@ mod tests {
         let session_name = format!("test-ss-scrn-inside-{}", ts);
 
         // Clean slate.
-        let _ = Command::new("screen").args(["-S", &session_name, "-X", "quit"]).output();
+        let _ = screen_command().args(["-S", &session_name, "-X", "quit"]).output();
 
         // Create a detached session.
         let sty = match start_session(&session_name) {
@@ -2344,8 +2459,8 @@ mod tests {
         let session_name_2 = format!("test-ss-scrn-diff-2-{}", ts);
 
         // Clean slate.
-        let _ = Command::new("screen").args(["-S", &session_name_1, "-X", "quit"]).output();
-        let _ = Command::new("screen").args(["-S", &session_name_2, "-X", "quit"]).output();
+        let _ = screen_command().args(["-S", &session_name_1, "-X", "quit"]).output();
+        let _ = screen_command().args(["-S", &session_name_2, "-X", "quit"]).output();
 
         // Create session 1 (the one we're "inside").
         let sty_1 = match start_session(&session_name_1) {
@@ -2375,7 +2490,7 @@ mod tests {
         );
 
         // Verify that session 2 was NOT created (proving early return).
-        let has_session_2 = Command::new("screen")
+        let has_session_2 = screen_command()
             .arg("-list")
             .output()
             .map(|o| {
@@ -2391,5 +2506,44 @@ mod tests {
             !has_session_2,
             "start_session should NOT create a new session when already inside any Screen session"
         );
+    }
+
+    /// Regression test: a panicking test inside a `ScreenDirGuard` scope
+    /// must not leak its `SCREENDIR` tempdir or fail to restore the
+    /// environment.
+    #[test]
+    #[serial]
+    fn test_screen_dir_guard_cleans_up_on_panic() {
+        // Snapshot any pre-existing SCREENDIR so we can verify restoration.
+        let pre = std::env::var("SCREENDIR").ok();
+        std::env::set_var("SCREENDIR", "/tmp/sentinel-pre-existing-screen-dir");
+
+        let captured_path = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let path_clone = captured_path.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let guard = ScreenDirGuard::install();
+            *path_clone.lock().unwrap() = Some(guard.path.clone());
+            assert!(guard.path.exists(), "guard must create its dir");
+            panic!("simulated test failure");
+        }));
+        assert!(result.is_err());
+
+        let path = captured_path.lock().unwrap().clone().expect("captured path");
+        assert!(
+            !path.exists(),
+            "ScreenDirGuard::drop must remove the tempdir at {}",
+            path.display()
+        );
+        assert_eq!(
+            std::env::var("SCREENDIR").ok().as_deref(),
+            Some("/tmp/sentinel-pre-existing-screen-dir"),
+            "ScreenDirGuard::drop must restore the original SCREENDIR"
+        );
+
+        // Restore prior environment for any subsequent serial test.
+        match pre {
+            Some(v) => std::env::set_var("SCREENDIR", v),
+            None => std::env::remove_var("SCREENDIR"),
+        }
     }
 }

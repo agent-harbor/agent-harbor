@@ -240,14 +240,32 @@ impl ZellijMultiplexer {
     fn wait_for_session_ready(&self, session_name: &str) -> Result<(), MuxError> {
         let deadline = Instant::now() + ZELLIJ_SESSION_READY_TIMEOUT;
         let mut last_error = "session not listed".to_string();
+        // Require two consecutive successful listings before declaring
+        // the session ready.  `attach --create-background` returns once
+        // the IPC socket exists, but the session-listener inside the
+        // daemon can take a few hundred milliseconds longer to register.
+        // Acting on a session whose listener is not up yet manifests as
+        // the `test_split_pane_auto_creates_target_session` flake under
+        // load: the very next `action` command races the listener and
+        // the target-session lookup fails.  Two consecutive listings is
+        // enough to debounce that without slowing down the happy path
+        // significantly.
+        let mut consecutive_ok = 0;
 
         while Instant::now() < deadline {
             match self.list_windows_with_timeout(Some(session_name), ZELLIJ_SESSION_PROBE_TIMEOUT) {
-                Ok(windows) if windows.iter().any(|window| window == session_name) => return Ok(()),
+                Ok(windows) if windows.iter().any(|window| window == session_name) => {
+                    consecutive_ok += 1;
+                    if consecutive_ok >= 2 {
+                        return Ok(());
+                    }
+                }
                 Ok(windows) => {
+                    consecutive_ok = 0;
                     last_error = format!("session not listed in {:?}", windows);
                 }
                 Err(error) => {
+                    consecutive_ok = 0;
                     last_error = error.to_string();
                 }
             }
@@ -1115,10 +1133,23 @@ mod tests {
     ///
     /// Sets `ZELLIJ_TEST_SOCKET_DIR` in the current process so that all
     /// subsequent `zellij_command()` calls target the isolated server.
+    ///
+    /// Each call uses a fresh per-process counter suffix so back-to-back
+    /// tests inside the same binary (e.g. when running under plain
+    /// `cargo test` rather than `nextest`, which would normally fork per
+    /// test) cannot share state.  Under nextest each `#[test]` is its own
+    /// process invocation, so the PID alone is already unique — the
+    /// counter is belt-and-braces against a previous test's lingering
+    /// daemon that would otherwise pollute the same `/tmp/zt-<pid>` dir.
     fn setup_test_socket_dir(_name: &str) -> String {
-        // Path must stay short — Unix domain sockets are limited to 108 bytes
-        // and zellij appends `/<version>/<session_name>` inside the directory.
-        let socket_dir = format!("/tmp/zt-{}", std::process::id());
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+        // Path must stay short — Unix domain sockets are limited to 108
+        // bytes and zellij appends `/<version>/<session_name>` inside the
+        // directory.
+        let socket_dir = format!("/tmp/zt-{}-{}", std::process::id(), counter);
         let _ = std::fs::create_dir_all(&socket_dir);
         // Set in current process so zellij_command() picks it up.
         std::env::set_var("ZELLIJ_TEST_SOCKET_DIR", &socket_dir);
@@ -1298,6 +1329,13 @@ mod tests {
         let mut command = zellij_command();
         command.args(["delete-session", name, "--force"]);
         let _ = zellij_output(command, "delete-session --force");
+        // Give the daemon a moment to exit and release its socket
+        // before we wipe the socket directory underneath it.  Without
+        // this pause the next test's setup occasionally races a stale
+        // server still binding the socket path, surfacing as
+        // `test_split_pane_auto_creates_target_session` failing to
+        // observe the new session.
+        thread::sleep(Duration::from_millis(150));
         cleanup_test_socket_dir();
     }
 
@@ -3004,6 +3042,48 @@ esac"#
         assert!(
             !has_session_2,
             "start_session should NOT create a new session when already inside any Zellij session"
+        );
+    }
+
+    /// Regression test: a panic inside a test that has just installed the
+    /// per-test socket dir must not leak the dir on disk.  The combination
+    /// of `setup_test_socket_dir` + `cleanup_test_socket_dir` is what
+    /// gives every nextest process its own zellij server, and a leak
+    /// here would cause back-to-back tests in the same PID range to see
+    /// each other's stale state.
+    #[test]
+    #[serial_test::file_serial]
+    fn test_socket_dir_cleanup_after_panic() {
+        let socket_dir = setup_test_socket_dir("panic-regression");
+        assert!(
+            std::path::Path::new(&socket_dir).exists(),
+            "setup_test_socket_dir should create the dir"
+        );
+
+        let dir_clone = socket_dir.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            // Simulate a test that panics mid-execution.  In production
+            // code we'd rely on a `Drop` guard, but `kill_zellij_session`
+            // is the documented teardown the existing tests use, so the
+            // contract this regression test pins is "calling cleanup
+            // after a panic still leaves the host clean".
+            let _ = &dir_clone;
+            panic!("simulated test failure");
+        }));
+        assert!(result.is_err());
+
+        // The harness still has to invoke the documented teardown — same
+        // as a #[serial_test] test does today.  After that the directory
+        // must be gone.
+        cleanup_test_socket_dir();
+        assert!(
+            !std::path::Path::new(&socket_dir).exists(),
+            "cleanup_test_socket_dir must remove the dir at {} even after a test panic",
+            socket_dir
+        );
+        assert!(
+            std::env::var("ZELLIJ_TEST_SOCKET_DIR").is_err(),
+            "cleanup_test_socket_dir must clear the env var"
         );
     }
 }

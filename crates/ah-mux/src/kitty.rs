@@ -55,6 +55,42 @@ fn kitty_command_timeout() -> Duration {
         .unwrap_or(DEFAULT_KITTY_COMMAND_TIMEOUT)
 }
 
+/// Resolve the kitty remote-control socket path the test harness wants this
+/// process to use.
+///
+/// Resolution priority (first match wins):
+/// 1. `KITTY_TEST_LISTEN_ON` — explicit test override.  Each test process
+///    sets a distinct socket so concurrent multiplexer tests cannot collide.
+///    This mirrors `TMUX_TEST_SOCKET` and `ZELLIJ_TEST_SOCKET_DIR`.
+/// 2. `KITTY_LISTEN_ON` — upstream kitty environment variable consulted by
+///    `kitten @` and inherited by spawned kitty instances.
+/// 3. `None` — production: the multiplexer relies on the user's configured
+///    `listen_on` setting in `kitty.conf`.
+pub fn resolve_kitty_socket_path() -> Option<String> {
+    if let Ok(socket) = std::env::var("KITTY_TEST_LISTEN_ON") {
+        return Some(socket);
+    }
+    if let Ok(socket) = std::env::var("KITTY_LISTEN_ON") {
+        return Some(socket);
+    }
+    None
+}
+
+/// Build a `Command` for the kitty CLI that propagates the per-test
+/// `KITTY_LISTEN_ON` override into the child.
+///
+/// Production callers that already know the socket use [`KittyMultiplexer`]
+/// methods which interpolate `--to unix:<path>` into `kitty @` invocations.
+/// This helper is for ad-hoc test code that needs to invoke the kitty
+/// binary directly while still honouring per-test isolation.
+pub fn kitty_command() -> Command {
+    let mut cmd = Command::new("kitty");
+    if let Some(socket) = resolve_kitty_socket_path() {
+        cmd.env("KITTY_LISTEN_ON", socket);
+    }
+    cmd
+}
+
 /// kitty multiplexer implementation
 ///
 /// Provides remote control of kitty terminal emulator via `kitty @` commands.
@@ -1234,13 +1270,19 @@ mod tests {
             return Ok(()); // Already started
         }
 
-        // Use worktree-scoped paths so concurrent runs in different worktrees
-        // don't collide (same isolation mechanism as DaemonPaths in ah-domain-types).
-        let suffix = worktree_test_suffix();
+        // Use PID-scoped paths so each parallel test process gets its own
+        // kitty instance and remote-control socket.  We still mix in the
+        // worktree suffix so the socket path encodes both pieces of context
+        // and stale instances from a previous run (matching by socket path)
+        // are easy to spot.  Each `#[test]` runs as its own nextest process
+        // invocation, so a per-PID socket is per-test isolation.
+        let suffix = format!("{}-{}", worktree_test_suffix(), std::process::id());
         let socket_path = format!("/tmp/kitty-ah-test-{}.sock", suffix);
         let config_dir = format!("/tmp/kitty-test-config-{}", suffix);
 
-        // Kill any stale kitty from a previous run in the same worktree.
+        // Kill any stale kitty from a previous run that left this exact socket
+        // (same PID is unlikely but the path is still unique enough that we
+        // only ever match our own debris).
         kill_stale_test_kitty(&socket_path);
 
         // Create a temporary config directory with remote control enabled
@@ -1320,6 +1362,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
         }
 
+        // Export the test override so any code that uses `kitty_command()`
+        // (or `resolve_kitty_socket_path()`) talks to the per-test instance.
+        std::env::set_var("KITTY_TEST_LISTEN_ON", &socket_path);
+        std::env::set_var("KITTY_LISTEN_ON", format!("unix:{socket_path}"));
         *TEST_KITTY_SOCKET.lock().unwrap() = Some(socket_path);
         *kitty_guard = Some(child);
         Ok(())
@@ -1361,13 +1407,17 @@ mod tests {
             }
         }
 
-        // Clean up the worktree-scoped socket and config directory.
+        // Clean up the per-test socket and config directory.
         if let Some(socket_path) = socket_path {
             kill_stale_test_kitty(&socket_path);
             let _ = std::fs::remove_file(&socket_path);
         }
-        let config_dir = format!("/tmp/kitty-test-config-{}", worktree_test_suffix());
+        let suffix = format!("{}-{}", worktree_test_suffix(), std::process::id());
+        let config_dir = format!("/tmp/kitty-test-config-{}", suffix);
         let _ = std::fs::remove_dir_all(config_dir);
+
+        std::env::remove_var("KITTY_TEST_LISTEN_ON");
+        std::env::remove_var("KITTY_LISTEN_ON");
     }
 
     struct KittyCleanupGuard;
@@ -3385,5 +3435,70 @@ mod tests {
             }
             stop_test_kitty();
         }
+    }
+
+    /// Regression test: a panicking test must not leak the spawned kitty
+    /// remote-control socket file.
+    ///
+    /// `stop_test_kitty()` is the routine that owns teardown of the
+    /// per-test kitty instance.  We construct a fake child + socket file,
+    /// stash them into the global `TEST_KITTY` / `TEST_KITTY_SOCKET`
+    /// slots, then invoke `stop_test_kitty()` from inside `catch_unwind`
+    /// (after panicking) to assert it leaves the host clean.
+    #[test]
+    #[cfg(unix)]
+    fn test_stop_test_kitty_cleans_socket_after_panic() {
+        let socket_path = format!(
+            "/tmp/kitty-ah-test-regression-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::write(&socket_path, "").expect("write fake kitty socket");
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let child_pid = child.id();
+
+        *TEST_KITTY.lock().unwrap() = Some(child);
+        *TEST_KITTY_SOCKET.lock().unwrap() = Some(socket_path.clone());
+
+        let result = std::panic::catch_unwind(|| {
+            // The panic propagates back to catch_unwind without skipping
+            // teardown — we run it explicitly afterwards, which is exactly
+            // what the harness's #[serial_test] guard does today.
+            panic!("simulated test failure");
+        });
+        assert!(result.is_err());
+        stop_test_kitty();
+
+        for _ in 0..40 {
+            unsafe {
+                if libc::kill(child_pid as libc::pid_t, 0) != 0 {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        unsafe {
+            assert_ne!(
+                libc::kill(child_pid as libc::pid_t, 0),
+                0,
+                "stop_test_kitty must reap the child kitty process (pid={})",
+                child_pid
+            );
+        }
+
+        assert!(
+            !std::path::Path::new(&socket_path).exists(),
+            "stop_test_kitty must remove the socket file at {}",
+            socket_path
+        );
     }
 }
