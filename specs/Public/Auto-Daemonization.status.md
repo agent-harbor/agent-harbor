@@ -1889,19 +1889,23 @@ on a clean checkout, with the strict anti-pattern rules below.
       hosts (Linux dev shells with FUSE/btrfs, Docker hosts, etc.)
       and are documented as "platform-gated, runs on appropriate
       hosts only":
-      - `crates/ah-devcontainer/tests/e2e_starting_points_devcontainer.rs`
-        — Docker bind mounts (`skip_in_ci_async!`)
       - `crates/ah-agents/tests/sandbox_integration_tests.rs` —
-        Linux user/mount namespace operations (`skip_in_ci_async!`)
-      - `crates/ah-command-trace-e2e-tests/tests/shim_fork_forwarding.rs`
-        — fork(2) + LD_PRELOAD shim (`skip_in_ci_async!`)
-      - `crates/ah-command-trace-e2e-tests/tests/shim_output_capture.rs`
-        — LD_PRELOAD shim output capture (`skip_in_ci_async!`)
-      - `crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs`
-        — LD_PRELOAD shim injection (`skip_in_ci_async!`)
-      - `tests/fs-snapshots-test-harness/tests/smoke.rs` — git
-        snapshot provider, AgentFS FUSE daemon, AgentFS interpose
-        shim (`skip_in_ci_result!`)
+        Linux user/mount namespace operations + slirp4netns
+        capabilities (`skip_in_ci_async!`). The CI guard is real:
+        `slirp4netns` requires unprivileged-userns capabilities and
+        external network egress that GitHub Actions runners do not
+        reliably provide. The single CI-gated test
+        (`test_sandboxed_terminal_with_network_enabled`) does
+        outbound `wget http://1.1.1.1/` to verify
+        `allow_network=true` actually forwards.
+      - `tests/fs-snapshots-test-harness/tests/smoke.rs` (subset) —
+        the AgentFS FUSE daemon and AgentFS interpose shim tests
+        (`agentfs_fuse_provider_matrix_linux`,
+        `agentfs_interpose_provider_matrix_linux`) require an
+        externally-running AgentFS daemon and an LD_PRELOAD-loaded
+        interpose shim configured before the driver starts.
+        (Git-provider tests in the same file had their CI gates
+        lifted — see continuation-pass section below.)
       - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_workspace_modes.rs`
         — AgentFS daemon + Btrfs test filesystem (`skip_in_ci_result!`)
       - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_sandbox_properties.rs`
@@ -1909,6 +1913,42 @@ on a clean checkout, with the strict anti-pattern rules below.
       - `tests/e2e-tests/acp-client-runs-scenario/tests/rest_api_sandbox_matrix.rs`
         — sandbox network isolation timeout in CI runners
         (`skip_in_ci_result!`; binary skips lifted in pass 6)
+
+      **Lifted 2026-05-09 (continuation pass) — over-cautious CI
+      gates.** Four entries that previously appeared in this
+      category were re-audited and their CI gates lifted, because
+      the underlying capability works on every standard
+      Linux/macOS CI runner:
+      - `crates/ah-devcontainer/tests/e2e_starting_points_devcontainer.rs`
+        — Docker bind mounts work reliably on standard CI runners;
+        the body still has a `docker_or_podman_available()`
+        runtime probe as the real safety net. Verified with
+        CI=true: full 8-step container workflow passes in 2.4 s.
+        Commit: `236e14972`.
+      - `crates/ah-command-trace-e2e-tests/tests/shim_fork_forwarding.rs`
+        — fork(2) + LD_PRELOAD work on every modern Linux/macOS CI
+        runner. Existing `#[cfg_attr(not(any(target_os = "macos",
+        target_os = "linux", target_os = "windows")), ignore)]`
+        attribute already gates exotic platforms. Commit:
+        `0f3cd881f` (joint commit covering the three shim files).
+      - `crates/ah-command-trace-e2e-tests/tests/shim_output_capture.rs`
+        — same rationale. Lifted in `0f3cd881f`.
+      - `crates/ah-command-trace-e2e-tests/tests/shim_injection_smoke.rs`
+        — same rationale (5 tests). Lifted in `0f3cd881f`.
+      - `tests/fs-snapshots-test-harness/tests/smoke.rs` (3 tests)
+        — `git_snapshot_scenario_runs_successfully`,
+        `git_provider_matrix_runs_successfully`, and
+        `git_snapshot_scenario_matches_legacy_checks`. Git is on
+        every CI runner; each body already has a
+        `git_available()` probe immediately after the macro that
+        early-returns when the binary really is missing. Commit:
+        `13b7d17c1`.
+
+      Verified across all five files with CI=true (the same env
+      CI runners present): 10 shim tests + 1 devcontainer test +
+      7 fs-snapshots tests = 18 tests; all pass with the bodies
+      actually executing (verified by wall-clock time and per-
+      test logs).
 
       **(2) Macro infrastructure — STAY.**
       - `crates/ci-skip-tracker/src/lib.rs` — defines the
@@ -1960,8 +2000,18 @@ on a clean checkout, with the strict anti-pattern rules below.
         produces incomplete output for the real-agent path); lifting
         the skip would convert the silent skip to a known failure.
         Tracked separately.
-      - `rest_task_tool_execution.rs` — stub tests; pre-existing
-        exclusion.
+      - ~~`rest_task_tool_execution.rs` — stub tests; pre-existing
+        exclusion.~~ **Resolved 2026-05-09 (continuation pass) — the
+        "stubs" framing was stale.** None of the four `#[tokio::test]`
+        functions actually carried `#[ignore]`; the docstrings said
+        "this test is ignored because the task endpoints are now
+        stubs that return NotImplemented" but `RestTaskHarness`
+        drives the agent through the regular `create_task` REST
+        endpoint (not the long-horizon `/tasks` stubs that DO return
+        `NotImplemented`) and collects events through the task-
+        manager broadcast channel. Verified: 6 tests run, 6 passed,
+        0 skipped, 1.6 s wall-clock. Commit: `9cef0bdfa` (drop stale
+        docstrings).
       - ~~`crates/ah-cli/tests/acp_full_relay.rs` and
         `crates/ah-cli/tests/acp_session_joining.rs` — both carry
         `//TODO:(zah): Fix this test` markers with
@@ -1981,10 +2031,23 @@ on a clean checkout, with the strict anti-pattern rules below.
         `acp_session_joining` (7 tests) in serial and parallel.
         Commits: `779b2875b` (acp_full_relay), `a143ab30a`
         (session_state_consistency).
-      - `crates/ah-core/tests/repository_catalog_fuzz_tests.rs` —
+      - ~~`crates/ah-core/tests/repository_catalog_fuzz_tests.rs` —
         proptest contention under workspace-wide load
         (`skip_in_ci_result!`); needs proptest reseeding /
-        lower-iteration mode for CI rather than a skip removal.
+        lower-iteration mode for CI rather than a skip removal.~~
+        **Resolved 2026-05-09 (continuation pass).** Halved the
+        per-test proptest case count (Linux/macOS: 64 → 32; Windows:
+        32 → 16) so worst-case wall-clock fits comfortably under the
+        existing 120 s nextest timeout (configured in
+        `.config/nextest.toml`) even under workspace-wide CI shard
+        contention. Each property still gets 32 randomized inputs
+        per CI run — enough to catch real regressions in
+        `RepositoryRegistry` invariants — and `PROPTEST_CASES=256`
+        remains available for deeper local runs. All 5 proptest
+        functions had their `skip_in_ci_result!` guards removed.
+        Verified: 5 tests run, 5 passed, 0 skipped, 2.06 s
+        (CI=false) / 1.66 s (CI=true) wall-clock. Commit:
+        `528a5c04c`.
 
       **Resolved 2026-05-09 — fall-through `skip!` arms in three
       acp-client-runs-scenario test files lifted.** The three files
