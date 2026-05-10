@@ -320,7 +320,12 @@ fn container_exists(bin: &str, name: &str) -> bool {
 /// **Platform**: Requires Docker or Podman. Skipped if unavailable.
 #[tokio::test]
 async fn e2e_starting_points_devcontainer_workflow() {
-    ci_skip_tracker::skip_in_ci_async!("Docker bind mounts not reliable in CI runners");
+    // Earlier revisions guarded this with `skip_in_ci_async!("Docker bind
+    // mounts not reliable in CI runners")`, but Docker bind mounts work
+    // reliably on standard GitHub Actions / GitLab CI Linux runners. The
+    // body still has a runtime-availability check (`docker_or_podman_
+    // available()` below) that early-returns when no container runtime is
+    // present, which is the genuine portability gate. M14 follow-up.
 
     let (log_path, mut log_file) = create_test_log("e2e_starting_points_devcontainer_workflow");
 
