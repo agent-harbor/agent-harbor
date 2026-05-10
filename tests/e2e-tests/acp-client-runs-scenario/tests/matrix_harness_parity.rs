@@ -959,7 +959,8 @@ async fn test_native_tui_acp_parity() -> Result<()> {
     // `HarnessMatrixResults::failed`/`skipped`; only the runner itself
     // returning `Err` would land here.
     let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
-    let results = run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await?;
+    let results =
+        run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await?;
 
     info!("Parity test results: {}", results.summary());
     info!("{}", results.parity_report());
@@ -1053,7 +1054,8 @@ async fn test_opencode_harness_parity() -> Result<()> {
     // `HarnessMatrixResults::failed`/`skipped`; only the runner itself
     // returning `Err` would land here.
     let harness_types = vec![HarnessType::AcpClient, HarnessType::NativeTui];
-    let results = run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await?;
+    let results =
+        run_harness_matrix_test(AgentType::OpenCode, &harness_types, &scenario_file).await?;
 
     info!("OpenCode harness parity results: {}", results.summary());
     info!("{}", results.parity_report());

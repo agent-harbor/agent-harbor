@@ -38,10 +38,10 @@
 //! - Notification socket: crates/llm-api-proxy/src/notification_socket.rs
 
 use acp_client_runs_scenario::port_allocator::allocate_port;
+use acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary;
 use ah_core::expected_events::{ApiFormat, ExpectedEvent, ExpectedEventTimeline};
 use ah_core::expected_events_client::{ExpectedEventsClient, ExpectedEventsClientError};
 use anyhow::{Context, Result};
-use acp_client_runs_scenario::workspace_binaries::resolve_or_build_binary;
 use llm_api_proxy::ExpectedEventData;
 use serde_json::json;
 use std::path::{Path, PathBuf};

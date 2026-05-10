@@ -293,9 +293,7 @@ async fn tokens_per_sec_within_tolerance() {
     let parsed = read_frame_until(
         &url,
         std::time::Instant::now() + Duration::from_secs(10),
-        |f| {
-            f.active_agents == 2 && f.tokens_per_sec >= lower && f.tokens_per_sec <= upper
-        },
+        |f| f.active_agents == 2 && f.tokens_per_sec >= lower && f.tokens_per_sec <= upper,
     )
     .await
     .expect("snapshot should reflect both sessions and ~20 t/s within budget");

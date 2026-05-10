@@ -1345,8 +1345,7 @@ pub struct GenericLocalTaskManager {
     /// hijacking the primary recorder-sender slot. `send_prompt` fans the
     /// SendPrompt frame out to every subscriber so multi-launcher setups
     /// (e.g. tests that spawn extra readers) see the same prompt.
-    prompt_subscribers:
-        Arc<Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>>,
+    prompt_subscribers: Arc<Mutex<HashMap<String, Vec<mpsc::UnboundedSender<TaskManagerMessage>>>>>,
     /// Tracks sessions for which a stop was requested so we can map exit into Cancelled.
     stop_requested_sessions: Arc<Mutex<HashSet<String>>>,
     /// Flag to track if the accept loop is running

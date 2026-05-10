@@ -2145,30 +2145,26 @@ impl AgentStartArgs {
         let socket_reader_task = tokio::spawn(async move {
             loop {
                 match TaskManagerMessage::read_from(&mut socket_reader).await {
-                    Ok(TaskManagerMessage::SendPrompt(bytes)) => {
-                        match String::from_utf8(bytes) {
-                            Ok(text) => {
-                                tracing::info!(
-                                    session_id = %session_id_for_socket_reader,
-                                    prompt_len = text.len(),
-                                    "Received SendPrompt from task manager socket"
-                                );
-                                if prompt_tx.send(text).is_err() {
-                                    tracing::debug!(
-                                        "Prompt receiver dropped; exiting socket reader"
-                                    );
-                                    break;
-                                }
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    session_id = %session_id_for_socket_reader,
-                                    error = %e,
-                                    "Discarding SendPrompt with non-UTF-8 bytes"
-                                );
+                    Ok(TaskManagerMessage::SendPrompt(bytes)) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            tracing::info!(
+                                session_id = %session_id_for_socket_reader,
+                                prompt_len = text.len(),
+                                "Received SendPrompt from task manager socket"
+                            );
+                            if prompt_tx.send(text).is_err() {
+                                tracing::debug!("Prompt receiver dropped; exiting socket reader");
+                                break;
                             }
                         }
-                    }
+                        Err(e) => {
+                            tracing::warn!(
+                                session_id = %session_id_for_socket_reader,
+                                error = %e,
+                                "Discarding SendPrompt with non-UTF-8 bytes"
+                            );
+                        }
+                    },
                     Ok(other) => {
                         tracing::trace!(
                             session_id = %session_id_for_socket_reader,

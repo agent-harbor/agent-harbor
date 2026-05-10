@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use anyhow::Context;
+#[cfg(target_os = "linux")]
 use ci_skip_tracker::skip_in_ci_result;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use fs_snapshots_test_harness::assert_interpose_shim_exists;

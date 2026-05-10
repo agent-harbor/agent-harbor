@@ -824,9 +824,7 @@ impl TerminalState {
         // ordinary assistant narration so the U+25CF acceptance does not
         // collide with Copilot's `● <Create/Edit/Delete> ... +N` or
         // `● <command> (shell)` rows, which use disjoint suffixes.
-        let rest = trimmed
-            .strip_prefix("\u{23FA} ")
-            .or_else(|| trimmed.strip_prefix("\u{25CF} "));
+        let rest = trimmed.strip_prefix("\u{23FA} ").or_else(|| trimmed.strip_prefix("\u{25CF} "));
         let Some(rest) = rest else {
             return false;
         };

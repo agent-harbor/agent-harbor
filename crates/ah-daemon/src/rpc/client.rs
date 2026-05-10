@@ -426,9 +426,10 @@ impl TaskManager for RpcTaskManager {
                 serde_json::from_slice::<Result<(), String>>(&r.result_json)
                     .map_err(|e| format!("RpcTaskManager: decode SendPrompt result: {e}"))?
             }
-            ControlResponse::Error(e) if e.kind == ERROR_KIND_UNIMPLEMENTED => {
-                Err(format!("Unimplemented: {}", String::from_utf8_lossy(&e.message)))
-            }
+            ControlResponse::Error(e) if e.kind == ERROR_KIND_UNIMPLEMENTED => Err(format!(
+                "Unimplemented: {}",
+                String::from_utf8_lossy(&e.message)
+            )),
             ControlResponse::Error(e) => Err(format!(
                 "RpcTaskManager: server error (kind={}): {}",
                 e.kind,

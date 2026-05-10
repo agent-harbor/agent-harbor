@@ -231,16 +231,14 @@ async fn test_native_tui_tool_scenario() -> Result<()> {
     // Send the prompt that triggers tool use — initialization (session-watcher
     // startup) happens inside `send_prompt`. Errors are real failures we want
     // surfaced. Best-effort cleanup runs before propagating the error.
-    let events = match harness
-        .send_prompt("Read the file, then edit it, then execute a command")
-        .await
-    {
-        Ok(e) => e,
-        Err(e) => {
-            harness.cleanup().await.ok();
-            return Err(e);
-        }
-    };
+    let events =
+        match harness.send_prompt("Read the file, then edit it, then execute a command").await {
+            Ok(e) => e,
+            Err(e) => {
+                harness.cleanup().await.ok();
+                return Err(e);
+            }
+        };
 
     info!("Collected {} events from tool scenario", events.len());
 

@@ -2110,8 +2110,7 @@ esac"#
         // where `zellij --version` legitimately fails. In dev shells
         // (Linux/macOS) the binary is provided by Nix so this expect
         // either succeeds or surfaces a real environment problem.
-        let mux =
-            ZellijMultiplexer::new().expect("zellij must be available in non-CI dev shells");
+        let mux = ZellijMultiplexer::new().expect("zellij must be available in non-CI dev shells");
         let cmd_opts = CommandOptions {
             cwd: None,
             env: None,

@@ -1803,31 +1803,29 @@ async fn spawn_send_prompt_socket_reader(
 
     loop {
         match TaskManagerMessage::read_from(&mut reader).await {
-            Ok(TaskManagerMessage::SendPrompt(bytes)) => {
-                match String::from_utf8(bytes) {
-                    Ok(text) => {
-                        tracing::info!(
+            Ok(TaskManagerMessage::SendPrompt(bytes)) => match String::from_utf8(bytes) {
+                Ok(text) => {
+                    tracing::info!(
+                        session_id = %session_id,
+                        prompt_len = text.len(),
+                        "Received SendPrompt via task-manager socket; dispatching to ACP session"
+                    );
+                    if prompt_tx.send(text).is_err() {
+                        tracing::debug!(
                             session_id = %session_id,
-                            prompt_len = text.len(),
-                            "Received SendPrompt via task-manager socket; dispatching to ACP session"
+                            "send-prompt reader: prompt receiver dropped; exiting"
                         );
-                        if prompt_tx.send(text).is_err() {
-                            tracing::debug!(
-                                session_id = %session_id,
-                                "send-prompt reader: prompt receiver dropped; exiting"
-                            );
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %e,
-                            "Discarding SendPrompt with non-UTF-8 bytes"
-                        );
+                        break;
                     }
                 }
-            }
+                Err(e) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %e,
+                        "Discarding SendPrompt with non-UTF-8 bytes"
+                    );
+                }
+            },
             Ok(_) => {
                 // Other variants are not relevant to this reader; ignore.
             }
