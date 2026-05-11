@@ -40,12 +40,10 @@ export function summarizeLatestActivity(events: SessionEvent[]): string {
   if (events.length === 0) return 'Starting...';
   const last = events[events.length - 1]!;
   switch (last.type) {
-    case 'thought':
+    case 'thinking':
       return `Thinking: ${truncate((last as any).thought, 60)}`;
-    case 'tool_use':
-      return `Using: ${(last as any).toolName}`;
-    case 'tool_result':
-      return `Tool completed: ${(last as any).toolName}`;
+    case 'tool_execution':
+      return `Using: ${(last as any).tool_name ?? (last as any).toolName}`;
     case 'file_edit':
       return `Editing: ${(last as any).filePath ?? (last as any).file_path}`;
     case 'file_read':
@@ -70,7 +68,7 @@ function truncate(s: string, max: number): string {
 export function formatActivityLines(events: SessionEvent[]): string[] {
   // Take last 3 meaningful events, format each as a short line
   const meaningful = events.filter(e =>
-    ['thought', 'tool_use', 'file_edit', 'file_read', 'llm_request'].includes(e.type),
+    ['thinking', 'tool_execution', 'file_edit', 'file_read', 'llm_request'].includes(e.type),
   );
   const recent = meaningful.slice(-3);
   const lines = recent.map(e => summarizeLatestActivity([e]));

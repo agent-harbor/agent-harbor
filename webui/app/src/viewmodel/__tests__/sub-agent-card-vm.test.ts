@@ -34,11 +34,11 @@ function makeEvent(overrides: Partial<SessionEvent> & { type: string }): Session
 }
 
 function makeThoughtEvent(thought: string): SessionEvent {
-  return makeEvent({ type: 'thought', thought } as any);
+  return makeEvent({ type: 'thinking', thought } as any);
 }
 
 function makeToolUseEvent(toolName: string): SessionEvent {
-  return makeEvent({ type: 'tool_use', toolName } as any);
+  return makeEvent({ type: 'tool_execution', tool_name: toolName } as any);
 }
 
 function makeFileEditEvent(filePath: string): SessionEvent {
