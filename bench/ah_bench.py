@@ -717,11 +717,17 @@ def run_ah_sandbox(
     else:
         full_cmd = project.test_command
 
-    # Append disk usage measurement inside the sandbox.  The `du` output
+    # Append disk usage measurement inside the sandbox. The `du` output
     # goes to stdout with a marker prefix so we can parse it from the
-    # captured output.  This runs after the test command, measuring the
-    # workspace size before the sandbox tears down the mount.
-    full_cmd += '; echo "AH_BENCH_DU=$(du -sb . 2>/dev/null | cut -f1)"'
+    # captured output. Preserve the test command's exit code by capturing
+    # it before the disk measurement (a trailing `; echo` would otherwise
+    # mask any test failure as success).
+    full_cmd = (
+        f"{full_cmd}\n"
+        '__ah_ec=$?\n'
+        'echo "AH_BENCH_DU=$(du -sb . 2>/dev/null | cut -f1)"\n'
+        'exit $__ah_ec\n'
+    )
 
     cmd: list[str] = [str(ah_binary), "agent", "sandbox"]
     cmd += ["--fs-snapshots", config.fs_snapshots]
@@ -1647,6 +1653,9 @@ def _get_repo_dir_for_config(
     return root / "bench-repos" / project.name
 
 
+# Projects whose working set is too big to fit in the daemon's default
+# InMemory backstore.  For these the bench remounts the FUSE on HostFs at
+# the start of the project loop, spilling content blobs to disk.
 _HOSTFS_BACKSTORE_PROJECTS = {"agent-harbor-full"}
 
 
