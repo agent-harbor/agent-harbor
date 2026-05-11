@@ -186,17 +186,58 @@ if [ -n "${AH_ZFS_NATIVE_PARENT:-}" ]; then
 fi
 ALLOWED_ZFS_ARGS+=(--allowed-zfs-dataset "$ZFS_POOL/test_dataset")
 
-sudo -b \
-  PATH="$DAEMON_PATH" \
-  RUST_LOG=debug \
-  AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-  AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-  AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-  AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-  "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
-  "${ALLOWED_ZFS_ARGS[@]}" \
-  --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
-  >/dev/null 2>&1
+# Launch the daemon inside a system-level transient systemd service so it:
+#   1. Lives in system.slice, NOT user@1000.service.  Otherwise, when the
+#      kernel OOM-killer takes out `systemd --user` (observed during
+#      self-hosting `just test-rust` runs with rust-lld + rust-analyzer
+#      thrashing memory), systemd[1] cascade-kills every process in the
+#      user cgroup — including the daemon and the FUSE host.
+#   2. Has OOMScoreAdjust=-1000 (immune from kernel oom-killer choosing it)
+#      and LimitNOFILE=524288 (the default 1024 soft cap is exhausted by
+#      a single git clone of agent-harbor through the HostFs backstore).
+#
+# Service (not scope) form: systemd-run returns immediately for services,
+# so no `sudo -b` is needed.  If a previous launch left the transient unit
+# in a failed/inactive state, reset+stop it so the new invocation can
+# claim the same unit name.
+UNIT_NAME="ah-fs-snapshots-daemon-$(id -u).service"
+if command -v systemd-run >/dev/null 2>&1; then
+  sudo systemctl reset-failed "$UNIT_NAME" 2>/dev/null || true
+  sudo systemctl stop "$UNIT_NAME" 2>/dev/null || true
+  sudo systemd-run \
+    --system \
+    --slice=system.slice \
+    --unit="$UNIT_NAME" \
+    --collect \
+    --property=OOMScoreAdjust=-1000 \
+    --property=LimitNOFILE=524288 \
+    --property=TasksMax=infinity \
+    --setenv=PATH="$DAEMON_PATH" \
+    --setenv=RUST_LOG=debug \
+    --setenv=AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+    --setenv=AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+    --setenv=AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+    --setenv=AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+    "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
+    "${ALLOWED_ZFS_ARGS[@]}" \
+    --allowed-btrfs-path "$CACHE_DIR/btrfs_mount"
+else
+  # Fallback for systems without systemd-run: still apply prlimit + choom,
+  # but the daemon lives under whatever cgroup sudo lands it in.
+  sudo -b \
+    PATH="$DAEMON_PATH" \
+    RUST_LOG=debug \
+    AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+    AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+    AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+    AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+    prlimit --nofile=131072:524288 --as=unlimited \
+    choom -n -1000 -- \
+    "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
+    "${ALLOWED_ZFS_ARGS[@]}" \
+    --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
+    >/dev/null 2>&1
+fi
 
 # Wait for daemon to be ready by polling with daemonctl ping
 echo -n "Waiting for daemon to be ready ..."
