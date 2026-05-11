@@ -328,6 +328,12 @@ uuid = { version = "1.0", features = ["v4"] }
 # Binary detection
 which = "7.0"
 
+# File-locking for serialized AgentFS-daemon spawn in test_filesystem_detection
+fs2 = "0.4"
+
+# Used for setsid() when spawning a detached AgentFS daemon child for tests
+libc = "0.2"
+
 # AHR file parsing (for consistency verification)
 ah-recorder = { workspace = true }
 

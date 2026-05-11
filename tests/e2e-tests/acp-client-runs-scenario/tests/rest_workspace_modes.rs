@@ -135,7 +135,10 @@ fn init_git_repo(path: &Path) -> Result<()> {
 fn available_rest_overlay_mode() -> Option<&'static str> {
     use acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities;
 
-    let capabilities = TestFilesystemCapabilities::detect();
+    // detect_for_overlay() will auto-spawn an unprivileged ah-fs-snapshots-daemon
+    // for the current worktree if none is running, since REST overlay-mode tests
+    // do not exercise privileged daemon RPC operations.
+    let capabilities = TestFilesystemCapabilities::detect_for_overlay();
     if capabilities.agentfs_ready {
         Some("overlay")
     } else if capabilities.fskit_ready {
@@ -538,11 +541,13 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
     let source_file = zfs_mount.join("source.txt");
     std::fs::write(&source_file, "ZFS source content")?;
 
-    // Connect to daemon for privileged operations
+    // Connect to daemon for privileged operations. ZFS snapshot/clone needs
+    // an actual privileged daemon (started via `sudo`), not the unprivileged
+    // auto-spawn the overlay-test bootstrap creates for socket-only callers.
     let daemon_client = DaemonClient::new();
-    if !daemon_client.socket_exists() {
+    if !acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_available() {
         panic!(
-            "ah-fs-snapshots-daemon not running. Run 'just start-ah-fs-snapshots-daemon' to start it"
+            "ah-fs-snapshots-daemon not running with privileges. Run 'just start-ah-fs-snapshots-daemon' to start it"
         );
     }
 
@@ -652,11 +657,14 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
 
     info!("Using Btrfs path: {:?}", btrfs_base);
 
-    // Connect to daemon for privileged operations
+    // Connect to daemon for privileged operations. We deliberately reject an
+    // unprivileged auto-spawned daemon (dropped by the overlay-test bootstrap)
+    // here, since Btrfs subvolume snapshot needs CAP_SYS_ADMIN which an
+    // auto-spawned daemon cannot reach without passwordless `sudo`.
     let daemon_client = DaemonClient::new();
-    if !daemon_client.socket_exists() {
+    if !acp_client_runs_scenario::test_filesystem_detection::TestFilesystemCapabilities::privileged_agentfs_daemon_available() {
         skip!(
-            "ah-fs-snapshots-daemon not running - run 'just start-ah-fs-snapshots-daemon' to start it"
+            "ah-fs-snapshots-daemon not running with privileges - run 'just start-ah-fs-snapshots-daemon' to start it"
         );
     }
 

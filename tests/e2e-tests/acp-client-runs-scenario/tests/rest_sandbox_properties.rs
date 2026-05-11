@@ -145,7 +145,10 @@ fn available_rest_overlay_mode() -> Option<&'static str> {
         return Some("overlay");
     }
 
-    let capabilities = TestFilesystemCapabilities::detect();
+    // detect_for_overlay() will auto-spawn an unprivileged ah-fs-snapshots-daemon
+    // for the current worktree if none is running, since REST overlay-mode tests
+    // do not exercise privileged daemon RPC operations.
+    let capabilities = TestFilesystemCapabilities::detect_for_overlay();
     if capabilities.agentfs_ready {
         Some("overlay")
     } else if capabilities.fskit_ready {

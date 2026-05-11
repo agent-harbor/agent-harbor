@@ -169,8 +169,24 @@ impl FuseHarness {
     /// The harness can run in environments where the daemon is not available
     /// (e.g. most developer machines and CI runners). In those cases, AgentFS
     /// FUSE scenarios should be treated as unsupported rather than hard-failing.
+    ///
+    /// An auto-spawned, unprivileged daemon (dropped by the
+    /// `acp-client-runs-scenario` overlay-test bootstrap) cannot perform
+    /// FUSE mount management — that needs the privileged daemon started by
+    /// `just start-ah-fs-snapshots-daemon`. We detect the auto-spawn marker
+    /// file beside the socket and treat the daemon as unavailable in that
+    /// case, so the FUSE matrix test stays a clean skip rather than
+    /// hard-failing on a mount it can't perform.
     pub fn daemon_socket_exists(&self) -> bool {
-        self.client.socket_exists()
+        if !self.client.socket_exists() {
+            return false;
+        }
+        if let Some(parent) = self.socket_path.parent() {
+            if parent.join(".auto-spawned-by-test-harness").exists() {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn mount_point(&self) -> &Path {
