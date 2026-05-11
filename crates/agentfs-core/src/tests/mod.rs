@@ -2121,3 +2121,220 @@ fn test_branch_snapshot_roundtrip_file_visibility() {
         "marker.txt should appear in new branch readdir after snapshot roundtrip"
     );
 }
+
+// ──────────────────────────────────────────────────────────────────────────
+// Concurrency tests: rename atomicity
+// ──────────────────────────────────────────────────────────────────────────
+//
+// `rename()` and `rename_in_branch()` previously implemented the move as
+//
+//     self.unlink_child_from_parent(src_parent, &src_name);
+//     self.link_child_into_parent(dst_parent, &new_name, src_id)?;
+//
+// Each helper acquires `self.nodes` independently, so between the unlink and
+// the link the node exists under *no* parent and a concurrent `lookup` of
+// either the old or the new path returns `NotFound`. POSIX rename(2) must
+// be atomic: an observer must see the node either at the old path or at the
+// new path, never neither.
+//
+// In practice this manifests during a parallel `cargo build` on an
+// AgentFS-FUSE mount: rustc writes `tmp.rmeta`, renames to `final.rmeta`,
+// and a sibling rustc compiling a dependent crate sees ENOENT on the
+// `--extern` lookup, surfacing as `E0463: can't find crate for X`.
+
+/// Single-snapshot atomicity probe: a `readdir` of the parent takes the
+/// `self.nodes` lock once and returns the directory's children in one
+/// atomic listing.  If rename is atomic, the listing must contain exactly
+/// one of the rename's two target names — never zero, never both.
+fn readdir_names_in_root(core: &FsCore, pid: &PID) -> Vec<String> {
+    let dir = core.opendir(pid, Path::new("/")).unwrap();
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = core.readdir(pid, dir) {
+        names.push(entry.name);
+    }
+    core.closedir(pid, dir).ok();
+    names
+}
+
+#[test]
+fn test_rename_is_atomic_under_concurrent_lookup() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let core = Arc::new(test_core());
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Seed: create a file at the "old" path so the first rename has a source.
+    let handle = core.create(&pid, Path::new("/a"), &rw_create()).unwrap();
+    core.write(&pid, handle, 0, b"hello").unwrap();
+    core.close(&pid, handle).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let observer_misses = Arc::new(AtomicU64::new(0));
+    let observer_dupes = Arc::new(AtomicU64::new(0));
+    let renames_done = Arc::new(AtomicU64::new(0));
+
+    // Renamer: flips /a <-> /b in a tight loop.
+    let core_r = core.clone();
+    let stop_r = stop.clone();
+    let renames_r = renames_done.clone();
+    let renamer = thread::spawn(move || {
+        let pid = core_r.register_process(2000, 2000, 0, 0);
+        let mut old = Path::new("/a").to_path_buf();
+        let mut new = Path::new("/b").to_path_buf();
+        while !stop_r.load(Ordering::Relaxed) {
+            if core_r.rename(&pid, &old, &new).is_ok() {
+                renames_r.fetch_add(1, Ordering::Relaxed);
+                std::mem::swap(&mut old, &mut new);
+            }
+        }
+    });
+
+    // Observers: a single readdir is an atomic snapshot.  Either /a or /b
+    // must appear in the listing — never neither, never both.
+    let mut observers = Vec::new();
+    for _ in 0..4 {
+        let core_o = core.clone();
+        let stop_o = stop.clone();
+        let misses = observer_misses.clone();
+        let dupes = observer_dupes.clone();
+        observers.push(thread::spawn(move || {
+            let pid = core_o.register_process(3000, 3000, 0, 0);
+            while !stop_o.load(Ordering::Relaxed) {
+                let names = readdir_names_in_root(&core_o, &pid);
+                let count = names.iter().filter(|n| *n == "a" || *n == "b").count();
+                if count == 0 {
+                    misses.fetch_add(1, Ordering::Relaxed);
+                } else if count > 1 {
+                    dupes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(750);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::Relaxed);
+    renamer.join().unwrap();
+    for o in observers {
+        o.join().unwrap();
+    }
+
+    let renames = renames_done.load(Ordering::Relaxed);
+    let misses = observer_misses.load(Ordering::Relaxed);
+    let dupes = observer_dupes.load(Ordering::Relaxed);
+    assert!(
+        renames > 10,
+        "test underran: only {renames} renames completed"
+    );
+    assert_eq!(
+        misses, 0,
+        "rename(2) violated POSIX atomicity: a single readdir snapshot saw \
+         neither /a nor /b in the parent directory {misses} times across \
+         {renames} renames.  This is the race that surfaces as \
+         `E0463: can't find crate` when a parallel `cargo build` looks up \
+         a `--extern` rmeta whose write was a rename(tmp, final)."
+    );
+    assert_eq!(
+        dupes, 0,
+        "rename(2) violated atomicity in the other direction: a single \
+         readdir snapshot saw both /a and /b {dupes} times across {renames} \
+         renames (would imply the file is briefly linked into both parents)."
+    );
+}
+
+fn readdir_names_in_branch_root(core: &FsCore, branch: BranchId, pid: &PID) -> Vec<String> {
+    let dir = core.opendir_in_branch(branch, pid, Path::new("/")).unwrap();
+    let mut names = Vec::new();
+    while let Ok(Some(entry)) = core.readdir(pid, dir) {
+        names.push(entry.name);
+    }
+    core.closedir(pid, dir).ok();
+    names
+}
+
+#[test]
+fn test_rename_in_branch_is_atomic_under_concurrent_lookup() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let core = Arc::new(test_core());
+    let pid = core.register_process(1000, 1000, 0, 0);
+    let branch = core.branch_create_from_current(Some("rename-test")).unwrap();
+
+    let handle = core.create_in_branch(branch, &pid, Path::new("/x"), &rw_create()).unwrap();
+    core.write(&pid, handle, 0, b"hello").unwrap();
+    core.close(&pid, handle).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let observer_misses = Arc::new(AtomicU64::new(0));
+    let observer_dupes = Arc::new(AtomicU64::new(0));
+    let renames_done = Arc::new(AtomicU64::new(0));
+
+    let core_r = core.clone();
+    let stop_r = stop.clone();
+    let renames_r = renames_done.clone();
+    let renamer = thread::spawn(move || {
+        let pid = core_r.register_process(2000, 2000, 0, 0);
+        let mut old = Path::new("/x").to_path_buf();
+        let mut new = Path::new("/y").to_path_buf();
+        while !stop_r.load(Ordering::Relaxed) {
+            if core_r.rename_in_branch(branch, &pid, &old, &new).is_ok() {
+                renames_r.fetch_add(1, Ordering::Relaxed);
+                std::mem::swap(&mut old, &mut new);
+            }
+        }
+    });
+
+    let mut observers = Vec::new();
+    for _ in 0..4 {
+        let core_o = core.clone();
+        let stop_o = stop.clone();
+        let misses = observer_misses.clone();
+        let dupes = observer_dupes.clone();
+        observers.push(thread::spawn(move || {
+            let pid = core_o.register_process(3000, 3000, 0, 0);
+            while !stop_o.load(Ordering::Relaxed) {
+                let names = readdir_names_in_branch_root(&core_o, branch, &pid);
+                let count = names.iter().filter(|n| *n == "x" || *n == "y").count();
+                if count == 0 {
+                    misses.fetch_add(1, Ordering::Relaxed);
+                } else if count > 1 {
+                    dupes.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(750);
+    while Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    stop.store(true, Ordering::Relaxed);
+    renamer.join().unwrap();
+    for o in observers {
+        o.join().unwrap();
+    }
+
+    let renames = renames_done.load(Ordering::Relaxed);
+    let misses = observer_misses.load(Ordering::Relaxed);
+    let dupes = observer_dupes.load(Ordering::Relaxed);
+    assert!(
+        renames > 10,
+        "test underran: only {renames} renames completed"
+    );
+    assert_eq!(
+        misses, 0,
+        "rename_in_branch violated POSIX atomicity: {misses} snapshot misses across {renames} renames"
+    );
+    assert_eq!(
+        dupes, 0,
+        "rename_in_branch violated atomicity: {dupes} snapshots saw both x and y across {renames} renames"
+    );
+}

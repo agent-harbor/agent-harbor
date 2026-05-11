@@ -3632,40 +3632,61 @@ impl FsCore {
         child_id: NodeId,
     ) -> FsResult<()> {
         let mut nodes = self.nodes.lock().unwrap();
+        Self::link_child_into_parent_locked(&mut nodes, parent_id, child_name, child_id)
+    }
+
+    /// Lock-held variant of `link_child_into_parent`.  Used by `rename` so
+    /// the unlink-from-old and link-into-new pair can run under a *single*
+    /// `self.nodes.lock()` acquisition — POSIX requires rename(2) to be
+    /// atomic, and the previous lock-per-step implementation let a
+    /// concurrent `getattr`/`lookup` observe the node in neither parent.
+    fn link_child_into_parent_locked(
+        nodes: &mut HashMap<NodeId, Node>,
+        parent_id: NodeId,
+        child_name: &str,
+        child_id: NodeId,
+    ) -> FsResult<()> {
         let child_is_dir = matches!(
             nodes.get(&child_id).map(|n| &n.kind),
             Some(NodeKind::Directory { .. })
         );
-        if let Some(parent_node) = nodes.get_mut(&parent_id) {
-            match &mut parent_node.kind {
-                NodeKind::Directory { children } => {
-                    if children.contains_key(child_name) {
-                        return Err(FsError::AlreadyExists);
-                    }
-                    children.insert(child_name.to_string(), child_id);
-                    let (sec, nsec) = Self::current_time_components();
-                    parent_node.times.mtime = sec;
-                    parent_node.times.mtime_nsec = nsec;
-                    parent_node.times.ctime = sec;
-                    parent_node.times.ctime_nsec = nsec;
-                    if child_is_dir {
-                        parent_node.nlink = parent_node.nlink.saturating_add(1);
-                    }
-                    Ok(())
-                }
-                _ => Err(FsError::NotADirectory),
-            }
-        } else {
-            Err(FsError::NotFound)
+        let Some(parent_node) = nodes.get_mut(&parent_id) else {
+            return Err(FsError::NotFound);
+        };
+        let NodeKind::Directory { children } = &mut parent_node.kind else {
+            return Err(FsError::NotADirectory);
+        };
+        if children.contains_key(child_name) {
+            return Err(FsError::AlreadyExists);
         }
+        children.insert(child_name.to_string(), child_id);
+        let (sec, nsec) = Self::current_time_components();
+        parent_node.times.mtime = sec;
+        parent_node.times.mtime_nsec = nsec;
+        parent_node.times.ctime = sec;
+        parent_node.times.ctime_nsec = nsec;
+        if child_is_dir {
+            parent_node.nlink = parent_node.nlink.saturating_add(1);
+        }
+        Ok(())
     }
 
     fn unlink_child_from_parent(&self, parent_id: NodeId, child_name: &str) {
         let mut nodes = self.nodes.lock().unwrap();
+        Self::unlink_child_from_parent_locked(&mut nodes, parent_id, child_name);
+    }
+
+    /// Lock-held variant — see `link_child_into_parent_locked` for the
+    /// rationale.  Returns the removed child id (or `None` if `child_name`
+    /// was absent / parent wasn't a directory) so callers can chain a
+    /// matching `link_child_into_parent_locked` without releasing the lock.
+    fn unlink_child_from_parent_locked(
+        nodes: &mut HashMap<NodeId, Node>,
+        parent_id: NodeId,
+        child_name: &str,
+    ) -> Option<NodeId> {
         let removed_child = {
-            let Some(parent_node) = nodes.get_mut(&parent_id) else {
-                return;
-            };
+            let parent_node = nodes.get_mut(&parent_id)?;
             if let NodeKind::Directory { children } = &mut parent_node.kind {
                 if let Some(child_id) = children.remove(child_name) {
                     let (sec, nsec) = Self::current_time_components();
@@ -3693,6 +3714,61 @@ impl FsCore {
                 }
             }
         }
+        removed_child
+    }
+
+    /// Atomically move `child_id` from `(src_parent, src_name)` to
+    /// `(dst_parent, dst_name)`.  Performed under a single `self.nodes`
+    /// lock so external observers never see the child briefly absent from
+    /// both parents.
+    ///
+    /// Returns `Err(AlreadyExists)` if `(dst_parent, dst_name)` is occupied
+    /// — callers must clear it (rmdir/unlink) *before* invoking this.
+    fn move_child_atomically(
+        &self,
+        src_parent: NodeId,
+        src_name: &str,
+        dst_parent: NodeId,
+        dst_name: &str,
+        child_id: NodeId,
+    ) -> FsResult<()> {
+        let mut nodes = self.nodes.lock().unwrap();
+
+        // Reject upfront if destination is taken — keeps the operation
+        // truly transactional (we don't want a half-rename if the link
+        // fails after the unlink).
+        if let Some(parent_node) = nodes.get(&dst_parent) {
+            if let NodeKind::Directory { children } = &parent_node.kind {
+                if children.contains_key(dst_name) {
+                    return Err(FsError::AlreadyExists);
+                }
+            } else {
+                return Err(FsError::NotADirectory);
+            }
+        } else {
+            return Err(FsError::NotFound);
+        }
+
+        // Unlink from source; if the child isn't there, the rename is
+        // a no-op / source-not-found and we surface NotFound to match the
+        // pre-refactor behavior (`unlink_child_from_parent` would silently
+        // skip and then `link_child_into_parent` would proceed, leaving an
+        // orphan reference).
+        let removed = Self::unlink_child_from_parent_locked(&mut nodes, src_parent, src_name);
+        if removed.is_none() {
+            return Err(FsError::NotFound);
+        }
+
+        // Link into destination — must succeed under the same lock.
+        Self::link_child_into_parent_locked(&mut nodes, dst_parent, dst_name, child_id)?;
+
+        // Bump ctime on the moved node since its name/path changed.
+        if let Some(node) = nodes.get_mut(&child_id) {
+            let (sec, nsec) = Self::current_time_components();
+            node.times.ctime = sec;
+            node.times.ctime_nsec = nsec;
+        }
+        Ok(())
     }
 
     fn increment_link_count(&self, node_id: NodeId) {
@@ -8259,8 +8335,13 @@ impl FsCore {
             }
         }
 
-        self.unlink_child_from_parent(src_parent_id, &src_name);
-        self.link_child_into_parent(dst_parent_id, &new_name, src_id)?;
+        // Single-lock atomic move; previously this was two separate
+        // helpers, each acquiring `self.nodes.lock()` independently, which
+        // briefly left the node attached to no parent — POSIX rename(2) is
+        // not allowed to do that, and a concurrent `lookup`/`getattr`
+        // (e.g. from a parallel rustc reading its `--extern` rmeta files)
+        // saw `NotFound` on both paths.
+        self.move_child_atomically(src_parent_id, &src_name, dst_parent_id, &new_name, src_id)?;
 
         // If using a host filesystem backstore, also rename the physical file.
         // This ensures that fd_open can find the file at its new path.
@@ -8729,15 +8810,15 @@ impl FsCore {
             self.nodes.lock().unwrap().remove(&new_node_id);
         }
 
-        self.unlink_child_from_parent(old_parent_id, &old_name);
-        self.link_child_into_parent(new_parent_id, new_name, old_node_id)?;
-
-        let (sec, nsec) = FsCore::current_time_components();
-        let mut nodes = self.nodes.lock().unwrap();
-        if let Some(node) = nodes.get_mut(&old_node_id) {
-            node.times.ctime = sec;
-            node.times.ctime_nsec = nsec;
-        }
+        // Atomic move under a single `self.nodes` lock — see notes on
+        // `rename` above; this is the per-branch analogue.
+        self.move_child_atomically(
+            old_parent_id,
+            &old_name,
+            new_parent_id,
+            new_name,
+            old_node_id,
+        )?;
 
         Ok(())
     }
