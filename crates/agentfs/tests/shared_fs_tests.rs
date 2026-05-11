@@ -434,11 +434,17 @@ async fn setup_mode_with_backstore(
 // Interpose tests are serialized via nextest test-groups because they create fresh
 // mounts through the daemon and could contend on daemon resources.
 
-/// Generate a standard filesystem test that runs a named test-helper command against
-/// all transport/backstore combinations. The command name is derived from the function
-/// name by stripping the `test_` prefix and replacing `_` with `-`.
-macro_rules! fs_test {
-    ($test_fn:ident, $cmd:expr) => {
+/// Internal: emit the full transport/backstore matrix as `#[case::...]`
+/// attributes on the user-supplied test item.
+///
+/// Single source of truth for the platform-gated case list — every test
+/// macro below funnels through this so we don't repeat the `#[cfg_attr]`
+/// stanzas in each macro body. `macro_rules!` cannot synthesise free-
+/// standing attribute lists, so the macro wraps the whole item; callers
+/// write the `#[tokio::test]` fn inside the invocation and we prepend
+/// the `#[rstest]` + per-transport `#[case]` attributes.
+macro_rules! emit_full_transport_cases {
+    ($($body:tt)*) => {
         #[rstest]
         #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
         #[cfg_attr(
@@ -457,164 +463,160 @@ macro_rules! fs_test {
             target_os = "windows",
             case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
         )]
-        #[tokio::test]
-        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
-            if !transport_available(transport) {
-                skip_void!(&format!(
-                    "{} for {} transport ({:?} backstore): infrastructure not available",
-                    stringify!($test_fn),
-                    transport,
-                    backstore
-                ));
-            }
-            require_test_helper!();
-            let setup = match TestSetup::new(transport, backstore).await {
-                Ok(s) => s,
-                Err(e) => {
-                    skip_void!(&format!(
-                        "{} for {} transport ({:?} backstore): setup failed: {}",
-                        stringify!($test_fn),
-                        transport,
-                        backstore,
-                        e
-                    ));
-                }
-            };
-            let result = setup.run_command($cmd, &[setup.working_dir.to_str().unwrap()]).await;
-            setup.teardown().await;
-            result.unwrap_or_else(|e| {
-                panic!(
-                    "{} failed for {} transport ({:?} backstore): {}",
-                    $cmd, transport, backstore, e
-                )
-            });
-        }
+        $($body)*
     };
 }
 
-/// Like `fs_test!` but skips FSKit cases due to known Apple FSKit dispatch bugs.
-///
-/// FSKit on macOS 15.4 has confirmed bugs where fskitd never dispatches certain
-/// VFS operations to the extension (Apple Feedback FB17207156):
-/// - `removeItem` (unlink/rmdir): the kernel returns success but never calls the extension
-/// - `renameItem` with overwrite (overItem non-nil): the kernel returns ENOENT
-/// - `mkfifo`/`mknod` for FIFOs: the kernel returns ENOTSUP without calling createItem
-///
-/// Tests affected by these bugs are skipped for FSKit transport to avoid false failures.
-macro_rules! fs_test_known_fskit_bug {
-    ($test_fn:ident, $cmd:expr, $reason:expr) => {
+/// Internal: emit only the Interpose case. Used by overlay tests, which
+/// need a fresh per-test mount that today only Interpose can create.
+macro_rules! emit_interpose_only_cases {
+    ($($body:tt)*) => {
         #[rstest]
         #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
-        #[cfg_attr(
-            any(target_os = "linux", target_os = "macos"),
-            case::fuse(Transport::Fuse, BackstoreConfig::InMemory)
-        )]
-        #[cfg_attr(
-            target_os = "macos",
-            case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
-        )]
-        #[cfg_attr(
-            target_os = "macos",
-            case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)
-        )]
-        #[cfg_attr(
-            target_os = "windows",
-            case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
-        )]
-        #[tokio::test]
-        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
-            if !transport_available(transport) {
-                skip_void!(&format!(
-                    "{} for {} transport ({:?} backstore): infrastructure not available",
-                    stringify!($test_fn),
-                    transport,
-                    backstore
-                ));
-            }
-            if transport == Transport::FSKit {
-                skip_void!(&format!(
-                    "{} for {} transport ({:?} backstore): known FSKit bug — {}",
-                    stringify!($test_fn),
-                    transport,
-                    backstore,
-                    $reason
-                ));
-            }
-            require_test_helper!();
-            let setup = match TestSetup::new(transport, backstore).await {
-                Ok(s) => s,
-                Err(e) => {
-                    skip_void!(&format!(
-                        "{} for {} transport ({:?} backstore): setup failed: {}",
-                        stringify!($test_fn),
-                        transport,
-                        backstore,
-                        e
-                    ));
-                }
-            };
-            let result = setup.run_command($cmd, &[setup.working_dir.to_str().unwrap()]).await;
-            setup.teardown().await;
-            result.unwrap_or_else(|e| {
-                panic!(
-                    "{} failed for {} transport ({:?} backstore): {}",
-                    $cmd, transport, backstore, e
-                )
-            });
-        }
+        $($body)*
     };
 }
 
-/// Test basic file open/read/write operations (non-standard: passes file path, not dir).
-#[rstest]
-#[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
-#[cfg_attr(
-    any(target_os = "linux", target_os = "macos"),
-    case::fuse(Transport::Fuse, BackstoreConfig::InMemory)
-)]
-#[cfg_attr(
-    target_os = "macos",
-    case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
-)]
-#[cfg_attr(
-    target_os = "macos",
-    case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)
-)]
-#[cfg_attr(
-    target_os = "windows",
-    case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
-)]
-#[tokio::test]
-async fn test_basic_open(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
+/// Run a single transport/backstore test through the standard
+/// `TestSetup` lifecycle. Factored out so the `fs_test!` macro arms
+/// stay tiny and the only thing that differs between them is whether a
+/// documented FSKit dispatch bug forces a runtime skip of the FSKit
+/// cases.
+async fn run_fs_test(
+    transport: Transport,
+    backstore: BackstoreConfig,
+    test_fn_name: &str,
+    cmd: &str,
+    skip_for_fskit: Option<&str>,
+) {
     if !transport_available(transport) {
         skip_void!(&format!(
-            "test_basic_open for {} transport ({:?} backstore): infrastructure not available",
-            transport, backstore
+            "{} for {} transport ({:?} backstore): infrastructure not available",
+            test_fn_name, transport, backstore
         ));
     }
-
-    require_test_helper!();
-
+    if let Some(reason) = skip_for_fskit {
+        if transport == Transport::FSKit {
+            skip_void!(&format!(
+                "{} for {} transport ({:?} backstore): known FSKit bug — {}",
+                test_fn_name, transport, backstore, reason
+            ));
+        }
+    }
+    if find_test_helper_path().is_err() {
+        skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
+    }
     let setup = match TestSetup::new(transport, backstore).await {
         Ok(s) => s,
         Err(e) => {
             skip_void!(&format!(
-                "test_basic_open for {} transport ({:?} backstore): setup failed: {}",
-                transport, backstore, e
+                "{} for {} transport ({:?} backstore): setup failed: {}",
+                test_fn_name, transport, backstore, e
             ));
         }
     };
-
-    let test_file = setup.working_dir.join("basic_open_test.txt");
-    let result = setup.run_command("basic-open", &[test_file.to_str().unwrap()]).await;
+    let result = setup.run_command(cmd, &[setup.working_dir.to_str().unwrap()]).await;
     setup.teardown().await;
-
     result.unwrap_or_else(|e| {
         panic!(
-            "basic-open test failed for {} transport ({:?} backstore): {}",
-            transport, backstore, e
+            "{} failed for {} transport ({:?} backstore): {}",
+            cmd, transport, backstore, e
         )
     });
+}
+
+/// Generate a standard filesystem test that runs a named test-helper
+/// command against every transport/backstore combination supported on
+/// the host. The command name is derived from the function name by
+/// stripping the `test_` prefix and replacing `_` with `-`.
+///
+/// Optional `skip_fskit = "<reason>"` records a documented FSKit
+/// dispatch bug and skips the two FSKit cases at runtime with that
+/// reason; the matching `case_3_fskit_*` rows still appear in
+/// `.ci-skipped-tests/report.txt` so the skip is visible.
+///
+/// Long-term goal: remove every `skip_fskit = …` invocation as Apple
+/// fixes the underlying VFS-dispatch bugs (Apple Feedback FB17207156 —
+/// `removeItem`, `renameItem` with overwrite, `mkfifo`/`mknod` FIFOs).
+macro_rules! fs_test {
+    ($test_fn:ident, $cmd:expr) => {
+        emit_full_transport_cases! {
+            #[tokio::test]
+            async fn $test_fn(
+                #[case] transport: Transport,
+                #[case] backstore: BackstoreConfig,
+            ) {
+                run_fs_test(
+                    transport,
+                    backstore,
+                    stringify!($test_fn),
+                    $cmd,
+                    None,
+                )
+                .await;
+            }
+        }
+    };
+    ($test_fn:ident, $cmd:expr, skip_fskit = $reason:expr) => {
+        emit_full_transport_cases! {
+            #[tokio::test]
+            async fn $test_fn(
+                #[case] transport: Transport,
+                #[case] backstore: BackstoreConfig,
+            ) {
+                run_fs_test(
+                    transport,
+                    backstore,
+                    stringify!($test_fn),
+                    $cmd,
+                    Some($reason),
+                )
+                .await;
+            }
+        }
+    };
+}
+
+// Test basic file open/read/write operations. Doesn't use `fs_test!`
+// because it passes a file path (not the working directory) to the
+// helper, but it does reuse the same transport matrix via
+// `emit_full_transport_cases!`.
+emit_full_transport_cases! {
+    #[tokio::test]
+    async fn test_basic_open(
+        #[case] transport: Transport,
+        #[case] backstore: BackstoreConfig,
+    ) {
+        if !transport_available(transport) {
+            skip_void!(&format!(
+                "test_basic_open for {} transport ({:?} backstore): infrastructure not available",
+                transport, backstore
+            ));
+        }
+
+        require_test_helper!();
+
+        let setup = match TestSetup::new(transport, backstore).await {
+            Ok(s) => s,
+            Err(e) => {
+                skip_void!(&format!(
+                    "test_basic_open for {} transport ({:?} backstore): setup failed: {}",
+                    transport, backstore, e
+                ));
+            }
+        };
+
+        let test_file = setup.working_dir.join("basic_open_test.txt");
+        let result = setup.run_command("basic-open", &[test_file.to_str().unwrap()]).await;
+        setup.teardown().await;
+
+        result.unwrap_or_else(|e| {
+            panic!(
+                "basic-open test failed for {} transport ({:?} backstore): {}",
+                transport, backstore, e
+            )
+        });
+    }
 }
 
 // Note: test_large_file and test_multiple_files are excluded because they require
@@ -712,10 +714,10 @@ fs_test!(test_chmod_error_ops, "chmod-error-ops");
 fs_test!(test_creat_semantics_ops, "creat-semantics-ops");
 fs_test!(test_lchown_ops, "lchown-ops");
 fs_test!(test_file_hole_ops, "file-hole-ops");
-fs_test_known_fskit_bug!(
+fs_test!(
     test_mkfifo_ops,
     "mkfifo-ops",
-    "FSKit kernel does not route mkfifo to createItem"
+    skip_fskit = "FSKit kernel does not route mkfifo to createItem"
 );
 fs_test!(test_flock_ops, "flock-ops");
 fs_test!(test_fsync_ops, "fsync-ops");
@@ -881,52 +883,69 @@ async fn setup_overlay_test(
     Ok(result.working_dir)
 }
 
-/// Generate an overlay filesystem test that runs against fresh-mount transports only.
-///
-/// Overlay tests need a populated lower layer, so they can't use pre-existing mounts.
-/// Currently only interpose creates fresh mounts; FUSE/FSKit require pre-existing mounts.
+/// Run a single overlay-flavoured test through the overlay-specific
+/// setup path. Factored out so `overlay_fs_test!` stays a thin wrapper.
+async fn run_overlay_fs_test(
+    transport: Transport,
+    backstore: BackstoreConfig,
+    test_fn_name: &str,
+    cmd: &str,
+) {
+    if !transport_available(transport) {
+        skip_void!(&format!(
+            "{} for {} transport ({:?} backstore): infrastructure not available",
+            test_fn_name, transport, backstore
+        ));
+    }
+    if find_test_helper_path().is_err() {
+        skip_void!("agentfs-e2e-test-helper not built (run: cargo build -p agentfs-e2e-tests)");
+    }
+    let mode = create_mode(transport);
+    let working_dir = match setup_overlay_test(mode.as_ref(), backstore).await {
+        Ok(dir) => dir,
+        Err(e) => {
+            skip_void!(&format!(
+                "{} for {} transport ({:?} backstore): overlay setup failed: {}",
+                test_fn_name, transport, backstore, e
+            ));
+        }
+    };
+    let result = run_test_command(
+        mode.as_ref(),
+        &working_dir,
+        cmd,
+        &[working_dir.to_str().unwrap()],
+    )
+    .await;
+    let _ = mode.teardown().await;
+    result.unwrap_or_else(|e| {
+        panic!(
+            "{} failed for {} transport ({:?} backstore): {}",
+            cmd, transport, backstore, e
+        )
+    });
+}
+
+/// Generate an overlay filesystem test that runs against fresh-mount
+/// transports only. Overlay tests need a populated lower layer, so
+/// they can't use pre-existing mounts; today only Interpose can
+/// create the fresh mount.
 macro_rules! overlay_fs_test {
     ($test_fn:ident, $cmd:expr) => {
-        #[rstest]
-        #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
-        #[tokio::test]
-        async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
-            if !transport_available(transport) {
-                skip_void!(&format!(
-                    "{} for {} transport ({:?} backstore): infrastructure not available",
-                    stringify!($test_fn),
+        emit_interpose_only_cases! {
+            #[tokio::test]
+            async fn $test_fn(
+                #[case] transport: Transport,
+                #[case] backstore: BackstoreConfig,
+            ) {
+                run_overlay_fs_test(
                     transport,
-                    backstore
-                ));
-            }
-            require_test_helper!();
-            let mode = create_mode(transport);
-            let working_dir = match setup_overlay_test(mode.as_ref(), backstore).await {
-                Ok(dir) => dir,
-                Err(e) => {
-                    skip_void!(&format!(
-                        "{} for {} transport ({:?} backstore): overlay setup failed: {}",
-                        stringify!($test_fn),
-                        transport,
-                        backstore,
-                        e
-                    ));
-                }
-            };
-            let result = run_test_command(
-                mode.as_ref(),
-                &working_dir,
-                $cmd,
-                &[working_dir.to_str().unwrap()],
-            )
-            .await;
-            let _ = mode.teardown().await;
-            result.unwrap_or_else(|e| {
-                panic!(
-                    "{} failed for {} transport ({:?} backstore): {}",
-                    $cmd, transport, backstore, e
+                    backstore,
+                    stringify!($test_fn),
+                    $cmd,
                 )
-            });
+                .await;
+            }
         }
     };
 }
