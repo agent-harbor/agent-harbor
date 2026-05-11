@@ -28,11 +28,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Determine which CI areas are affected by the PR's changed files.
+  check-changes:
+    uses: ./.github/workflows/analyze-changes.yml
+    secrets: inherit
+
   # ============================================================================
   # Job 1: Build dev shells for supported platforms
   # ============================================================================
   build-devshell:
-    if: github.event_name != 'push'
+    needs: [check-changes]
+    if: github.event_name != 'push' && (needs.check-changes.outputs.nix-config == 'true' || needs.check-changes.outputs.rust-workspace == 'true')
     strategy:
       fail-fast: false
       matrix:
@@ -41,11 +47,12 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin]
             system: aarch64-darwin
 
     name: Build devshell | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
 
     steps:
       - name: List Installed Xcodes
@@ -77,6 +84,8 @@ jobs:
   # Builds, pushes to Cachix, and collects metadata (store path, stats) in one step
   # ============================================================================
   build-package:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.nix-config == 'true' || needs.check-changes.outputs.rust-workspace == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -85,11 +94,12 @@ jobs:
             runner: [self-hosted, nixos, x86-64-v3, bare-metal]
             system: x86_64-linux
           - name: aarch64-darwin (macOS, self-hosted)
-            runner: ghcr.io/cirruslabs/macos-runner:tahoe
+            runner: [self-hosted, nix-darwin]
             system: aarch64-darwin
 
     name: Build package | ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
 
     steps:
       - name: List Installed Xcodes
@@ -270,6 +280,7 @@ jobs:
     needs:
       - build-install-script
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.generate.outputs.matrix }}
     steps:
@@ -297,6 +308,7 @@ jobs:
       - generate-test-matrix
       - build-install-script
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.generate-test-matrix.outputs.matrix) }}
@@ -357,13 +369,15 @@ jobs:
   # Job 6: Summary
   # ============================================================================
   summary:
-    if: github.event_name != 'push' && always()
+    if: github.event_name != 'push' && always() && (needs.check-changes.outputs.nix-config == 'true' || needs.check-changes.outputs.rust-workspace == 'true')
     needs:
+      - check-changes
       - build-devshell
       - build-package
       - build-install-script
       - test-distro
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v5
 

@@ -66,6 +66,7 @@
         # .pre-commit-config.yaml file (cross-platform, uses prek).
         ./nix/ah-status-lint.nix
         ./nix/package-sets
+        ./nix/filesets.nix # must come before packages.nix (provides legacyPackages.filesets)
         ./nix/packages.nix
         ./nix/vm-recipes
         ./nix/devshell.nix

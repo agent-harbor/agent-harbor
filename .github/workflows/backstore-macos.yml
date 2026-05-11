@@ -10,8 +10,16 @@ on:
     branches: [main, agentfs-mac]
 
 jobs:
+  # Determine which CI areas are affected by the PR's changed files.
+  check-changes:
+    uses: ./.github/workflows/analyze-changes.yml
+    secrets: inherit
+
   test-backstore-macos:
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true'
     runs-on: [self-hosted, nix-darwin, aarch64-darwin]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v4

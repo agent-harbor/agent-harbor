@@ -5,6 +5,7 @@
 #
 # This module defines all packages using perSystem, following flake-parts conventions.
 # Package lists (like aiCodingAgents) are imported from package-sets.nix via legacyPackages.
+# The Rust workspace source fileset is imported from filesets.nix via legacyPackages.filesets.
 
 { inputs, lib, ... }:
 {
@@ -18,6 +19,7 @@
     }:
     let
       inherit (pkgs.stdenv.hostPlatform) isLinux isDarwin;
+      fs = pkgs.lib.fileset;
 
       # doc2dash: Python tool for converting Sphinx/intersphinx docs to Dash/Zeal docsets
       # Not available in nixpkgs; packaged from PyPI for Local-Docs milestone M1.
@@ -71,50 +73,14 @@
         codexInput = inputs'.codex;
       };
 
-      # Rust workspace source files
-      # NOTE: Must include ALL workspace.members from Cargo.toml
-      # workspace.exclude does NOT exclude explicitly listed members!
-      fs = pkgs.lib.fileset;
-
-      # When webui CSR assets have been pre-built (e.g. by CI before `nix build`),
-      # include them in the Rust source so rust-embed picks them up at compile time.
-      # The assets directory must be `git add`-ed for flakes to see it (flakes only
-      # see git-tracked files). When absent, `allow_missing = true` in the
-      # rust-embed derive macro makes the embed empty — the binary still compiles
-      # but serves a "not available" page at the webui endpoint.
-      # See: crates/ah-rest-server/src/webui_assets.rs
-      webuiCsrExists = builtins.pathExists ../webui/app/dist/client;
-
-      cargoToml = builtins.fromTOML (builtins.readFile ../Cargo.toml);
-
-      # Convert member paths (e.g., "crates/ah-cli") to fileset paths
-      memberToPath = member: ../. + "/${member}";
-      workspaceMemberPaths = map memberToPath cargoToml.workspace.members;
-
-      # Root-level files and directories always needed for the build
-      # NOTE: ../src is NOT in workspace.members (it's the root workspace lib)
-      rootFiles = [
-        ../Cargo.toml
-        ../Cargo.lock
-        # FIXME: uncomment when we bring it back
-        # ../rust-toolchain.toml
-        ../clippy.toml
-        ../rustfmt.toml
-        ../src
-        ../assets
-        ../resources
-        ../specs
-      ];
-
-      # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
-      # The assets must be `git add`-ed for Nix flakes to see them (flakes only see git-tracked files).
-      webuiAssets = if webuiCsrExists then [ ../webui/app/dist/client ] else [ ];
-
-      rustWorkspaceFiles = fs.unions (rootFiles ++ workspaceMemberPaths ++ webuiAssets);
-
+      # Rust workspace source tree, filtered to only the files required for a
+      # cargo build. Defined centrally in nix/filesets.nix and exposed here via
+      # legacyPackages.filesets so the derivation hash changes only when relevant
+      # files change, not on every unrelated edit in the repository.
+      # See: nix/filesets.nix for the full fileset definition and rationale.
       rustWorkspaceSource = fs.toSource {
         root = ../.;
-        fileset = rustWorkspaceFiles;
+        fileset = config.legacyPackages.filesets.rustWorkspace;
       };
 
       # SIP-safe sandbox toolchain bundle (non-SIP binaries for PATH override in mac sandbox)

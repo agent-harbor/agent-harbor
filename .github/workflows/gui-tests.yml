@@ -26,9 +26,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Determine which CI areas are affected by the PR's changed files.
+  check-changes:
+    uses: ./.github/workflows/analyze-changes.yml
+    secrets: inherit
+
   gui-tests-x11:
     name: X11 GUI Tests (Xvfb)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     # Allow GUI tests to fail without blocking the workflow
     # These tests are experimental and may have environment-specific issues
     continue-on-error: true
@@ -58,7 +66,10 @@ jobs:
 
   gui-tests-wayland:
     name: Wayland GUI Tests (Sway)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     # Allow GUI tests to fail without blocking the workflow
     # These tests are experimental and may have environment-specific issues
     continue-on-error: true
@@ -88,7 +99,10 @@ jobs:
 
   pty-tests:
     name: PTY Tests (terminal-only multiplexers)
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
     # Allow PTY tests to fail without blocking the workflow
     # These tests require TTY environment and may have environment-specific issues
     continue-on-error: true

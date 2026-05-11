@@ -1,0 +1,220 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Analyze Changed Filesets
+#
+# Determines which CI areas are affected by the files changed in a PR.
+# Uses the lib.fileset-based ciPatterns defined in nix/filesets.nix.
+#
+# Outputs (consumed by downstream jobs via `needs.analyze-changes.outputs.<name>`):
+#   rust-workspace  – Rust workspace files changed (crates/, bins/, Cargo.*)
+#   webui           – WebUI frontend files changed (webui/)
+#   electron-app    – Electron app or JS libs changed (electron-app/, js-libs/)
+#   nix-config      – Nix flake configuration changed (nix/, flake.nix, flake.lock)
+#   docs            – Documentation or specs changed (docs/, specs/, apps/)
+#   scripts         – CI scripts or workflows changed (scripts/, .github/)
+#   tests           – Integration test infrastructure changed (tests/, test-fixtures/)
+#   packaging       – Packaging/deploy config changed (packaging/, deploy/, infra/)
+#
+# Usage in downstream jobs:
+#   needs: [analyze-changes]
+#   if: needs.analyze-changes.outputs.rust-workspace == 'true'
+#
+# The job always succeeds; unrecognized or empty change sets default to 'false'.
+# On push to main (no PR), all areas are considered affected (full CI run).
+
+name: Analyze Changed Filesets
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+    inputs:
+      force_all:
+        description: 'Force all areas to be marked as affected'
+        type: boolean
+        default: false
+  # Called as a reusable workflow from ci.yml, nix-ci.yml, etc.
+  # Inherits the calling workflow's event context, so PR base/head SHAs
+  # are available via github.event.pull_request when called from a PR workflow.
+  workflow_call:
+    outputs:
+      rust-workspace:
+        description: 'Rust workspace files changed'
+        value: ${{ jobs.analyze-changes.outputs.rust-workspace }}
+      webui:
+        description: 'WebUI frontend files changed'
+        value: ${{ jobs.analyze-changes.outputs.webui }}
+      electron-app:
+        description: 'Electron app or JS libs changed'
+        value: ${{ jobs.analyze-changes.outputs.electron-app }}
+      nix-config:
+        description: 'Nix flake configuration changed'
+        value: ${{ jobs.analyze-changes.outputs.nix-config }}
+      docs:
+        description: 'Documentation or specs changed'
+        value: ${{ jobs.analyze-changes.outputs.docs }}
+      scripts:
+        description: 'CI scripts or workflows changed'
+        value: ${{ jobs.analyze-changes.outputs.scripts }}
+      tests:
+        description: 'Integration test infrastructure changed'
+        value: ${{ jobs.analyze-changes.outputs.tests }}
+      packaging:
+        description: 'Packaging/deploy config changed'
+        value: ${{ jobs.analyze-changes.outputs.packaging }}
+
+jobs:
+  analyze-changes:
+    name: Analyze changed filesets
+    runs-on: [self-hosted, nixos, x86-64-v3, bare-metal]
+    timeout-minutes: 10
+    outputs:
+      rust-workspace: ${{ steps.analyze.outputs.rustWorkspace }}
+      webui: ${{ steps.analyze.outputs.webui }}
+      electron-app: ${{ steps.analyze.outputs.electronApp }}
+      nix-config: ${{ steps.analyze.outputs.nixConfig }}
+      docs: ${{ steps.analyze.outputs.docs }}
+      scripts: ${{ steps.analyze.outputs.scripts }}
+      tests: ${{ steps.analyze.outputs.tests }}
+      packaging: ${{ steps.analyze.outputs.packaging }}
+
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Setup Nix
+        uses: metacraft-labs/nixos-modules/.github/setup-nix@main
+        with:
+          cachix-auth-token: ${{ secrets.CACHIX_AUTH_TOKEN }}
+          cachix-cache: ${{ vars.CACHIX_CACHE }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          substituters: ${{ vars.SUBSTITUTERS }}
+          devshell: default
+
+      - name: Get changed files
+        id: changed
+        run: |
+          # PR context: available both on pull_request trigger and workflow_call
+          # from a pull_request-triggered calling workflow.
+          if [ -n "${{ github.event.pull_request.base.sha }}" ]; then
+            BASE="${{ github.event.pull_request.base.sha }}"
+            HEAD="${{ github.event.pull_request.head.sha }}"
+            git diff --name-only "${BASE}...${HEAD}" > /tmp/changed-files.txt
+          elif [ "${{ github.event_name }}" = "merge_group" ]; then
+            git diff --name-only HEAD~1...HEAD > /tmp/changed-files.txt
+          elif [ "${{ inputs.force_all }}" = "true" ]; then
+            git ls-files > /tmp/changed-files.txt
+          else
+            git diff --name-only HEAD~1...HEAD > /tmp/changed-files.txt
+          fi
+          echo "Changed files ($(wc -l < /tmp/changed-files.txt) total):"
+          cat /tmp/changed-files.txt
+
+      - name: Load CI patterns from Nix flake
+        id: patterns
+        run: |
+          # nix eval --json reads .#ciPatterns from nix/filesets.nix — this is a
+          # pure evaluation (no build), so it completes in a few seconds.
+          nix eval --json '.#ciPatterns' > /tmp/ci-patterns.json
+          echo "CI patterns loaded:"
+          python3 -m json.tool /tmp/ci-patterns.json
+
+      - name: Analyze affected filesets
+        id: analyze
+        run: |
+          python3 << 'EOF'
+          import json
+          import os
+          import sys
+
+          patterns_path = "/tmp/ci-patterns.json"
+          changed_path = "/tmp/changed-files.txt"
+          github_output = os.environ.get("GITHUB_OUTPUT", "")
+
+          patterns = json.load(open(patterns_path))
+          changed_raw = open(changed_path).read().strip()
+          changed = set(changed_raw.split("\n")) if changed_raw else set()
+          changed.discard("")
+
+          results = {}
+          for area, area_patterns in patterns.items():
+              affected = False
+              for changed_file in changed:
+                  for pattern in area_patterns:
+                      if pattern.endswith("/"):
+                          # Directory prefix: match any file inside
+                          if changed_file.startswith(pattern):
+                              affected = True
+                              break
+                      else:
+                          # Exact file match
+                          if changed_file == pattern:
+                              affected = True
+                              break
+                  if affected:
+                      break
+              results[area] = affected
+
+          # Print summary
+          print("\nFileset analysis results:")
+          for area, affected in sorted(results.items()):
+              status = "AFFECTED" if affected else "unaffected"
+              print(f"  {area:20s} {status}")
+
+          # Write to GITHUB_OUTPUT
+          if github_output:
+              with open(github_output, "a") as f:
+                  for area, affected in results.items():
+                      print(f"{area}={'true' if affected else 'false'}", file=f)
+          else:
+              print("\nGITHUB_OUTPUT not set — would write:")
+              for area, affected in results.items():
+                  print(f"  {area}={'true' if affected else 'false'}")
+          EOF
+
+      - name: Post analysis summary
+        if: always()
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" << 'SUMMARY'
+          ## Fileset Change Analysis
+
+          | Area | Affected | CI Jobs |
+          |------|----------|---------|
+          SUMMARY
+
+          python3 << 'EOF'
+          import json, os
+
+          patterns = json.load(open("/tmp/ci-patterns.json"))
+          changed_raw = open("/tmp/changed-files.txt").read().strip()
+          changed = set(changed_raw.split("\n")) if changed_raw else set()
+          changed.discard("")
+
+          job_map = {
+              "rustWorkspace":  "ci.yml: lint/test/build-linux-packages, fs-tests.yml, gui-tests.yml, backstore-macos.yml, nix-ci.yml: build-package",
+              "webui":          "ci.yml: webui, webui-tests.yml",
+              "electronApp":    "electron-tests.yml",
+              "nixConfig":      "nix-ci.yml: build-devshell/build-package",
+              "docs":           "nix-ci.yml: build-install-script, deploy-sites.yml",
+              "scripts":        "ci.yml: build-linux-packages/verify-*",
+              "tests":          "ci.yml: test, nix-ci.yml: test-distro",
+              "packaging":      "ci.yml: build-linux-packages/verify-*",
+          }
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          for area, area_patterns in patterns.items():
+              affected = any(
+                  f.startswith(p) if p.endswith("/") else f == p
+                  for f in changed for p in area_patterns
+              )
+              icon = "✅ Yes" if affected else "⬜ No"
+              jobs = job_map.get(area, "")
+              if summary:
+                  with open(summary, "a") as f:
+                      print(f"| `{area}` | {icon} | {jobs} |", file=f)
+              else:
+                  print(f"| `{area}` | {icon} | {jobs} |")
+          EOF

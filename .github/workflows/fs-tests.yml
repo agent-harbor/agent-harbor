@@ -20,9 +20,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Determine which CI areas are affected by the PR's changed files.
+  check-changes:
+    uses: ./.github/workflows/analyze-changes.yml
+    secrets: inherit
+
   fuse-harness:
     name: FUSE harness
+    needs: [check-changes]
+    if: needs.check-changes.outputs.rust-workspace == 'true' || needs.check-changes.outputs.tests == 'true'
     runs-on: [self-hosted, nixos, x86-64-v3, microvm]
+    timeout-minutes: 10
 
     steps:
       - uses: actions/checkout@v5
@@ -81,6 +89,7 @@ jobs:
     name: pjdfstest suite
     needs: fuse-harness
     runs-on: [self-hosted, nixos, x86-64-v3, microvm]
+    timeout-minutes: 10
 
     steps:
       - name: Test passwordless `sudo`

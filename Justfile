@@ -238,7 +238,6 @@ ci-build-package:
 
 # Reproduce the Rust test job from CI
 ci-test:
-    cargo test -p sandbox-fs
     just check
     just build-sbx-helper-release
     just build-cgroup-tests
