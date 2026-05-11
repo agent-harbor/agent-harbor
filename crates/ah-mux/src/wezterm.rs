@@ -1117,6 +1117,7 @@ mod tests {
     struct TestWezTermGuard {
         child: Option<std::process::Child>,
         socket_path: String,
+        socket_dir: Option<String>,
     }
 
     impl Drop for TestWezTermGuard {
@@ -1126,6 +1127,9 @@ mod tests {
                 let _ = child.wait();
             }
             let _ = std::fs::remove_file(&self.socket_path);
+            if let Some(dir) = self.socket_dir.take() {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 
@@ -1157,10 +1161,20 @@ mod tests {
             .map_err(|e| anyhow::anyhow!("test-wezterm guard poisoned: {e}"))?;
 
         if guard_slot.is_none() {
-            let socket_path = format!("/tmp/wt-{}.sock", std::process::id());
-            // Stale socket from a previous run in this PID slot — should never
-            // happen but be defensive.
-            let _ = std::fs::remove_file(&socket_path);
+            // wezterm-mux-server refuses to bind under any directory that is
+            // group/world-writable.  `/tmp` is 1777 on most systems and trips
+            // that check, so put the socket inside a per-process 0o700 dir.
+            let socket_dir = format!("/tmp/wt-{}", std::process::id());
+            let _ = std::fs::remove_dir_all(&socket_dir);
+            std::fs::create_dir_all(&socket_dir)
+                .map_err(|e| anyhow::anyhow!("create wezterm socket dir {socket_dir}: {e}"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&socket_dir, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|e| anyhow::anyhow!("chmod 700 {socket_dir}: {e}"))?;
+            }
+            let socket_path = format!("{socket_dir}/srv.sock");
 
             // Export both the upstream env var (consumed by `wezterm cli` and
             // `wezterm-mux-server`) and our test-specific override that
@@ -1211,6 +1225,7 @@ mod tests {
                 drop(TestWezTermGuard {
                     child: Some(child),
                     socket_path: socket_path.clone(),
+                    socket_dir: Some(socket_dir.clone()),
                 });
                 return Err(anyhow::anyhow!(
                     "wezterm-mux-server did not become ready on {} within 10s",
@@ -1221,6 +1236,7 @@ mod tests {
             *guard_slot = Some(TestWezTermGuard {
                 child: Some(child),
                 socket_path,
+                socket_dir: Some(socket_dir),
             });
         }
         drop(guard_slot);
@@ -2138,6 +2154,7 @@ mod tests {
             let _guard = TestWezTermGuard {
                 child: Some(child),
                 socket_path: socket_clone,
+                socket_dir: None,
             };
             panic!("simulated test failure");
         }));
