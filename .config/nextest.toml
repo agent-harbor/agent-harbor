@@ -302,6 +302,13 @@ slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
 # paths, AH_HOME, and recordings dir, so several can safely run in parallel —
 # the cap on `acp-spawn-heavy` just keeps host fork load manageable. unified-e2e
 # binaries and launcher-commands-e2e join this group for the same reason.
+#
+# `ah-cli::acp_models_merge` and `ah-cli::daemon_metrics` belong to the same
+# class: each spawns several long-lived child processes (`ah agent
+# access-point` + `ah acp` + `mock-agent` + `opencode-local`, or
+# `ah daemon serve` + recorder UDS clients), so under unrestricted workspace
+# parallelism they race the access-point's per-upstream initialization or the
+# daemon's PID-file write. Cap concurrency to keep them deterministic.
 [[profile.default.overrides]]
 filter = '''
 package(launcher-commands-e2e)
@@ -319,6 +326,7 @@ package(launcher-commands-e2e)
   | test(/e2e_proxy_chain_expected_events_/)
 )
 | package(unified-e2e) & binary(/^(recording_replay_e2e|full_e2e|ultimate_e2e)$/)
+| package(ah-cli) & binary(/^(acp_models_merge|daemon_metrics)$/)
 '''
 test-group = 'acp-spawn-heavy'
 slow-timeout = { period = "60s", terminate-after = 4, grace-period = "10s" }
