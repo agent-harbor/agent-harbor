@@ -199,6 +199,32 @@ Channel registration is workspace-scoped: each workspace's Manager Agent maintai
 
 When a Manager Agent joins a channel, it begins routing notifications and feedback requests through that channel according to the user's [notification preferences](Communication-Channels.md).
 
+## WebUI Follow-Up Surface
+
+The Manager Agent does not run continuously — it wakes on heartbeats and on user input. The WebUI exposes a dedicated, always-available affordance for the second case so users can steer the Manager between heartbeats without leaving the task they are currently inspecting.
+
+On every task details page, the [Session Breadcrumbs](WebUI-PRD.md#task-details-page) render a live-agents pill that includes one chip for every active Session in the task. The Manager's chip is rendered last, in a purple-bordered group, and paired with a chevron-down. Two entry points open the same popup:
+
+1. **Click the chevron** next to the Manager avatar in the breadcrumb.
+2. **Press `Ctrl+M` / `⌘M`** anywhere on the task details page (the shortcut is advertised in the footer and is suppressed when focus is inside an `<input>`, `<textarea>`, or contentEditable region).
+
+The popup hosts an Instructions Card identical to the one used for leaf-session follow-ups — model selector, context-window indicator, attachments, autocomplete — re-pointed at the Manager. Submitting the form appends the message to the task's `instructions` Context File via:
+
+```text
+POST /api/v1/tasks/{taskId}/context-files/instructions/append
+Content-Type: application/json
+
+{ "text": "Pause the security reviewer; M2 acceptance criteria changed." }
+```
+
+The next Manager session reads the inbox during its **Context Reconstruction** phase (see [Session Lifecycle](#session-lifecycle)) alongside user preferences and pending feedback, and incorporates the new instruction when it picks a strategy or routes work. The popup remains open if the append fails (so the user can fix and retry); on success it closes and the bottom Instructions Card continues to target the currently-focused leaf session.
+
+Routing notes:
+
+- The `instructions` file is the canonical inbox; it is registered as a `taskContextFiles` entry at task creation and exposed by the daemon (see [Long-Horizon Task Execution §Context Files API](Long-Horizon-Task-Execution.md#context-files-api)). It is `appendOnly: true` so the daemon enforces the append semantics.
+- The WebUI does not poll the Manager directly. Instructions accumulate in the inbox and are picked up on the next scheduled heartbeat, on task-completion triggers, on feedback responses, or on demand when the user manually re-runs the Manager (e.g. via the CLI). The "next iteration" guarantee is the contract.
+- For users who prefer chat-style channels over the WebUI, the same inbox can be appended to from Slack, Telegram, voice transcription, or the CLI — the surface differs, the routing does not.
+
 ## Configuration
 
 ```toml

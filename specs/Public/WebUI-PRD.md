@@ -452,6 +452,28 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       | Click the expand toggle on a compaction boundary card                   | Expand/collapse the starting prompt after compaction                            |
       | Hover over a status dot in the dropdown                                 | Tooltip shows status text (e.g., "Running", "Completed")                        |
       | Click a role group header in the dropdown                               | Collapse/expand that role group (optional, for large session counts)            |
+      | Click a leaf agent avatar in the live-agents row                        | Retarget the bottom Instructions Card and activity panel to that session        |
+      | Click the chevron next to the Manager avatar                            | Open/close the Manager-message popup                                            |
+      | Press Ctrl+M / ⌘M anywhere on the task details page                     | Open the Manager-message popup and focus its textarea (no-op while typing)      |
+      | Click outside the Manager popup                                         | Close the Manager popup                                                         |
+      | Press Escape while the Manager popup is open                            | Close the Manager popup                                                         |
+
+      ##### Active Agents Row & Manager Popup
+
+      Long-horizon tasks usually have several Sessions alive at once (a [Manager Agent](Manager-Agent.md), an Implementation Agent, one or more parallel Reviewers, possibly a Supervisor or Research session). The breadcrumb bar surfaces these as a compact **live-agents pill** appended at the tail of the path:
+      - **Live count**: an `{N} live` label at the leading edge of the pill (e.g., `4 live`).
+      - **Leaf avatars**: one small circular chip per non-Manager active session. Each chip uses the same role color palette as the [Session Graph](#session-data-model-for-navigation) (cyan implementation, green reviewer, orange coordinator, yellow supervisor, pink research, blue planning) and shows a 2–3 character glyph (`</>`, `RV`, `CO`, `SV`, `RS`, `PL`). A small pulsing status dot in the lower-right corner indicates `running`. Clicking a leaf avatar re-points the bottom Instructions Card and the activity timeline at that session — the same effect users get from the Session Navigator dropdown, but one click away.
+      - **Manager chip + chevron**: the Manager session is rendered last and wrapped in a purple bordered group containing the avatar (purple `MG` glyph) plus a small chevron-down. The chevron toggles a popup dedicated to sending follow-up instructions to the Manager.
+
+      The popup is anchored to the chevron and:
+      - Has a purple-tinted strap with the Manager avatar, the label `Manager — {session label}`, and a right-aligned hint `⇧ Appends to .ah/instructions.md`. A close button (×) dismisses it.
+      - Contains an Instructions Card with the full feature set (model selector, context-window indicator, advanced options, attachments, autocomplete) — the same component used for leaf-session follow-ups, just re-pointed at the Manager.
+      - Submits a message by appending it to the task's `instructions` Context File (`POST /api/v1/tasks/{taskId}/context-files/instructions/append`). The next Manager heartbeat reads the inbox and routes accordingly. See [Long-Horizon Task Execution §Context Files API](Long-Horizon-Task-Execution.md#context-files-api).
+      - Stays open on submission error so the user can fix the message and retry. Closes on successful append, click-outside, the strap close button, or Escape.
+
+      The **task title** in the breadcrumb is the only `flex-1 min-w-0` element in the top bar: when the page is narrow (deep DAGs, many live agents, or a small viewport) the title is the first thing to truncate so the live-agents pill, Manager chevron, search box, and other top-bar controls remain visible at their natural width.
+
+      Backing data: the live-agents projection is derived from `GET /api/v1/tasks/{id}/sessions` by keeping the Manager (always shown when present) plus any leaf session whose status is actionable (`running`, `paused`, `queued`). The same endpoint feeds the Session Navigator dropdown.
 
       ##### Session Graph as History Navigator
 
@@ -532,9 +554,10 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Navigation**: Ctrl+G next, Ctrl+Shift+G previous
         - **Highlighting**: Matching cards/text highlighted
       - **Footer Shortcuts**: Context-sensitive shortcuts displayed at bottom
-        - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search"
+        - **Timeline focused**: "↑↓ Navigate • Enter Expand • Ctrl+↑↓ Move Fork • Ctrl+F Search • Ctrl+M Message manager"
         - **Input focused**: "Enter Send • Shift+Enter New Line • Esc Cancel"
         - **Search active**: "Enter Next • Shift+Enter Prev • Esc Cancel"
+        - The Ctrl+M / ⌘M hint is shown only on task-details routes; it uses the same kbd styling as every other footer shortcut (no special color).
       - **Instructions Card (User Input)**: A persistent input area for providing instructions to the active agent
         - **Position**: Below the Hero Card, or movable for forking
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
@@ -952,6 +975,7 @@ Single-line footer (like Lazygit) showing keyboard shortcuts as hints:
 - Left side: Context-sensitive keyboard shortcut hints that change dynamically based on application state:
   - **Task feed focused**: "↑↓ Navigate • Enter Select Task"
   - **New task text area focused**: "Enter Launch Agent(s) • Shift+Enter New Line • Tab Next Field"
+  - **Task details route (in addition to context-specific hints)**: "Ctrl+M Message manager" — opens the Manager popup anchored to the Manager avatar's chevron in the breadcrumb. Suppressed while focus is inside an `<input>`, `<textarea>`, or contentEditable region so it never hijacks ordinary typing. Rendered with the same kbd styling as every other shortcut.
   - **Modal/dialog open**: "Esc Cancel • Tab Next • Shift+Tab Previous"
 - Right side: Clickable "New Task" button styled prominently with integrated keyboard shortcut display (Ctrl+N on Windows/Linux, Cmd+N on macOS)
   - Button has hover cursor (pointer) to indicate it's clickable

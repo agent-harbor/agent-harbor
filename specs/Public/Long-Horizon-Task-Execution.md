@@ -1652,7 +1652,7 @@ Task spawners register context files by passing a `taskContextFiles` array on th
 The manager agent (and the user via UI) are responsible for what to do with edits — the API does not interpret file contents. Examples of what callers might use it for:
 
 - The user opens a "task context" panel in the UI showing the curated backlog mid-run, edits Section 5 to reorder open items, and saves; the next dispatcher iteration picks the new top item.
-- The user appends `"Halt the rewrite of the audit checklist; the previous structure was fine."` to the `instructions` inbox; the manager agent reads it on the next iteration and adjusts dispatch.
+- The user appends `"Halt the rewrite of the audit checklist; the previous structure was fine."` to the `instructions` inbox; the manager agent reads it on the next iteration and adjusts dispatch. The WebUI exposes this as a chevron-triggered popup anchored to the Manager avatar in the task-details breadcrumb (also reachable via `Ctrl+M` / `⌘M`); see [Manager Agent §WebUI Follow-Up Surface](Manager-Agent.md#webui-follow-up-surface).
 - The loop driver atomically appends iteration-N metrics to `process-observations`; the UI shows a tail of the log without the user editing it.
 
 ## Agent Anti-Halting
