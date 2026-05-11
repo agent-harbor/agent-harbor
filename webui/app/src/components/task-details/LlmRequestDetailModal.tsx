@@ -114,7 +114,9 @@ export function LlmRequestDetailModal(props: LlmRequestDetailModalProps): JSX.El
             </span>
 
             <span class="text-text-muted font-normal text-xs">Tool Calls</span>
-            <span class="text-text-primary font-medium text-sm">{props.hasToolCalls ? 'Yes' : 'No'}</span>
+            <span class="text-text-primary font-medium text-sm">
+              {props.hasToolCalls ? 'Yes' : 'No'}
+            </span>
 
             <span class="text-text-muted font-normal text-xs">Timestamp</span>
             <span class="font-mono text-text-primary font-medium text-sm">{props.timestamp}</span>

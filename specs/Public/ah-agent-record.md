@@ -324,6 +324,7 @@ that enables time-travel through agent sessions. The API returns the terminal sc
 contents at the snapshot point, which the viewer renders in the main viewport.
 
 **Navigation:**
+
 - `Ctrl+Shift+Up` / `Ctrl+Shift+Down`: Move to previous/next snapshot
 - Clicking a gutter `▶` marker: Jump to that snapshot
 - Lines after the current snapshot are dimmed to indicate they won't be part of the branch

@@ -60,11 +60,7 @@ test.describe('LLM Request Viewer and Sub-Agent Navigation', () => {
       },
     ]);
 
-    await context.gotoWithMockData(
-      page,
-      '/tasks/llm-session-1',
-      '[data-testid="task-details"]',
-    );
+    await context.gotoWithMockData(page, '/tasks/llm-session-1', '[data-testid="task-details"]');
 
     // The session-tied LLM request should render as a full card
     const llmRequestCard = page.locator('[data-testid="llm-request-card"]');

@@ -313,7 +313,9 @@ export class SSEClient {
       // Use the type from the JSON payload if present (the server includes it),
       // otherwise fall back to the SSE event name.
       const payloadType = data['type'];
-      const resolvedType = (typeof payloadType === 'string' ? payloadType : eventType) as SessionEvent['type'];
+      const resolvedType = (
+        typeof payloadType === 'string' ? payloadType : eventType
+      ) as SessionEvent['type'];
 
       // Construct a SessionEvent with the type field
       const sessionEvent: SessionEvent = {

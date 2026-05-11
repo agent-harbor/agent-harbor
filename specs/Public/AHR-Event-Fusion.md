@@ -6,14 +6,14 @@ Agent Harbor records sessions using multiple independent observers:
 
 1. **PTY recorder** — captures terminal output byte-by-byte (`RecData`)
 2. **LLM API proxy** — intercepts LLM API calls and extracts expected tool
-   calls *before* the agent executes them (earliest signal)
+   calls _before_ the agent executes them (earliest signal)
 3. **Command trace shim** — intercepts process execution and file writes
-   at the syscall level via LD_PRELOAD/interpose; detects when the
-   side effect is *complete* and **triggers the snapshot** at that precise
+   at the syscall level via `LD_PRELOAD`/interpose; detects when the
+   side effect is _complete_ and **triggers the snapshot** at that precise
    moment (primary snapshot trigger)
 4. **Session file watcher** — parses the agent's native session file (JSONL)
    and emits `SessionFileEvent` entries (tool calls, messages, thinking);
-   arrives *asynchronously* — may be before or after the snapshot
+   arrives _asynchronously_ — may be before or after the snapshot
 5. **Snapshot provider** — creates the actual filesystem snapshot when
    triggered by the command trace shim (or by agent hooks if supported)
 
@@ -155,6 +155,7 @@ fusion layer falls back to:
 #### Two Orderings
 
 When a tool executes, two things happen asynchronously:
+
 1. The command trace shim detects completion and triggers a snapshot
 2. The session file is updated (recording the tool call/result)
 
@@ -200,6 +201,7 @@ Fusion:
 ```
 
 In both cases:
+
 - The snapshot captures the **exact filesystem state** after the side
   effect (because the shim triggers it at completion)
 - The `anchor_byte` is from the **shim completion time** (not the session
@@ -317,16 +319,16 @@ provided to the recorder at session start.
 
 #### Summary of Snapshot Trigger Rules
 
-| Agent Has Hooks? | Trigger Source | Shim Role | Transitive Handling |
-|-----------------|----------------|-----------|---------------------|
-| Yes (Claude Code) | `ah agent fs snapshot` from hook | Capture output/exit codes only, NO snapshots | Hook fires once per tool, inherently correct |
+| Agent Has Hooks?           | Trigger Source                      | Shim Role                                       | Transitive Handling                                            |
+| -------------------------- | ----------------------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
+| Yes (Claude Code)          | `ah agent fs snapshot` from hook    | Capture output/exit codes only, NO snapshots    | Hook fires once per tool, inherently correct                   |
 | No (Codex, OpenCode, etc.) | Shim detects top-level process exit | Capture output/exit codes AND trigger snapshots | Shim tracks process tree, snapshots only for root process exit |
 
-| File Location | Snapshot? |
-|--------------|-----------|
-| Within workspace directories | Yes |
-| Outside workspace (e.g., /tmp, $HOME/.config) | No |
-| Agent's own session file (e.g., ~/.claude/projects/...) | No |
+| File Location                                           | Snapshot? |
+| ------------------------------------------------------- | --------- |
+| Within workspace directories                            | Yes       |
+| Outside workspace (e.g., /tmp, $HOME/.config)           | No        |
+| Agent's own session file (e.g., ~/.claude/projects/...) | No        |
 
 ### Snapshot Indicator Positioning
 
@@ -362,6 +364,7 @@ watcher, not the LLM proxy. The session file contains:
   sub-agent completes
 
 The session watcher tracks active `Task` tool calls and emits:
+
 - `SubAgentStart { sub_agent_id: tool_use_id, description }` when
   the `Task` tool_use is observed
 - Inner events wrapped in `SubAgent { sub_agent_id, inner_event }`
@@ -370,6 +373,7 @@ The session watcher tracks active `Task` tool calls and emits:
   `tool_result` arrives
 
 This works for all agents that use a sub-agent tool:
+
 - **Claude Code**: `Task` tool with `parentUuid` threading
 - **Codex**: Nested `function_call` entries
 - **Other agents**: Agent-specific sub-agent mechanisms (documented in
@@ -381,12 +385,12 @@ their own tool_use_id.
 
 ### Agent-Specific Considerations
 
-| Agent | Session File Format | Tool Use ID Available | Sub-Agent Mechanism | Timing Characteristics |
-|-------|--------------------|-----------------------|--------------------|----------------------|
-| Claude Code | JSONL with `parentUuid` threading | Yes (`tool_use_id` on entries) | `Task` tool, `isSidechain` flag | Session file updated synchronously within same process |
-| Codex | Rollout JSONL | Yes (`id` on function_call entries) | Nested function_call | Session file updated after tool completion |
-| OpenCode | Multi-file JSON (1.1.x) | Yes (`tool_call_id` on tool messages) | None currently | Session files updated periodically |
-| Goose | JSONL with `toolRequest`/`toolResponse` | Yes (`id` on toolRequest) | None currently | Session file updated per-turn |
+| Agent       | Session File Format                     | Tool Use ID Available                 | Sub-Agent Mechanism             | Timing Characteristics                                 |
+| ----------- | --------------------------------------- | ------------------------------------- | ------------------------------- | ------------------------------------------------------ |
+| Claude Code | JSONL with `parentUuid` threading       | Yes (`tool_use_id` on entries)        | `Task` tool, `isSidechain` flag | Session file updated synchronously within same process |
+| Codex       | Rollout JSONL                           | Yes (`id` on function_call entries)   | Nested function_call            | Session file updated after tool completion             |
+| OpenCode    | Multi-file JSON (1.1.x)                 | Yes (`tool_call_id` on tool messages) | None currently                  | Session files updated periodically                     |
+| Goose       | JSONL with `toolRequest`/`toolResponse` | Yes (`id` on toolRequest)             | None currently                  | Session file updated per-turn                          |
 
 All agents write tool_use_id in their session files, so the correlation
 key is universally available. The timing of session file updates varies,

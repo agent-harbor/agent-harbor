@@ -131,10 +131,14 @@ export function LlmRequestCard(props: LlmRequestCardProps): JSX.Element {
       >
         <div class="flex items-center gap-2 text-xs">
           <span class="text-purple-400">{'\uD83D\uDD2E'}</span>
-          <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">{vm().shortModel}</span>
+          <span class="font-mono text-purple-400 bg-purple-400/10 px-1.5 py-0.5 rounded">
+            {vm().shortModel}
+          </span>
           <span class="text-text-ghost">{vm().tokenSummary}</span>
           <Show when={vm().hasToolCalls}>
-            <span class="text-blue-400/80 bg-blue-400/10 px-1 py-0.5 rounded text-[10px]">tools</span>
+            <span class="text-blue-400/80 bg-blue-400/10 px-1 py-0.5 rounded text-[10px]">
+              tools
+            </span>
           </Show>
           <span class="flex-1" />
           <span class="text-text-ghost text-[10px]">{props.timestamp}</span>

@@ -189,7 +189,7 @@ export const SubAgentDimmed: SubAgentStory = {
       eventCount={3}
       timestamp="10:20:00"
       isDimmed={true}
-      onDrillDown={(id) => console.log('Drill down to sub-agent:', id)}
+      onDrillDown={id => console.log('Drill down to sub-agent:', id)}
     />
   ),
 };

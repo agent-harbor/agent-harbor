@@ -37,18 +37,20 @@ ah branch delete <BRANCH>           # delete a branch
 ```
 
 **Key flags for `create`:**
+
 - `--name <NAME>` — human-readable branch name
 - `--from-snapshot <ID>` — base snapshot (default: latest)
 - `--no-enter` — create without entering
 - `--fs-snapshots <PROVIDER>` — force provider (auto-detected by default)
 
 **Branch context:** When inside a branch, the following environment is set:
+
 - `AH_BRANCH_ID` — the branch identifier
 - `AH_BRANCH_PATH` — absolute path to the branch root
 - `AH_SNAPSHOT_PROVIDER` — the provider that created this branch (git, zfs, btrfs, agentfs)
 - CWD is set to the branch path
 
-### `ah claude`, `ah codex`, `ah goose`, `ah opencode`, etc.
+### `ah claude`, `ah codex`, `ah goose`, `ah opencode`, etc
 
 These commands launch the agent with AHR session recording enabled by
 default. When run inside a branch, they inherit the branch's snapshot
@@ -64,6 +66,7 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 ```
 
 **Recording behavior:**
+
 - AHR file is created automatically in the standard recordings directory
 - Session socket is set up for follower terminals
 - Command-trace shim is injected via LD_PRELOAD/DYLD_INSERT_LIBRARIES
@@ -71,6 +74,7 @@ ah claude "prompt" --no-sandbox         # disable sandbox
 - The session viewer overlay is shown by default (toggle with F2)
 
 **Snapshot behavior:**
+
 - If `AH_SNAPSHOT_PROVIDER` is set (inside a branch), that provider is used
 - If not in a branch, auto-detection runs (`ah_fs_snapshots::provider_for`)
 - `--no-snapshots` disables snapshot creation entirely
@@ -86,6 +90,7 @@ ah branch exec my-feature -- ah claude "Implement login"
 ```
 
 This:
+
 1. Resolves the branch path
 2. Sets `AH_BRANCH_ID`, `AH_BRANCH_PATH`, `AH_SNAPSHOT_PROVIDER`
 3. Sets CWD to the branch path
@@ -99,6 +104,7 @@ workspace provisioning (executor provisions vs agent provisions). The new
 flow replaces this with composable commands:
 
 **Current (awkward):**
+
 ```
 TaskExecutor::start_task()
   → provision_workspace()           # executor provisions (maybe)
@@ -107,6 +113,7 @@ TaskExecutor::start_task()
 ```
 
 **New (composable):**
+
 ```
 TaskExecutor::start_task()
   → ah branch create --no-enter --name "task-{id}" --from-snapshot {snap}
@@ -186,8 +193,8 @@ Env vars like `AH_RECORDER_IPC_SOCKET` are still used for recorder ↔ hook
 communication within a single process tree. But the **snapshot provider
 identity** must be discoverable from the filesystem, not the environment.
 
-| Variable | Purpose | Reliability |
-|----------|---------|-------------|
-| `AH_RECORDER_IPC_SOCKET` | Recorder IPC path | OK — set by direct parent |
-| `AH_BRANCH_ID` | Branch identifier | Supplementary — prefer file-based discovery |
-| `AH_SESSION_ID` | Session identifier | OK — set by direct parent |
+| Variable                 | Purpose            | Reliability                                 |
+| ------------------------ | ------------------ | ------------------------------------------- |
+| `AH_RECORDER_IPC_SOCKET` | Recorder IPC path  | OK — set by direct parent                   |
+| `AH_BRANCH_ID`           | Branch identifier  | Supplementary — prefer file-based discovery |
+| `AH_SESSION_ID`          | Session identifier | OK — set by direct parent                   |
