@@ -310,6 +310,7 @@ dependencies = [
  "anyhow",
  "hex",
  "libc",
+ "lru",
  "memmap2",
  "mockall 0.13.1",
  "serde",

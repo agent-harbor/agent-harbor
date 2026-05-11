@@ -5,9 +5,11 @@
 
 #[cfg(unix)]
 use libc;
+use lru::LruCache;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroUsize;
 #[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -345,24 +347,61 @@ impl Default for InMemoryBackstore {
 }
 
 /// Host filesystem storage backend implementation
+/// Default capacity of the per-backend open-file LRU.  Kept well below the
+/// typical 1024 soft NOFILE so the backstore leaves headroom for the rest
+/// of the daemon (Unix socket, FUSE channel, logging, etc).  Configurable
+/// via `HostFsBackend::with_handle_cache_capacity` and at runtime through
+/// `AGENTFS_HOSTFS_HANDLE_CACHE` for diagnostic overrides.
+const DEFAULT_HOSTFS_HANDLE_CACHE_CAP: usize = 256;
+
+/// Read the env-var override for the open-file cache capacity.  Returns
+/// `None` for an unset/invalid value so callers fall back to their built-in
+/// default.  An explicit "0" disables caching entirely (every I/O reopens).
+fn handle_cache_cap_from_env() -> Option<usize> {
+    std::env::var("AGENTFS_HOSTFS_HANDLE_CACHE")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+}
+
 pub struct HostFsBackend {
     root: std::path::PathBuf,
     next_id: Mutex<u64>,
     refcounts: Mutex<HashMap<ContentId, usize>>,
     sealed: Mutex<HashMap<ContentId, bool>>,
-    file_handles: Mutex<HashMap<ContentId, Arc<Mutex<File>>>>,
+    /// Bounded LRU of recently-touched open file handles.  Replaces the
+    /// previous unbounded `HashMap<ContentId, Arc<Mutex<File>>>` whose
+    /// growth was unbounded — once cargo had created ~500 k content blobs,
+    /// the daemon hit EMFILE because every handle stayed open forever.
+    /// `None` means caching is disabled and every I/O reopens the blob.
+    file_handles: Mutex<Option<LruCache<ContentId, Arc<Mutex<File>>>>>,
 }
 
 impl HostFsBackend {
+    /// Construct a new backend with the default handle-cache capacity
+    /// (overridable via `AGENTFS_HOSTFS_HANDLE_CACHE`).
     pub fn new(root: std::path::PathBuf) -> FsResult<Self> {
+        let cap = handle_cache_cap_from_env().unwrap_or(DEFAULT_HOSTFS_HANDLE_CACHE_CAP);
+        Self::with_handle_cache_capacity(root, cap)
+    }
+
+    /// Construct a backend with an explicit handle-cache capacity.  `cap == 0`
+    /// disables the cache; otherwise the cap is enforced by LRU eviction.
+    pub fn with_handle_cache_capacity(root: std::path::PathBuf, cap: usize) -> FsResult<Self> {
         fs::create_dir_all(&root)?;
+        let cache = NonZeroUsize::new(cap).map(LruCache::new);
         Ok(Self {
             root,
             next_id: Mutex::new(1),
             refcounts: Mutex::new(HashMap::new()),
             sealed: Mutex::new(HashMap::new()),
-            file_handles: Mutex::new(HashMap::new()),
+            file_handles: Mutex::new(cache),
         })
+    }
+
+    /// Number of cached file handles currently held open.  Test-only.
+    #[cfg(test)]
+    pub fn cached_handle_count(&self) -> usize {
+        self.file_handles.lock().unwrap().as_ref().map(|c| c.len()).unwrap_or(0)
     }
 
     fn get_next_id(&self) -> ContentId {
@@ -377,18 +416,30 @@ impl HostFsBackend {
     }
 
     fn insert_handle(&self, id: ContentId, file: File) -> Arc<Mutex<File>> {
-        let mut handles = self.file_handles.lock().unwrap();
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, arc.clone());
+        let mut guard = self.file_handles.lock().unwrap();
+        if let Some(cache) = guard.as_mut() {
+            // `put` returns the evicted Arc (if any); dropping it here
+            // closes the displaced file once the last external reference
+            // (held by a concurrent I/O) is also released.
+            let _evicted = cache.put(id, arc.clone());
+        }
         arc
     }
 
     fn get_or_open_handle(&self, id: ContentId) -> FsResult<Arc<Mutex<File>>> {
-        let mut handles = self.file_handles.lock().unwrap();
-        if let Some(handle) = handles.get(&id) {
-            return Ok(handle.clone());
+        // Hot path: look up an existing cached handle and bump it to MRU.
+        {
+            let mut guard = self.file_handles.lock().unwrap();
+            if let Some(cache) = guard.as_mut() {
+                if let Some(handle) = cache.get(&id) {
+                    return Ok(handle.clone());
+                }
+            }
         }
 
+        // Cold path: open the file outside the cache lock so concurrent
+        // openers of different blobs aren't serialized on syscalls.
         let path = self.content_path(id);
         let file = OpenOptions::new()
             .read(true)
@@ -397,7 +448,17 @@ impl HostFsBackend {
             .open(&path)
             .map_err(io_to_fs_error)?;
         let arc = Arc::new(Mutex::new(file));
-        handles.insert(id, arc.clone());
+
+        let mut guard = self.file_handles.lock().unwrap();
+        if let Some(cache) = guard.as_mut() {
+            // A concurrent opener may have populated this entry while we
+            // were syscall-ing.  Prefer the existing one and let our local
+            // file drop (its destructor closes the fd).
+            if let Some(existing) = cache.get(&id) {
+                return Ok(existing.clone());
+            }
+            let _evicted = cache.put(id, arc.clone());
+        }
         Ok(arc)
     }
 
@@ -1128,5 +1189,137 @@ mod tests {
         let mut buf = [0u8; 10];
         let n = backend.read(id, 10, &mut buf).unwrap();
         assert_eq!(n, 0); // Should return 0 bytes when reading beyond EOF
+    }
+
+    // ──────────────────────────────────────────────────────────────────────
+    // HostFsBackend open-fd accounting — regression tests for the unbounded
+    // file-handle cache that EMFILE'd the daemon during a self-hosting
+    // `just test-rust` over the FUSE adapter (~500 k content blobs, each
+    // holding its own fd open in memory forever).
+    // ──────────────────────────────────────────────────────────────────────
+
+    fn temp_root() -> tempfile::TempDir {
+        tempfile::Builder::new().prefix("agentfs-hostfs-test-").tempdir().unwrap()
+    }
+
+    #[test]
+    fn hostfs_handle_cache_obeys_capacity() {
+        let dir = temp_root();
+        let backend =
+            HostFsBackend::with_handle_cache_capacity(dir.path().to_path_buf(), 4).unwrap();
+
+        // Allocate many more blobs than the cache can hold.  Before the
+        // fix this would have left a `File` (and thus an fd) live for every
+        // single content id.
+        let mut ids = Vec::new();
+        for i in 0..32 {
+            let id = backend.allocate(format!("content-{i}").as_bytes()).unwrap();
+            ids.push(id);
+        }
+        assert_eq!(
+            backend.cached_handle_count(),
+            4,
+            "handle cache must be bounded; saw {} open handles",
+            backend.cached_handle_count()
+        );
+
+        // Touching old blobs reopens them and evicts the oldest currently
+        // cached entries; the cache stays at the configured cap.
+        let mut buf = [0u8; 16];
+        for id in &ids[..16] {
+            let _ = backend.read(*id, 0, &mut buf).unwrap();
+        }
+        assert_eq!(backend.cached_handle_count(), 4);
+    }
+
+    #[test]
+    fn hostfs_handle_cache_zero_disables_cache() {
+        let dir = temp_root();
+        let backend =
+            HostFsBackend::with_handle_cache_capacity(dir.path().to_path_buf(), 0).unwrap();
+
+        for i in 0..8 {
+            let id = backend.allocate(format!("c-{i}").as_bytes()).unwrap();
+            let mut buf = [0u8; 8];
+            backend.read(id, 0, &mut buf).unwrap();
+        }
+        assert_eq!(
+            backend.cached_handle_count(),
+            0,
+            "cap=0 means no caching; every I/O reopens"
+        );
+    }
+
+    #[test]
+    fn hostfs_concurrent_writers_do_not_break_cache_invariant() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = temp_root();
+        let backend = Arc::new(
+            HostFsBackend::with_handle_cache_capacity(dir.path().to_path_buf(), 8).unwrap(),
+        );
+
+        // Each thread allocates many blobs and writes to them; the cache
+        // must stay at or below capacity throughout.
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let backend = backend.clone();
+                thread::spawn(move || {
+                    for i in 0..64 {
+                        let payload = format!("t{t}-i{i}").into_bytes();
+                        let id = backend.allocate(&payload).unwrap();
+                        let mut buf = vec![0u8; payload.len()];
+                        backend.read(id, 0, &mut buf).unwrap();
+                        assert_eq!(buf, payload);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+
+        let final_count = backend.cached_handle_count();
+        assert!(
+            final_count <= 8,
+            "concurrent allocators must respect cache cap (saw {final_count})"
+        );
+    }
+
+    /// Verifies that file descriptors are actually released back to the
+    /// kernel after eviction (this is what was leaking before — the
+    /// previous HashMap held the `Arc<Mutex<File>>` forever).  We measure
+    /// the process's open-fd count via /proc/self/fd, which is Linux-only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hostfs_evicted_handles_release_kernel_fds() {
+        let dir = temp_root();
+        let backend =
+            HostFsBackend::with_handle_cache_capacity(dir.path().to_path_buf(), 16).unwrap();
+
+        fn open_fd_count() -> usize {
+            std::fs::read_dir("/proc/self/fd").map(|it| it.count()).unwrap_or(0)
+        }
+
+        let baseline = open_fd_count();
+
+        // Create far more blobs than the cache can hold.
+        for i in 0..512 {
+            let id = backend.allocate(format!("blob-{i}").as_bytes()).unwrap();
+            // Touch read+write paths so any inadvertent reopen is observed.
+            let mut buf = [0u8; 4];
+            backend.read(id, 0, &mut buf).unwrap();
+        }
+
+        let after = open_fd_count();
+        // Cache may hold up to 16 entries, plus a few for /proc itself.
+        // Pre-fix this delta scaled with the number of allocations (~512).
+        let delta = after.saturating_sub(baseline);
+        assert!(
+            delta <= 32,
+            "fd delta after 512 allocations must stay bounded; baseline={baseline} after={after} delta={delta}"
+        );
+        assert_eq!(backend.cached_handle_count(), 16);
     }
 }
