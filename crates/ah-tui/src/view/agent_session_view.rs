@@ -1712,8 +1712,9 @@ pub fn render_agent_session(
         render_search_footer(frame, footer_area, vm, theme);
     } else {
         let footer_width = footer_area.width as usize;
-        let left_text =
+        let full_left =
             "F1 Dashboard   F2 Context   Alt+\u{2191}\u{2193} Select   Ctrl+\u{2191}\u{2193} Fork";
+        let compact_left = "F1 Dash  F2 Ctx  Alt+\u{2191}\u{2193} Sel  Ctrl+\u{2191}\u{2193} Fork";
         let context_pct = vm.context_percent();
         let file_count = vm.context_file_count();
         let right_text = if vm.context_sidebar_visible() || file_count == 0 {
@@ -1721,8 +1722,14 @@ pub fn render_agent_session(
         } else {
             format!("Target: main   Context: {context_pct}% | \u{1F4C4} {file_count}")
         };
-        let left_width = width_of(left_text);
         let right_width = width_of(&right_text);
+        // Pick a left label that fits alongside the right text within the footer.
+        let left_text = if width_of(full_left) + right_width < footer_width {
+            full_left
+        } else {
+            compact_left
+        };
+        let left_width = width_of(left_text);
         let spacer = footer_width.saturating_sub(left_width + right_width + 1);
         let line = Line::from(vec![
             Span::raw(" ".repeat(CONTENT_MARGIN_X as usize)),

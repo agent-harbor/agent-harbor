@@ -25,4 +25,4 @@ expression: screenshot.normalized_content.clone()
   │ ╭─────────┬───────────╮                             ╭──────┬───────────╮ │
   ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯
     ╰─────────┴───────────╯                             ╰──────┴───────────╯
-  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 95%
+  F1 Dash  F2 Ctx  Alt+↑↓ Sel  Ctrl+↑↓ Fork         Target: main   Context: 95%

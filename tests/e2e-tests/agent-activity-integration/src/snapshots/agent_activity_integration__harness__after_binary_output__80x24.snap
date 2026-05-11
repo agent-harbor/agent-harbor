@@ -1,5 +1,6 @@
 ---
 source: tests/e2e-tests/agent-activity-integration/src/harness.rs
+assertion_line: 400
 expression: screenshot.normalized_content.clone()
 ---
  Agent Activity  s8_binary_output_trace
@@ -25,4 +26,4 @@ expression: screenshot.normalized_content.clone()
 
 
 
-  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45%
+  F1 Dash  F2 Ctx  Alt+↑↓ Sel  Ctrl+↑↓ Fork         Target: main   Context: 45%

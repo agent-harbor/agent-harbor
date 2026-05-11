@@ -767,7 +767,6 @@ export interface ContextFilesEvent {
   timestamp: number;
 }
 
-
 /**
  * Discriminated union for all session event types.
  *
@@ -1168,7 +1167,6 @@ export const isLlmRequestEvent = (e: SessionEvent): e is LlmRequestEvent =>
  */
 export const isContextFilesEvent = (e: SessionEvent): e is ContextFilesEvent =>
   e.type === 'context_files';
-
 
 // =============================================================================
 // Log Types

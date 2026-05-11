@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/agent_activity/dimmed.rs
-assertion_line: 302
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════════════════════════╗
@@ -31,5 +30,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork                      Target: main   Context: 45% ║
+║  F1 Dashboard   F2 Context   Alt+↑↓ Select   Ctrl+↑↓ Fork              Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

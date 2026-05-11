@@ -1462,7 +1462,6 @@ pub struct SessionContextFilesEvent {
     pub timestamp: u64,
 }
 
-
 /// Manager orchestration event
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,

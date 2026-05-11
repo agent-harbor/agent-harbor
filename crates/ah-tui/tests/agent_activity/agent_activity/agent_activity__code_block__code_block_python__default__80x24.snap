@@ -1,6 +1,5 @@
 ---
 source: crates/ah-tui/tests/agent_activity/code_block.rs
-assertion_line: 309
 expression: snapshot
 ---
 ╔════════════════════════════════════════════════════════════════════════════════╗
@@ -27,5 +26,5 @@ expression: snapshot
 ║                                                                                ║
 ║                                                                                ║
 ║                                                                                ║
-║  F1 Dashboard   Alt+↑↓ Select Card   Ctrl+↑↓ Fork  Target: main   Context: 45% ║
+║  F1 Dash  F2 Ctx  Alt+↑↓ Sel  Ctrl+↑↓ Fork         Target: main   Context: 45% ║
 ╚════════════════════════════════════════════════════════════════════════════════╝

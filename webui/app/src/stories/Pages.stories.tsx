@@ -32,6 +32,7 @@ import {
   truncatePrompt,
 } from '../viewmodel/session-card-vm';
 import { FileDiff } from '../components/task-details/FileDiff';
+import { ModifiedFiles } from '../components/task-details/ModifiedFiles';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
 import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
 import { TaskListItem } from '../components/task-details/TaskListItem';
@@ -1965,8 +1966,8 @@ const TaskDetailsWithContextFilesContent = (props: { session: SessionCardViewPro
 
   const filteredFiles = () => {
     const filter = statusFilter();
-    if (filter === 'all') return mockFiles;
-    return mockFiles.filter(f => f.status === filter);
+    if (filter === 'all') return mockModifiedFiles;
+    return mockModifiedFiles.filter(f => f.status === filter);
   };
 
   return (
@@ -1980,7 +1981,7 @@ const TaskDetailsWithContextFilesContent = (props: { session: SessionCardViewPro
           statusFilter={statusFilter()}
           onStatusFilterChange={setStatusFilter}
           onFileSelect={file => {
-            const idx = mockFiles.findIndex(f => f.path === file.path);
+            const idx = mockModifiedFiles.findIndex(f => f.path === file.path);
             if (idx >= 0) setSelectedFileIndex(idx);
           }}
         />
@@ -2048,17 +2049,17 @@ const TaskDetailsWithContextFilesContent = (props: { session: SessionCardViewPro
           </div>
         </div>
         <FileDiff
-          file={mockFiles[selectedFileIndex()]!}
+          file={mockModifiedFiles[selectedFileIndex()]!}
           index={selectedFileIndex()}
-          totalFiles={mockFiles.length}
+          totalFiles={mockModifiedFiles.length}
           onNavigate={(direction, currentIndex) => {
-            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+            if (direction === 'next' && currentIndex < mockModifiedFiles.length - 1) {
               setSelectedFileIndex(currentIndex + 1);
             } else if (direction === 'prev' && currentIndex > 0) {
               setSelectedFileIndex(currentIndex - 1);
             }
           }}
-          diffContent={mockDiffContent}
+          diffContent={mockFileDiffs[mockModifiedFiles[selectedFileIndex()]!.path] ?? ''}
         />
       </div>
     </div>
@@ -2079,8 +2080,8 @@ const TaskDetailsWithHarnessEventsContent = (props: { session: SessionCardViewPr
 
   const filteredFiles = () => {
     const filter = statusFilter();
-    if (filter === 'all') return mockFiles;
-    return mockFiles.filter(f => f.status === filter);
+    if (filter === 'all') return mockModifiedFiles;
+    return mockModifiedFiles.filter(f => f.status === filter);
   };
 
   return (
@@ -2094,7 +2095,7 @@ const TaskDetailsWithHarnessEventsContent = (props: { session: SessionCardViewPr
           statusFilter={statusFilter()}
           onStatusFilterChange={setStatusFilter}
           onFileSelect={file => {
-            const idx = mockFiles.findIndex(f => f.path === file.path);
+            const idx = mockModifiedFiles.findIndex(f => f.path === file.path);
             if (idx >= 0) setSelectedFileIndex(idx);
           }}
         />
@@ -2131,8 +2132,7 @@ const TaskDetailsWithHarnessEventsContent = (props: { session: SessionCardViewPr
             <SubAgentActivityCard
               subAgentId="sess-impl-01"
               parentSessionId="sess-root"
-              innerEventType="tool_use"
-              innerEventSummary="Running cargo test --lib auth::refresh"
+              latestActivity="tool_use: Running cargo test --lib auth::refresh"
               timestamp="10:23:00"
             />
             <EditedCard
@@ -2142,8 +2142,7 @@ const TaskDetailsWithHarnessEventsContent = (props: { session: SessionCardViewPr
             <SubAgentActivityCard
               subAgentId="sess-impl-02"
               parentSessionId="sess-root"
-              innerEventType="file_edit"
-              innerEventSummary="Writing PKCE challenge generation"
+              latestActivity="file_edit: Writing PKCE challenge generation"
               timestamp="10:23:45"
             />
             <DelegationActivityCard
@@ -2191,17 +2190,17 @@ const TaskDetailsWithHarnessEventsContent = (props: { session: SessionCardViewPr
           </div>
         </div>
         <FileDiff
-          file={mockFiles[selectedFileIndex()]!}
+          file={mockModifiedFiles[selectedFileIndex()]!}
           index={selectedFileIndex()}
-          totalFiles={mockFiles.length}
+          totalFiles={mockModifiedFiles.length}
           onNavigate={(direction, currentIndex) => {
-            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+            if (direction === 'next' && currentIndex < mockModifiedFiles.length - 1) {
               setSelectedFileIndex(currentIndex + 1);
             } else if (direction === 'prev' && currentIndex > 0) {
               setSelectedFileIndex(currentIndex - 1);
             }
           }}
-          diffContent={mockDiffContent}
+          diffContent={mockFileDiffs[mockModifiedFiles[selectedFileIndex()]!.path] ?? ''}
         />
       </div>
     </div>
@@ -2223,8 +2222,8 @@ const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewPro
 
   const filteredFiles = () => {
     const filter = statusFilter();
-    if (filter === 'all') return mockFiles;
-    return mockFiles.filter(f => f.status === filter);
+    if (filter === 'all') return mockModifiedFiles;
+    return mockModifiedFiles.filter(f => f.status === filter);
   };
 
   return (
@@ -2247,7 +2246,7 @@ const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewPro
           statusFilter={statusFilter()}
           onStatusFilterChange={setStatusFilter}
           onFileSelect={file => {
-            const idx = mockFiles.findIndex(f => f.path === file.path);
+            const idx = mockModifiedFiles.findIndex(f => f.path === file.path);
             if (idx >= 0) setSelectedFileIndex(idx);
           }}
         />
@@ -2263,8 +2262,7 @@ const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewPro
             <SubAgentActivityCard
               subAgentId={currentSessionId()}
               parentSessionId="sess-root"
-              innerEventType="thinking"
-              innerEventSummary="Analyzing token refresh flow requirements"
+              latestActivity="thinking: Analyzing token refresh flow requirements"
               timestamp="10:05:00"
             />
             <ThoughtCard
@@ -2274,8 +2272,7 @@ const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewPro
             <SubAgentActivityCard
               subAgentId={currentSessionId()}
               parentSessionId="sess-root"
-              innerEventType="file_edit"
-              innerEventSummary="Writing src/auth/refresh.ts"
+              latestActivity="file_edit: Writing src/auth/refresh.ts"
               timestamp="10:06:00"
             />
             <EditedCard
@@ -2285,8 +2282,7 @@ const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewPro
             <SubAgentActivityCard
               subAgentId={currentSessionId()}
               parentSessionId="sess-root"
-              innerEventType="tool_use"
-              innerEventSummary="Running cargo test auth::refresh"
+              latestActivity="tool_use: Running cargo test auth::refresh"
               timestamp="10:07:00"
             />
             <BranchInsertionPoint position={0} onBranch={pos => console.log('Branch at', pos)} />
@@ -2319,17 +2315,17 @@ const TaskDetailsWithSubAgentTreeContent = (props: { session: SessionCardViewPro
           </div>
         </div>
         <FileDiff
-          file={mockFiles[selectedFileIndex()]!}
+          file={mockModifiedFiles[selectedFileIndex()]!}
           index={selectedFileIndex()}
-          totalFiles={mockFiles.length}
+          totalFiles={mockModifiedFiles.length}
           onNavigate={(direction, currentIndex) => {
-            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+            if (direction === 'next' && currentIndex < mockModifiedFiles.length - 1) {
               setSelectedFileIndex(currentIndex + 1);
             } else if (direction === 'prev' && currentIndex > 0) {
               setSelectedFileIndex(currentIndex - 1);
             }
           }}
-          diffContent={mockDiffContent}
+          diffContent={mockFileDiffs[mockModifiedFiles[selectedFileIndex()]!.path] ?? ''}
         />
       </div>
     </div>
@@ -2351,8 +2347,8 @@ const TaskDetailsFullOrchestrationContent = (props: { session: SessionCardViewPr
 
   const filteredFiles = () => {
     const filter = statusFilter();
-    if (filter === 'all') return mockFiles;
-    return mockFiles.filter(f => f.status === filter);
+    if (filter === 'all') return mockModifiedFiles;
+    return mockModifiedFiles.filter(f => f.status === filter);
   };
 
   return (
@@ -2375,7 +2371,7 @@ const TaskDetailsFullOrchestrationContent = (props: { session: SessionCardViewPr
           statusFilter={statusFilter()}
           onStatusFilterChange={setStatusFilter}
           onFileSelect={file => {
-            const idx = mockFiles.findIndex(f => f.path === file.path);
+            const idx = mockModifiedFiles.findIndex(f => f.path === file.path);
             if (idx >= 0) setSelectedFileIndex(idx);
           }}
         />
@@ -2419,15 +2415,13 @@ const TaskDetailsFullOrchestrationContent = (props: { session: SessionCardViewPr
             <SubAgentActivityCard
               subAgentId="sess-impl-01"
               parentSessionId="sess-root"
-              innerEventType="thinking"
-              innerEventSummary="Planning token refresh with rotation strategy"
+              latestActivity="thinking: Planning token refresh with rotation strategy"
               timestamp="10:21:30"
             />
             <SubAgentActivityCard
               subAgentId="sess-impl-02"
               parentSessionId="sess-root"
-              innerEventType="file_edit"
-              innerEventSummary="Implementing PKCE challenge/verifier generation"
+              latestActivity="file_edit: Implementing PKCE challenge/verifier generation"
               timestamp="10:22:00"
             />
             <EditedCard
@@ -2452,8 +2446,7 @@ const TaskDetailsFullOrchestrationContent = (props: { session: SessionCardViewPr
             <SubAgentActivityCard
               subAgentId="sess-test-01"
               parentSessionId="sess-impl-01"
-              innerEventType="tool_use"
-              innerEventSummary="Running cargo test --lib auth::refresh -- --nocapture"
+              latestActivity="tool_use: Running cargo test --lib auth::refresh -- --nocapture"
               timestamp="10:24:00"
             />
             <ThoughtCard
@@ -2512,17 +2505,17 @@ const TaskDetailsFullOrchestrationContent = (props: { session: SessionCardViewPr
           </div>
         </div>
         <FileDiff
-          file={mockFiles[selectedFileIndex()]!}
+          file={mockModifiedFiles[selectedFileIndex()]!}
           index={selectedFileIndex()}
-          totalFiles={mockFiles.length}
+          totalFiles={mockModifiedFiles.length}
           onNavigate={(direction, currentIndex) => {
-            if (direction === 'next' && currentIndex < mockFiles.length - 1) {
+            if (direction === 'next' && currentIndex < mockModifiedFiles.length - 1) {
               setSelectedFileIndex(currentIndex + 1);
             } else if (direction === 'prev' && currentIndex > 0) {
               setSelectedFileIndex(currentIndex - 1);
             }
           }}
-          diffContent={mockDiffContent}
+          diffContent={mockFileDiffs[mockModifiedFiles[selectedFileIndex()]!.path] ?? ''}
         />
       </div>
     </div>

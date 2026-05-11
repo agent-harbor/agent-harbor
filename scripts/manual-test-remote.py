@@ -528,6 +528,8 @@ def start_rest_mode(
                 "run",
                 "-p",
                 "ah-rest-server",
+                "--bin",
+                "ah-rest-server",
                 "--",
                 "--bind",
                 f"127.0.0.1:{port}",
