@@ -134,3 +134,69 @@ test_command = "make clean && make -j$(nproc) && make check"
 language = "c"
 category = "standalone-compiled"
 description = "C project with autotools build; moderate build time, real test suite"
+
+# Self-hosting benchmark: build and test agent-harbor itself under the sandbox.
+# Validates that AH's sandbox/AgentFS doesn't introduce compatibility issues
+# when agent-harbor is built and tested from inside its own isolation layers.
+#
+# Uses the special ``self://`` URL scheme: the bench harness clones from the
+# local checkout (REPO_ROOT) rather than the network. This makes it a true
+# self-hosting test against the in-tree code.
+#
+# Sub-variants pick a focused crate to keep the build cost bounded: a full
+# workspace build would produce tens of GB of target output. agentfs-core is
+# the natural choice because it exercises filesystem code paths — exactly
+# what AgentFS itself implements.
+
+[projects.agent-harbor-config]
+tier = "report"
+repo_url = "self://"
+commit_sha = "HEAD"
+setup_command = ""
+worktree_setup_command = ""
+# AH_TEST_RESOURCE_GUARD=1 bypasses scripts/check-test-resource-guard.sh
+# (the dev shell normally requires tests to run via run-test-suite.sh).
+# nextest is the project's canonical test runner.
+test_command = "AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-config-types --no-fail-fast"
+language = "rust"
+category = "self-host-small"
+description = "Self-host: build + test ah-config-types (smallest workspace member; verifies cargo basics work under sandbox)"
+
+[projects.agent-harbor-agentfs-core]
+tier = "report"
+repo_url = "self://"
+commit_sha = "HEAD"
+setup_command = ""
+worktree_setup_command = ""
+test_command = "AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p agentfs-core --lib --no-fail-fast"
+language = "rust"
+category = "self-host-fs"
+description = "Self-host: build + test agentfs-core under AH's sandbox; exercises filesystem code paths"
+
+# Full workspace build + test suite — the canonical end-to-end self-hosting
+# benchmark. Runs `just test-rust`, which compiles all rust test binaries
+# through scripts/run-test-suite.sh (cgroup memory limits, worktree-specific
+# tmux sockets), then executes the entire workspace test suite via nextest.
+#
+# Expected runtime: 30–60 minutes per cold run (10–20 min compile + 20–40 min
+# test execution). Warm runs (target/ preserved by FUSE CoW or shared cache)
+# can finish in 5–15 minutes.
+#
+# Disk/memory: a full debug build of agent-harbor produces tens of GB in
+# target/. The daemon's FUSE mount must have matching `max_bytes_in_memory`
+# (default 64 GiB after the MemoryPolicy bump), and the host must have enough
+# free RAM. If the InMemory backstore is too small, the daemon should be
+# restarted with a HostFs backstore.
+[projects.agent-harbor-full]
+tier = "full"
+repo_url = "self://"
+commit_sha = "HEAD"
+# yarn install pulls down node_modules — required by `just build-loop-driver`
+# which is a dependency of `just test-rust`. yarn uses its local cache, so
+# subsequent installs in fresh worktrees finish in ~15 seconds.
+setup_command = "yarn install"
+worktree_setup_command = "yarn install"
+test_command = "just test-rust"
+language = "rust"
+category = "self-host-full"
+description = "Self-host: compile full workspace + run all rust tests via `just test-rust`"

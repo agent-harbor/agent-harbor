@@ -5510,6 +5510,53 @@ bench-ah-run script *args:
 bench-ah *args:
     python3 bench/ah_bench.py {{args}}
 
+# Self-hosting benchmark: build + test agent-harbor itself across configs.
+# Verifies that AH's sandbox/AgentFS doesn't introduce compatibility issues
+# when running over the in-tree codebase. Tests two focused crates:
+#   - ah-config-types  (75 tests, fast)
+#   - agentfs-core --lib (178 tests, exercises filesystem code)
+# Skips configs that need the privileged ah-fs-snapshots-daemon (zfs, btrfs,
+# agentfs-interpose) — start that with `just start-ah-fs-snapshots-daemon`
+# beforehand to include them via the wrapper bench-ah-self-host-all.
+bench-ah-self-host *args:
+    python3 bench/ah_bench.py \
+      --projects agent-harbor-config,agent-harbor-agentfs-core \
+      --configs in-place,vanilla,ah-in-place,ah-git,ah-agentfs-fuse \
+      --runs 3 --warmup 1 \
+      --html agent-harbor-bench-report.html \
+      --output agent-harbor-bench.json \
+      --detailed-output agent-harbor-bench-detailed.json \
+      {{args}}
+
+# Self-hosting benchmark including daemon-backed providers (zfs, btrfs,
+# agentfs-interpose). Requires the ah-fs-snapshots-daemon to be running.
+bench-ah-self-host-all *args:
+    python3 bench/ah_bench.py \
+      --projects agent-harbor-config,agent-harbor-agentfs-core \
+      --runs 3 --warmup 1 \
+      --html agent-harbor-bench-report.html \
+      --output agent-harbor-bench.json \
+      --detailed-output agent-harbor-bench-detailed.json \
+      {{args}}
+
+# Full self-host bench: compile the entire workspace and run all rust tests
+# (`just test-rust`) under vanilla worktree vs. AgentFS-FUSE. The daemon
+# should be running with a backstore sized for the full target/ tree —
+# typically the hostfs backstore (spills writes to disk):
+#
+#     AGENTFS_FUSE_BACKSTORE=hostfs just clean-restart-ah-fs-snapshots-daemon
+#
+# Expect 30–60 minutes per cold run.
+bench-ah-self-host-full *args:
+    python3 bench/ah_bench.py \
+      --projects agent-harbor-full \
+      --configs vanilla,ah-agentfs-fuse \
+      --runs 1 --warmup 0 \
+      --html agent-harbor-full-bench-report.html \
+      --output agent-harbor-full-bench.json \
+      --detailed-output agent-harbor-full-bench-detailed.json \
+      {{args}}
+
 # Free disk space by cleaning build artifacts
 free-disk-space:
     cargo clean

@@ -363,6 +363,33 @@ def check_workspace_clean(repo_dir: Path) -> str | None:
 # Project cloning
 # ---------------------------------------------------------------------------
 
+def _resolve_repo_source(repo_url: str) -> str:
+    """Resolve special repo URL schemes to concrete sources.
+
+    ``self://`` resolves to the local agent-harbor checkout (REPO_ROOT),
+    enabling self-hosting benchmarks without network access.
+    """
+    if repo_url.startswith("self://"):
+        return str(REPO_ROOT)
+    return repo_url
+
+
+def _resolve_self_commit_sha(commit_sha: str, source: str) -> str:
+    """For ``self://`` projects, resolve symbolic refs (HEAD, main) against
+    the local source repo so cached clones can be advanced to the latest tip.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", source, "rev-parse", commit_sha],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            return result.stdout.strip()
+    except (subprocess.TimeoutExpired, Exception):
+        pass
+    return commit_sha
+
+
 def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None = None) -> Path:
     """Clone (or reuse) a project repo at the pinned commit.
 
@@ -373,10 +400,44 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
     work (btrfs can only snapshot subvolumes, not arbitrary dirs).
     """
     dest = cache_dir / project.name
+
+    # For self-hosting clones, resolve symbolic refs (HEAD/main/branch) against
+    # the local source so the dest tracks whatever the user has checked out.
+    is_self = project.repo_url.startswith("self://")
+    repo_source = _resolve_repo_source(project.repo_url)
+    target_sha = project.commit_sha
+    if is_self:
+        target_sha = _resolve_self_commit_sha(project.commit_sha, repo_source)
+
     if dest.exists():
-        _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha, "--force"])
+        if is_self:
+            # Refresh from the local source so cached clone picks up new commits.
+            try:
+                _run_quiet([
+                    "git", "-C", str(dest), "fetch", "--no-tags", repo_source,
+                    f"+{project.commit_sha}:refs/bench/self-target",
+                ])
+            except subprocess.CalledProcessError:
+                # Fallback: fetch all branches.
+                try:
+                    _run_quiet(["git", "-C", str(dest), "fetch", repo_source])
+                except subprocess.CalledProcessError:
+                    pass
+        _run_quiet(["git", "-C", str(dest), "checkout", target_sha, "--force"])
         # Clean untracked files so the cached repo matches a fresh clone.
-        _run_quiet(["git", "-C", str(dest), "clean", "-fdx"])
+        # Retry up to 3 times: AgentFS-FUSE occasionally returns ENOTEMPTY
+        # for rmdir() after concurrent unlink+readdir, which trips git-clean
+        # on the first pass. A re-run reliably finishes the cleanup.
+        last_err: subprocess.CalledProcessError | None = None
+        for _ in range(3):
+            try:
+                _run_quiet(["git", "-C", str(dest), "clean", "-fdx"])
+                last_err = None
+                break
+            except subprocess.CalledProcessError as e:
+                last_err = e
+        if last_err is not None:
+            raise last_err
         return dest
 
     # On Btrfs, create a child subvolume for the project.
@@ -387,6 +448,12 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
         # --no-hardlinks because the dest is typically on a different filesystem.
         clone_cmd = ["git", "clone", "--no-hardlinks", str(reference), str(dest)]
         print(f"  Cloning {project.name} (local copy) ...")
+    elif is_self:
+        # Local self-hosting clone: --no-hardlinks ensures we get a real copy
+        # rather than hardlinks that would break with CoW snapshots / sandbox
+        # overlays.
+        clone_cmd = ["git", "clone", "--no-hardlinks", repo_source, str(dest)]
+        print(f"  Cloning {project.name} (self-host from {repo_source}) ...")
     else:
         # Full clone — matches how real developers work (no --depth).
         clone_cmd = ["git", "clone", project.repo_url, str(dest)]
@@ -394,10 +461,10 @@ def clone_project(project: ProjectDef, cache_dir: Path, reference: Path | None =
     _run_quiet(clone_cmd)
 
     try:
-        _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
+        _run_quiet(["git", "-C", str(dest), "checkout", target_sha])
     except subprocess.CalledProcessError:
         _run_quiet(["git", "-C", str(dest), "fetch", "--tags"])
-        _run_quiet(["git", "-C", str(dest), "checkout", project.commit_sha])
+        _run_quiet(["git", "-C", str(dest), "checkout", target_sha])
 
     return dest
 
@@ -487,15 +554,16 @@ def warm_project(project: ProjectDef, repo_dir: Path, level: str = "full") -> No
     if level == "deps":
         return
 
+    warmup_timeout = max(TIMEOUT_SEC, 1200)
     print(f"  Warming build: {project.test_command[:60]}...")
     try:
         subprocess.run(
             project.test_command, shell=True, cwd=str(repo_dir),
             check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=1200,  # 20 minutes for large projects (CPython, rustc)
+            timeout=warmup_timeout,
         )
     except subprocess.TimeoutExpired:
-        print(f"  WARNING: warmup build timed out (20min limit), continuing anyway")
+        print(f"  WARNING: warmup build timed out ({warmup_timeout}s limit), continuing anyway")
 
 
 # ---------------------------------------------------------------------------
@@ -523,7 +591,12 @@ def remove_vanilla_worktree(repo_dir: Path, wt_path: Path) -> None:
 # Run functions
 # ---------------------------------------------------------------------------
 
-TIMEOUT_SEC = 600
+# Default per-run timeout for the bench. The original 10-minute ceiling is
+# fine for the small/CI projects but is far too short for self-hosting:
+# `just test-rust` for agent-harbor can take 30–60 minutes cold. Allow up
+# to two hours per run; individual projects' own timeouts (e.g. nextest's
+# global-timeout in .config/nextest.toml) bound runaway tests.
+TIMEOUT_SEC = int(os.environ.get("AH_BENCH_TIMEOUT_SEC", "7200"))
 
 
 def run_in_place(
@@ -1398,7 +1471,9 @@ _CONFIG_FS_ROOTS: dict[str, str | None] = {
     "ah-git": None,
     "ah-zfs": "zfs",
     "ah-btrfs": "btrfs",
-    "ah-agentfs-fuse": None,  # ah creates FUSE overlay internally; source repo on any FS
+    # AgentFS FUSE requires the source repo to reside inside a FUSE mount so
+    # that the sandbox can probe ``.agentfs/control`` to discover the host.
+    "ah-agentfs-fuse": "fuse",
     "ah-agentfs-interpose": None,  # interpose works with any directory (LD_PRELOAD)
 }
 
@@ -1504,10 +1579,15 @@ def _find_fuse_mount() -> Path | None:
             except OSError:
                 continue  # Stale FUSE mount
 
-    # Fallback: persistent test mount.
-    persistent = Path.home() / ".cache/agent-harbor/fuse_mount"
-    if persistent.is_dir() and (persistent / ".agentfs" / "control").exists():
-        return persistent
+    # Fallback: persistent test mount. Wrap in try/except because a stale
+    # mount can return ENOTCONN ("Transport endpoint is not connected") on
+    # is_dir(), which would crash the entire bench harness.
+    try:
+        persistent = Path.home() / ".cache/agent-harbor/fuse_mount"
+        if persistent.is_dir() and (persistent / ".agentfs" / "control").exists():
+            return persistent
+    except OSError:
+        pass  # Stale FUSE mount; nothing to do here.
 
     return None
 
@@ -1565,6 +1645,117 @@ def _get_repo_dir_for_config(
         return None  # Test filesystem not available
 
     return root / "bench-repos" / project.name
+
+
+_HOSTFS_BACKSTORE_PROJECTS = {"agent-harbor-full"}
+
+
+def _ensure_fuse_backstore_for_project(
+    project: ProjectDef, ah_binary: Path,
+) -> None:
+    """For workloads too big to fit in the daemon's default InMemory backstore,
+    remount the FUSE mount with a HostFs backstore (spills writes to disk).
+    The daemon already exposes ``daemonctl fuse unmount`` / ``fuse mount``
+    over its Unix socket; both are unprivileged for a user that owns the
+    daemon socket, so no sudo is needed here.
+
+    Triggered for ``agent-harbor-full`` (workspace target/ runs ~50 GiB),
+    a no-op for everything else.
+    """
+    if project.name not in _HOSTFS_BACKSTORE_PROJECTS:
+        return
+    daemonctl = ah_binary.parent / "ah-fs-snapshots-daemonctl"
+    if not daemonctl.exists():
+        return
+    # Inspect current status.
+    try:
+        r = subprocess.run(
+            [str(daemonctl), "fuse", "status"],
+            capture_output=True, text=True, timeout=5,
+        )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return
+    if r.returncode != 0:
+        return
+    if "HostFs" in r.stdout:
+        return  # Already in the right mode.
+
+    # Need to remount. Discover the existing mount point so we can re-use it.
+    mp = None
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("mount_point:"):
+            mp = line.split(":", 1)[1].strip()
+            break
+    if not mp:
+        try:
+            r2 = subprocess.run(
+                [str(daemonctl), "print-mount-point"],
+                capture_output=True, text=True, timeout=5,
+            )
+            if r2.returncode == 0:
+                mp = r2.stdout.strip()
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            return
+    if not mp:
+        return
+
+    # HostFs root under the bench tmp tree so it's cleanable.
+    hostfs_root = REPO_ROOT / "tmp" / "agentfs-hostfs"
+    hostfs_root.mkdir(parents=True, exist_ok=True)
+
+    print(f"  Remounting daemon FUSE with HostFs backstore at {hostfs_root} ...")
+    subprocess.run(
+        [str(daemonctl), "fuse", "unmount"],
+        capture_output=True, text=True, timeout=10,
+    )
+    r3 = subprocess.run(
+        [
+            str(daemonctl), "fuse", "mount",
+            "--mount-point", mp,
+            "--backstore", "hostfs",
+            "--hostfs-root", str(hostfs_root),
+            "--allow-other",
+        ],
+        capture_output=True, text=True, timeout=30,
+    )
+    if r3.returncode != 0:
+        print(
+            f"    WARNING: hostfs remount failed (rc={r3.returncode}); "
+            f"continuing with the existing backstore: {r3.stderr[-300:]}",
+            file=sys.stderr,
+        )
+
+
+def _check_daemon_health(config: BenchConfig, ah_binary: Path) -> None:
+    """Best-effort liveness probe for the ah-fs-snapshots-daemon.
+
+    The daemon is a long-lived privileged process; if it crashes mid-bench,
+    subsequent runs of snapshot-backed configs will silently produce wrong
+    numbers (or hang) — so emit a loud warning the moment we notice. Only
+    runs for configs that actually depend on the daemon.
+    """
+    if config.fs_snapshots not in ("zfs", "btrfs", "agentfs-fuse", "agentfs-interpose"):
+        return
+    daemonctl = ah_binary.parent / "ah-fs-snapshots-daemonctl"
+    if not daemonctl.exists():
+        return
+    try:
+        r = subprocess.run(
+            [str(daemonctl), "ping"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r.returncode != 0 or "pong" not in (r.stdout + r.stderr):
+            print(
+                f"\n    WARNING: ah-fs-snapshots-daemon ping failed after a "
+                f"{config.name} run (rc={r.returncode}). Inspect logs under "
+                f"$XDG_RUNTIME_DIR/agentfsd/*/logs/.", file=sys.stderr,
+            )
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        print(
+            f"\n    WARNING: ah-fs-snapshots-daemon ping timed out after a "
+            f"{config.name} run; the daemon may be hung.", file=sys.stderr,
+        )
 
 
 _DAEMON_SOCKET_CACHE: str | None = None
@@ -2020,6 +2211,13 @@ def main() -> None:
     for project_name, project in projects.items():
         print(f"=== Project: {project_name} ({project.category}) ===")
 
+        # If this project will exercise agentfs-fuse and its workload won't
+        # fit in the daemon's default InMemory backstore, ask the daemon to
+        # remount with HostFs now (no sudo needed; the daemon already owns
+        # the mount and exposes unmount/mount over its socket).
+        if any(c.fs_snapshots == "agentfs-fuse" for c in configs):
+            _ensure_fuse_backstore_for_project(project, ah_binary)
+
         # Clone into default cache for warmup and non-FS configs.
         default_repo_dir = clone_project(project, repo_cache)
 
@@ -2081,12 +2279,14 @@ def main() -> None:
                 print(f"    Warmup {i + 1}/{args.warmup} ...", end="", flush=True)
                 _do_run(i)
                 print(" done")
+                _check_daemon_health(config, ah_binary)
 
             # Measured runs.
             for i in range(args.runs):
                 print(f"    Run {i + 1}/{args.runs} ...", end="", flush=True)
                 result = _do_run(1000 + i)
                 config_results.append(result)
+                _check_daemon_health(config, ah_binary)
                 if result.error:
                     status = f"ERR: {result.error}"
                 elif result.exit_code != 0:

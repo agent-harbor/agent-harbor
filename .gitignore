@@ -256,3 +256,10 @@ tests/e2e-tests/acp-client-runs-scenario/agent-requests/
 # Benchmark output files
 bench-results*.json
 bench-results*.html
+agent-harbor-bench*.json
+agent-harbor-bench*.html
+agent-harbor-full-*.json
+# Bench working tree (worktrees + cargo target output)
+bench-tmp/
+# AgentFS HostFs backstore root used by the self-hosting bench
+/tmp/agentfs-hostfs/
