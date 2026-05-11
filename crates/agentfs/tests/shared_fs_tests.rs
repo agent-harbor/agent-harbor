@@ -32,8 +32,14 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Transport type for test parametrization.
+/// Transport type for test parametrization. Variants are declared
+/// unconditionally so the supporting `transport_available` /
+/// `create_mode` match arms remain exhaustive on every platform, but
+/// rstest only constructs the variants that map to a real transport on
+/// the current host (see the platform-gated `#[cfg_attr(..., case::...)]`
+/// blocks below).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
 enum Transport {
     Interpose,
     Fuse,
@@ -435,10 +441,22 @@ macro_rules! fs_test {
     ($test_fn:ident, $cmd:expr) => {
         #[rstest]
         #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
-        #[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
-        #[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
-        #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
-        #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "macos"),
+            case::fuse(Transport::Fuse, BackstoreConfig::InMemory)
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)
+        )]
+        #[cfg_attr(
+            target_os = "windows",
+            case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
+        )]
         #[tokio::test]
         async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
             if !transport_available(transport) {
@@ -487,10 +505,22 @@ macro_rules! fs_test_known_fskit_bug {
     ($test_fn:ident, $cmd:expr, $reason:expr) => {
         #[rstest]
         #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
-        #[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
-        #[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
-        #[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
-        #[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+        #[cfg_attr(
+            any(target_os = "linux", target_os = "macos"),
+            case::fuse(Transport::Fuse, BackstoreConfig::InMemory)
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
+        )]
+        #[cfg_attr(
+            target_os = "macos",
+            case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)
+        )]
+        #[cfg_attr(
+            target_os = "windows",
+            case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
+        )]
         #[tokio::test]
         async fn $test_fn(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
             if !transport_available(transport) {
@@ -538,10 +568,22 @@ macro_rules! fs_test_known_fskit_bug {
 /// Test basic file open/read/write operations (non-standard: passes file path, not dir).
 #[rstest]
 #[case::interpose(Transport::Interpose, BackstoreConfig::InMemory)]
-#[case::fuse(Transport::Fuse, BackstoreConfig::InMemory)]
-#[case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)]
-#[case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)]
-#[case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)]
+#[cfg_attr(
+    any(target_os = "linux", target_os = "macos"),
+    case::fuse(Transport::Fuse, BackstoreConfig::InMemory)
+)]
+#[cfg_attr(
+    target_os = "macos",
+    case::fskit_inmemory(Transport::FSKit, BackstoreConfig::InMemory)
+)]
+#[cfg_attr(
+    target_os = "macos",
+    case::fskit_bump(Transport::FSKit, BackstoreConfig::BumpAllocator)
+)]
+#[cfg_attr(
+    target_os = "windows",
+    case::winfsp(Transport::WinFsp, BackstoreConfig::InMemory)
+)]
 #[tokio::test]
 async fn test_basic_open(#[case] transport: Transport, #[case] backstore: BackstoreConfig) {
     if !transport_available(transport) {

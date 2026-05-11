@@ -935,20 +935,13 @@ async fn test_zfs_snapshot_isolation() -> Result<()> {
 /// - Linux operating system (Btrfs is Linux-only)
 /// - Btrfs filesystem configured via `just create-test-filesystems`
 /// - ah-fs-snapshots-daemon running via `just start-ah-fs-snapshots-daemon`
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_btrfs_snapshot_isolation() -> Result<()> {
     init_tracing();
-    if cfg!(windows) {
-        ci_skip_tracker::skip!("Requires Btrfs (Linux only)");
-    }
 
     // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
     skip_in_ci_result!("Btrfs test filesystem not available in CI");
-
-    // Skip on non-Linux platforms - Btrfs is a Linux-only filesystem
-    if cfg!(not(target_os = "linux")) {
-        skip!("Btrfs is only available on Linux");
-    }
 
     // Check for btrfs command
     if !Command::new("which")

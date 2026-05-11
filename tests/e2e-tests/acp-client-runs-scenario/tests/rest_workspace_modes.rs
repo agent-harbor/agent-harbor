@@ -629,7 +629,7 @@ async fn test_workspace_zfs_snapshot() -> Result<()> {
 ///
 /// The test uses the daemon to perform privileged Btrfs operations (snapshot, delete)
 /// without requiring root access.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn test_workspace_btrfs_snapshot() -> Result<()> {
     use ah_fs_snapshots_daemon::client::DaemonClient;
@@ -638,11 +638,6 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
 
     // Skip in CI - requires Btrfs test filesystem and daemon which are not set up in CI
     skip_in_ci_result!("Btrfs test filesystem and daemon not available in CI");
-
-    // Skip on non-Linux platforms - Btrfs is a Linux-only filesystem
-    if cfg!(not(target_os = "linux")) {
-        skip!("Btrfs is only available on Linux");
-    }
 
     // Use shared test filesystem infrastructure - skip if not available
     let btrfs_base = match ah_cli::test_config::get_btrfs_test_mount_point() {
@@ -716,13 +711,6 @@ async fn test_workspace_btrfs_snapshot() -> Result<()> {
     let _ = std::fs::remove_file(&source_file);
 
     info!("Btrfs workspace test passed");
-    Ok(())
-}
-
-#[cfg(not(unix))]
-#[tokio::test]
-async fn test_workspace_btrfs_snapshot() -> Result<()> {
-    skip!("Btrfs workspace tests require a Unix platform");
     Ok(())
 }
 
