@@ -1363,6 +1363,61 @@ impl ProcessManager {
                     }
                 }
             }
+            // Paths we must keep visible even after the tmpfs covers their
+            // ancestor — most importantly the AgentFS FUSE mount, which
+            // typically lives under `$XDG_RUNTIME_DIR` (i.e. /run/user/<uid>)
+            // and would otherwise be shadowed by the /run tmpfs below.
+            //
+            // Strategy: mount-move each submount to a rescue dir under /tmp
+            // (already a tmpfs from `mount_isolated_tmp`) *before* the tmpfs
+            // hides it, then mount-move it back to its original path *after*
+            // the tmpfs is mounted.  A simple bind would re-bind from the
+            // (now empty) tmpfs and miss the FUSE data underneath.
+            let mut preserve_moves: Vec<(std::path::PathBuf, std::path::PathBuf)> = Vec::new();
+            if let Some(overlay) = &self.config.agentfs_overlay {
+                let fuse_root = std::path::PathBuf::from(&overlay.fuse_mount_path);
+                for root in &tmpfs_roots {
+                    if fuse_root.starts_with(root) && fuse_root != *root {
+                        // Rescue path lives in /tmp which already has its own
+                        // private tmpfs.  Use the FUSE root's basename plus
+                        // the process PID to avoid collisions with anything
+                        // the sandboxed program might create.
+                        let rescue = std::path::PathBuf::from(format!(
+                            "/tmp/.ah-preserve-{}-{}",
+                            fuse_root.file_name().and_then(|s| s.to_str()).unwrap_or("fuse"),
+                            std::process::id()
+                        ));
+                        if let Err(e) = std::fs::create_dir_all(&rescue) {
+                            warn!(
+                                "Failed to create rescue dir {} for preserved submount: {}",
+                                rescue.display(),
+                                e
+                            );
+                            continue;
+                        }
+                        // Recursive bind-mount the FUSE into our rescue dir.
+                        // MS_MOVE on the FUSE itself fails with EINVAL inside
+                        // a user namespace; bind+move via our own mount works.
+                        if let Err(e) = mount(
+                            Some(fuse_root.as_path()),
+                            rescue.as_path(),
+                            None::<&str>,
+                            MsFlags::MS_BIND | MsFlags::MS_REC,
+                            None::<&str>,
+                        ) {
+                            warn!(
+                                "Failed to rbind {} -> {} (preserve): {}",
+                                fuse_root.display(),
+                                rescue.display(),
+                                e
+                            );
+                            continue;
+                        }
+                        preserve_moves.push((rescue, fuse_root.clone()));
+                        break;
+                    }
+                }
+            }
             for root in &tmpfs_roots {
                 if let Err(e) = mount(
                     Some("tmpfs"),
@@ -1377,6 +1432,35 @@ impl ProcessManager {
                         e
                     );
                 }
+            }
+            // Move the preserved submounts back to their original paths on
+            // top of the freshly mounted tmpfs.
+            for (rescue, original) in &preserve_moves {
+                if let Err(e) = std::fs::create_dir_all(original) {
+                    warn!(
+                        "Failed to recreate mountpoint {} after tmpfs: {}",
+                        original.display(),
+                        e
+                    );
+                    continue;
+                }
+                if let Err(e) = mount(
+                    Some(rescue.as_path()),
+                    original.as_path(),
+                    None::<&str>,
+                    MsFlags::MS_MOVE,
+                    None::<&str>,
+                ) {
+                    warn!(
+                        "Failed to mount-move {} -> {} (restore): {}",
+                        rescue.display(),
+                        original.display(),
+                        e
+                    );
+                }
+                // The rescue dir is now an empty mountpoint on the /tmp
+                // tmpfs; remove it to keep the sandbox /tmp tidy.
+                let _ = std::fs::remove_dir(rescue);
             }
             for (path, content) in &self.config.init_files {
                 let p = std::path::Path::new(path);
