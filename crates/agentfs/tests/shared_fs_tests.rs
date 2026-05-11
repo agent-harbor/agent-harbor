@@ -62,6 +62,10 @@ impl std::fmt::Display for Transport {
 #[derive(Debug, Clone, Copy)]
 enum BackstoreConfig {
     InMemory,
+    // Only constructed by the macOS-gated `case::fskit_bump` row in
+    // `emit_full_transport_cases!`; clippy's dead-code pass on Linux/Windows
+    // sees the variant as unused otherwise.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     BumpAllocator,
 }
 
