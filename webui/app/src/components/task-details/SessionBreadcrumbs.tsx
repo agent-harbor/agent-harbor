@@ -2,16 +2,25 @@
  * Copyright 2025 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * SessionBreadcrumbs — breadcrumb bar + SessionGraph dropdown.
+ * SessionBreadcrumbs — breadcrumb bar + SessionGraph dropdown + (optional)
+ * live-agents row with a Manager-popup trigger.
  *
  * The breadcrumb bar shows the canonical path to the current session.
- * Clicking the dropdown chevron opens the SessionGraph component
- * as a panel below the breadcrumbs, showing the full execution DAG.
+ * Clicking the dropdown chevron opens the SessionGraph component as a
+ * panel below the breadcrumbs, showing the full execution DAG.
+ *
+ * When `activeAgents` is supplied, a pill is rendered at the tail of the
+ * breadcrumb with one AgentAvatar per currently-live session in the task.
+ * The Manager avatar is wrapped in a chevron group: clicking the chevron
+ * fires `onToggleManagerPopup`, and the parent provides the popup body via
+ * `renderManagerPopup` (typically a Manager-targeted InstructionsCard).
  */
 
-import { createSignal, For, Show, type JSX } from 'solid-js';
+import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import type { SessionInfo, SessionGraphData } from '~/viewmodel/session-breadcrumbs-vm';
 import { SessionGraph } from './SessionGraph';
+import { AgentAvatar } from './AgentAvatar';
+import type { ActiveAgent } from './agent-roles';
 
 // =============================================================================
 // Types
@@ -40,6 +49,31 @@ export interface SessionBreadcrumbsProps {
   currentSessionId?: string;
   onNavigate: (sessionId: string) => void;
   onWorkspaceClick: () => void;
+
+  // ---------------------------------------------------------------------------
+  // Live-agents row + Manager popup (optional)
+  //
+  // When `activeAgents` is provided, a chip row is appended to the
+  // breadcrumb showing one AgentAvatar per live session. Clicking a leaf
+  // avatar calls `onFocusAgent` (which the page wires to retarget the
+  // bottom InstructionsCard). The Manager avatar is paired with a chevron
+  // that opens a popup rendered by `renderManagerPopup`.
+  // ---------------------------------------------------------------------------
+
+  /** When present, renders the live-agents pill at the breadcrumb tail. */
+  activeAgents?: readonly ActiveAgent[];
+  /** Id of the agent currently targeted by the bottom InstructionsCard. */
+  focusedAgentId?: string;
+  /** Whether the Manager popup is open (controlled). */
+  isManagerPopupOpen?: boolean;
+  /** Click handler for a non-manager avatar. */
+  onFocusAgent?: (id: string) => void;
+  /** Click handler for the chevron next to the Manager avatar. */
+  onToggleManagerPopup?: () => void;
+  /** Called when the user dismisses the Manager popup (click-out, Esc, X). */
+  onCloseManagerPopup?: () => void;
+  /** Renders the body of the Manager popup (typically an InstructionsCard). */
+  renderManagerPopup?: () => JSX.Element;
 }
 
 // =============================================================================
@@ -69,9 +103,32 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
   const hasSessions = () => props.sessions && props.sessions.length > 0;
 
+  // ---------------------------------------------------------------------------
+  // Manager popup: outside-click + Escape to close, when controlled-open.
+  // ---------------------------------------------------------------------------
+
+  let managerPopupRef: HTMLDivElement | undefined;
+  let managerChevronRef: HTMLDivElement | undefined;
+
+  onMount(() => {
+    if (typeof document === 'undefined') return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (!props.isManagerPopupOpen) return;
+      const target = e.target as Node;
+      if (managerPopupRef?.contains(target)) return;
+      if (managerChevronRef?.contains(target)) return;
+      props.onCloseManagerPopup?.();
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    onCleanup(() => document.removeEventListener('mousedown', onMouseDown));
+  });
+
+  const managerAgent = () => props.activeAgents?.find(a => a.role === 'manager');
+  const leafAgents = () => props.activeAgents?.filter(a => a.role !== 'manager') ?? [];
+
   return (
     <nav
-      class="flex items-center gap-1 text-sm"
+      class="flex min-w-0 items-center gap-1 text-sm"
       aria-label="Session navigation"
       data-testid="session-breadcrumbs"
     >
@@ -81,7 +138,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
           e.stopPropagation();
           props.onWorkspaceClick();
         }}
-        class="flex items-center gap-1.5 px-2 py-1 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors"
+        class="flex flex-shrink-0 items-center gap-1.5 px-2 py-1 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors"
         title="Go to workspace"
         aria-label="Go to workspace"
         data-testid="workspace-link"
@@ -215,7 +272,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Depth indicator */}
       <Show when={props.sessionPath.length > 1}>
         <div
-          class="ml-1 px-1 py-0.5 rounded bg-surface-hover/50 text-[9px] text-muted"
+          class="ml-1 flex-shrink-0 px-1 py-0.5 rounded bg-surface-hover/50 text-[9px] text-muted"
           title="Session depth"
           aria-hidden="true"
           data-testid="depth-indicator"
@@ -227,11 +284,105 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       {/* Total sessions count badge */}
       <Show when={props.sessionGraph && props.sessionGraph.totalCount > 1}>
         <div
-          class="ml-1 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[9px] text-cyan-400 font-mono"
+          class="ml-1 flex-shrink-0 px-1.5 py-0.5 rounded bg-cyan-500/10 text-[9px] text-cyan-400 font-mono"
           title={`${props.sessionGraph!.totalCount} sessions in this task`}
           data-testid="session-count-badge"
         >
           {props.sessionGraph!.totalCount}
+        </div>
+      </Show>
+
+      {/* Live-agents row + Manager chevron + popup (optional) */}
+      <Show when={props.activeAgents && props.activeAgents.length > 0}>
+        <div
+          class="ml-1.5 flex flex-shrink-0 items-center gap-1.5 rounded-full border border-white/[0.06] bg-surface-page/60 px-1.5 py-0.5"
+          data-testid="active-agents-row"
+          aria-label={`${props.activeAgents!.length} active agents for this task`}
+        >
+          <span class="pl-0.5 text-[8px] uppercase tracking-wider text-muted/70">
+            {props.activeAgents!.length} live
+          </span>
+          <For each={leafAgents()}>
+            {agent => (
+              <AgentAvatar
+                agent={agent}
+                size="sm"
+                isSelected={agent.id === props.focusedAgentId}
+                onClick={() => props.onFocusAgent?.(agent.id)}
+              />
+            )}
+          </For>
+
+          {/* Manager: avatar + chevron, opens popup */}
+          <Show when={managerAgent()}>
+            {mgr => (
+              <div
+                ref={el => {
+                  managerChevronRef = el;
+                }}
+                class="relative flex-shrink-0"
+                data-testid="manager-chevron-group"
+              >
+                <div
+                  class={`flex items-center gap-0.5 rounded-full pl-0.5 pr-0.5 py-0.5 transition-colors ${
+                    props.isManagerPopupOpen
+                      ? 'bg-purple-400/15 border border-purple-400/50'
+                      : 'bg-purple-400/[0.06] border border-purple-400/25 hover:bg-purple-400/10'
+                  }`}
+                >
+                  <AgentAvatar
+                    agent={mgr()}
+                    size="sm"
+                    isSelected={mgr().id === props.focusedAgentId}
+                    onClick={() => props.onFocusAgent?.(mgr().id)}
+                  />
+                  <button
+                    type="button"
+                    onClick={e => {
+                      e.stopPropagation();
+                      props.onToggleManagerPopup?.();
+                    }}
+                    class="flex h-5 w-5 cursor-pointer items-center justify-center rounded-full text-purple-200/80 hover:text-purple-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-purple-400"
+                    aria-label="Message Manager"
+                    aria-expanded={props.isManagerPopupOpen ? 'true' : 'false'}
+                    aria-haspopup="dialog"
+                    title="Message Manager (Ctrl+M)"
+                    data-testid="manager-chevron-button"
+                  >
+                    <svg
+                      class={`h-3 w-3 transition-transform ${
+                        props.isManagerPopupOpen ? 'rotate-180' : ''
+                      }`}
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        stroke-width="2"
+                        d="M19 9l-7 7-7-7"
+                      />
+                    </svg>
+                  </button>
+                </div>
+
+                <Show when={props.isManagerPopupOpen}>
+                  <div
+                    ref={el => {
+                      managerPopupRef = el;
+                    }}
+                    class="absolute right-0 top-full z-40 mt-2 w-[640px] rounded-lg border border-purple-400/30 bg-surface-page shadow-lg shadow-black/40"
+                    role="dialog"
+                    aria-label="Message Manager"
+                    data-testid="manager-popover"
+                  >
+                    {props.renderManagerPopup?.()}
+                  </div>
+                </Show>
+              </div>
+            )}
+          </Show>
         </div>
       </Show>
     </nav>

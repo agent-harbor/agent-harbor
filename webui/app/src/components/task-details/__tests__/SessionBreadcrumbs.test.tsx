@@ -741,4 +741,140 @@ describe('M0.6: SessionBreadcrumbs Component Tests', () => {
       expect(nav).toBeTruthy();
     });
   });
+
+  // ---------------------------------------------------------------------------
+  // Live agents row + Manager chevron + popup
+  // ---------------------------------------------------------------------------
+
+  describe('Live Agents Row & Manager Popup', () => {
+    const baseAgents = [
+      { id: 'mgr-1', role: 'manager' as const, label: 'Manager', status: 'running' as const },
+      { id: 'rev-sec', role: 'reviewer' as const, label: 'Security', status: 'running' as const },
+      { id: 'rev-test', role: 'reviewer' as const, label: 'Tests', status: 'running' as const },
+    ];
+
+    it('does not render the agents row when activeAgents is omitted', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      expect(screen.queryByTestId('active-agents-row')).toBeNull();
+      expect(screen.queryByTestId('manager-chevron-button')).toBeNull();
+    });
+
+    it('renders an avatar for each active agent and the manager chevron', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      expect(screen.getByTestId('active-agents-row')).toBeTruthy();
+      expect(screen.getByTestId('agent-avatar-mgr-1')).toBeTruthy();
+      expect(screen.getByTestId('agent-avatar-rev-sec')).toBeTruthy();
+      expect(screen.getByTestId('agent-avatar-rev-test')).toBeTruthy();
+      expect(screen.getByTestId('manager-chevron-button')).toBeTruthy();
+    });
+
+    it('does not render the chevron when no manager session is active', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents.filter(a => a.role !== 'manager')}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      expect(screen.queryByTestId('manager-chevron-button')).toBeNull();
+      expect(screen.queryByTestId('manager-chevron-group')).toBeNull();
+    });
+
+    it('fires onFocusAgent when a leaf avatar is clicked', async () => {
+      const onFocusAgent = vi.fn();
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          onFocusAgent={onFocusAgent}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      await fireEvent.click(screen.getByTestId('agent-avatar-rev-sec'));
+      expect(onFocusAgent).toHaveBeenCalledWith('rev-sec');
+    });
+
+    it('fires onToggleManagerPopup when the chevron is clicked', async () => {
+      const onToggle = vi.fn();
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          onToggleManagerPopup={onToggle}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      await fireEvent.click(screen.getByTestId('manager-chevron-button'));
+      expect(onToggle).toHaveBeenCalledTimes(1);
+    });
+
+    it('renders the popup body only when isManagerPopupOpen is true', () => {
+      const { unmount } = render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          isManagerPopupOpen={false}
+          renderManagerPopup={() => <div data-testid="popup-body">hi</div>}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      expect(screen.queryByTestId('manager-popover')).toBeNull();
+      expect(screen.queryByTestId('popup-body')).toBeNull();
+      unmount();
+
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          isManagerPopupOpen={true}
+          renderManagerPopup={() => <div data-testid="popup-body">hi</div>}
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      expect(screen.getByTestId('manager-popover')).toBeTruthy();
+      expect(screen.getByTestId('popup-body')).toBeTruthy();
+    });
+
+    it('marks the focused leaf avatar as selected via data attribute', () => {
+      render(() => (
+        <SessionBreadcrumbs
+          workspaceName="WS"
+          sessionPath={[{ id: 's1', name: 'S1', isActive: true }]}
+          activeAgents={baseAgents}
+          focusedAgentId="rev-test"
+          onNavigate={() => {}}
+          onWorkspaceClick={() => {}}
+        />
+      ));
+      const selected = screen.getByTestId('agent-avatar-rev-test');
+      expect(selected.getAttribute('data-selected')).toBe('true');
+      const unselected = screen.getByTestId('agent-avatar-rev-sec');
+      expect(unselected.getAttribute('data-selected')).toBe('false');
+    });
+  });
 });

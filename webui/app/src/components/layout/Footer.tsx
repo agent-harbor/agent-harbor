@@ -17,6 +17,7 @@
  * Token details (input/output breakdown) are shown in a title tooltip on hover.
  */
 import { Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
+import { useLocation } from '@solidjs/router';
 
 import { useDrafts } from '../../contexts/DraftContext';
 import { useFocus } from '../../contexts/FocusContext';
@@ -26,7 +27,12 @@ export const Footer = () => {
   const { createDraft } = useDrafts();
   const { focusState } = useFocus();
   const { tokenUsage } = useTokenUsageContext();
+  const location = useLocation();
   const [isMac, setIsMac] = createSignal(false);
+
+  // Ctrl+M ("Message manager") is only meaningful on the task-details
+  // route where the SessionBreadcrumbs renders the manager-chevron popup.
+  const isTaskDetailsRoute = createMemo(() => /^\/tasks\/[^/]+/.test(location.pathname));
 
   onMount(() => {
     if (typeof window === 'undefined') {
@@ -189,6 +195,11 @@ export const Footer = () => {
           <span aria-label={`Keyboard shortcut: Enter ${enterShortcutLabel()}`}>
             <span class="text-secondary font-bold">Enter</span> {enterShortcutLabel()}
           </span>
+          <Show when={isTaskDetailsRoute()}>
+            <span aria-label={`Keyboard shortcut: ${modKey()}+M message the Manager agent`}>
+              <span class="text-secondary font-bold">{modKey()}+M</span> Message manager
+            </span>
+          </Show>
           <span aria-label="Keyboard shortcut: Ctrl+? for help">
             <span class="text-secondary font-bold">{modKey()}+?</span> Shortcut help
           </span>

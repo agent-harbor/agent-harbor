@@ -17,6 +17,9 @@ import { createSignal } from 'solid-js';
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
 import { SessionBreadcrumbs, type SessionPathEntry } from './SessionBreadcrumbs';
 import { buildSessionGraph, type SessionInfo } from '~/viewmodel/session-breadcrumbs-vm';
+import { ManagerPopupHeader } from './ManagerPopupHeader';
+import { InstructionsCard } from './InstructionsCard';
+import { mockAvailableModels } from '~/stories/fixtures/task-details';
 
 // =============================================================================
 // Mock Data: Simple Task (ONE-OFF strategy)
@@ -899,6 +902,94 @@ export const LargeScaleDropdown: Story = {
         />
         <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
           Action: <span class="text-cyan-400">{lastAction() || '—'}</span>
+        </div>
+      </div>
+    );
+  },
+};
+
+/**
+ * Live agents row + Manager chevron + popup.
+ *
+ * Demonstrates the new task-details breadcrumb extension: an avatar pill
+ * appended to the breadcrumb tail with one chip per currently-live session,
+ * and a chevron next to the Manager avatar that toggles a popup
+ * (typically hosting a Manager-targeted InstructionsCard).
+ */
+export const WithActiveAgents: Story = {
+  render: () => {
+    const props = makeStoryProps(standardLongHorizon, 'rev-sec');
+    const [focusedId, setFocusedId] = createSignal('rev-sec');
+    const [isManagerOpen, setIsManagerOpen] = createSignal(false);
+
+    const activeAgents = [
+      {
+        id: 'mgr-1',
+        role: 'manager' as const,
+        label: 'Manager — OAuth2 task',
+        status: 'running' as const,
+      },
+      {
+        id: 'rev-sec',
+        role: 'reviewer' as const,
+        label: 'Security Review',
+        status: 'running' as const,
+      },
+      {
+        id: 'rev-test',
+        role: 'reviewer' as const,
+        label: 'Test Integrity Review',
+        status: 'running' as const,
+      },
+      {
+        id: 'rev-goal',
+        role: 'reviewer' as const,
+        label: 'Goal Adherence Review',
+        status: 'running' as const,
+      },
+    ];
+
+    return (
+      <div>
+        <div class="mb-2 text-[10px] text-muted font-mono">
+          Click the chevron next to the purple <strong>MG</strong> avatar to open the Manager popup.
+          Click leaf avatars to retarget the bottom InstructionsCard.
+        </div>
+        <SessionBreadcrumbs
+          {...props}
+          activeAgents={activeAgents}
+          focusedAgentId={focusedId()}
+          isManagerPopupOpen={isManagerOpen()}
+          onFocusAgent={id => setFocusedId(id)}
+          onToggleManagerPopup={() => setIsManagerOpen(v => !v)}
+          onCloseManagerPopup={() => setIsManagerOpen(false)}
+          renderManagerPopup={() => {
+            const mgr = activeAgents.find(a => a.role === 'manager')!;
+            return (
+              <>
+                <ManagerPopupHeader managerAgent={mgr} onClose={() => setIsManagerOpen(false)} />
+                <div class="p-2">
+                  <InstructionsCard
+                    onSubmit={text => {
+                      console.log('[Storybook] Submit to Manager:', text);
+                      setIsManagerOpen(false);
+                    }}
+                    onStop={() => console.log('[Storybook] Stop Manager')}
+                    showModelSelector={true}
+                    availableModels={mockAvailableModels}
+                    selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                    onModelsChange={s => console.log('Manager models:', s)}
+                    contextUsagePercent={28}
+                    placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+                  />
+                </div>
+              </>
+            );
+          }}
+        />
+        <div class="mt-3 p-2 bg-surface-overlay rounded text-[10px] font-mono text-muted">
+          Focused leaf: <span class="text-cyan-400">{focusedId()}</span> • Manager popup:{' '}
+          <span class="text-purple-300">{isManagerOpen() ? 'open' : 'closed'}</span>
         </div>
       </div>
     );

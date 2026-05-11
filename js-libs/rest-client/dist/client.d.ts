@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -831,6 +831,28 @@ export declare class ApiClient {
      * @returns Task sessions response with DAG topology
      */
     getTaskSessions(taskId: string): Promise<TaskSessionsResponse>;
+    /**
+     * Lists the task-associated context files (registered + auto-discovered).
+     *
+     * See `Long-Horizon-Task-Execution.md` §Context Files API. The daemon
+     * returns metadata only (no contents).
+     *
+     * @param taskId - Task ID
+     */
+    listContextFiles(taskId: string): Promise<ListContextFilesResponse>;
+    /**
+     * Appends text to an append-only task context file.
+     *
+     * Used by the WebUI to push follow-up instructions into the manager
+     * agent's `.ah/instructions.md` inbox without restarting the loop. The
+     * `name` segment must already exist in the task's registered or
+     * auto-discovered context files (e.g. `"instructions"`).
+     *
+     * @param taskId - Task ID
+     * @param name - Stable kebab-case file identifier
+     * @param body - Text to append (verbatim — caller controls newlines)
+     */
+    appendContextFile(taskId: string, name: string, body: AppendContextFileRequest): Promise<void>;
     /**
      * Returns the feature catalog for a task.
      *

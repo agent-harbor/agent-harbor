@@ -35,6 +35,8 @@ import { FileDiff } from '../components/task-details/FileDiff';
 import { ModifiedFiles } from '../components/task-details/ModifiedFiles';
 import { InstructionsCard } from '../components/task-details/InstructionsCard';
 import { SessionBreadcrumbs } from '../components/task-details/SessionBreadcrumbs';
+import { ManagerPopupHeader } from '../components/task-details/ManagerPopupHeader';
+import type { ActiveAgent } from '../components/task-details/agent-roles';
 import { TaskListItem } from '../components/task-details/TaskListItem';
 
 // Admin/portal components
@@ -435,13 +437,13 @@ const AppPageLayout = (props: {
           <div class="flex items-center gap-3">
             {/* Leftmost: sidebar toggle */}
             {props.headerLeft}
-            {/* Left: hamburger/account menu + breadcrumbs */}
-            <div class="flex items-center gap-2 flex-shrink-0">
+            {/* Left: account menu (fixed) + elastic breadcrumb slot */}
+            <div class="flex-shrink-0">
               <AccountMenu data={mockAccountData} />
-              {props.headerCenter}
             </div>
+            <div class="flex min-w-0 flex-1 items-center gap-2">{props.headerCenter}</div>
             {/* Right: inbox + search */}
-            <div class="flex items-center gap-2 ml-auto flex-shrink-0">
+            <div class="flex items-center gap-2 flex-shrink-0">
               {/* Inbox indicator */}
               <InputRequiredIndicator
                 blockedCount={1}
@@ -1272,76 +1274,153 @@ export const DashboardPage: Story = {
   },
 };
 
-/** Shared breadcrumb bar for task details pages */
-const TaskDetailsBreadcrumbs = (props: { onProgressClick?: () => void }) => (
-  <div class="flex items-center gap-1.5">
-    {/* Workspace */}
-    <button
-      onClick={() => console.log('Back to workspace')}
-      class="flex items-center gap-1 px-1.5 py-1 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors text-xs"
-    >
-      <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          stroke-width="2"
-          d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
-        />
+// Default live agents shown in the task-details breadcrumb pill: the
+// Manager (always present) plus the leaf sessions currently running for
+// the OAuth2 task — three parallel reviewers (security, test, goal).
+const _defaultActiveAgents: ActiveAgent[] = [
+  { id: 'mgr-1', role: 'manager', label: 'Manager — OAuth2 task', status: 'running' },
+  { id: 'rev-sec', role: 'reviewer', label: 'Security Review', status: 'running' },
+  { id: 'rev-test', role: 'reviewer', label: 'Test Integrity Review', status: 'running' },
+  { id: 'rev-goal', role: 'reviewer', label: 'Goal Adherence Review', status: 'running' },
+];
+
+/**
+ * Shared breadcrumb bar for task details pages.
+ *
+ * Composes the existing path chrome (workspace → task title → fork name →
+ * progress) with the **live agents row + Manager chevron + popup**
+ * appended at the tail. The chevron toggles a popup hosting an
+ * InstructionsCard targeted at the Manager.
+ */
+const TaskDetailsBreadcrumbs = (props: {
+  onProgressClick?: () => void;
+  /** Override the live agents (used by the stress-test story). */
+  activeAgents?: ActiveAgent[];
+  /** Force the manager popup open at mount (for screenshot stories). */
+  initialPopupOpen?: boolean;
+}) => {
+  const agents = () => props.activeAgents ?? _defaultActiveAgents;
+  const [focusedId, setFocusedId] = createSignal('rev-sec');
+  const [isManagerOpen, setIsManagerOpen] = createSignal(props.initialPopupOpen ?? false);
+
+  return (
+    <div class="flex flex-1 min-w-0 items-center gap-1.5">
+      {/* Workspace */}
+      <button
+        onClick={() => console.log('Back to workspace')}
+        class="flex flex-shrink-0 items-center gap-1 px-1.5 py-1 rounded text-secondary hover:text-heading hover:bg-surface-hover transition-colors text-xs"
+      >
+        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+          />
+        </svg>
+        <span class="truncate max-w-[100px]">agent-harbor</span>
+      </button>
+      <svg
+        class="w-3 h-3 text-muted flex-shrink-0"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+      >
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
       </svg>
-      <span class="truncate max-w-[100px]">agent-harbor</span>
-    </button>
-    <svg
-      class="w-3 h-3 text-muted flex-shrink-0"
-      fill="none"
-      stroke="currentColor"
-      viewBox="0 0 24 24"
-    >
-      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-    </svg>
-    {/* Task description (generous width) */}
-    <span class="text-xs text-primary truncate max-w-[280px]">
-      Implement OAuth2 authentication with refresh tokens
-    </span>
-    {/* Copy branch */}
-    <button
-      onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
-      class="text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors flex-shrink-0"
-      title="Copy branch: feature/oauth2-auth"
-    >
-      <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-        <path
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          stroke-width="2"
-          d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
-        />
-      </svg>
-    </button>
-    <svg
-      class="w-3 h-3 text-muted flex-shrink-0"
-      fill="none"
-      stroke="currentColor"
-      viewBox="0 0 24 24"
-    >
-      <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
-    </svg>
-    {/* Fork name (plain text, no dropdown) */}
-    <span class="text-xs text-cyan-300/70 font-medium truncate max-w-[120px]">Claude Opus 4.6</span>
-    {/* Clickable progress bar — opens TaskProgressViewer */}
-    <button
-      onClick={() => props.onProgressClick?.()}
-      class="flex items-center gap-1 cursor-pointer group ml-1"
-      title="Click to view milestones & sessions"
-    >
-      <div class="w-14 h-1 bg-white/[0.08] rounded-full overflow-hidden group-hover:bg-white/[0.12] transition-colors">
-        <div class="h-full bg-blue-400/50 rounded-full" style={{ width: '40%' }} />
-      </div>
-      <span class="text-[9px] text-muted/70 font-mono group-hover:text-primary transition-colors">
-        2/5
+      {/* Task description — the ELASTIC element. Shrinks first under pressure. */}
+      <span
+        class="min-w-0 flex-1 truncate text-xs text-primary"
+        title="Implement OAuth2 authentication with refresh tokens"
+      >
+        Implement OAuth2 authentication with refresh tokens
       </span>
-    </button>
-  </div>
-);
+      {/* Copy branch */}
+      <button
+        onClick={() => navigator.clipboard.writeText('feature/oauth2-auth')}
+        class="flex-shrink-0 text-muted hover:text-primary cursor-pointer p-0.5 rounded hover:bg-surface-hover/50 transition-colors"
+        title="Copy branch: feature/oauth2-auth"
+      >
+        <svg class="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+          <path
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            stroke-width="2"
+            d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z"
+          />
+        </svg>
+      </button>
+      <svg
+        class="w-3 h-3 text-muted flex-shrink-0"
+        fill="none"
+        stroke="currentColor"
+        viewBox="0 0 24 24"
+      >
+        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5l7 7-7 7" />
+      </svg>
+      {/* Fork name (plain text, no dropdown) */}
+      <span class="flex-shrink-0 max-w-[120px] truncate text-xs font-medium text-cyan-300/70">
+        Claude Opus 4.6
+      </span>
+      {/* Clickable progress bar — opens TaskProgressViewer */}
+      <button
+        onClick={() => props.onProgressClick?.()}
+        class="ml-1 flex flex-shrink-0 cursor-pointer items-center gap-1 group"
+        title="Click to view milestones & sessions"
+      >
+        <div class="w-14 h-1 bg-white/[0.08] rounded-full overflow-hidden group-hover:bg-white/[0.12] transition-colors">
+          <div class="h-full bg-blue-400/50 rounded-full" style={{ width: '40%' }} />
+        </div>
+        <span class="text-[9px] text-muted/70 font-mono group-hover:text-primary transition-colors">
+          2/5
+        </span>
+      </button>
+
+      {/*
+        Live agents row + Manager chevron + popup.
+        Rendered via the production SessionBreadcrumbs in
+        `activeAgents`-only mode (we pass an empty sessionPath so its own
+        path rendering is suppressed — only the trailing pill renders).
+      */}
+      <SessionBreadcrumbs
+        workspaceName=""
+        sessionPath={[]}
+        onNavigate={() => {}}
+        onWorkspaceClick={() => {}}
+        activeAgents={agents()}
+        focusedAgentId={focusedId()}
+        isManagerPopupOpen={isManagerOpen()}
+        onFocusAgent={id => setFocusedId(id)}
+        onToggleManagerPopup={() => setIsManagerOpen(v => !v)}
+        onCloseManagerPopup={() => setIsManagerOpen(false)}
+        renderManagerPopup={() => {
+          const mgr = agents().find(a => a.role === 'manager');
+          if (!mgr) return null;
+          return (
+            <>
+              <ManagerPopupHeader managerAgent={mgr} onClose={() => setIsManagerOpen(false)} />
+              <div class="p-2">
+                <InstructionsCard
+                  onSubmit={text => {
+                    console.log('[Storybook] Submit to Manager:', text);
+                    setIsManagerOpen(false);
+                  }}
+                  onStop={() => console.log('[Storybook] Stop Manager')}
+                  showModelSelector={true}
+                  availableModels={mockAvailableModels}
+                  selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                  onModelsChange={s => console.log('Manager models:', s)}
+                  contextUsagePercent={28}
+                  placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+                />
+              </div>
+            </>
+          );
+        }}
+      />
+    </div>
+  );
+};
 
 const mockMilestones: Milestone[] = [
   {
@@ -1464,6 +1543,179 @@ export const TaskDetailsPage: Story = {
         />
       </AppPageLayout>
     );
+  },
+};
+
+/**
+ * Task details page with the **Manager popup open**.
+ *
+ * Shows the purple chevron next to the Manager (MG) avatar rotated open and
+ * the InstructionsCard popup anchored beneath the breadcrumb. Press Esc to
+ * dismiss, or click outside the popup.
+ */
+export const TaskDetailsManagerPopupOpen: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(true);
+    const [isFilesVisible, setFilesVisible] = createSignal(true);
+    const [showProgress, setShowProgress] = createSignal(false);
+    const [branchPos, setBranchPos] = createSignal<number | null>(null);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      activityLines: [
+        'Thoughts: Planning OAuth2 implementation',
+        'Tool usage: read src/auth/index.ts',
+      ],
+      canStop: true,
+      canCancel: true,
+    });
+
+    return (
+      <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
+        headerCenter={
+          <TaskDetailsBreadcrumbs onProgressClick={() => setShowProgress(true)} initialPopupOpen />
+        }
+        headerRight={
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
+      >
+        <TaskProgressViewer
+          isOpen={showProgress()}
+          onClose={() => setShowProgress(false)}
+          taskName="Implement OAuth2 authentication"
+          milestones={mockMilestones}
+          currentMilestone="M2"
+          sessions={_mockTaskSessions}
+          currentSessionId="sup"
+          onNavigate={id => console.log('Navigate:', id)}
+        />
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
+        />
+      </AppPageLayout>
+    );
+  },
+};
+
+/**
+ * Task details page with **8 concurrent agents** — coordinator + 5 reviewers
+ * + a research session. The breadcrumb title visibly truncates first to
+ * keep the live-agents pill and the manager chevron in frame. Resize the
+ * Storybook canvas to see the title shrink further.
+ */
+export const TaskDetailsManyAgentsNarrow: Story = {
+  render: () => {
+    const [isTaskListVisible, setTaskListVisible] = createSignal(true);
+    const [isFilesVisible, setFilesVisible] = createSignal(true);
+    const [showProgress, setShowProgress] = createSignal(false);
+    const [branchPos, setBranchPos] = createSignal<number | null>(null);
+
+    const session = createSessionViewProps({
+      sessionId: 'session-detail',
+      prompt: 'Implement OAuth2 authentication with refresh token rotation',
+      sessionStatus: 'running',
+      repoName: 'agent-harbor-core',
+      branch: 'feature/oauth2',
+      activityLines: ['Many parallel agents are running…'],
+      canStop: true,
+      canCancel: true,
+    });
+
+    const manyAgents: ActiveAgent[] = [
+      { id: 'mgr-1', role: 'manager', label: 'Manager — Mega-refactor', status: 'running' },
+      { id: 'coord', role: 'coordinator', label: 'Coordinator', status: 'running' },
+      { id: 'r1', role: 'reviewer', label: 'Security Review', status: 'running' },
+      { id: 'r2', role: 'reviewer', label: 'Test Integrity Review', status: 'running' },
+      { id: 'r3', role: 'reviewer', label: 'Goal Adherence Review', status: 'running' },
+      { id: 'r4', role: 'reviewer', label: 'Style/Lint Review', status: 'running' },
+      { id: 'r5', role: 'reviewer', label: 'Perf Review', status: 'running' },
+      { id: 'res', role: 'research', label: 'WebAuthn Research', status: 'running' },
+    ];
+
+    return (
+      <AppPageLayout
+        headerLeft={
+          <button
+            onClick={() => setTaskListVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isTaskListVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle task list"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="9" y1="3" x2="9" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
+        headerCenter={
+          <TaskDetailsBreadcrumbs
+            onProgressClick={() => setShowProgress(true)}
+            activeAgents={manyAgents}
+          />
+        }
+        headerRight={
+          <button
+            onClick={() => setFilesVisible(v => !v)}
+            class={`p-1.5 rounded transition-colors cursor-pointer ${isFilesVisible() ? 'text-brand' : 'text-muted hover:text-primary'}`}
+            title="Toggle files panel"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <rect x="3" y="3" width="18" height="18" rx="2" stroke-width="1.5" />
+              <line x1="15" y1="3" x2="15" y2="21" stroke-width="1.5" />
+            </svg>
+          </button>
+        }
+      >
+        <TaskProgressViewer
+          isOpen={showProgress()}
+          onClose={() => setShowProgress(false)}
+          taskName="Implement OAuth2 authentication"
+          milestones={mockMilestones}
+          currentMilestone="M2"
+          sessions={_mockTaskSessions}
+          currentSessionId="sup"
+          onNavigate={id => console.log('Navigate:', id)}
+        />
+        <TaskDetailsContent
+          session={session}
+          isTaskListVisible={isTaskListVisible()}
+          isFilesVisible={isFilesVisible()}
+          branchPosition={branchPos()}
+          onBranch={pos => setBranchPos(pos)}
+        />
+      </AppPageLayout>
+    );
+  },
+  parameters: {
+    viewport: { defaultViewport: 'tablet' },
   },
 };
 

@@ -35,6 +35,7 @@ import type {
   AdminCustomerDetail,
   AdminExecutorFleetItem,
   AgentType,
+  AppendContextFileRequest,
   AuthMessageResponse,
   BillingPeriodSummary,
   ChangeRoleRequest,
@@ -58,6 +59,7 @@ import type {
   Invitation,
   Invoice,
   InviteMembersRequest,
+  ListContextFilesResponse,
   LogsResponse,
   MachineClass,
   ManagedExecutor,
@@ -1537,6 +1539,41 @@ export class ApiClient {
    */
   async getTaskSessions(taskId: string): Promise<TaskSessionsResponse> {
     return this.request(`/tasks/${taskId}/sessions`);
+  }
+
+  /**
+   * Lists the task-associated context files (registered + auto-discovered).
+   *
+   * See `Long-Horizon-Task-Execution.md` §Context Files API. The daemon
+   * returns metadata only (no contents).
+   *
+   * @param taskId - Task ID
+   */
+  async listContextFiles(taskId: string): Promise<ListContextFilesResponse> {
+    return this.request(`/tasks/${taskId}/context-files`);
+  }
+
+  /**
+   * Appends text to an append-only task context file.
+   *
+   * Used by the WebUI to push follow-up instructions into the manager
+   * agent's `.ah/instructions.md` inbox without restarting the loop. The
+   * `name` segment must already exist in the task's registered or
+   * auto-discovered context files (e.g. `"instructions"`).
+   *
+   * @param taskId - Task ID
+   * @param name - Stable kebab-case file identifier
+   * @param body - Text to append (verbatim — caller controls newlines)
+   */
+  async appendContextFile(
+    taskId: string,
+    name: string,
+    body: AppendContextFileRequest,
+  ): Promise<void> {
+    await this.request<unknown>(
+      `/tasks/${taskId}/context-files/${encodeURIComponent(name)}/append`,
+      { method: 'POST', body: JSON.stringify(body) },
+    );
   }
 
   /**

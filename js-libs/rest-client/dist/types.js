@@ -76,4 +76,8 @@ export const isOrchestrationEvent = (e) => e.type === 'orchestration';
  * Type guard for LlmRequestEvent.
  */
 export const isLlmRequestEvent = (e) => e.type === 'llm_request';
+/**
+ * Type guard for ContextFilesEvent.
+ */
+export const isContextFilesEvent = (e) => e.type === 'context_files';
 //# sourceMappingURL=types.js.map

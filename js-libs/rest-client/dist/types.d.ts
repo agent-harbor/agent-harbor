@@ -684,6 +684,18 @@ export interface LlmRequestEvent {
     isSessionTied: boolean;
     timestamp: number;
 }
+/** Context files tracking event — reports which files are in the agent's context */
+export interface ContextFilesEvent {
+    type: 'context_files';
+    kind: 'added' | 'removed' | 'snapshot';
+    files: Array<{
+        path: string;
+        contentHash: string;
+        reason: string;
+    }>;
+    totalCount: number;
+    timestamp: number;
+}
 /**
  * Discriminated union for all session event types.
  *
@@ -691,7 +703,7 @@ export interface LlmRequestEvent {
  * The `type` field is the discriminator, matching the Rust `SessionEvent` enum
  * which uses `#[serde(tag = "type", rename_all = "snake_case")]`.
  */
-export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent;
+export type SessionEvent = StatusEvent | LogEvent | ProgressEvent | ThinkingEvent | ToolExecutionEvent | FileEditEvent | SessionFileReadEvent | SessionUserInputEvent | SessionPlanEvent | SessionTurnCompleteEvent | SessionDiffEvent | SessionErrorEvent | SubAgentEvent | DelegationEvent | OrchestrationEvent | LlmRequestEvent | ContextFilesEvent;
 /**
  * Event indicating a session status change.
  */
@@ -1018,6 +1030,10 @@ export declare const isOrchestrationEvent: (e: SessionEvent) => e is Orchestrati
  * Type guard for LlmRequestEvent.
  */
 export declare const isLlmRequestEvent: (e: SessionEvent) => e is LlmRequestEvent;
+/**
+ * Type guard for ContextFilesEvent.
+ */
+export declare const isContextFilesEvent: (e: SessionEvent) => e is ContextFilesEvent;
 /**
  * A single log entry.
  */

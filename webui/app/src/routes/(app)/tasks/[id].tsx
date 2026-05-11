@@ -61,11 +61,16 @@ import { FeedbackBadge } from '../../../components/task-details/FeedbackBadge';
 import { FeedbackResponse } from '../../../components/task-details/FeedbackResponse';
 import { SemanticSearchPanel } from '../../../components/task-details/SemanticSearchPanel';
 import { ContextFilesPanel } from '../../../components/task-details/ContextFilesPanel';
+import { SessionBreadcrumbs } from '../../../components/task-details/SessionBreadcrumbs';
+import { ManagerPopupHeader } from '../../../components/task-details/ManagerPopupHeader';
 import { useSessionDetails } from '../../../hooks/useSessionDetails';
 import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
+import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import type { FeedbackResponseItem, SemanticSearchStatusResponse } from '../../../lib/api';
+import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
+import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
 
 export default function TaskDetailsPage() {
   const params = useParams();
@@ -236,6 +241,88 @@ export default function TaskDetailsPage() {
     },
   });
 
+  // Manager-follow-up: live agents row + chevron + popup at the breadcrumb tail.
+  const managerFollowup = useManagerFollowup({ taskId });
+
+  // Fetch the full task session DAG for the SessionBreadcrumbs path + graph.
+  // `useManagerFollowup` already polls this endpoint internally for the
+  // live-agents row, but the breadcrumb path needs the *full* topology
+  // including completed sessions; we keep an independent createResource so
+  // the two surfaces don't get coupled.
+  const [taskSessions] = createResource(taskId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.getTaskSessions(id);
+    } catch {
+      return null;
+    }
+  });
+
+  const sessionInfos = createMemo((): SessionInfo[] => {
+    const resp = taskSessions();
+    if (!resp) return [];
+    return resp.sessions.map((s, idx): SessionInfo => {
+      const base: SessionInfo = {
+        id: s.id,
+        name: s.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 60) || s.role || `Session ${idx + 1}`,
+        parentIds: s.parentSessionIds ?? [],
+        depth: 0,
+        status: s.status,
+      };
+      if (s.role) {
+        base.role = s.role as NonNullable<SessionInfo['role']>;
+      }
+      if (s.continuesFrom !== undefined) {
+        base.continuesFrom = s.continuesFrom;
+      }
+      if (s.iteration !== undefined) {
+        base.iteration = s.iteration;
+      }
+      return base;
+    });
+  });
+
+  const sessionGraph = createMemo(() => buildSessionGraph(sessionInfos()));
+
+  // Ctrl+M ("Message manager"): opens the popup and focuses its textarea.
+  // Scoped to this route — installed onMount, removed onCleanup.
+  onMount(() => {
+    if (typeof window === 'undefined') return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'm' || e.key === 'M')) {
+        // Don't hijack Ctrl+M when the user is typing in a text field; the
+        // browser already uses it for "add bookmark" / nothing meaningful in
+        // editable contexts, but the principle of least surprise matters.
+        const target = e.target;
+        if (target instanceof window.HTMLElement) {
+          const tag = target.tagName?.toLowerCase();
+          if (tag === 'input' || tag === 'textarea' || target.isContentEditable) {
+            return;
+          }
+        }
+        e.preventDefault();
+        managerFollowup.openPopup();
+        // Focus on the next frame, after Solid has rendered the popup.
+        queueMicrotask(() => managerFollowup.focusTextarea());
+        return;
+      }
+      if (e.key === 'Escape' && managerFollowup.isPopupOpen()) {
+        e.preventDefault();
+        managerFollowup.closePopup();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    onCleanup(() => window.removeEventListener('keydown', onKeyDown));
+  });
+
+  // Focus the manager textarea whenever the popup transitions to open
+  // (covers both the chevron click and the Ctrl+M shortcut).
+  createEffect(() => {
+    if (managerFollowup.isPopupOpen()) {
+      queueMicrotask(() => managerFollowup.focusTextarea());
+    }
+  });
+
   // M5: Token usage accumulation from TurnComplete SSE events.
   // Subscribes to the same session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
@@ -383,25 +470,87 @@ export default function TaskDetailsPage() {
       }
     >
       <div class="min-h-screen bg-surface-page" data-testid="task-details">
-        {/* Task detail header with feedback badge and semantic search */}
+        {/* Task detail header — SessionBreadcrumbs (with live agents row +
+            Manager chevron + popup), feedback badge, semantic search. The
+            breadcrumb is the elastic element: it gets `flex-1 min-w-0` so
+            the task title narrows first when the bar is crowded. */}
         <div class="flex items-center gap-3 px-4 py-2 border-b border-bdr bg-surface-card">
+          <div class="flex-1 min-w-0">
+            <SessionBreadcrumbs
+              workspaceName="workspace"
+              sessionPath={[
+                {
+                  id: taskId() ?? 'task',
+                  name: task()?.prompt?.split(/\r?\n/, 1)[0]?.slice(0, 80) || `Task ${taskId()}`,
+                  isActive: true,
+                },
+              ]}
+              sessions={sessionInfos()}
+              sessionGraph={sessionGraph()}
+              currentSessionId={taskId() ?? ''}
+              onNavigate={id => navigate(`/tasks/${id}`)}
+              onWorkspaceClick={() => navigate('/')}
+              activeAgents={managerFollowup.activeAgents()}
+              focusedAgentId={managerFollowup.focusedAgentId()}
+              isManagerPopupOpen={managerFollowup.isPopupOpen()}
+              onFocusAgent={managerFollowup.setFocusedAgentId}
+              onToggleManagerPopup={managerFollowup.togglePopup}
+              onCloseManagerPopup={managerFollowup.closePopup}
+              renderManagerPopup={() => {
+                const mgr = managerFollowup.managerAgent();
+                if (!mgr) return null;
+                return (
+                  <>
+                    <ManagerPopupHeader
+                      managerAgent={mgr}
+                      onClose={() => managerFollowup.closePopup()}
+                    />
+                    <div class="p-2">
+                      <InstructionsCard
+                        onSubmit={text => {
+                          void managerFollowup.submitManagerInstruction(text);
+                        }}
+                        onStop={() => console.log('[TaskDetails] Stop Manager')}
+                        showModelSelector={true}
+                        selectedModels={[{ model: 'Claude Opus 4.6', count: 1 }]}
+                        onModelsChange={s => console.log('Manager models:', s)}
+                        contextUsagePercent={28}
+                        placeholder="Message the Manager. Supports @file and /workflow autocomplete, drag-drop attachments, model override."
+                        registerPromptTextarea={el => managerFollowup.registerTextarea(el)}
+                        submissionState={
+                          managerFollowup.submissionState() === 'submitting'
+                            ? 'submitting'
+                            : managerFollowup.submissionState() === 'confirmed'
+                              ? 'confirmed'
+                              : 'idle'
+                        }
+                      />
+                      <Show when={managerFollowup.submissionState() === 'error'}>
+                        <div class="mt-1 px-1 text-[10px] text-red-400">
+                          Failed to send: {managerFollowup.lastError()}
+                        </div>
+                      </Show>
+                    </div>
+                  </>
+                );
+              }}
+            />
+          </div>
+
           <Show when={pendingFeedbackCount() > 0}>
             <FeedbackBadge
               pendingCount={pendingFeedbackCount()}
               onClick={() => setShowFeedbackPanel(prev => !prev)}
             />
-            <span class="text-muted text-xs">
+            <span class="text-muted text-xs flex-shrink-0">
               {pendingFeedbackCount()} pending feedback request
               {pendingFeedbackCount() > 1 ? 's' : ''}
             </span>
           </Show>
 
-          {/* Spacer */}
-          <div class="flex-1" />
-
           {/* Semantic index status badge */}
           <Show when={semanticIndexStatus()?.exists}>
-            <span class="text-muted text-xs" data-testid="semantic-index-badge">
+            <span class="text-muted text-xs flex-shrink-0" data-testid="semantic-index-badge">
               {semanticIndexStatus()!.documentCount ?? 0} docs
             </span>
           </Show>
@@ -410,7 +559,7 @@ export default function TaskDetailsPage() {
           <button
             onClick={() => setShowSemanticSearch(prev => !prev)}
             disabled={!workspacePath()}
-            class={`p-1.5 rounded transition-colors duration-200 ${
+            class={`flex-shrink-0 p-1.5 rounded transition-colors duration-200 ${
               workspacePath()
                 ? 'text-secondary hover:text-brand hover:bg-surface-hover cursor-pointer'
                 : 'text-muted cursor-not-allowed'
