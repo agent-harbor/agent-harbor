@@ -23,7 +23,11 @@ pub struct MemoryPolicy {
 impl Default for MemoryPolicy {
     fn default() -> Self {
         Self {
-            max_bytes_in_memory: Some(1024 * 1024 * 1024), // 1GB
+            // 64 GiB. The in-memory backstore only grows lazily on writes,
+            // so a generous ceiling lets self-hosting workloads (e.g. a full
+            // agent-harbor cargo build) finish without ENOSPC, while modest
+            // workloads still pay only for what they actually use.
+            max_bytes_in_memory: Some(64 * 1024 * 1024 * 1024),
             spill_directory: None,
         }
     }
