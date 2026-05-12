@@ -1,0 +1,130 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Verification tests for Complete REST API M0 harness foundation.
+
+use std::path::PathBuf;
+use unified_e2e::complete_rest::{CompleteRestHarness, verify_coverage_matrix};
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn repo_root() -> PathBuf {
+    manifest_dir()
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("unified-e2e crate is under tests/unified-e2e")
+        .to_path_buf()
+}
+
+fn fixture_dir() -> PathBuf {
+    manifest_dir().join("fixtures/seeded-workspace")
+}
+
+fn foundation_scenario() -> PathBuf {
+    manifest_dir().join("scenarios/complete-rest-harness-foundation.yaml")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_complete_rest_harness_loads_scenario() {
+    let harness = CompleteRestHarness::new(fixture_dir());
+    let run = harness
+        .run_file(&foundation_scenario())
+        .await
+        .expect("focused Complete REST scenario should pass");
+
+    assert_eq!(run.scenario_name, "complete-rest-harness-foundation");
+    assert!(
+        run.evidence_dir.join("complete-rest-scenario.yaml").exists(),
+        "evidence should include source scenario at {}",
+        run.evidence_dir.display()
+    );
+    assert!(
+        run.evidence_dir.join("requests.jsonl").exists(),
+        "evidence should include request log"
+    );
+}
+
+#[test]
+fn verify_complete_rest_coverage_matrix() {
+    let root = repo_root();
+    verify_coverage_matrix(
+        &root.join("tests/unified-e2e/complete-rest-coverage.yaml"),
+        &root.join("crates/ah-rest-server/src/server.rs"),
+    )
+    .expect("coverage matrix must cover every implemented REST endpoint");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_complete_rest_harness_captures_evidence_bundle() {
+    let failing = r#"
+name: complete-rest-intentional-failure
+seedFiles:
+  - path: evidence/seed.txt
+    content: "evidence seed"
+llmScenario:
+  name: complete-rest-intentional-failure-llm
+  timeline: []
+restActions:
+  - name: healthz
+    method: GET
+    path: /api/v1/healthz
+    expectStatus: 200
+sseAssertions: []
+filesystemAssertions:
+  - name: intentionally-missing-file
+    path: evidence/missing.txt
+    exists: true
+webuiAssertions: []
+"#;
+
+    let harness = CompleteRestHarness::new(fixture_dir());
+    let err = harness
+        .run_yaml(failing)
+        .await
+        .expect_err("scenario should fail at filesystem assertion");
+
+    assert!(
+        err.message().contains("intentionally-missing-file"),
+        "failure should identify the compact failing assertion: {}",
+        err
+    );
+
+    let evidence_dir = err.evidence_dir().expect("failure should include evidence dir");
+    assert!(
+        evidence_dir.exists(),
+        "evidence dir should exist: {}",
+        evidence_dir.display()
+    );
+
+    for file in [
+        "complete-rest-scenario.yaml",
+        "scenario.yaml",
+        "requests.jsonl",
+        "sse-excerpts.jsonl",
+        "workspace-before.tar.gz",
+        "workspace-after.tar.gz",
+        "workspace-listing.txt",
+        "SUMMARY.md",
+        "proxy.log",
+    ] {
+        assert!(
+            evidence_dir.join(file).exists(),
+            "evidence file missing: {} in {}",
+            file,
+            evidence_dir.display()
+        );
+    }
+
+    let request_log =
+        std::fs::read_to_string(evidence_dir.join("requests.jsonl")).expect("read request log");
+    assert!(
+        request_log.contains("requestId"),
+        "request log should include request IDs"
+    );
+    assert!(
+        request_log.len() < 16 * 1024,
+        "request evidence should stay compact for console-friendly failure triage"
+    );
+}

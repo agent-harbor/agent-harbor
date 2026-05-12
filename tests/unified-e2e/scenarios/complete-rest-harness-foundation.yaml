@@ -1,0 +1,29 @@
+# Copyright 2025 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+name: complete-rest-harness-foundation
+
+seedFiles:
+  - path: docs/complete-rest-seed.txt
+    content: |
+      Seed file written by the Complete REST focused harness.
+
+llmScenario:
+  name: complete-rest-foundation-llm
+  timeline: []
+
+restActions:
+  - name: healthz
+    method: GET
+    path: /api/v1/healthz
+    expectStatus: 200
+    expectBodyContains: status
+
+filesystemAssertions:
+  - name: seed-file-present
+    path: docs/complete-rest-seed.txt
+    exists: true
+    contains: Complete REST focused harness
+
+sseAssertions: []
+webuiAssertions: []

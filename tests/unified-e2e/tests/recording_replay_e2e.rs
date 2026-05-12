@@ -382,6 +382,8 @@ async fn test_recording_replay_pipeline() {
     // Use a simple recursive copy + git init (same as UltimateTestOrchestrator).
     copy_dir_recursive(&fixture_path, &workspace_dir).expect("Failed to copy workspace fixture");
     init_git_repo(&workspace_dir).expect("Failed to init git repo");
+    setup_local_follower_workspaces(workspace_temp.path(), &workspace_dir)
+        .expect("Failed to configure local follower workspaces");
 
     info!(
         "Phase 1: server={}, proxy={}, workspace={}, recordings={}",
@@ -1072,6 +1074,8 @@ async fn test_extended_pipeline_recording() {
     let workspace_dir = temp_dir.path().join("workspace");
     copy_dir_recursive(&fixture_path, &workspace_dir).expect("copy fixture");
     init_git_repo(&workspace_dir).expect("init git");
+    setup_local_follower_workspaces(temp_dir.path(), &workspace_dir)
+        .expect("configure local follower workspaces");
 
     let dump_dir = PathBuf::from(format!(
         "dumps/{}_extended_pipeline",
@@ -1377,5 +1381,73 @@ fn init_git_repo(dir: &Path) -> Result<()> {
         String::from_utf8_lossy(&git_commit.stderr)
     );
 
+    Ok(())
+}
+
+fn setup_local_follower_workspaces(temp_root: &Path, workspace_dir: &Path) -> Result<()> {
+    let follower_names = ["executor-1", "executor-2", "executor-3"];
+    let mut follower_dirs = Vec::new();
+    for name in follower_names {
+        let dir = temp_root.join(name);
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("Failed to create follower workspace {name}"))?;
+        follower_dirs.push((name, dir));
+    }
+
+    let agents_dir = workspace_dir.join(".agents");
+    std::fs::create_dir_all(&agents_dir)?;
+    let mut config_toml = String::from(
+        "[fleetctl]\ndefault-fleet = \"default\"\nmock-exec = false\nnon-interactive = true\n\n\
+         [[fleet-followers]]\nfleet = \"default\"\n\n",
+    );
+    for (name, dir) in &follower_dirs {
+        config_toml.push_str(&format!(
+            "  [[fleet-followers.followers]]\n  name = \"{}\"\n  os = \"linux\"\n  workspace-dir = \"{}\"\n\n",
+            name,
+            dir.display()
+        ));
+    }
+    std::fs::write(agents_dir.join("config.toml"), config_toml)?;
+
+    let username = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "root".to_string());
+    let mut mutagen_yml = String::from("sync:\n");
+    for (name, dir) in &follower_dirs {
+        mutagen_yml.push_str(&format!(
+            "  {}:\n    alpha: \".\"\n    beta: \"{}@localhost:{}\"\n    mode: \"one-way-replica\"\n    ignore:\n      paths:\n        - \".git/\"\n        - \".agents/\"\n        - \"__pycache__/\"\n        - \".pytest_cache/\"\n\n",
+            name,
+            username,
+            dir.display()
+        ));
+    }
+    std::fs::write(workspace_dir.join("mutagen.yml"), mutagen_yml)?;
+
+    symlink_workspace_to_followers(workspace_dir, &follower_dirs)
+}
+
+fn symlink_workspace_to_followers(
+    workspace_dir: &Path,
+    follower_dirs: &[(&str, PathBuf)],
+) -> Result<()> {
+    for (_name, dir) in follower_dirs {
+        if dir.exists() {
+            std::fs::remove_dir_all(dir)
+                .with_context(|| format!("Failed to remove follower dir {}", dir.display()))?;
+        }
+
+        #[cfg(unix)]
+        let symlink_result = std::os::unix::fs::symlink(workspace_dir, dir);
+        #[cfg(windows)]
+        let symlink_result = std::os::windows::fs::symlink_dir(workspace_dir, dir);
+
+        symlink_result.with_context(|| {
+            format!(
+                "Failed to symlink {} to {}",
+                dir.display(),
+                workspace_dir.display()
+            )
+        })?;
+    }
     Ok(())
 }

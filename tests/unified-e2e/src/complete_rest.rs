@@ -1,0 +1,696 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Focused Complete REST API E2E harness.
+//!
+//! Complete REST scenarios are small YAML files layered on top of the existing
+//! unified-e2e process orchestrator. The only mocked production boundary is the
+//! LLM API Proxy scenario; REST handlers, contract types, storage, SSE streams,
+//! and workspace files are exercised through the real in-process server.
+
+use crate::process_orchestrator::UltimateTestOrchestrator;
+use ah_scenario_format::Scenario;
+use anyhow::{Context, Result, bail};
+use reqwest::Method;
+use serde::Deserialize;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+use tempfile::TempDir;
+
+const DEFAULT_LLM_SCENARIO: &str = r#"name: complete-rest-noop-llm
+timeline: []
+"#;
+
+/// Result of a successful focused Complete REST run.
+#[derive(Debug, Clone)]
+pub struct CompleteRestRun {
+    pub scenario_name: String,
+    pub evidence_dir: PathBuf,
+}
+
+/// Execution failure with a pointer to the evidence bundle.
+#[derive(Debug)]
+pub struct CompleteRestRunError {
+    message: String,
+    evidence_dir: Option<PathBuf>,
+}
+
+impl CompleteRestRunError {
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    pub fn evidence_dir(&self) -> Option<&Path> {
+        self.evidence_dir.as_deref()
+    }
+}
+
+impl fmt::Display for CompleteRestRunError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.evidence_dir {
+            Some(dir) => write!(f, "{}; evidence bundle: {}", self.message, dir.display()),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for CompleteRestRunError {}
+
+impl From<anyhow::Error> for CompleteRestRunError {
+    fn from(value: anyhow::Error) -> Self {
+        Self {
+            message: value.to_string(),
+            evidence_dir: None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CompleteRestScenario {
+    name: String,
+    #[serde(default)]
+    seed_files: Vec<SeedFile>,
+    #[serde(default)]
+    llm_scenario: Option<serde_yaml::Value>,
+    #[serde(default)]
+    rest_actions: Vec<RestAction>,
+    #[serde(default)]
+    sse_assertions: Vec<SseAssertion>,
+    #[serde(default)]
+    filesystem_assertions: Vec<FilesystemAssertion>,
+    #[serde(default)]
+    webui_assertions: Vec<WebUiAssertion>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SeedFile {
+    path: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RestAction {
+    name: String,
+    method: String,
+    path: String,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+    expect_status: u16,
+    #[serde(default)]
+    expect_body_contains: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SseAssertion {
+    name: String,
+    path: String,
+    #[serde(default = "default_sse_timeout_ms")]
+    timeout_ms: u64,
+    contains: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilesystemAssertion {
+    name: String,
+    path: String,
+    #[serde(default)]
+    exists: Option<bool>,
+    #[serde(default)]
+    contains: Option<String>,
+    #[serde(default)]
+    equals: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WebUiAssertion {
+    name: String,
+    #[serde(default)]
+    enabled: bool,
+}
+
+fn default_sse_timeout_ms() -> u64 {
+    1_000
+}
+
+/// Focused scenario harness for Complete REST API milestones.
+pub struct CompleteRestHarness {
+    base_workspace_fixture: PathBuf,
+}
+
+impl CompleteRestHarness {
+    pub fn new(base_workspace_fixture: impl Into<PathBuf>) -> Self {
+        Self {
+            base_workspace_fixture: base_workspace_fixture.into(),
+        }
+    }
+
+    pub async fn run_file(
+        &self,
+        scenario_path: &Path,
+    ) -> std::result::Result<CompleteRestRun, CompleteRestRunError> {
+        let raw = std::fs::read_to_string(scenario_path)
+            .with_context(|| format!("failed to read scenario {}", scenario_path.display()))?;
+        self.run_yaml(&raw).await
+    }
+
+    pub async fn run_yaml(
+        &self,
+        raw: &str,
+    ) -> std::result::Result<CompleteRestRun, CompleteRestRunError> {
+        let scenario: CompleteRestScenario =
+            serde_yaml::from_str(raw).context("complete-rest scenario did not match contract")?;
+
+        let generated = TempDir::new().context("failed to create complete-rest tempdir")?;
+        let fixture_dir = generated.path().join("workspace-fixture");
+        copy_dir_recursive(&self.base_workspace_fixture, &fixture_dir).with_context(|| {
+            format!(
+                "failed to copy base fixture {}",
+                self.base_workspace_fixture.display()
+            )
+        })?;
+        apply_seed_files(&fixture_dir, &scenario.seed_files)?;
+
+        let proxy_scenario_path = generated.path().join("llm-scenario.yaml");
+        let proxy_yaml = render_llm_scenario(&scenario)?;
+        serde_yaml::from_str::<Scenario>(&proxy_yaml)
+            .context("llmScenario is not a valid scenario-format document")?;
+        std::fs::write(&proxy_scenario_path, proxy_yaml)
+            .context("failed to write generated LLM scenario")?;
+
+        let mut orch = UltimateTestOrchestrator::start(&proxy_scenario_path, &fixture_dir)
+            .await
+            .map_err(CompleteRestRunError::from)?;
+
+        let result = run_with_orchestrator(&mut orch, &scenario, raw).await;
+        let evidence_dir = orch.dump_dir.clone();
+        orch.cleanup().await;
+
+        match result {
+            Ok(()) => Ok(CompleteRestRun {
+                scenario_name: scenario.name,
+                evidence_dir,
+            }),
+            Err(err) => Err(CompleteRestRunError {
+                message: err.to_string(),
+                evidence_dir: Some(evidence_dir),
+            }),
+        }
+    }
+}
+
+async fn run_with_orchestrator(
+    orch: &mut UltimateTestOrchestrator,
+    scenario: &CompleteRestScenario,
+    raw_scenario: &str,
+) -> Result<()> {
+    std::fs::write(
+        orch.dump_dir.join("complete-rest-scenario.yaml"),
+        raw_scenario,
+    )
+    .context("failed to write complete REST scenario evidence")?;
+    std::fs::write(orch.dump_dir.join("sse-excerpts.jsonl"), "")
+        .context("failed to initialize SSE evidence")?;
+
+    orch.snapshot_workspace("workspace-before");
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("failed to build HTTP client")?;
+
+    let run_result = async {
+        for action in &scenario.rest_actions {
+            run_rest_action(orch, &http, action).await?;
+        }
+        for assertion in &scenario.sse_assertions {
+            run_sse_assertion(orch, &http, assertion).await?;
+        }
+        for assertion in &scenario.filesystem_assertions {
+            run_filesystem_assertion(&orch.workspace_dir, assertion)?;
+        }
+        for assertion in &scenario.webui_assertions {
+            if assertion.enabled {
+                bail!(
+                    "WebUI assertion '{}' is enabled, but the Complete REST M0 harness only records the optional contract field",
+                    assertion.name
+                );
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    orch.snapshot_workspace("workspace-after");
+    orch.dump_workspace_listing();
+
+    let summary = match &run_result {
+        Ok(()) => format!(
+            "# Complete REST E2E Evidence\n\nScenario: {}\nStatus: passed\n",
+            scenario.name
+        ),
+        Err(err) => format!(
+            "# Complete REST E2E Evidence\n\nScenario: {}\nStatus: failed\nFailure: {}\n",
+            scenario.name, err
+        ),
+    };
+    orch.write_summary(&summary);
+
+    run_result
+}
+
+async fn run_rest_action(
+    orch: &UltimateTestOrchestrator,
+    http: &reqwest::Client,
+    action: &RestAction,
+) -> Result<()> {
+    let method: Method = action
+        .method
+        .parse()
+        .with_context(|| format!("invalid REST method for action '{}'", action.name))?;
+    let request_id = format!("complete-rest-{}", uuid::Uuid::new_v4().as_simple());
+    let url = format!(
+        "{}{}",
+        orch.server_url(),
+        substitute_vars(&action.path, orch)
+    );
+
+    let mut request = http.request(method.clone(), &url).header("x-ah-e2e-request-id", &request_id);
+    if let Some(body) = &action.body {
+        request = request.json(&substitute_json_vars(body, orch));
+    }
+
+    let response = request
+        .send()
+        .await
+        .with_context(|| format!("REST action '{}' request failed", action.name))?;
+    let status = response.status();
+    let body = response.text().await.unwrap_or_default();
+
+    append_jsonl(
+        &orch.dump_dir.join("requests.jsonl"),
+        &json!({
+            "action": action.name,
+            "requestId": request_id,
+            "method": method.as_str(),
+            "path": action.path,
+            "status": status.as_u16(),
+            "bodyExcerpt": excerpt(&body),
+        }),
+    )?;
+
+    if status.as_u16() != action.expect_status {
+        bail!(
+            "REST action '{}' expected status {}, got {}",
+            action.name,
+            action.expect_status,
+            status.as_u16()
+        );
+    }
+
+    if let Some(expected) = &action.expect_body_contains {
+        if !body.contains(expected) {
+            bail!(
+                "REST action '{}' response body did not contain {:?}",
+                action.name,
+                expected
+            );
+        }
+    }
+
+    Ok(())
+}
+
+async fn run_sse_assertion(
+    orch: &UltimateTestOrchestrator,
+    http: &reqwest::Client,
+    assertion: &SseAssertion,
+) -> Result<()> {
+    let url = format!(
+        "{}{}",
+        orch.server_url(),
+        substitute_vars(&assertion.path, orch)
+    );
+    let mut response = http
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("SSE assertion '{}' request failed", assertion.name))?;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(assertion.timeout_ms);
+    let mut body = String::new();
+
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(100), response.chunk()).await {
+            Ok(Ok(Some(chunk))) => body.push_str(&String::from_utf8_lossy(&chunk)),
+            Ok(Ok(None)) => break,
+            _ => {}
+        }
+        if body.contains(&assertion.contains) {
+            break;
+        }
+    }
+
+    append_jsonl(
+        &orch.dump_dir.join("sse-excerpts.jsonl"),
+        &json!({
+            "assertion": assertion.name,
+            "path": assertion.path,
+            "bodyExcerpt": excerpt(&body),
+        }),
+    )?;
+
+    if !body.contains(&assertion.contains) {
+        bail!(
+            "SSE assertion '{}' did not observe {:?}",
+            assertion.name,
+            assertion.contains
+        );
+    }
+
+    Ok(())
+}
+
+fn run_filesystem_assertion(workspace_dir: &Path, assertion: &FilesystemAssertion) -> Result<()> {
+    let full_path = safe_workspace_path(workspace_dir, &assertion.path)?;
+    if let Some(expected_exists) = assertion.exists {
+        if full_path.exists() != expected_exists {
+            bail!(
+                "filesystem assertion '{}' expected exists={} for {}",
+                assertion.name,
+                expected_exists,
+                assertion.path
+            );
+        }
+    }
+
+    if assertion.contains.is_some() || assertion.equals.is_some() {
+        let content = std::fs::read_to_string(&full_path)
+            .with_context(|| format!("failed to read asserted file {}", assertion.path))?;
+        if let Some(expected) = &assertion.contains {
+            if !content.contains(expected) {
+                bail!(
+                    "filesystem assertion '{}' expected {} to contain {:?}",
+                    assertion.name,
+                    assertion.path,
+                    expected
+                );
+            }
+        }
+        if let Some(expected) = &assertion.equals {
+            if content != *expected {
+                bail!(
+                    "filesystem assertion '{}' expected exact content for {}",
+                    assertion.name,
+                    assertion.path
+                );
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn render_llm_scenario(scenario: &CompleteRestScenario) -> Result<String> {
+    match &scenario.llm_scenario {
+        Some(value) => serde_yaml::to_string(value).context("failed to serialize llmScenario"),
+        None => Ok(DEFAULT_LLM_SCENARIO.to_string()),
+    }
+}
+
+fn apply_seed_files(root: &Path, files: &[SeedFile]) -> Result<()> {
+    for file in files {
+        let path = safe_workspace_path(root, &file.path)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create seed parent for {}", file.path))?;
+        }
+        std::fs::write(&path, &file.content)
+            .with_context(|| format!("failed to write seed file {}", file.path))?;
+    }
+    Ok(())
+}
+
+fn safe_workspace_path(root: &Path, rel_path: &str) -> Result<PathBuf> {
+    let path = Path::new(rel_path);
+    anyhow::ensure!(
+        !path.is_absolute(),
+        "workspace-relative path must not be absolute: {}",
+        rel_path
+    );
+    for component in path.components() {
+        match component {
+            Component::Normal(_) => {}
+            _ => bail!("unsafe workspace-relative path: {}", rel_path),
+        }
+    }
+    Ok(root.join(path))
+}
+
+fn substitute_vars(input: &str, orch: &UltimateTestOrchestrator) -> String {
+    input
+        .replace("{{serverUrl}}", &orch.server_url())
+        .replace("{{workspacePath}}", &orch.workspace_dir.to_string_lossy())
+}
+
+fn substitute_json_vars(
+    value: &serde_json::Value,
+    orch: &UltimateTestOrchestrator,
+) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(substitute_vars(s, orch)),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.iter().map(|v| substitute_json_vars(v, orch)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), substitute_json_vars(value, orch)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn excerpt(body: &str) -> String {
+    const LIMIT: usize = 4096;
+    body.chars().take(LIMIT).collect()
+}
+
+fn append_jsonl(path: &Path, value: &serde_json::Value) -> Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    use std::io::Write;
+    writeln!(file, "{}", serde_json::to_string(value)?)
+        .with_context(|| format!("failed to append {}", path.display()))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)
+        .with_context(|| format!("failed to create directory {}", dst.display()))?;
+    for entry in std::fs::read_dir(src)
+        .with_context(|| format!("failed to read directory {}", src.display()))?
+    {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path).with_context(|| {
+                format!(
+                    "failed to copy {} to {}",
+                    src_path.display(),
+                    dst_path.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CoverageMatrix {
+    version: u32,
+    endpoints: Vec<CoverageEndpoint>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CoverageEndpoint {
+    endpoint: String,
+    scenarios: Vec<String>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq, Ord, PartialOrd)]
+struct Endpoint {
+    method: String,
+    path: String,
+}
+
+impl Endpoint {
+    fn parse(input: &str) -> Result<Self> {
+        let mut parts = input.split_whitespace();
+        let method = parts.next().context("endpoint is missing method")?;
+        let path = parts.next().context("endpoint is missing path")?;
+        if parts.next().is_some() {
+            bail!("endpoint has extra fields: {}", input);
+        }
+        Ok(Self {
+            method: method.to_ascii_uppercase(),
+            path: normalize_path(path),
+        })
+    }
+}
+
+/// Verify the Complete REST coverage matrix against the implemented router.
+pub fn verify_coverage_matrix(matrix_path: &Path, server_rs_path: &Path) -> Result<()> {
+    let matrix_yaml = std::fs::read_to_string(matrix_path)
+        .with_context(|| format!("failed to read matrix {}", matrix_path.display()))?;
+    let matrix: CoverageMatrix =
+        serde_yaml::from_str(&matrix_yaml).context("coverage matrix YAML is invalid")?;
+    anyhow::ensure!(
+        matrix.version == 1,
+        "unsupported coverage matrix version {}",
+        matrix.version
+    );
+
+    let implemented = implemented_endpoints_from_server_rs(server_rs_path)?;
+    let mut mapped = BTreeMap::new();
+    let mut errors = Vec::new();
+
+    for entry in matrix.endpoints {
+        if entry.scenarios.is_empty() {
+            errors.push(format!("{} has no scenarios", entry.endpoint));
+        }
+        let endpoint = Endpoint::parse(&entry.endpoint)
+            .with_context(|| format!("invalid matrix endpoint {}", entry.endpoint))?;
+        if mapped.insert(endpoint.clone(), entry.scenarios).is_some() {
+            errors.push(format!("duplicate matrix endpoint {}", entry.endpoint));
+        }
+        if !implemented.contains(&endpoint) {
+            errors.push(format!(
+                "matrix references endpoint not registered by REST server: {} {}",
+                endpoint.method, endpoint.path
+            ));
+        }
+    }
+
+    for endpoint in &implemented {
+        if !mapped.contains_key(endpoint) {
+            errors.push(format!(
+                "implemented endpoint missing from Complete REST coverage matrix: {} {}",
+                endpoint.method, endpoint.path
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        bail!("{}", errors.join("\n"));
+    }
+
+    Ok(())
+}
+
+fn implemented_endpoints_from_server_rs(path: &Path) -> Result<BTreeSet<Endpoint>> {
+    let content = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {}", path.display()))?;
+    let lines: Vec<&str> = content.lines().collect();
+    let mut prefix: Option<&str> = None;
+    let mut endpoints = BTreeSet::new();
+
+    for (idx, line) in lines.iter().enumerate() {
+        if line.contains("let api_routes") {
+            prefix = Some("/api/v1");
+        } else if line.contains("let onboard_routes") {
+            prefix = Some("/api");
+        } else if line.contains("let openapi_routes") {
+            prefix = None;
+        }
+
+        if !line.contains(".route(") {
+            continue;
+        }
+        let Some(prefix) = prefix else {
+            continue;
+        };
+
+        let snippet = lines[idx..std::cmp::min(idx + 8, lines.len())].join("\n");
+        let Some(route_path) = extract_route_path(&snippet) else {
+            continue;
+        };
+        let Some(method) = extract_route_method(&snippet) else {
+            continue;
+        };
+        endpoints.insert(Endpoint {
+            method: method.to_string(),
+            path: normalize_path(&format!("{prefix}{route_path}")),
+        });
+    }
+
+    anyhow::ensure!(
+        !endpoints.is_empty(),
+        "no REST endpoints parsed from {}",
+        path.display()
+    );
+    Ok(endpoints)
+}
+
+fn extract_route_path(snippet: &str) -> Option<String> {
+    let marker = ".route(";
+    let start = snippet.find(marker)? + marker.len();
+    let rest = &snippet[start..];
+    let first_quote = rest.find('"')? + 1;
+    let rest = &rest[first_quote..];
+    let second_quote = rest.find('"')?;
+    Some(rest[..second_quote].to_string())
+}
+
+fn extract_route_method(snippet: &str) -> Option<&'static str> {
+    [
+        ("get(", "GET"),
+        ("post(", "POST"),
+        ("put(", "PUT"),
+        ("patch(", "PATCH"),
+        ("delete(", "DELETE"),
+    ]
+    .into_iter()
+    .filter_map(|(needle, method)| snippet.find(needle).map(|idx| (idx, method)))
+    .min_by_key(|(idx, _)| *idx)
+    .map(|(_, method)| method)
+}
+
+fn normalize_path(path: &str) -> String {
+    let path = path.split('?').next().unwrap_or(path).trim_end_matches('/');
+    let mut normalized = String::new();
+    for segment in path.split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        normalized.push('/');
+        if segment.starts_with(':')
+            || segment.starts_with('*')
+            || (segment.starts_with('{') && segment.ends_with('}'))
+        {
+            normalized.push_str("{param}");
+        } else {
+            normalized.push_str(segment);
+        }
+    }
+    if normalized.is_empty() {
+        "/".to_string()
+    } else {
+        normalized
+    }
+}

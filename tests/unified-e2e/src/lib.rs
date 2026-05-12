@@ -7,6 +7,7 @@
 //! communication channels, and multi-role LLM scenarios.
 
 pub mod channel_harness;
+pub mod complete_rest;
 pub mod evidence;
 pub mod orchestrator;
 pub mod presence_tracker;

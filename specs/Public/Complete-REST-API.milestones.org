@@ -91,31 +91,31 @@ Verification standard for this plan:
 
 ** M0: Unified-E2E harness foundation for REST scenarios
    :PROPERTIES:
-   :status: planned
+   :status: complete
    :depends_on:
    :END:
 
 *** Deliverables
-- [ ] Refactor the current =tests/unified-e2e= orchestrator into a reusable
+- [X] Refactor the current =tests/unified-e2e= orchestrator into a reusable
   harness so each REST milestone can add one focused scenario YAML without
   duplicating server, LLM mock, executor, workspace seed, or assertion setup.
-- [ ] Define the scenario file contract for =complete-rest-*.yaml=: seed
+- [X] Define the scenario file contract for =complete-rest-*.yaml=: seed
   files, scripted LLM responses, orchestrator-side REST actions, SSE
   assertions, filesystem assertions, and optional WebUI assertions.
-- [ ] Add a coverage matrix under =tests/unified-e2e= mapping REST endpoints
+- [X] Add a coverage matrix under =tests/unified-e2e= mapping REST endpoints
   in API.md to scenario names.
-- [ ] Add or update a =just= target for the reusable REST E2E suite.
+- [X] Add or update a =just= target for the reusable REST E2E suite.
 
 *** Verification
 - test_name: e2e_complete_rest_harness_loads_scenario
   description: Loads a focused complete-rest scenario, starts the real server and LlmMockServer, and executes a no-op REST assertion.
-  status: pending
+  status: passed
 - test_name: verify_complete_rest_coverage_matrix
   description: Fails when an implemented REST endpoint has no scenario mapping or when a scenario references a missing endpoint.
-  status: pending
+  status: passed
 - test_name: e2e_complete_rest_harness_captures_evidence_bundle
   description: Runs a deliberately failing focused scenario and verifies the harness writes a unique evidence directory with logs, request ids, SSE excerpts, and workspace snapshots while console output stays compact.
-  status: pending
+  status: passed
 
 *** Implementation Details
 The existing unified E2E design describes one large scenario. This milestone

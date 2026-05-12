@@ -5587,6 +5587,10 @@ computer-use-linux-substrate:
 test-unified-e2e *args:
     AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e {{args}}
 
+# Run the Complete REST focused E2E harness suite
+test-complete-rest-e2e *args:
+    AH_UNIFIED_E2E=1 scripts/run-test-suite.sh cargo nextest run -p unified-e2e --test complete_rest_harness {{args}}
+
 # Make sure the persistent AgentFS-FUSE test mount the bench harness
 # expects (`~/.cache/agent-harbor/fuse_mount`) is mounted via the daemon.
 # The bench's `_find_fuse_mount` falls back to that path when the daemon's

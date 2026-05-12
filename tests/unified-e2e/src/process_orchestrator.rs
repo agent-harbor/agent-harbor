@@ -628,8 +628,12 @@ fn create_dump_dir() -> Result<PathBuf> {
     let epoch = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let dir = PathBuf::from(parent).join(format!("{}_unified_e2e", epoch));
+        .as_millis();
+    let dir = PathBuf::from(parent).join(format!(
+        "{}_{}_unified_e2e",
+        epoch,
+        uuid::Uuid::new_v4().as_simple()
+    ));
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create dump directory: {}", dir.display()))?;
     Ok(dir)
