@@ -2452,6 +2452,9 @@ impl fuser::Filesystem for AgentFsFuse {
                 Ok(attr) => match self.ensure_inode_for_path(&client_pid, &full_path, path) {
                     Ok(ino) => {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
+                        // Clear any negative-dentry caching from earlier
+                        // failed LOOKUPs of this name — see notes in `create`.
+                        self.invalidate_entry(parent, name.as_bytes());
                         reply.entry(&self.entry_ttl, &fuse_attr, 0);
                         debug!(
                             target: "agentfs::fuse",
@@ -3025,6 +3028,17 @@ impl fuser::Filesystem for AgentFsFuse {
                         let fuse_attr = self.attr_to_fuse(&attr, ino);
                         self.track_handle(ino, handle_id.0, &client_pid);
                         self.bump_lookup(ino, 1);
+                        // Invalidate any cached *negative* dentry for this
+                        // name in `parent`.  Without this, a prior failed
+                        // LOOKUP (often done by other tools probing for the
+                        // file before it existed) keeps the kernel
+                        // returning ENOENT for up to `negative_ttl_ms` even
+                        // though we just created the entry — observed as
+                        // `E0463: can't find crate for X` during parallel
+                        // `cargo build` where one rustc creates an rmeta
+                        // and a sibling rustc had previously stat'd the
+                        // not-yet-existing path.
+                        self.invalidate_entry(parent, name.as_bytes());
                         reply.created(
                             &self.entry_ttl,
                             &fuse_attr,
@@ -3119,6 +3133,9 @@ impl fuser::Filesystem for AgentFsFuse {
                         }
                     };
                     let fuse_attr = self.attr_to_fuse(&attr, ino);
+                    // Clear any negative-dentry cache for this name — see
+                    // notes in `create`.
+                    self.invalidate_entry(parent, name.as_bytes());
                     reply.entry(&self.entry_ttl, &fuse_attr, 0);
                     self.bump_lookup(ino, 1);
                 }
@@ -3387,6 +3404,9 @@ impl fuser::Filesystem for AgentFsFuse {
                     match ino_result {
                         Ok(ino) => {
                             let fuse_attr = self.attr_to_fuse(&attr, ino);
+                            // Negative-dentry invalidate for symlink — see
+                            // notes in `create`.
+                            self.invalidate_entry(parent, name.as_bytes());
                             reply.entry(&self.entry_ttl, &fuse_attr, 0);
                             self.bump_lookup(ino, 1);
                         }
@@ -3484,6 +3504,9 @@ impl fuser::Filesystem for AgentFsFuse {
                     // compatibility: see macFUSE issues #409 and #466.
                     self.record_hardlink_path(new_path.clone(), ino);
                     let fuse_attr = self.attr_to_fuse(&attr, ino);
+                    // Negative-dentry invalidate for the new hardlink path
+                    // — see notes in `create`.
+                    self.invalidate_entry(newparent, newname.as_bytes());
                     reply.entry(&self.entry_ttl, &fuse_attr, 0);
                     self.bump_lookup(ino, 1);
                 }
