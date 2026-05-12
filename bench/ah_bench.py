@@ -231,7 +231,9 @@ def find_binary(name: str, override: str | None = None) -> Path | None:
 
 
 _CARGO_PACKAGES = {"ah": "ah-cli", "llm-api-proxy": "llm-api-proxy"}
-_CARGO_FEATURES: dict[str, list[str]] = {"ah": ["agentfs"]}
+# The `agentfs` feature was removed (eee917fea) — AgentFS support is now
+# unconditional, so no extra cargo features are required to enable it.
+_CARGO_FEATURES: dict[str, list[str]] = {}
 
 
 _SKIP_REBUILD = False
