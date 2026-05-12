@@ -37,6 +37,12 @@ agent-harbor/
 │  ├─ fskit/                     # FSKit extension integration tests (shell-based, macOS)
 │  ├─ fleet-connectivity-harness-local/ # M3 local-process harness crate (test-only)
 │  ├─ fleet-container-harness/          # M4 container harness tests (incus/docker) built atop ah-container-runtime
+│  ├─ unified-e2e/                      # Unified E2E test exercising the full production pipeline with only the LLM mocked
+│  ├─ ide-e2e/                          # Scenario-driven editor E2E tests (LlmMockServer is the only mock)
+│  │  ├─ harness/                       # Rust crate: ScenarioHarness + EditorHost trait + shared page objects
+│  │  ├─ emacs/                         # Rust crate: EmacsHost adapter + scenario tests (consumes harness)
+│  │  ├─ vim/                           # Rust crate: NeovimHost + Vim9Host adapters + scenario tests (consumes harness)
+│  │  └─ scenarios/                     # Cross-language scenario YAML files consumed by ide-e2e and by ide-plugins/vscode/test/wdio/
 │  └─ tools/                     # Testing and debugging utilities
 │     ├─ inspect_ahr.rs          # Tool for inspecting .ahr recording files
 │     └─ mock-agent-acp/         # ACP mock-agent scenarios + runner script for stdio client checks
@@ -95,7 +101,34 @@ agent-harbor/
 │  ├─ app/                     # Main SolidStart WebUI
 │  ├─ mock-server/             # Mock REST API server for development/testing
 │  ├─ e2e-tests/               # Playwright E2E test suite
-│  └─ shared/                  # Shared utilities and types between WebUI components
+│  └─ shared/                  # Shared frontend package — TypeScript ViewModels, services, components, and types consumed by the WebUI app, the Electron app's bundled WebUI, and the IDE plugins under ide-plugins/. Published as the yarn workspace package @agent-harbor/webui-shared.
+├─ ide-plugins/                # Editor / IDE extensions surfacing agent-harbor inside the user's editor
+│  ├─ shared/                  # Tooling shared across IDE plugins (codegen, viewmodel sidecar)
+│  │  ├─ codegen/              # TypeScript schema → Elisp cl-defstruct / Lua tables generator
+│  │  └─ viewmodel-sidecar/    # Node/Bun runtime hosting editor-specific TS ViewModels for Emacs/Vim
+│  ├─ vscode/                  # VS Code / Cursor / Windsurf / VSCodium extension (TypeScript)
+│  │  ├─ package.json          # Extension manifest + dependencies
+│  │  ├─ vite.config.extension.ts  # Vite config for the extension-host bundle (node20, cjs)
+│  │  ├─ vite.config.webview.ts    # Vite config for the webview bundle (browser, esm, SolidJS)
+│  │  ├─ src/
+│  │  │  ├─ extension.ts       # Extension host entry; activation; daemon discovery
+│  │  │  ├─ webview/           # SolidJS app rendered into the sidebar webview (imports @agent-harbor/webui-shared)
+│  │  │  ├─ viewmodel/         # VS Code-specific ViewModels (e.g. WorkspaceFoldersVM, SidebarSurfaceVM)
+│  │  │  ├─ daemon-client.ts   # REST + SSE bridges proxied through the extension host
+│  │  │  └─ ...
+│  │  └─ test/wdio/            # WDIO + wdio-vscode-service test suite (page objects, specs)
+│  ├─ emacs/                   # GNU Emacs 29+ package
+│  │  ├─ agent-harbor.el       # Entry point + autoloads
+│  │  ├─ agent-harbor-*.el     # Module files (daemon, rest, sse, sidebar, timeline, …)
+│  │  ├─ viewmodel-src/        # TypeScript source for Emacs-specific ViewModels (vitest-tested)
+│  │  └─ src-generated/        # cl-defstructs emitted by ide-plugins/shared/codegen
+│  └─ vim/                     # Neovim 0.10+ (primary) and Vim 9 (best-effort) plugin
+│     ├─ lua/agent-harbor/     # Lua module tree
+│     ├─ plugin/agent-harbor.lua  # Commands + default keymaps
+│     ├─ ftplugin/             # agent-harbor / agent-harbor-reply filetypes
+│     ├─ autoload/agent_harbor.vim # Vim 9 shim (reduced feature set)
+│     ├─ viewmodel-src/        # TypeScript source for Vim-specific ViewModels (vitest-tested)
+│     └─ lua-generated/        # Lua tables emitted by ide-plugins/shared/codegen
 ├─ bins/                       # Packaging assets/manifests per final binary
 │  ├─ ah/                      # CLI packaging, completions, manpages
 │  ├─ agentfs-fuse/            # FUSE host packaging (Linux/macOS dev)
@@ -241,7 +274,8 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 - Sandbox (Local profile): `sandbox-core`, `sandbox-fs`, `sandbox-seccomp`, `sandbox-cgroups`, `sandbox-net`, `sandbox-proto`, `sbx-helper`.
 - Command Trace (R9): `ah-command-trace-shim`, `ah-command-trace-proto`, `ah-command-trace-server`, `ah-command-trace-e2e-tests`.
 - Search & Knowledge: `semantic-search` (project-agnostic hybrid BM25+vector search), `ah-doc-index` (AH-specific spec/doc indexing, cross-reference graph). Agent Memory is a module in `ah-core`.
-- Audio: `ah-audio` (transcription, domain error correction, TTS, VAD — shared across TUI, WebUI, Electron, and communication channels).
+- Audio: `ah-audio` (transcription, domain error correction, TTS, VAD — shared across TUI, WebUI, Electron, IDE plugins, and communication channels).
+- IDE-plugin testing (Rust, test-only, under `tests/ide-e2e/`): `harness` (ScenarioHarness wrapping daemon + LlmMockServer + executors; `EditorHost` trait; shared vt100 page objects for the agent-harbor sidebar that's rendered byte-identical in Emacs and Vim), `emacs` (consumes harness; `EmacsHost` adapter), `vim` (consumes harness; `NeovimHost` + `Vim9Host` adapters).
 
 ### Electron GUI structure
 
@@ -261,7 +295,25 @@ The `apps/macos/AgentHarbor/` directory contains a separate **native macOS host 
 - `webui/app/` — Main SolidJS application with server-side rendering support through SolidStart
 - `webui/mock-server/` — Legacy TypeScript mock REST API server (deprecated in favor of Rust mock_server binary)
 - `webui/e2e-tests/` — Playwright E2E test suite with pre-scripted scenarios controlling both mock server and UI interactions
-- `webui/shared/` — Shared TypeScript utilities, API client code, and type definitions used across WebUI components
+- `webui/shared/` — Shared frontend package — ViewModels, services, components, and types. Published as the yarn workspace `@agent-harbor/webui-shared` and consumed by:
+  - `webui/app/` — the SolidStart WebUI (original consumer)
+  - `electron-app/` — transitively, via the bundled WebUI server (`resources/webui/`)
+  - `ide-plugins/vscode/` — the VS Code extension's webview imports SolidJS components and ViewModels directly
+  - `ide-plugins/emacs/viewmodel-src/` and `ide-plugins/vim/viewmodel-src/` — depend on the shared package's ViewModel interfaces and reusable test fixtures; their editor-specific ViewModels are TypeScript that is then codegen'd to Elisp / Lua for the editor runtime
+
+  Refactoring history: this directory originally hosted only WebUI-internal helpers; with the introduction of editor extensions it became the canonical home for the cross-frontend ViewModel layer.
+
+### IDE plugins structure
+
+The `ide-plugins/` top-level directory holds editor extensions that surface agent-harbor inside the user's editor. See `specs/Public/Editor-Support/` for the per-editor PRDs and the shared overview.
+
+- `ide-plugins/shared/codegen/` — TypeScript schemas in `webui/shared/` plus editor-specific ViewModels under `ide-plugins/{emacs,vim}/viewmodel-src/` are compiled by this tool into Elisp `cl-defstruct`s and Lua tables, which land in each plugin's `src-generated/` / `lua-generated/` directory.
+- `ide-plugins/shared/viewmodel-sidecar/` — Node/Bun runtime that hosts editor-specific ViewModel _behaviour_ (not just schemas) for Emacs and Vim, exposed over JSON-RPC. Vim/Emacs runtime calls into it for non-hot-path logic; hand-ported equivalents validate against the TS reference for hot paths.
+- `ide-plugins/vscode/` — VS Code (and Cursor / Windsurf / VSCodium) extension. TypeScript; depends on `@agent-harbor/webui-shared` for ViewModels, services, and SolidJS components rendered into the sidebar webview. Tested with [WDIO](https://webdriver.io/) + `wdio-vscode-service` because that is the only test platform that can step into VS Code's deeply nested webview iframes.
+- `ide-plugins/emacs/` — GNU Emacs 29+ package (`agent-harbor.el`). Elisp; consumes generated `cl-defstruct`s and the viewmodel sidecar.
+- `ide-plugins/vim/` — Neovim 0.10+ plugin with a Vim 9 fallback shim. Lua + Vimscript; consumes generated Lua tables and the viewmodel sidecar.
+
+Tests live separately under `tests/ide-e2e/` (Rust crates that drive the editors externally via PTY for terminal editors and via the daemon harness for all three). The bulk of test logic is _scenario-driven_ — `LlmMockServer` plus a YAML scenario file is the only mocked component; the rest of the system (`ah webui` daemon, loop driver, AgentFS branches, fleet executors, communication channels) runs end-to-end exactly as in production. This mirrors the pattern established by `tests/unified-e2e/`.
 
 ### Multiplexer crates structure
 

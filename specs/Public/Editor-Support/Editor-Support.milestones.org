@@ -1,0 +1,2033 @@
+#+TITLE: Editor Support Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: Start M0 (webui/shared extraction) and in parallel start M34 (Linux retarget probe) — the probe binary characterizes retarget behaviour before any editor commits to Model B's design
+  :last_updated: 2026-05-12
+  :current_milestone: M0
+  :executive_summary: VS Code / Emacs / Vim extensions surfacing the agent-harbor sidebar, with cross-machine branch sharing; live-retarget (Model B) is prototyped early with controlled probe binaries that characterize OS behaviour before editor integration; every milestone is a scenario-driven E2E test where only the LLM is mocked
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Ship VS Code, Emacs, and Vim/Neovim extensions that surface agent activity, task management, and workspace coupling at parity with the WebUI Task Details page; support cross-machine branch sharing via content-addressed identifiers; deliver all of this with a scenario-driven E2E test suite in which the LLM server is the only mocked component (mirroring tests/unified-e2e/Unified-E2E-Test-Design.md)
+  :related_specs: [[file:Editor-Support.md][Editor-Support.md]], [[file:VS-Code-Extension-PRD.md][VS-Code-Extension-PRD.md]], [[file:Emacs-Extension-PRD.md][Emacs-Extension-PRD.md]], [[file:Vim-Extension-PRD.md][Vim-Extension-PRD.md]], [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]], [[file:../WebUI-PRD.md][WebUI-PRD.md]], [[file:../Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../AgentFS/Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:../AgentFS/AgentFS-FsKit-Adapter.md][AgentFS-FsKit-Adapter.md]], [[file:../Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../Sandboxing/Local-Sandboxing-on-macOS.md][Local-Sandboxing-on-macOS.md]], [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../ah-agent-record.md][ah-agent-record.md]], [[file:../Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]], [[file:../Scenario-Format.md][Scenario-Format.md]], [[file:../REST-Service/API.md][REST-Service/API.md]], [[file:../Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../../../tests/unified-e2e/Unified-E2E-Test-Design.md][tests/unified-e2e/Unified-E2E-Test-Design.md]], [[file:../Milestones-Files.md][Milestones-Files.md]]
+  :END:
+
+  This file plans the implementation of the three editor extensions plus the
+  cross-machine branch-sharing primitives that make the editor sidebars work
+  uniformly on a single machine and across machines.
+
+  *Testing posture.* Every milestone is verified by an automated test. Following
+  the model in =tests/unified-e2e/Unified-E2E-Test-Design.md=, the *only mocked
+  component is the LLM server* (=LlmMockServer= loaded with a scenario YAML).
+  Every other piece of the system — the =ah webui= daemon, the loop driver, the
+  ACP agents, fleet executors, the semantic index, AgentFS branches, the sandbox
+  launcher, communication channels, the editor processes themselves — runs in
+  the same code paths as production. Scenario YAML files in
+  =tests/ide-e2e/scenarios/= are shared across all three editor test suites.
+
+  *Dependency graph (high level).* M0–M3 are foundation; every editor depends on
+  them. *Live-retarget prototyping (M34/M35/M36) runs in parallel with the
+  editor MVPs from day one* — these milestones are the highest-uncertainty work
+  in the plan, and their results (observed FD survival, watcher behavior, cache
+  invalidation semantics) directly inform the per-editor Model B integration
+  milestones (M37/M38). They are deliberately frontloaded so the editor MVPs
+  can be designed against empirically-characterized OS primitives rather than
+  spec-derived guesses. Cross-machine sharing (M28–M33, M39–M40) is an
+  independent long-running track. The three editor MVPs (M4–M8 VS Code,
+  M9–M12 Emacs, M13–M16 Vim) develop in parallel once foundation lands.
+
+  #+begin_example
+  Foundation (M0-M3)
+        │
+        ├──── (PARALLEL TRACK, START EARLY) Live-retarget prototypes
+        │       ├──── Linux open_tree+move_mount + probe binary (M34)
+        │       ├──── Windows ProcessDeviceMap + probe binary (M35)
+        │       ├──── macOS FSKit current-branch + probe binary (M36)
+        │       └──── Per-editor Model B integration (M37-M38)
+        │       FEEDBACK: the probe binaries' characterization reports feed
+        │                back into editor PRDs and constrain Model B's design
+        │
+        ├──── VS Code MVP (M4-M8) ──── Model C/SCM/URI (M21-M24) ──── Model D + chat sessions (M25,M26)
+        │
+        ├──── Emacs MVP (M9-M12) ──── Magit integration (M19) ────┐
+        │                                                          ├── Multiplexer "new instance" (M18)
+        ├──── Vim MVP (M13-M16) ──── git bridges (M20) ──────────┘
+        │
+        ├──── Voice input (M27) — all three editors
+        │
+        ├──── Cross-machine sharing
+        │       ├──── CAS blob store + identifiers (M28)
+        │       ├──── REST blob/manifest endpoints + lazy fetch (M29-M30)
+        │       ├──── Editor URL handling (M31)
+        │       ├──── AHR slim mode (M32) + full mode (M33)
+        │       └──── Rendezvous + capability tokens (M39-M40)
+        │
+        ├──── Vim 9 fallback (M41)
+        │
+        └──── Publishing & polish (M42-M48)
+  #+end_example
+
+** Test naming and verification conventions
+
+   - =scenario_*= — Rust scenario tests for Emacs/Vim, consumed by
+     =tests/ide-e2e/{emacs,vim}/tests/scenario_*.rs=.
+   - =e2e_vscode_*= — WDIO scenario tests for VS Code, consumed by
+     =ide-plugins/vscode/test/wdio/specs/scenarios/*.e2e.ts=.
+   - =test_= — Rust unit tests in the relevant crate.
+   - =vitest_= — TypeScript Vitest unit tests in
+     =webui/shared/viewmodel*/*.test.ts= or per-extension test directories.
+   - =just= — Justfile target name (e.g., =just ide-test-emacs-ui=).
+
+   Each test entry references a single scenario YAML when possible, so that
+   scenarios are reusable across editors and adding a scenario benefits every
+   consumer simultaneously.
+
+** Technology Choices
+
+*** Shared package + codegen
+
+    | Component                 | Technology                          | Rationale                                              |
+    |---------------------------+-------------------------------------+--------------------------------------------------------|
+    | Shared ViewModels         | TypeScript + SolidJS signals        | Same stack as WebUI; lift into webui/shared/           |
+    | Vitest                    | Vitest 1.x                          | Already used by WebUI; no new dep                      |
+    | TS → Lua codegen          | Custom (small, schema-only)         | Generates =vim.tbl_deep_extend=-friendly tables        |
+    | TS → Elisp codegen        | Custom (small, schema-only)         | Generates =cl-defstruct= forms                         |
+    | Behaviour sidecar         | Node 20 (or Bun) JSON-RPC server    | Vim/Emacs runtimes call it for non-hot-path logic      |
+
+*** VS Code
+
+    | Component                 | Technology                          | Rationale                                              |
+    |---------------------------+-------------------------------------+--------------------------------------------------------|
+    | Extension build           | Vite library mode + esbuild         | Matches WebUI build; fast HMR                          |
+    | Webview UI                | SolidJS shared with WebUI           | Single source of truth for components and ViewModels   |
+    | Test runner               | WDIO + wdio-vscode-service          | Drives nested webview iframes via switchToFrame chain  |
+    | Test framework            | Mocha (WDIO default)                | Standard; matches CodeTracer extension pattern         |
+
+*** Emacs and Vim
+
+    | Component                 | Technology                          | Rationale                                              |
+    |---------------------------+-------------------------------------+--------------------------------------------------------|
+    | REST client (Emacs)       | plz.el (curl backend)               | Battle-tested; JSON support; no url.el quirks         |
+    | REST client (Vim/Neovim)  | vim.system / plenary.curl           | Native vim.system on 0.10+; plenary fallback           |
+    | SSE                       | curl --no-buffer subprocess + filter| Same as plz.el approach; uniform cross-OS              |
+    | UI primitives (Emacs)     | magit-section                       | Existing primitive for foldable hierarchical UIs       |
+    | UI primitives (Neovim)    | extmark + nvim_set_decoration_provider | Native; no third-party dep                          |
+    | UI primitives (Vim 9)     | text properties + popup_create      | Best-effort fallback                                   |
+
+*** Testing infrastructure
+
+    | Component                 | Technology                          | Rationale                                              |
+    |---------------------------+-------------------------------------+--------------------------------------------------------|
+    | TUI test runner           | crates/tui-testing (existing)       | Already used for agent-harbor TUI                      |
+    | Scenario runtime          | LlmMockServer + scenario YAML       | Same pattern as tests/unified-e2e                      |
+    | Shared page objects       | tests/ide-e2e/harness               | Vim and Emacs render to byte-identical vt100 grids     |
+    | Vitest                    | Already in project                  | ViewModel unit tests                                   |
+    | WDIO                      | webdriver.io 9.x                    | Only platform that can switchToFrame into webviews     |
+    | insta                     | Already in project                  | vt100 screen golden snapshots                          |
+
+*** AgentFS extensions
+
+    | Component                 | Technology                          | Rationale                                              |
+    |---------------------------+-------------------------------------+--------------------------------------------------------|
+    | CAS blob hash             | BLAKE3                              | Faster than SHA-256, built-in chunk-tree mode          |
+    | Chunked-blob threshold    | 1 MiB                               | Reasonable for partial fetch + dedup                   |
+    | Manifest serialization    | JSON (Cap'n Proto later)            | Phase 1 simplicity; binary later if size demands       |
+    | Sync transport            | HTTP/1.1 over existing daemon       | Reuse ah webui's REST surface; no new transport        |
+    | Linux retarget primitive  | open_tree(2) + move_mount(2)        | Modern API; no namespace-attach gymnastics             |
+    | Windows retarget primitive| NtSetInformationProcess(ProcessDeviceMap) | Per-process; matches Windows Server silos pattern |
+    | macOS retarget primitive  | FSKit "current branch" XPC + chroot-at-wrapper | No live in-process remap available           |
+
+* Milestones
+
+** M0: Extract =webui/shared/= package — ViewModels, services, pure components
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Move SolidJS ViewModels, service interfaces, pure presentation components, and
+   the REST/SSE client wrappers out of =webui/app/= into a new =webui/shared/=
+   workspace package. Per the updated [[file:../Repository-Layout.md][Repository-Layout]],
+   =webui/shared/= is the *cross-frontend* package consumed by =webui/app/=,
+   =electron-app/= (transitively via the bundled WebUI), and the new
+   =ide-plugins/{vscode,emacs,vim}/= top-level. This is the prerequisite for
+   every editor extension because the bespoke webview (VS Code) and the
+   ViewModel-codegen sources (Emacs/Vim) all consume it.
+
+*** Goal
+
+    - One =@agent-harbor/webui-shared= package, declared in the yarn-workspace
+      root.
+    - WebUI app, Electron bundled WebUI, and IDE plugins all consume the shared
+      package; nothing of the old code remains duplicated.
+    - Test coverage of the shared ViewModels is unchanged (no regressions in the
+      WebUI's existing Vitest suite).
+
+*** Deliverables
+    - [ ] Create =webui/shared/= with =package.json=, =tsconfig.base.json=, build
+      configured to emit ESM + types.
+    - [ ] Move =webui/app/src/viewmodel/= → =webui/shared/src/viewmodel/=.
+    - [ ] Move =webui/app/src/services/{api-client,sse-manager,clock,storage}.ts=
+      into =webui/shared/src/services/= with the storage and clock as injectable
+      interfaces (the SolidJS app provides browser implementations; extensions
+      provide their own).
+    - [ ] Move pure-Solid components in =webui/app/src/components/task-details/=
+      and =task-feed/= into =webui/shared/src/components/=. Keep any
+      SolidStart-coupled components in =webui/app/=.
+    - [ ] Update WebUI app imports to consume the shared package.
+    - [ ] Re-run the WebUI's full Vitest + Playwright suite — no regressions.
+
+*** Verification
+    - test_name: vitest_shared_package_builds
+      description: =yarn workspace @agent-harbor/webui-shared build= succeeds and emits ESM + .d.ts
+      status: pending
+    - test_name: just webui-test
+      description: Existing WebUI Vitest + Playwright suite passes against the refactored layout
+      status: pending
+    - test_name: vitest_no_circular_imports
+      description: madge --circular over webui/shared/src/ returns no cycles
+      status: pending
+
+** M1: Shared test crate =tests/ide-e2e/harness/= scaffold
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Create the Rust crate that hosts shared page objects and the =EditorHost=
+   trait for Vim/Emacs test suites, plus the =ScenarioHarness= used by all
+   three editor test suites (Rust for Vim/Emacs; a TS wrapper for the WDIO
+   suite consumes the same harness as a subprocess).
+
+*** Goal
+
+    - =tests/ide-e2e/harness/= compiles and exposes the =EditorHost=
+      trait, the =ScenarioHarness=, and a skeleton page-object module.
+    - A trivial echo-style test passes that exercises =ScenarioHarness= startup
+      and teardown with no real editor attached.
+
+*** Deliverables
+    - [ ] =tests/ide-e2e/harness/Cargo.toml=
+    - [ ] =src/host/editor_host.rs= — =EditorHost= trait with =keys=, =execute=,
+      =eval<T>=, =screen=, =normalized_screen=.
+    - [ ] =src/harness/scenario_harness.rs= — spawns =ah webui=, =LlmMockServer=,
+      optional fleet executors; reads scenario YAML; posts kick-off prompt;
+      tears everything down on drop.
+    - [ ] =src/page_objects/mod.rs= — empty module stubs for =SidePanel=,
+      =HeaderRow=, =ActiveTasksSection=, =FocusedTaskHeader=, =ActivityTimeline=,
+      =ActivityCard=, =TaskEntryView=, =ReplyOverlay=, =Notifications=.
+    - [ ] =src/lib.rs= re-exports plus a =#[scenario_test]= attribute macro
+      that wraps =#[tokio::test]= with harness lifecycle.
+    - [ ] Add to workspace =Cargo.toml=.
+
+*** Verification
+    - test_name: test_scenario_harness_lifecycle
+      description: Spawn ScenarioHarness with an empty scenario YAML; verify daemon is reachable on the announced port and LlmMockServer responds to /health
+      status: pending
+    - test_name: test_editor_host_trait_compiles
+      description: A no-op MockEditorHost implementation compiles and exposes the full trait surface
+      status: pending
+
+** M2: Initial scenario YAML library — kick-off scenarios
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+   Author the first set of scenario YAML files used by the editor test suites.
+   These extend the role-tagged scenario format already used by the Unified E2E
+   test and live at =tests/ide-e2e/scenarios/=. They are *cross-language* —
+   the same files drive the Rust harness for Vim/Emacs and the TS wrapper for
+   the WDIO suite.
+
+*** Goal
+
+    - Eight initial scenarios written, lint-clean against
+      =tests/unified-e2e/scenarios/=' linter, and each scenario is loadable into
+      =LlmMockServer= producing the expected role-tagged response stream.
+
+*** Deliverables
+    - [ ] =tests/ide-e2e/scenarios/single-task-impl-then-review.yaml= — full
+      Manager → Implementer → Coordinator → Reviewer → Supervisor pipeline for
+      a one-milestone task, no feedback, no fleet.
+    - [ ] =tests/ide-e2e/scenarios/feedback-request-immediate-response.yaml= —
+      adds a supervisor feedback request the test responds to immediately.
+    - [ ] =tests/ide-e2e/scenarios/feedback-request-delayed-response.yaml= —
+      supervisor feedback request the test stalls before answering.
+    - [ ] =tests/ide-e2e/scenarios/presence-change-mid-task.yaml= — user's
+      active channel switches Slack → Telegram mid-task.
+    - [ ] =tests/ide-e2e/scenarios/two-milestone-with-fleet.yaml= — two
+      milestones, three enrolled executors, fleet commands dispatched.
+    - [ ] =tests/ide-e2e/scenarios/branch-switch-with-change-manifest.yaml= —
+      two parallel tasks with overlapping file edits; the user switches focus.
+    - [ ] =tests/ide-e2e/scenarios/cross-task-preview.yaml= — user previews a
+      file on a non-focused task via the agentfs: scheme.
+    - [ ] =tests/ide-e2e/scenarios/remote-branch-import.yaml= — opens a
+      foreign =agent-harbor://fs/branch/<bid>?host=...= URL.
+    - [ ] =tests/ide-e2e/scenarios/README.md= — index of scenarios with a
+      one-line description and the editor surfaces each exercises.
+
+*** Verification
+    - test_name: test_scenario_yaml_lint_all
+      description: Every scenario YAML in tests/ide-e2e/scenarios/ passes the existing scenario linter (specs/Public/Scenario-Format.md rules)
+      status: pending
+    - test_name: test_scenario_loads_in_llm_mock_server
+      description: For each scenario YAML, LlmMockServer loads it and serves the first expected response with the correct role tag
+      status: pending
+
+** M3: REST API extensions — change-manifest endpoints
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Add the REST endpoints the editor extensions consume for the editor-level
+   coordination flows described across the PRDs. Crucially the
+   =sandbox-retarget= endpoint computes and returns the branch-diff manifest —
+   the canonical signal the editors use to drive surgical refresh on task
+   switch, replacing OS-level FS notifications which are inadequate across the
+   swap (per the per-OS feasibility analysis).
+
+*** Goal
+
+    - =ah webui= serves the new endpoints with documented response shapes.
+    - The manifest's =changes[]= array matches the shape every editor's
+      =RetargetVM= consumes (=added=, =modified=, =deleted=, =tree-replaced=).
+
+*** Deliverables
+    - [ ] =POST /api/v1/sessions/<task-id>/sandbox-retarget= — request:
+      ={ editor_pid, current_branch_id }=; response: the change manifest plus
+      bookkeeping (=from_branch=, =to_branch=, =retargeted=).
+    - [ ] =POST /api/v1/sessions/<task-id>/sandbox-diff= (=?from=<id>&to=<id>=) —
+      returns the same manifest without performing a retarget; used by Model C.
+    - [ ] =GET /api/v1/branches/<bid>/files/<path>= — serves a single file's
+      bytes from a local branch; used by Model C's =agentfs:= provider for
+      same-machine cross-task preview.
+    - [ ] =POST /api/v1/sessions/<task-id>/stash= — stores a buffer's dirty
+      contents under =.ah/stash/<task-id>/<basename>= keyed by =editor_pid=;
+      used by Model B's graceful-refresh stash mode.
+    - [ ] OpenAPI spec entries + integration into =specs/Public/REST-Service/API.md=.
+
+*** Verification
+    - test_name: e2e_rest_sandbox_diff_two_branches
+      file: tests/ide-e2e/rest_api.rs
+      description: ScenarioHarness spawns two branches with overlapping edits; sandbox-diff returns a manifest with the expected added/modified/deleted entries
+      status: pending
+    - test_name: e2e_rest_branches_files_serves_content
+      file: tests/ide-e2e/rest_api.rs
+      description: GET /branches/<bid>/files/<path> serves byte-identical content to what's on disk for an existing branch
+      status: pending
+    - test_name: e2e_rest_stash_round_trip
+      file: tests/ide-e2e/rest_api.rs
+      description: POST stash followed by GET retrieves identical bytes; PID-keyed isolation prevents cross-editor leakage
+      status: pending
+
+** M4: VS Code extension scaffold + daemon discovery + status bar
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Bootstrap the VS Code extension under =ide-plugins/vscode/= with the
+   extension-host build, the webview boundary, daemon PID-file discovery, and
+   a status-bar indicator. No sidebar UI yet — this milestone proves end-to-end
+   wiring with the smallest possible footprint.
+
+*** Goal
+
+    - Installing the resulting =.vsix= in a fresh VS Code Insiders adds a
+      status-bar item that reads =AH ● connected= when the daemon is running
+      and =AH ✗ disconnected= otherwise.
+
+*** Deliverables
+    - [ ] =ide-plugins/vscode/package.json= — engines, activation events,
+      contribution points (status bar item, one command).
+    - [ ] =ide-plugins/vscode/vite.config.extension.ts= and
+      =vite.config.webview.ts= (the webview build is unused this milestone but
+      scaffolded for M5).
+    - [ ] =src/extension.ts= — activation, daemon discovery via PID file,
+      health probe loop, status bar item.
+    - [ ] =src/daemon-client.ts= — REST + SSE wrappers around
+      =@agent-harbor/rest-client= / =@agent-harbor/sse-client=.
+    - [ ] Auto-launch fallback: when daemon absent and
+      =agentHarbor.autoStartDaemon= is true, spawn =ah webui --background= and
+      wait for the PID file.
+    - [ ] Justfile target =just ide-build-vscode-vsix=.
+
+*** Verification
+    - test_name: e2e_vscode_activation_smoke
+      file: ide-plugins/vscode/test/wdio/specs/smoke/activation.e2e.ts
+      description: Install .vsix into a clean VS Code Insiders; verify extension activates and the status-bar item appears with the correct text after the harness starts the daemon
+      status: pending
+    - test_name: e2e_vscode_daemon_auto_start
+      file: ide-plugins/vscode/test/wdio/specs/smoke/daemon-discovery.e2e.ts
+      description: With no daemon running, activation triggers auto-launch; status bar reports connected within 5 seconds
+      status: pending
+
+** M5: VS Code sidebar webview + Active Tasks accordion + Activity Timeline (read-only)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M2 M4
+   :END:
+
+   Build the sidebar webview hosting a SolidJS app that consumes
+   =@agent-harbor/webui-shared= ViewModels. The webview is read-only this
+   milestone: it shows the New Task button (disabled), the Active Tasks
+   accordion, and the focused-task activity timeline.
+
+*** Goal
+
+    - Opening the agent-harbor sidebar against a daemon serving the
+      =single-task-impl-then-review.yaml= scenario shows one task with a live
+      activity timeline streaming the scenario's role-tagged events.
+
+*** Deliverables
+    - [ ] =ide-plugins/vscode/src/webview/= — SolidJS app shell, consuming
+      =@agent-harbor/webui-shared= for ViewModels and components.
+    - [ ] =src/webview-host.ts= — registers a WebviewView in a dedicated Activity
+      Bar container; =retainContextWhenHidden: true=; CSP set with per-load nonce.
+    - [ ] =src/webview/api-bridge.ts= — implements =ApiClient= and =SseManager=
+      shared interfaces by proxying through =postMessage= to the extension host.
+    - [ ] Sidebar layout: header (New Task button — disabled), Active Tasks
+      accordion, focused-task header (title + agent count), activity timeline.
+    - [ ] Theming via VS Code CSS variables.
+
+*** Verification
+    - test_name: e2e_vscode_sidebar_renders_single_task
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
+      description: With the single-task scenario loaded, the sidebar shows one task in the accordion and the timeline streams ≥4 cards (thought/read/ran/edited) within 15 s
+      status: pending
+    - test_name: e2e_vscode_webview_retains_context_when_hidden
+      file: ide-plugins/vscode/test/wdio/specs/ui/webview-retention.e2e.ts
+      description: Switch away from the sidebar and back; timeline scroll position and focused task survive
+      status: pending
+    - test_name: vitest_active_tasks_accordion_vm
+      file: webui/shared/src/viewmodel/active-tasks-accordion-vm.test.ts
+      description: Given a stream of session events, the VM exposes the expected ordered list (blocked > running > queued > completed) and accurate counts
+      status: pending
+
+** M6: VS Code task entry inline panel + new-task flow
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Implement the New Task button: clicking it swaps the sidebar to the inline
+   task-entry panel, the user submits the form, and a new task appears in the
+   accordion.
+
+*** Goal
+
+    - Submitting the entry form posts to =/api/v1/tasks=; the scenario harness
+      starts producing activity for the new task; the timeline begins streaming.
+
+*** Deliverables
+    - [ ] =DraftTaskEntry= component lifted from =webui/app/= to
+      =webui/shared/= (or imported, if already shared in M0).
+    - [ ] Sidebar state machine: =timeline | task-entry | reply-active=, with
+      "back" affordance from task entry.
+    - [ ] Workspace auto-detection: defaults the repository field to the result
+      of =git rev-parse --show-toplevel= of the current VS Code workspace folder.
+    - [ ] Submit posts =POST /api/v1/tasks=; on success, switch back to timeline
+      with the new task focused.
+
+*** Verification
+    - test_name: e2e_vscode_new_task_flow
+      file: ide-plugins/vscode/test/wdio/specs/ui/new-task.e2e.ts
+      description: Click New Task → fill prompt → submit → new task appears in accordion within 5 s; first card streams within 10 s
+      status: pending
+    - test_name: vitest_draft_card_vm_submission
+      file: webui/shared/src/viewmodel/draft-card-vm.test.ts
+      description: Given valid form fields, submission produces the expected REST payload; invalid fields disable the submit button
+      status: pending
+
+** M7: VS Code reply input + feedback-request flow
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Implement the reply input pinned to the bottom of the sidebar, plus the
+   special UX for the "input required" state where a task is waiting on the
+   user.
+
+*** Goal
+
+    - The =feedback-request-immediate-response= scenario completes end-to-end:
+      the supervisor issues a feedback request, the sidebar prominently shows
+      the question, the user types a response and submits, and the supervisor
+      advances.
+
+*** Deliverables
+    - [ ] =ReplyInput= component with single-line + multi-line modes.
+    - [ ] Feedback-request rendering: pulsing border on the task row, banner
+      above the reply input with the question text, =Approve= / =Reject= quick
+      buttons for confirmation-type requests.
+    - [ ] =POST /api/v1/tasks/<id>/feedback/<fid>/respond= on submit.
+
+*** Verification
+    - test_name: e2e_vscode_feedback_immediate_response
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-immediate-response.e2e.ts
+      description: Drives the scenario; sidebar surfaces feedback request, test types response, supervisor advances to completion
+      status: pending
+    - test_name: e2e_vscode_feedback_delayed_response
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-delayed-response.e2e.ts
+      description: Same as above but with a 5 s response delay; verify the pending-state visuals persist and the loop driver waits
+      status: pending
+    - test_name: vitest_reply_input_vm
+      file: webui/shared/src/viewmodel/reply-input-vm.test.ts
+      description: VM correctly maps task state to reply enabled/disabled/feedback-required
+      status: pending
+
+** M8: VS Code Model A — Window-per-task workflow + cross-window focus broker
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Implement the default workspace-coupling model: each task is a separate VS
+   Code window rooted at the task's AgentFS branch path. The sidebar in every
+   window shows the same task list (sourced from the same daemon); clicking
+   "focus" on a task either focuses the existing window or opens a new one.
+
+*** Goal
+
+    - Clicking a task row in any window: if a window already roots at that
+      task's branch, focuses it; otherwise opens a new window rooted at the
+      branch path.
+
+*** Deliverables
+    - [ ] =vscode.commands.executeCommand('vscode.openFolder', branchUri,
+      { forceNewWindow: true })= when no existing window matches.
+    - [ ] Cross-window focus broker via the daemon: a window registers its
+      rooted branch path on activation; the daemon's =/api/v1/editor/windows=
+      endpoint lists registered windows; any window can request another to
+      focus via =POST /api/v1/editor/windows/<id>/focus= which the target
+      window's extension receives over SSE and acts on
+      (=workbench.action.focusWindow= or equivalent).
+    - [ ] Row action: =Open in new window= always available regardless of
+      workspace mode.
+
+*** Verification
+    - test_name: e2e_vscode_model_a_focus_existing_window
+      file: ide-plugins/vscode/test/wdio/specs/workspace/window-per-task.e2e.ts
+      description: Open window A (rooted at task-A); open window B (rooted at task-B); from window B's sidebar click task-A → window A becomes focused (assertable via WDIO's multi-window support)
+      status: pending
+    - test_name: e2e_vscode_model_a_open_new_window
+      file: ide-plugins/vscode/test/wdio/specs/workspace/window-per-task.e2e.ts
+      description: From a single-window session, click task-B in the sidebar → a second VS Code window opens rooted at task-B's branch
+      status: pending
+
+** M9: Emacs package scaffold — daemon discovery, REST, SSE, statusline indicator
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Bootstrap =agent-harbor.el= with PID-file discovery, =plz.el=-based REST
+   client, a curl-subprocess SSE client, the cl-defstruct models for Task /
+   Session / Activity, and a header-line indicator. No sidebar UI yet.
+
+*** Goal
+
+    - =M-x agent-harbor-daemon-status= reports correctly. =M-x agent-harbor= is
+      defined but currently shows a placeholder buffer.
+
+*** Deliverables
+    - [ ] =agent-harbor.el=, =agent-harbor-daemon.el=, =agent-harbor-rest.el=,
+      =agent-harbor-sse.el=, =agent-harbor-events.el=, =agent-harbor-models.el=,
+      =agent-harbor-faces.el=.
+    - [ ] cl-defstructs generated by the M0 codegen from the shared TS schemas.
+    - [ ] =plz.el=-based REST client with retry / backoff.
+    - [ ] curl-subprocess SSE client with process filter, reconnect backoff,
+      cleanup on buffer-kill.
+    - [ ] PID-file discovery + auto-launch via =start-process=.
+
+*** Verification
+    - test_name: scenario_emacs_daemon_smoke
+      file: tests/ide-e2e/emacs/tests/smoke.rs
+      description: ScenarioHarness with an empty scenario; Emacs's header-line indicator transitions to "AH ● connected" within 5 s
+      status: pending
+    - test_name: test_emacs_rest_client_round_trip
+      file: tests/ide-e2e/emacs/tests/smoke.rs
+      description: Drive Emacs to call agent-harbor-rest-list-tasks; verify the returned list matches the daemon's actual task list
+      status: pending
+
+** M10: Emacs side window + Active Tasks accordion (read-only)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9
+   :END:
+
+   Implement the dedicated side window, the magit-section-based Active Tasks
+   accordion, the focused-task header, and the activity timeline (read-only).
+
+*** Goal
+
+    - =M-x agent-harbor= against the =single-task-impl-then-review.yaml= scenario
+      shows a side window with the task in the accordion and a streaming
+      timeline.
+
+*** Deliverables
+    - [ ] =agent-harbor-sidebar.el= — side window via =display-buffer-in-side-window=.
+    - [ ] =agent-harbor-timeline.el= — activity card rendering using
+      magit-section, with theme-mapped faces and keyboard navigation (=n=/=p=,
+      =TAB= to expand, =f= to toggle auto-follow).
+    - [ ] Filter / drop-down dual mode for the collapsed accordion header.
+
+*** Verification
+    - test_name: scenario_emacs_renders_single_task
+      file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
+      description: Drives single-task-impl-then-review.yaml; SidePanel page object reports task count 1 and timeline contains ≥4 cards within 15 s
+      status: pending
+    - test_name: scenario_emacs_accordion_collapsed_dropdown
+      file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
+      description: With accordion collapsed, RET on header opens a completing-read of tasks; selecting one focuses it in the timeline
+      status: pending
+
+** M11: Emacs task entry buffer + reply input + feedback flow
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10
+   :END:
+
+   Implement the field-navigation task-entry buffer (Magit-transient-style)
+   and the reply overlay; verify the immediate and delayed feedback scenarios
+   end-to-end.
+
+*** Goal
+
+    - Both feedback scenarios complete in Emacs.
+
+*** Deliverables
+    - [ ] =agent-harbor-task-entry.el= — Magit-style field-navigation buffer.
+    - [ ] =agent-harbor-reply.el= — overlay-based reply input at the bottom of
+      the side window plus multi-line =*Agent Harbor Reply*= popup.
+    - [ ] Feedback-request visual treatment (pulsing border via overlay
+      properties, banner text, quick-action buttons).
+
+*** Verification
+    - test_name: scenario_emacs_feedback_immediate
+      file: tests/ide-e2e/emacs/tests/scenario_feedback_immediate.rs
+      description: Drives feedback-request-immediate-response.yaml; Emacs reply input submits, supervisor advances
+      status: pending
+    - test_name: scenario_emacs_feedback_delayed
+      file: tests/ide-e2e/emacs/tests/scenario_feedback_delayed.rs
+      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist; late response delivered correctly
+      status: pending
+    - test_name: scenario_emacs_new_task_flow
+      file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
+      description: C-c h n opens task entry; submit triggers POST /tasks; new task appears in accordion
+      status: pending
+
+** M12: Emacs workspace re-rooting + change-manifest consumer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M10
+   :END:
+
+   Implement =agent-harbor-workspace-reroot=: consume the change manifest from
+   =sandbox-diff=, handle modified buffers per policy, refresh clean buffers
+   surgically per the manifest entries, cycle =file-notify= watches, refresh
+   Magit/vc state.
+
+*** Goal
+
+    - =branch-switch-with-change-manifest.yaml= passes in Emacs.
+
+*** Deliverables
+    - [ ] =agent-harbor-workspace.el= — the re-rooting state machine.
+    - [ ] Modified-buffer prompt dialog (=prompt=/=stash=/=keep=/=kill= policies).
+    - [ ] Per-buffer revert / kill driven by manifest entries
+      (=added=/=modified=/=deleted=/=tree-replaced=).
+    - [ ] =file-notify-rm-watch= cycling.
+    - [ ] =agent-harbor-after-reroot-hook= with =(new-task-id manifest)= signature.
+
+*** Verification
+    - test_name: scenario_emacs_branch_switch_clean_buffers
+      file: tests/ide-e2e/emacs/tests/scenario_branch_switch.rs
+      description: Two parallel tasks with overlapping edits; switching focus reverts the affected open buffer through the new mount and leaves unmodified buffers untouched
+      status: pending
+    - test_name: scenario_emacs_branch_switch_modified_prompt
+      file: tests/ide-e2e/emacs/tests/scenario_branch_switch.rs
+      description: With agent-harbor-on-switch-modified=prompt, switching focus while a buffer is dirty opens the dialog; selecting "save and switch" preserves user content
+      status: pending
+
+** M13: Neovim plugin scaffold — REST, SSE, daemon discovery, statusline
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+   Bootstrap =agent-harbor.nvim= with =vim.system= / =plenary.curl=-based REST,
+   libuv-based SSE via curl subprocess, =vim.uv.spawn= daemon auto-launch, and
+   a statusline indicator.
+
+*** Goal
+
+    - =:AgentHarborDaemon status= reports correctly; =:AgentHarbor= is defined
+      but shows a placeholder.
+
+*** Deliverables
+    - [ ] =lua/agent-harbor/{init,config,daemon,rest,sse,events,models,highlights,mux}.lua=.
+    - [ ] Lua tables generated by the M0 codegen from the shared TS schemas.
+    - [ ] =plenary.curl= optional dependency, =vim.system= fallback.
+    - [ ] Statusline component for lualine + native statusline.
+
+*** Verification
+    - test_name: scenario_neovim_daemon_smoke
+      file: tests/ide-e2e/vim/tests/smoke.rs
+      description: ScenarioHarness with an empty scenario; Neovim statusline reports connected within 5 s
+      status: pending
+
+** M14: Neovim side panel + accordion + timeline (read-only)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M13
+   :END:
+
+   Implement the side panel as a vertical split (or floating per config), the
+   fold-based Active Tasks accordion, and the extmark-driven activity timeline.
+
+*** Goal
+
+    - =:AgentHarbor= against the single-task scenario shows the panel with the
+      task and a streaming timeline.
+
+*** Deliverables
+    - [ ] =lua/agent-harbor/{panel,timeline,accordion}.lua= plus the
+      =ftplugin/agent-harbor.lua= buffer-local mappings.
+    - [ ] Manual folding for the accordion (=zo=/=zc=/=za=); collapsed-header
+      dropdown via =vim.ui.select=.
+    - [ ] Extmark-based card rendering with virtual-text highlights.
+    - [ ] Test-mode helper =require('agent-harbor.test').side_panel_state()=
+      returning a Lua table for the shared page-object crate to consume.
+
+*** Verification
+    - test_name: scenario_neovim_renders_single_task
+      file: tests/ide-e2e/vim/tests/scenario_single_task.rs
+      description: Single-task scenario; SidePanel page object reports task count 1 and timeline contains ≥4 cards within 15 s
+      status: pending
+
+** M15: Neovim task entry float + reply overlay + feedback flow
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14
+   :END:
+
+   Floating-window task-entry form and the persistent floating reply overlay
+   at the bottom of the panel. Verify both feedback scenarios.
+
+*** Goal
+
+    - Both feedback scenarios pass in Neovim.
+
+*** Deliverables
+    - [ ] =lua/agent-harbor/task-entry.lua= — floating window with field
+      navigation via =TextChangedI= autocmds and extmark-defined editable ranges.
+    - [ ] =lua/agent-harbor/reply.lua= — floating overlay; multi-line dedicated
+      split via =:AgentHarborReply!=.
+    - [ ] Feedback-request visual treatment.
+
+*** Verification
+    - test_name: scenario_neovim_feedback_immediate
+      file: tests/ide-e2e/vim/tests/scenario_feedback_immediate.rs
+      description: Drives feedback-request-immediate-response.yaml in Neovim
+      status: pending
+    - test_name: scenario_neovim_feedback_delayed
+      file: tests/ide-e2e/vim/tests/scenario_feedback_delayed.rs
+      description: Drives feedback-request-delayed-response.yaml in Neovim
+      status: pending
+    - test_name: scenario_neovim_new_task_flow
+      file: tests/ide-e2e/vim/tests/scenario_single_task.rs
+      description: :AgentHarborNew opens the float; submit posts /tasks; new task appears in accordion
+      status: pending
+
+** M16: Neovim workspace re-rooting + change-manifest consumer
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M14
+   :END:
+
+   Implement =require('agent-harbor.workspace').focus(task_id)= per the spec:
+   ask the daemon for the manifest, handle modified buffers, =:tcd= the tab,
+   reload affected buffers, cycle =vim.uv.fs_event=, refresh git plugins via
+   =User AgentHarborRerooted=, synthesize LSP =workspace/didChangeWatchedFiles=.
+
+*** Goal
+
+    - =branch-switch-with-change-manifest.yaml= passes in Neovim.
+
+*** Deliverables
+    - [ ] =lua/agent-harbor/workspace.lua= — state machine.
+    - [ ] Modified-buffer dialog as a floating window.
+    - [ ] Per-buffer =:edit!= / =:bdelete!= driven by manifest entries with
+      =winsaveview= / =winrestview= for cursor preservation.
+    - [ ] =User AgentHarborRerooted= autocmd payload includes the manifest.
+    - [ ] Synthesized =workspace/didChangeWatchedFiles= LSP notification.
+
+*** Verification
+    - test_name: scenario_neovim_branch_switch_clean_buffers
+      file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
+      description: Two parallel tasks; switching focus reverts the affected buffer through the new mount and preserves cursor position
+      status: pending
+    - test_name: scenario_neovim_branch_switch_modified_prompt
+      file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
+      description: With on_switch_modified='prompt', switching with a dirty buffer opens the dialog; "save and switch" preserves content
+      status: pending
+    - test_name: scenario_neovim_lsp_didchange_emitted
+      file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
+      description: After reroot, an attached fake LSP client receives a workspace/didChangeWatchedFiles notification whose changes match the manifest
+      status: pending
+
+** M17: Page-object library — saturation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10 M14
+   :END:
+
+   Fill out =tests/ide-e2e/harness/src/page_objects/= so every panel
+   region has a structured representation. This is largely "polish" but
+   essential — tests depend on it.
+
+*** Goal
+
+    - Every visible region in the agent-harbor side panel has a corresponding
+      page-object struct with =wait_for_*=, =parse=, and assertion helpers.
+
+*** Deliverables
+    - [ ] SidePanel — including a =parse(&mut dyn EditorHost) -> Result<Self>=
+      that uses the editor's test-mode introspection helper.
+    - [ ] HeaderRow — daemon status, New Task button.
+    - [ ] ActiveTasksSection — fold state, task rows, filter, count, dropdown
+      semantics.
+    - [ ] FocusedTaskHeader — title, agent count, stream picker, action row.
+    - [ ] ActivityTimeline — wait_for_card, expand_card, toggle_auto_follow,
+      search.
+    - [ ] ActivityCard — kind, summary, expanded body for each of the seven
+      card types.
+    - [ ] TaskEntryView — field-by-field accessors, submit, save_draft.
+    - [ ] ReplyOverlay — text accessor, type_text, submit, voice toggle.
+    - [ ] Notifications — channel routing indicator, banner text.
+
+*** Verification
+    - test_name: test_page_objects_parse_emacs_side_panel
+      file: tests/ide-e2e/harness/tests/page_object_emacs.rs
+      description: With a real Emacs running the single-task scenario, every page object's parse() returns the expected structure
+      status: pending
+    - test_name: test_page_objects_parse_neovim_side_panel
+      file: tests/ide-e2e/harness/tests/page_object_neovim.rs
+      description: Same, against Neovim
+      status: pending
+
+** M18: Multiplexer-routed "Open in new instance" — Emacs + Vim
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10 M14
+   :END:
+
+   Wire =agent-harbor-open-in-new-instance= / =:AgentHarborOpenNew= to the
+   existing AH multiplexer adapter. Auto-detect host (GUI Emacs → new frame;
+   terminal in tmux/zellij/etc. → new pane; bare terminal → new OS window).
+
+*** Goal
+
+    - From an Emacs running inside tmux, =C-c h O= on a task opens a new tmux
+      window rooted at that task's branch with an =emacsclient= started there.
+      Symmetric for Neovim under zellij / wezterm / kitty / iTerm2.
+
+*** Deliverables
+    - [ ] =agent-harbor-mux.el= and =lua/agent-harbor/mux.lua= calling the AH
+      multiplexer adapter from =crates/ah-mux/= (or wherever the adapter lives).
+    - [ ] Host auto-detection: env vars =TMUX=, =ZELLIJ=, =WEZTERM_PANE=, =STY=,
+      =KITTY_LISTEN_ON=, =ITERM_SESSION_ID=; falls back to bare terminal.
+    - [ ] New-frame path for GUI Emacs (=make-frame=).
+    - [ ] New-tab path for Neovim within the same instance (config option).
+
+*** Verification
+    - test_name: scenario_emacs_open_new_instance_tmux
+      file: tests/ide-e2e/emacs/tests/multiplexer_dispatch.rs
+      description: Emacs running inside a tmux fixture; trigger open-in-new-instance; verify a new tmux window was created via tmux ls and that an emacsclient is attached
+      status: pending
+    - test_name: scenario_neovim_open_new_instance_zellij
+      file: tests/ide-e2e/vim/tests/multiplexer_dispatch.rs
+      description: Same, Neovim under zellij
+      status: pending
+
+** M19: Emacs Magit / vc integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10 M12
+   :END:
+
+   Contribute an Agent Harbor Magit section listing the agent's uncommitted
+   edits on the focused task's branch; add a commit/checkpoint affordance.
+
+*** Goal
+
+    - In an Emacs with Magit loaded, =M-x magit-status= in a branch worktree
+      shows an "Agent Harbor" section above "Unstaged changes" with the
+      agent's modified files; =c= on a row opens a commit message buffer; =C-c
+      C-c= calls =POST /sessions/<id>/checkpoint=.
+
+*** Deliverables
+    - [ ] =agent-harbor-scm.el= contributing the Magit section.
+    - [ ] vc-mode fallback =*Agent Harbor: Changes*= buffer for non-Magit users.
+    - [ ] Ediff integration for diffs against the task's merge-base.
+
+*** Verification
+    - test_name: scenario_emacs_magit_section
+      file: tests/ide-e2e/emacs/tests/magit_integration.rs
+      description: Drives single-task scenario with Magit fixture; magit-status shows the Agent Harbor section with the agent-edited files listed
+      status: pending
+    - test_name: scenario_emacs_checkpoint
+      file: tests/ide-e2e/emacs/tests/magit_integration.rs
+      description: c on an Agent Harbor section row opens a commit buffer; C-c C-c calls /checkpoint; verify the daemon recorded the checkpoint with the supplied message
+      status: pending
+
+** M20: Vim git plugin bridges — gitsigns, fugitive, neogit
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14 M16
+   :END:
+
+   Autocmd bridges that refresh each git plugin after re-rooting, plus the
+   =:AgentHarborChanges= buffer showing the agent's uncommitted edits.
+
+*** Goal
+
+    - Re-rooting the tab silently refreshes gitsigns / fugitive / neogit state
+      without the user having to invoke any refresh command manually.
+
+*** Deliverables
+    - [ ] =User AgentHarborRerooted= autocmd hooks for each of the three plugins
+      (with =has_plugin()= guards).
+    - [ ] =:AgentHarborChanges= buffer with =<CR>= / =<Tab>= / =<C-c>= mappings
+      for open / diff / checkpoint.
+
+*** Verification
+    - test_name: scenario_neovim_gitsigns_refresh_on_reroot
+      file: tests/ide-e2e/vim/tests/gitsigns_integration.rs
+      description: With gitsigns loaded, after reroot the gutter signs match the new branch's diff state (verified via gitsigns.get_hunks())
+      status: pending
+    - test_name: scenario_neovim_fugitive_refresh
+      file: tests/ide-e2e/vim/tests/fugitive_integration.rs
+      description: With vim-fugitive loaded, :Git status output reflects the new branch's working tree after reroot
+      status: pending
+    - test_name: scenario_neovim_neogit_refresh
+      file: tests/ide-e2e/vim/tests/neogit_integration.rs
+      description: With neogit.nvim loaded, the status buffer is re-fetched on reroot
+      status: pending
+
+** M21: VS Code SCM provider + QuickDiffProvider
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :END:
+
+   Per-task =SourceControl= surface in the SCM panel showing the agent's
+   uncommitted edits; =QuickDiffProvider= against the task's merge-base for
+   inline gutter diffs.
+
+*** Goal
+
+    - In a window rooted at task-B's branch, the SCM panel has an "Agent
+      Harbor: task-B" group listing the agent's modified files; the editor
+      gutter shows diff markers against task-B's merge-base.
+
+*** Deliverables
+    - [ ] =SourceControl= per focused task with =rootUri= = branch path.
+    - [ ] =QuickDiffProvider.provideOriginalResource= returning
+      =agentfs://<branch-base>/<path>= (the Model C URI).
+    - [ ] =inputBox= → =POST /sessions/<id>/checkpoint=.
+
+*** Verification
+    - test_name: e2e_vscode_scm_lists_agent_edits
+      file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
+      description: With single-task scenario, the SCM panel shows our Agent Harbor group with the agent-edited files
+      status: pending
+    - test_name: e2e_vscode_quickdiff_gutter
+      file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
+      description: Opening an agent-edited file shows diff markers in the gutter; clicking one opens the inline diff against the merge-base
+      status: pending
+    - test_name: e2e_vscode_scm_checkpoint
+      file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
+      description: Typing a commit message in the SCM input and submitting calls /checkpoint
+      status: pending
+
+** M22: VS Code Model C — =agentfs:= FileSystemProvider (cross-task preview)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M5
+   :END:
+
+   Implement the read-only =agentfs:= FileSystemProvider. Clicking an
+   =edited= card from a non-focused task opens a read-only preview without
+   leaving the current window.
+
+*** Goal
+
+    - The =cross-task-preview.yaml= scenario passes: the timeline shows an
+      edit on a non-focused task, clicking it opens
+      =agentfs://<branch>/<path>= read-only with a banner.
+
+*** Deliverables
+    - [ ] =FileSystemProvider= registered for scheme =agentfs=, backed by
+      =GET /branches/<bid>/files/<path>= (M3).
+    - [ ] =stat=, =readDirectory=, =readFile=; write methods throw =NoPermissions=.
+    - [ ] Banner extension contributing a top-of-editor warning when an
+      =agentfs:= file is open.
+
+*** Verification
+    - test_name: e2e_vscode_cross_task_preview
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/cross-task-preview.e2e.ts
+      description: Drives cross-task-preview.yaml; click an edited card from the non-focused task → file opens read-only with banner; content matches the daemon's file bytes
+      status: pending
+
+** M23: Emacs + Vim cross-task preview (read-only buffer / float)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3 M10 M14
+   :END:
+
+   Same UX as M22 but for Emacs and Vim. No FileSystemProvider needed — the
+   AgentFS branch path is already real; the editor just opens with
+   =find-file-read-only= / =:edit ++readonly= and a banner.
+
+*** Goal
+
+    - =cross-task-preview.yaml= passes in Emacs and Vim.
+
+*** Deliverables
+    - [ ] Emacs: clicking an =edited= card from a non-focused task opens the
+      file in a read-only buffer with =default-directory= set to the foreign
+      branch and a header-line warning.
+    - [ ] Neovim: floating window with extmark banner.
+    - [ ] Config knobs (=agent-harbor-cross-task-files= / =config.cross_task_files=)
+      to switch between =preview= / =switch= / =new-frame= / =new-tab=.
+
+*** Verification
+    - test_name: scenario_emacs_cross_task_preview
+      file: tests/ide-e2e/emacs/tests/scenario_cross_task_preview.rs
+      description: Drives cross-task-preview.yaml in Emacs
+      status: pending
+    - test_name: scenario_neovim_cross_task_preview
+      file: tests/ide-e2e/vim/tests/scenario_cross_task_preview.rs
+      description: Drives cross-task-preview.yaml in Neovim
+      status: pending
+
+** M24: URI handlers — =agent-harbor://task/...= and =agent-harbor://fs/...=
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M10 M14
+   :END:
+
+   Register URI handlers in all three editors per
+   [[file:../Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]]. Initially
+   for =task/<id>= and =fs/branch/<bid>= /
+   =fs/snapshot/<sid>= (without =host=, i.e. local imports only — the
+   cross-machine =host=/=token= path lands with M40+).
+
+*** Goal
+
+    - Clicking =agent-harbor://task/<id>= in any URL handler (browser, chat,
+      file manager) focuses or opens that task in the user's default editor.
+
+*** Deliverables
+    - [ ] VS Code: =vscode://= handler that translates incoming
+      =agent-harbor://...= URLs to extension commands.
+    - [ ] Emacs: org-link handler =ah:= plus =emacsclient -e= dispatch.
+    - [ ] Neovim: =vim.ui.open= registration + =ah open vim <url>= helper that
+      attaches to the most-recently-focused running Neovim via
+      =$NVIM_LISTEN_ADDRESS=.
+
+*** Verification
+    - test_name: e2e_vscode_uri_handler_task
+      file: ide-plugins/vscode/test/wdio/specs/uri/uri-handler.e2e.ts
+      description: Open agent-harbor://task/<id> via the OS URL handler; VS Code window for that task is focused (or opened)
+      status: pending
+    - test_name: scenario_emacs_org_link
+      file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
+      description: Visit [[ah:task/<id>]] in an Org buffer; side window focuses that task
+      status: pending
+    - test_name: scenario_neovim_uri_open
+      file: tests/ide-e2e/vim/tests/scenario_single_task.rs
+      description: :AgentHarborGoto agent-harbor://task/<id> focuses the task
+      status: pending
+
+** M25: VS Code Model D — Multi-root worktree workspace (opt-in)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8 M21
+   :END:
+
+   Implement =agentHarbor.workspaceMode = 'multi-root-worktrees'=: a single VS
+   Code window with each active task as a workspace folder. Reuses the
+   built-in Git extension's worktree detection.
+
+*** Goal
+
+    - With =workspaceMode= set, clicking a task in the sidebar adds it as a
+      workspace folder (via =updateWorkspaceFolders=); the SCM panel groups
+      per worktree (via Git's =detectWorktrees=); =Scope to Focused Task=
+      narrows search to the focused folder.
+
+*** Deliverables
+    - [ ] =WorkspaceFoldersVM= consuming the focused-task signal; calls
+      =vscode.workspace.updateWorkspaceFolders=.
+    - [ ] Per-folder =terminal.integrated.cwd= contribution to suppress the
+      CWD picker in the common case.
+    - [ ] =agentHarbor.openTerminalInFocused= command + =Scope to Focused
+      Task= search action.
+    - [ ] Setting toggle defaulting to =window-per-task=.
+
+*** Verification
+    - test_name: e2e_vscode_model_d_adds_folder
+      file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
+      description: With workspaceMode=multi-root-worktrees, focusing a second task adds it as a non-first workspace folder; onDidChangeWorkspaceFolders fires once; existing extension host survives
+      status: pending
+    - test_name: e2e_vscode_model_d_scoped_search
+      file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
+      description: Scope to Focused Task narrows find-in-files results to the focused folder only
+      status: pending
+    - test_name: e2e_vscode_model_d_built_in_git_worktree
+      file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
+      description: After folder is added, the built-in Git extension's Source Control Repositories view shows the worktree as a child of the parent repo
+      status: pending
+
+** M26: VS Code =chatSessionsProvider= integration (Agent HQ)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5
+   :external_prereqs: vscode.proposed.chatSessionsProvider — must be on Insiders, or stable post-graduation
+   :END:
+
+   Publish agent-harbor tasks as chat sessions via
+   =vscode.chat.createChatSessionItemController= and
+   =registerChatSessionContentProvider=. Maps tasks → =ChatSessionItem=,
+   activity timeline → =ChatSession= content, statuses → =ChatSessionStatus=,
+   modified files → =ChatSessionChangedFile[]=.
+
+*** Goal
+
+    - Agent-harbor tasks appear in VS Code Insiders' Chat view alongside
+      Copilot and Claude sessions; clicking one opens a chat-editor tab with
+      the activity timeline rendered as chat messages.
+
+*** Deliverables
+    - [ ] Adopt =vscode.proposed.chatSessionsProvider= in =package.json=.
+    - [ ] =ChatSessionItemController= implementation, populated from the
+      shared =SessionListVM=.
+    - [ ] =ChatSessionContentProvider= mapping SSE activity to chat-message
+      content blocks.
+    - [ ] =ChatSessionStatus= mapped from the WebUI's semantic enum.
+    - [ ] =ChatSessionChangedFile[]= surface from the modified-files stream.
+    - [ ] Setting =agentHarbor.sidebar.surface= = =webview=/=chat-sessions=/=both=.
+
+*** Verification
+    - test_name: e2e_vscode_chat_sessions_appear
+      file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
+      description: With surface=chat-sessions or both, the Chat view sessions list shows the agent-harbor tasks with correct statuses
+      status: pending
+    - test_name: e2e_vscode_chat_session_content
+      file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
+      description: Opening a session as chat editor tab renders the activity timeline as a flattened chat message stream
+      status: pending
+    - test_name: e2e_vscode_changed_files_panel
+      file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
+      description: Agent HQ Changes panel lists the task's modified files
+      status: pending
+
+** M27: Voice input — all three editors
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M11 M15
+   :END:
+
+   Implement the three voice-input modes (click-to-talk, hold-to-talk,
+   always-on) across all three editors, using the existing AH voice channel
+   pipeline (=specs/Public/Voice-Channel.md=) for transcription.
+
+*** Goal
+
+    - In each editor, =voice-mode= set to click-to-talk lets the user record
+      and send a transcribed reply to the focused task.
+
+*** Deliverables
+    - [ ] VS Code: =MediaRecorder= in the webview, streamed via =postMessage=
+      to the extension host, forwarded to the daemon's transcription endpoint.
+    - [ ] Emacs: =agent-harbor-voice.el= using external recorder (=sox= /
+      =arecord=) + REST upload.
+    - [ ] Neovim: =lua/agent-harbor/voice.lua= using =vim.uv.spawn= with the
+      same recorder selection.
+    - [ ] Always-on mode with VAD-based segmentation (server-side; clients
+      stream raw audio).
+
+*** Verification
+    - test_name: e2e_vscode_voice_click_to_talk
+      file: ide-plugins/vscode/test/wdio/specs/ui/voice.e2e.ts
+      description: With a fixture audio source returning a known transcript, clicking record and stopping sends the expected reply to the focused task
+      status: pending
+    - test_name: scenario_emacs_voice_click_to_talk
+      file: tests/ide-e2e/emacs/tests/voice.rs
+      description: Same, in Emacs (audio source mocked via a fixture wav file)
+      status: pending
+    - test_name: scenario_neovim_voice_click_to_talk
+      file: tests/ide-e2e/vim/tests/voice.rs
+      description: Same, in Neovim
+      status: pending
+
+** M28: AgentFS CAS blob store + identifier scheme
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+   Foundation for cross-machine sharing per
+   [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]].
+   Add a content-addressed blob store inside the AgentFS daemon plus the
+   snapshot / branch identifier scheme (BLAKE3 Merkle root over canonical
+   inode-tree serialization; UUIDv7 for branches with delta-hash advertisement).
+
+*** Goal
+
+    - Every AgentFS snapshot has a stable =ah1s:b3:<hex>= identifier; every
+      branch has a stable =ah1b:<uuid>:<base-snap>:<delta>= identifier.
+    - The daemon's local CAS store deduplicates identical file blobs across
+      branches; verifying a re-computed identifier from the stored content
+      matches the original ID.
+
+*** Deliverables
+    - [ ] =crates/agentfs-cas/= with =BlobStore= trait, BLAKE3 hashing, 1 MiB
+      chunked-blob mode.
+    - [ ] Disk layout =~/.local/share/agent-harbor/cas/<hash-prefix>/<hash>=.
+    - [ ] =Snapshot::canonical_merkle_root()= implementation matching the spec.
+    - [ ] =Branch::delta_hash()= over a sorted (path, kind, h_inode_*) stream.
+    - [ ] GC policy: 30-day TTL on imported blobs; pinning for active
+      branches.
+
+*** Verification
+    - test_name: test_blob_store_round_trip
+      file: crates/agentfs-cas/src/lib.rs
+      description: Write and read back blobs of various sizes; hashes match; dedup on duplicate writes
+      status: pending
+    - test_name: test_snapshot_merkle_deterministic
+      file: crates/agentfs-cas/src/lib.rs
+      description: Two snapshots with identical content produce identical Merkle roots; differing content produces different roots
+      status: pending
+    - test_name: test_branch_delta_hash_stable
+      file: crates/agentfs-cas/src/lib.rs
+      description: Snapshot a branch; reapply the same delta; delta hash is identical
+      status: pending
+    - test_name: test_cas_gc_unpinned
+      file: crates/agentfs-cas/src/lib.rs
+      description: After TTL, unpinned blobs are removed; pinned blobs survive
+      status: pending
+
+** M29: REST: =/agentfs/blobs= + =/agentfs/branches/<bid>/manifest=
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M28
+   :END:
+
+   Expose the CAS over HTTP and add the manifest endpoint that lists every
+   inode in a branch with its hash + size.
+
+*** Goal
+
+    - =GET /agentfs/blobs/b3/<hash>= returns the blob bytes (Brotli/zstd via
+      Accept-Encoding); =GET /agentfs/branches/<bid>/manifest= returns the
+      paginated manifest.
+
+*** Deliverables
+    - [ ] =GET /agentfs/blobs/<algo>/<hash>= endpoint + integration test.
+    - [ ] =GET /agentfs/branches/<bid>/manifest= returning the canonical
+      manifest JSON; ETag = manifest hash.
+    - [ ] =GET /agentfs/snapshots/<sid>/manifest=.
+    - [ ] =GET /agentfs/branches/<bid>/status= reporting fetch progress for
+      imports.
+    - [ ] Manifest pagination by path prefix (=?prefix=src/=) for large
+      workspaces.
+
+*** Verification
+    - test_name: e2e_rest_blob_fetch_verifies_hash
+      file: tests/ide-e2e/agentfs_rest.rs
+      description: GET /agentfs/blobs/b3/<hash> returns bytes; client recomputes the hash and confirms equality
+      status: pending
+    - test_name: e2e_rest_manifest_round_trip
+      file: tests/ide-e2e/agentfs_rest.rs
+      description: Fetch a branch's manifest; rebuild the branch tree from manifest + blobs; compare to source — byte-identical
+      status: pending
+    - test_name: e2e_rest_manifest_pagination
+      file: tests/ide-e2e/agentfs_rest.rs
+      description: Manifest with ?prefix=src/ returns only matching entries; full pagination reassembles to the unpaginated manifest
+      status: pending
+
+** M30: Daemon import flow + lazy blob fetch + verification
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M29
+   :END:
+
+   Implement the local-side import: =POST /agentfs/imports= accepts an
+   =agent-harbor://fs/...= URL (local-only initially) and returns a local
+   mount path. Lazy-fetches blobs on first read; verifies every blob's hash
+   on receipt.
+
+*** Goal
+
+    - A foreign branch URL backed by another local instance (over loopback)
+      can be imported and traversed via standard filesystem APIs; blobs are
+      fetched on demand and verified.
+
+*** Deliverables
+    - [ ] =POST /agentfs/imports= with =Url= + =Token=; returns import id +
+      mount path.
+    - [ ] Lazy blob fetch on first read with single-flight dedup.
+    - [ ] Hash verification on receipt; corrupt-blob errors propagate as
+      EIO with a structured daemon log.
+    - [ ] =DELETE /agentfs/imports/<import-id>= removes the local mount and
+      releases pinning.
+    - [ ] =POST /agentfs/branches/<bid>/prefetch= for warm-up.
+
+*** Verification
+    - test_name: e2e_agentfs_import_lazy_fetch
+      file: tests/ide-e2e/agentfs_import.rs
+      description: ScenarioHarness starts two daemons; daemon A imports a branch from daemon B; readdir succeeds without blob fetches; reading a file fetches and verifies the blob; subsequent reads are local
+      status: pending
+    - test_name: e2e_agentfs_import_tamper_detection
+      file: tests/ide-e2e/agentfs_import.rs
+      description: A test middleware corrupts a blob in transit; the receiving daemon rejects it and surfaces an error
+      status: pending
+    - test_name: e2e_agentfs_import_prefetch
+      file: tests/ide-e2e/agentfs_import.rs
+      description: After prefetch, the "likely-needed" set of files (non-gitignored, recent) is materialized; full-workspace read completes without further network I/O
+      status: pending
+
+** M31: Editor =agent-harbor://fs/...= URL handling (local-only)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M24 M30
+   :END:
+
+   Wire each editor's URI handler to call =POST /agentfs/imports= for
+   =agent-harbor://fs/...= URLs and open the returned local mount path.
+   "Local-only" because rendezvous lands in M35.
+
+*** Goal
+
+    - =remote-branch-import.yaml= passes against a loopback two-daemon setup.
+
+*** Deliverables
+    - [ ] VS Code: =UriRouteVM= handles =fs/branch= / =fs/snapshot= forms;
+      shows "Fetching branch…" placeholder during import.
+    - [ ] Emacs: =agent-harbor-uri-open= delegates to the daemon import endpoint.
+    - [ ] Neovim: =:AgentHarborGoto= handles =fs/...= forms.
+
+*** Verification
+    - test_name: e2e_vscode_remote_branch_import
+      file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts
+      description: Drives remote-branch-import.yaml; VS Code opens a window at the imported branch and the file explorer renders the manifest tree
+      status: pending
+    - test_name: scenario_emacs_remote_branch_import
+      file: tests/ide-e2e/emacs/tests/scenario_remote_import.rs
+      description: Same in Emacs
+      status: pending
+    - test_name: scenario_neovim_remote_branch_import
+      file: tests/ide-e2e/vim/tests/scenario_remote_import.rs
+      description: Same in Neovim
+      status: pending
+
+** M32: AHR slim mode — =vcs-delta= payload
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M28 M29
+   :END:
+
+   Extend the AHR file format with =SNAPSHOT_MANIFEST=, =SNAPSHOT_BLOB=, and
+   =SNAPSHOT_INDEX= section kinds, populated in slim (=vcs-delta=) mode:
+   carries blobs only for VCS-modified or dirty files.
+
+*** Goal
+
+    - =ah agent record export --include-snapshot=slim= produces an AHR that
+      reproduces the agent's working tree on import for VCS-tracked files.
+
+*** Deliverables
+    - [ ] AHR format extension per [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]] §AHR.
+    - [ ] =ah agent record export= flag and implementation.
+    - [ ] =ah agent record import <ahr>= registers as a local import.
+    - [ ] Default exclusion list (=node_modules/=, =target/=, =.cache/=, etc.)
+      detected per-language from manifest top-level files.
+
+*** Verification
+    - test_name: e2e_ahr_slim_round_trip
+      file: tests/ide-e2e/ahr_slim.rs
+      description: Record a scenario; export with --include-snapshot=slim; import on a second daemon; verify VCS-tracked files reproduce byte-identical; excluded files show fetch-needed errors when the source host is unreachable
+      status: pending
+    - test_name: e2e_ahr_slim_size_budget
+      file: tests/ide-e2e/ahr_slim.rs
+      description: For a typical feature-branch session, slim AHR is under 10 MB
+      status: pending
+
+** M33: AHR full mode — =full-snapshot= payload
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M32
+   :END:
+
+   Add =--include-snapshot=full=: carries every blob in the manifest.
+   Self-contained; works offline.
+
+*** Goal
+
+    - A full AHR plus =ah agent record import= reproduces the agent's working
+      tree byte-identical on a second machine with no network access.
+
+*** Deliverables
+    - [ ] =--include-snapshot=full= CLI flag.
+    - [ ] Streaming write path so AHR files larger than RAM are tractable.
+    - [ ] Read-side =SNAPSHOT_INDEX= consultation for O(1) blob lookup.
+
+*** Verification
+    - test_name: e2e_ahr_full_offline_reproduction
+      file: tests/ide-e2e/ahr_full.rs
+      description: Export full AHR; transfer to a second daemon with no network access; import; readdir + read of every file reproduces source byte-identical
+      status: pending
+
+** M34: Live-retarget prototype + characterization — Linux
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   *Frontloaded with the editor MVPs.* Implements the daemon-side Linux
+   retarget (=open_tree= + =setns= + =move_mount= against an editor's existing
+   mount namespace, followed by =umount2(MNT_DETACH)= of the old mount), and
+   delivers a controlled **probe binary** (=tests/ide-e2e/retarget-probe/=)
+   that we use to characterize *exactly* what happens during a swap before any
+   editor commits design decisions to it. The existing sandbox launcher
+   already does =unshare(CLONE_NEWNS) + mount --make-private /= so no launcher
+   changes are required.
+
+*** Why this is frontloaded
+
+    The whole Model B story rests on assumptions about what happens to open
+    FDs, inotify watches, mmap'd regions, mid-flight =open()= syscalls, and
+    the kernel page cache during a swap. The spec captures these from
+    documentation, but the *editor extensions cannot be safely designed*
+    against documentation alone — small kernel-version or mount-propagation
+    differences can change the picture. A probe binary we fully control,
+    exercised against a real daemon-driven retarget, gives ground truth. Its
+    characterization report (deliverable below) is then quoted in the editor
+    PRDs' graceful-refresh sections.
+
+*** Goal
+
+    - Calling =POST /sessions/<new-task>/sandbox-retarget= against the Linux
+      probe binary running in the AH sandbox swaps =/workspace= to the new
+      branch's directory; the probe records *every* observable side effect
+      and emits a structured report.
+    - The report becomes =specs/Public/AgentFS/Retarget-Behavior-Linux.md=
+      and is referenced by the editor PRDs.
+
+*** Deliverables
+    - [ ] Daemon code path that opens the editor's =/proc/<pid>/ns/mnt= +
+      =ns/user= via =pidfd_open=, performs =setns=, executes =open_tree= +
+      =move_mount= + =umount2= sequence.
+    - [ ] CAP_SYS_ADMIN handling: daemon must hold the right capabilities in
+      the editor's user namespace; documented as a packaging requirement.
+    - [ ] Response includes the change manifest (M3).
+    - [ ] **Probe binary** =tests/ide-e2e/retarget-probe/= (Rust). At launch
+      it opens a known mix of state:
+      - File-descriptor matrix: read-only FD on file-that-differs-between-branches,
+        read-write FD on same, append-mode FD, mmap'd region (private + shared),
+        FD on directory, FD on file-that-exists-in-A-but-not-B,
+        FD on file-that-exists-in-B-but-not-A.
+      - Watcher matrix: inotify watch on workspace root, inotify watch on a
+        subdirectory, inotify watch on a single file, fanotify mount mark.
+      - Mid-flight syscalls: a thread loops over =open()= / =stat()= /
+        =readdir()= on workspace paths to catch any during-swap race.
+      - Page-cache: a thread reads a large file via =mmap= + sequential page
+        access; another writes to the same file via the FD.
+    - [ ] Probe emits a structured JSON report covering, for each FD/watcher,
+      what it observed before the swap, what it observed during, and what it
+      observed after. The report includes timing data (microseconds per
+      operation) and any error codes encountered.
+    - [ ] Characterization report =specs/Public/AgentFS/Retarget-Behavior-Linux.md=
+      summarizing findings in prose: what survives, what doesn't, latency
+      budget, any kernel-version-dependent quirks observed in the matrix
+      (e.g. behavior under MNT_DETACH lazy unmount vs MNT_FORCE — comparison
+      table per kernel version run).
+    - [ ] CI matrix: probe runs against three Linux kernel versions
+      (5.15 LTS, 6.1 LTS, latest stable) under nix.
+
+*** Verification
+    - test_name: e2e_retarget_probe_linux
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
+      description: Drive the probe through the full FD/watcher/mmap matrix; assert the report contains every expected category and that all "expected to survive" entries did
+      status: pending
+    - test_name: e2e_retarget_probe_linux_new_opens_see_new_branch
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
+      description: open(2) of /workspace/<known-changed-file> after retarget returns the new branch's content; the probe records the precise post-retarget syscall sequence
+      status: pending
+    - test_name: e2e_retarget_probe_linux_existing_fds_stuck_on_old
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
+      description: FDs opened before retarget continue to read the old branch's bytes; writes through them go to the old branch (this is documented behavior — the test pins it to prevent a future kernel update from regressing without us noticing)
+      status: pending
+    - test_name: e2e_retarget_probe_linux_inotify_invalidation
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
+      description: Existing inotify watch descriptor's fate is recorded — whether IN_UNMOUNT fires, whether IN_IGNORED follows, whether MNT_DETACH defers the events. The probe's report becomes the source of truth for the editor PRDs.
+      status: pending
+    - test_name: e2e_retarget_probe_linux_during_swap_race
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
+      description: Stress: kick off 1000 retargets in parallel with continuous open()/stat() syscalls on workspace paths; assert no syscall returns inconsistent (mixed-branch) state — the mount swap must be atomic from the editor's perspective
+      status: pending
+    - test_name: e2e_retarget_probe_linux_latency
+      file: tests/ide-e2e/retarget-probe/tests/linux.rs
+      description: Median end-to-end retarget latency under 50 ms for a workspace of 1000 files; p99 under 200 ms
+      status: pending
+    - test_name: verify_retarget_behavior_linux_doc
+      description: The characterization report at specs/Public/AgentFS/Retarget-Behavior-Linux.md exists, lints clean, and is cited by VS-Code-Extension-PRD.md / Emacs-Extension-PRD.md / Vim-Extension-PRD.md
+      status: pending
+
+** M35: Live-retarget prototype + characterization — Windows
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+   *Frontloaded with the editor MVPs.* Implements =NtSetInformationProcess(ProcessDeviceMap)=
+   retarget for Windows and runs the same probe-binary matrix as M34 to
+   characterize behavior under the per-process device-map swap. The Windows
+   sandbox launcher's =subst= mode is per-session and unsuitable for retarget;
+   this milestone adds a per-process device-map mode the launcher opts into
+   for retargetable editors.
+
+*** Goal
+
+    - The same sandbox-retarget API works on Windows; a per-process =W:= drive
+      letter swaps to a different =\Device\AgentFS-<id>= mount.
+    - The probe binary's Windows variant produces a characterization report
+      mirroring the Linux one (=specs/Public/AgentFS/Retarget-Behavior-Windows.md=).
+
+*** Deliverables
+    - [ ] Windows sandbox launcher mode =device-map-per-process=: at launch,
+      create =\??\<sandbox-id>= NT directory with the initial branch symlink;
+      apply via =NtSetInformationProcess=.
+    - [ ] Daemon-side retarget: open the editor's process handle, update the
+      device-map directory's symlink target.
+    - [ ] Child-process device-map propagation: spawn-hook contribution or
+      explicit per-child reapplication.
+    - [ ] **Probe binary** Windows build of =tests/ide-e2e/retarget-probe/=
+      exercising: HANDLE matrix (read, write, both, FILE_FLAG_OVERLAPPED),
+      =ReadDirectoryChangesW= watch handles, file mappings (=CreateFileMappingW=
+      + =MapViewOfFile=), mid-flight =CreateFileW= / =NtQueryDirectoryFile=
+      from worker threads, and concurrent =FlushFileBuffers= during swap.
+    - [ ] Structured JSON report + characterization document
+      =specs/Public/AgentFS/Retarget-Behavior-Windows.md= summarizing findings.
+    - [ ] CI matrix: probe runs against Windows 10 22H2, Windows 11 23H2, and
+      latest Windows 11 Insider build.
+
+*** Verification
+    - test_name: e2e_retarget_probe_windows
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
+      description: Drive the probe's HANDLE/watcher/mapping matrix; assert the report contains every expected category and matches the characterization document
+      status: pending
+    - test_name: e2e_retarget_probe_windows_new_opens_see_new_branch
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
+      description: CreateFileW on W:\workspace\<known-changed-file> after retarget returns the new branch's content
+      status: pending
+    - test_name: e2e_retarget_probe_windows_existing_handles_pinned
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
+      description: HANDLEs opened before retarget continue to refer to the old NT FILE_OBJECT; this is documented behavior per the spec — test pins it to catch silent regressions
+      status: pending
+    - test_name: e2e_retarget_probe_windows_readdirchangesw_invalidation
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
+      description: ReadDirectoryChangesW notifications after a device-map swap continue against the old volume; probe report becomes the source of truth for editor PRDs
+      status: pending
+    - test_name: e2e_retarget_probe_windows_during_swap_race
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
+      description: Stress: 1000 parallel retargets with continuous path-lookup calls; assert no path resolves to a mixed-branch state
+      status: pending
+    - test_name: e2e_retarget_probe_windows_latency
+      file: tests/ide-e2e/retarget-probe/tests/windows.rs
+      description: Median end-to-end retarget latency under 50 ms; p99 under 200 ms
+      status: pending
+    - test_name: verify_retarget_behavior_windows_doc
+      description: The characterization report at specs/Public/AgentFS/Retarget-Behavior-Windows.md exists, lints clean, and is cited by the editor PRDs
+      status: pending
+
+** M36: Live-retarget prototype + characterization — macOS
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :external_prereqs: AgentFS FSKit adapter — current-branch attribute (see AgentFS-FsKit-Adapter.md)
+   :END:
+
+   *Frontloaded with the editor MVPs.* Implements the macOS mount-swap
+   approach (chroot the editor at a wrapper directory above the FSKit
+   mountpoint; tell the FSKit extension to swap its "current branch" view via
+   XPC) and runs the same probe-binary matrix as M34/M35. Because macOS lacks
+   live in-process remap entirely, this milestone is the riskiest of the
+   three — the probe binary's findings determine whether sub-option (2a)
+   (FSKit current-branch rebind, no unmount, vnodes preserved) is sufficient
+   or whether sub-option (2b) (unmount + remount with new FSKit volume) is
+   needed. The characterization report drives that decision.
+
+*** Goal
+
+    - The sandbox-retarget API works on macOS via FSKit current-branch XPC
+      rebinding (sub-option 2a) or volume-swap (sub-option 2b), whichever the
+      probe binary characterizes as more reliable.
+    - The probe's report =specs/Public/AgentFS/Retarget-Behavior-macOS.md=
+      includes a side-by-side comparison of 2a vs 2b under matched workloads
+      and an explicit recommendation for which to ship.
+
+*** Deliverables
+    - [ ] macOS sandbox launcher mode =chroot-at-wrapper=: chroot the editor
+      at =/var/sandbox/<sid>/root/=; mount the active branch's FSKit volume
+      at =/var/sandbox/<sid>/root/workspace=.
+    - [ ] AgentFS FSKit adapter: add a daemon-controlled "current branch"
+      attribute on the volume; XPC handler =setCurrentBranch(branchId)=.
+    - [ ] Daemon-side retarget supporting *both* sub-options 2a and 2b behind
+      a runtime flag, for A/B characterization.
+    - [ ] **Probe binary** macOS build exercising: file-descriptor matrix
+      (read, write, mmap'd shared, mmap'd private), FSEvents stream
+      registration, kqueue =EVFILT_VNODE= watches, =vnode_lookup= concurrency,
+      and =fcntl(F_FULLFSYNC)= during swap.
+    - [ ] Structured JSON report + side-by-side characterization document
+      =specs/Public/AgentFS/Retarget-Behavior-macOS.md= covering 2a and 2b
+      under the same probe matrix. The doc explicitly picks the sub-option
+      to ship and explains why.
+    - [ ] Decision-record entry in =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md=
+      noting the resolved choice (replaces the current "open question" item).
+    - [ ] CI matrix: probe runs against macOS 15 Sequoia (initial FSKit) and
+      latest macOS 16+ on Apple Silicon CI runners.
+
+*** Verification
+    - test_name: e2e_retarget_probe_macos_xpc_rebind
+      file: tests/ide-e2e/retarget-probe/tests/macos.rs
+      description: Sub-option 2a — FSKit current-branch XPC rebind. Drive the probe matrix; characterize FD survival, FSEvents flag delivery (kFSEventStreamEventFlagMount/Unmount/MustScanSubDirs), kqueue NOTE_REVOKE behavior
+      status: pending
+    - test_name: e2e_retarget_probe_macos_volume_remount
+      file: tests/ide-e2e/retarget-probe/tests/macos.rs
+      description: Sub-option 2b — unmount + remount with different FSKit volume. Same probe matrix. Compare to 2a results; record the report
+      status: pending
+    - test_name: e2e_retarget_probe_macos_new_opens_see_new_branch
+      file: tests/ide-e2e/retarget-probe/tests/macos.rs
+      description: open(2) on /workspace/<known-changed-file> after retarget reads the new branch (under whichever sub-option ships)
+      status: pending
+    - test_name: e2e_retarget_probe_macos_during_swap_race
+      file: tests/ide-e2e/retarget-probe/tests/macos.rs
+      description: Stress: 1000 parallel retargets with continuous path lookups; no mixed-branch resolution
+      status: pending
+    - test_name: e2e_retarget_probe_macos_latency
+      file: tests/ide-e2e/retarget-probe/tests/macos.rs
+      description: Median end-to-end retarget latency under 50 ms (sub-option 2a — vnodes preserved); under 100 ms (sub-option 2b — unmount + remount)
+      status: pending
+    - test_name: verify_retarget_behavior_macos_doc_and_decision
+      description: The characterization report at specs/Public/AgentFS/Retarget-Behavior-macOS.md exists, contains the 2a/2b side-by-side, explicitly picks one to ship; the decision is cited in Cross-Machine-Branch-Sharing.md and in the editor PRDs
+      status: pending
+    - test_name: e2e_sandbox_retarget_macos
+      file: tests/ide-e2e/sandbox_retarget_macos.rs
+      description: Test program in the macOS AH sandbox chrooted at the wrapper, with /workspace pointing at branch A; retarget to branch B; open(2) on /workspace reads branch B; pre-existing fds still see branch A
+      status: pending
+
+** M37: VS Code Model B — graceful refresh integration
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M34 M35 M36 M5
+   :END:
+
+   Wire VS Code's =GracefulRefreshVM= and graceful-refresh sequence to call
+   =sandbox-retarget= and apply the returned manifest (close FDs, revert
+   dirty buffers per policy, re-arm watchers, synthesize LSP
+   =workspace/didChangeWatchedFiles=, restart known LSPs).
+
+   *Design constraint*: this milestone is implemented *after* the
+   characterization reports from M34/M35/M36 land. Those reports' findings
+   (which FDs survive, which watchers fire, which kernel/OS versions behave
+   anomalously) are quoted directly in the GracefulRefreshVM design decisions.
+   If a probe finding contradicts an assumption baked into the editor PRDs,
+   the PRDs are amended first — not the implementation.
+
+*** Goal
+
+    - With =workspaceMode = single-window-live-retarget=, switching focused
+      task in the sidebar performs the OS-level swap + editor-level refresh
+      transparently; open editors for files modified between branches reload
+      automatically.
+
+*** Deliverables
+    - [ ] Setting =workspaceMode = single-window-live-retarget= surfaced.
+    - [ ] Switch action calls =sandbox-retarget=; the response's manifest
+      drives the editor refresh sequence.
+    - [ ] LSP restart allow-list config (=agentHarbor.lsp.restartCommands=).
+
+*** Verification
+    - test_name: e2e_vscode_model_b_live_retarget
+      file: ide-plugins/vscode/test/wdio/specs/workspace/live-retarget.e2e.ts
+      description: With workspaceMode=single-window-live-retarget, focusing a different task swaps the workspace; open editor reloads from new branch; gutter diff updates; window is not reloaded
+      status: pending
+    - test_name: e2e_vscode_model_b_dirty_buffer_stash
+      file: ide-plugins/vscode/test/wdio/specs/workspace/live-retarget.e2e.ts
+      description: Dirty buffer with stash policy: switch focus stashes content to the daemon; switching back restores it
+      status: pending
+
+** M38: Emacs + Vim sandboxed-mode operation under Model B
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M12 M16 M34 M35 M36
+   :END:
+
+   Optional power-user mode where Emacs or Neovim is launched inside the AH
+   sandbox and the daemon retargets the mount under it. The editor-side
+   graceful-refresh sequence (M12 / M16) is already implemented; this
+   milestone adds the launcher pathway and the sandboxed-mode UX (e.g. a
+   "running sandboxed" indicator on the header line / statusline).
+
+*** Goal
+
+    - =ah editor launch emacs --sandboxed= and =ah editor launch neovim
+      --sandboxed= start a sandboxed editor that retargets in place when the
+      user switches tasks.
+
+*** Deliverables
+    - [ ] =ah editor launch <editor> --sandboxed= subcommand.
+    - [ ] Sandbox-detection in the editor packages (env var
+      =AH_SANDBOXED=1=); modeline / statusline indicator.
+    - [ ] Wire the editor's switch-task path to call =sandbox-retarget=
+      (the daemon performs the OS-level swap; the editor's existing
+      reroot-and-refresh code consumes the resulting manifest).
+
+*** Verification
+    - test_name: e2e_emacs_sandboxed_retarget
+      file: tests/ide-e2e/emacs/tests/sandboxed_retarget.rs
+      description: Launch Emacs sandboxed at branch A; switch focused task; daemon performs the mount swap; Emacs's existing buffer-refresh runs against the daemon manifest
+      status: pending
+    - test_name: e2e_neovim_sandboxed_retarget
+      file: tests/ide-e2e/vim/tests/sandboxed_retarget.rs
+      description: Same, Neovim
+      status: pending
+
+** M39: Cross-machine rendezvous via configurable AH backend
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M30 M31
+   :END:
+
+   Resolve =host=<host-id>= in =agent-harbor://fs/...= URLs via the user's
+   configured AH backend (per [[file:../Remote-Mode.md][Remote-Mode.md]]). The
+   backend is a directory: it maps host IDs to reachable endpoints, performs
+   authentication, and proxies for NAT-bound clients.
+
+*** Goal
+
+    - A user with two AH-account-linked machines can open a colleague's
+      =agent-harbor://fs/branch/<bid>?host=acme.ah.example.com= URL; the
+      receiving daemon resolves the host, authenticates, fetches blobs.
+
+*** Deliverables
+    - [ ] Configuration: =ah config set rendezvous.url <url>= writes to
+      =~/.config/agent-harbor/config.toml=.
+    - [ ] Daemon: directory-server lookup for host IDs; auth token
+      attachment per the existing AH auth model.
+    - [ ] Optional proxy mode for NAT-bound source hosts.
+
+*** Verification
+    - test_name: e2e_rendezvous_resolves_host
+      file: tests/ide-e2e/rendezvous.rs
+      description: Two daemons + a stub rendezvous server; daemon A imports a branch from daemon B via host=<id>; rendezvous lookup succeeds; transfer completes
+      status: pending
+
+** M40: Capability tokens for public share URLs
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M39
+   :END:
+
+   Add =POST /agentfs/share { identifier, scope, ttl }= returning a
+   short-lived bearer token; the URL carries =token=<t>=; the host honours
+   it for the scoped resource until expiry.
+
+*** Goal
+
+    - A user can issue a share URL for a snapshot; a recipient without an AH
+      account can open the URL and view the snapshot until the token expires.
+
+*** Deliverables
+    - [ ] =POST /agentfs/share= endpoint; revocation; token-issuance audit log.
+    - [ ] Token verification in the daemon's blob/manifest endpoints.
+    - [ ] CLI: =ah branch share <bid> --expires <duration> --token= prints
+      the URL.
+
+*** Verification
+    - test_name: e2e_capability_token_grants_access
+      file: tests/ide-e2e/capability_token.rs
+      description: Issue a token for a snapshot; recipient without an account fetches manifest + blobs successfully; same recipient fetching after expiry receives 403
+      status: pending
+    - test_name: e2e_capability_token_revocation
+      file: tests/ide-e2e/capability_token.rs
+      description: Issued token revoked mid-fetch; subsequent requests return 403
+      status: pending
+
+** M41: Vim 9 fallback shim
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14 M16
+   :END:
+
+   Implement the reduced-feature Vim 9 path: read-path features (timeline,
+   accordion, file reveal, reroot) supported; task entry, reply input, voice
+   skipped per the spec's feature matrix.
+
+*** Goal
+
+    - Vim 9 users can browse and monitor tasks; the scenario specs marked
+      Vim-9-applicable pass on Vim 9.
+
+*** Deliverables
+    - [ ] =autoload/agent_harbor.vim= entry points.
+    - [ ] =Vim9Host= adapter in =tests/ide-e2e/vim/=
+      implementing =EditorHost= via =--servername --remote-expr=.
+    - [ ] Vim 9 popup-buffer renderings of accordion, timeline.
+
+*** Verification
+    - test_name: scenario_vim9_single_task
+      file: tests/ide-e2e/vim/tests/vim9_fallback.rs
+      description: Drives single-task-impl-then-review.yaml under Vim 9; read-path features all work
+      status: pending
+    - test_name: scenario_vim9_branch_switch
+      file: tests/ide-e2e/vim/tests/vim9_fallback.rs
+      description: Reroot works under Vim 9; modified-buffer dialog falls back to plain split
+      status: pending
+
+** M42: VS Code Marketplace + Open VSX publishing pipeline
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M8 M21 M25
+   :END:
+
+   Set up automated publishing of the VS Code extension to both marketplaces,
+   triggered by release-branch tags.
+
+*** Goal
+
+    - Tagging =vscode-extension-v0.1.0= publishes the =.vsix= to both
+      marketplaces with the correct metadata.
+
+*** Deliverables
+    - [ ] Marketplace publisher account registration; PAT in CI secrets.
+    - [ ] =ovsx= CLI in CI for Open VSX.
+    - [ ] Justfile target =just ide-publish-vscode= and a CI workflow
+      that runs it on release tags.
+    - [ ] =ah editor install vscode= subcommand that downloads the matching
+      =.vsix= from the marketplace.
+
+*** Verification
+    - test_name: just ide-publish-vscode --dry-run
+      file: Justfile
+      description: Dry-run publish validates the extension manifest against marketplace requirements (icon present, no obvious metadata issues, version format)
+      status: pending
+    - test_name: e2e_ah_editor_install_vscode
+      file: tests/ide-e2e/cli_install.rs
+      description: ah editor install vscode downloads the published .vsix and installs it via `code --install-extension`
+      status: pending
+
+** M43: Emacs MELPA submission
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M10 M11 M12 M19
+   :END:
+
+   Submit =agent-harbor.el= to MELPA stable and MELPA. Publish a Doom Emacs
+   module and a Spacemacs layer.
+
+*** Goal
+
+    - =package-install agent-harbor= via MELPA installs the extension.
+
+*** Deliverables
+    - [ ] Recipe file PR to =melpa/melpa=.
+    - [ ] Doom module published under =:tools agent-harbor=.
+    - [ ] Spacemacs layer published.
+    - [ ] =ah editor install emacs= subcommand offering MELPA / Doom /
+      direct-clone options interactively.
+
+*** Verification
+    - test_name: e2e_ah_editor_install_emacs_melpa
+      file: tests/ide-e2e/cli_install.rs
+      description: With a MELPA mirror fixture, ah editor install emacs adds the package and (emacs --batch (require 'agent-harbor)) succeeds
+      status: pending
+
+** M44: Vim plugin manager docs + =ah editor install vim=
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M14 M15 M16 M20 M41
+   :END:
+
+   Document installation snippets for lazy.nvim / packer.nvim / vim-plug.
+   Ship the =ah editor install vim= subcommand.
+
+*** Goal
+
+    - =ah editor install vim= writes the right snippet into the user's plugin
+      manager (with confirmation) or clones to =site/pack/agent-harbor/start/=.
+
+*** Deliverables
+    - [ ] Installation docs in =README.md= and =specs/Public/Editor-Support/Vim-Extension-PRD.md= update.
+    - [ ] =ah editor install vim= subcommand with manager auto-detection.
+
+*** Verification
+    - test_name: e2e_ah_editor_install_vim
+      file: tests/ide-e2e/cli_install.rs
+      description: With a fixture lazy.nvim setup, ah editor install vim adds the right snippet and (nvim --headless -c "lua require('agent-harbor')" -c q) succeeds
+      status: pending
+
+** M45: "Share this task" UX — WebUI, editors, CLI
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M40
+   :END:
+
+   Surface the share-URL generation across all consumers. A *Share* button on
+   each task in the WebUI; a row action in each editor sidebar; an =ah branch
+   share= CLI subcommand.
+
+*** Goal
+
+    - A non-technical user can right-click a task in the WebUI, pick "Share",
+      and get a clipboard-ready URL with the right scope and TTL.
+
+*** Deliverables
+    - [ ] WebUI Share button + dialog (scope picker, TTL slider, copy button).
+    - [ ] VS Code row action =Share Task=, equivalent in Emacs and Vim.
+    - [ ] =ah branch share <bid> [--expires <duration>] [--token]= CLI.
+
+*** Verification
+    - test_name: e2e_webui_share_button
+      file: webui/e2e-tests/share-task.spec.ts
+      description: Click Share on a task; resulting URL opens in a second daemon and renders the snapshot
+      status: pending
+    - test_name: scenario_emacs_share_task
+      file: tests/ide-e2e/emacs/tests/share_task.rs
+      description: M-x agent-harbor-share-task on a task row produces a URL; that URL imports the snapshot on a second daemon
+      status: pending
+    - test_name: e2e_cli_branch_share
+      file: tests/ide-e2e/cli_share.rs
+      description: ah branch share <bid> --expires 24h prints a URL; opening it imports the snapshot
+      status: pending
+
+** M46: Comprehensive scenario coverage saturation
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M10 M14 M25 M26 M37 M38
+   :END:
+
+   Add depth tests covering edge cases: presence-change mid-task, two-milestone
+   with fleet, multi-agent task with stream switching. These exercise the
+   communication-channel routing and the multi-session-per-task UX.
+
+*** Goal
+
+    - Every scenario in the M2 library plus three additional depth scenarios
+      pass across all three editors.
+
+*** Deliverables
+    - [ ] =scenarios/multi-agent-task-stream-switching.yaml= — task with
+      implementer + code-reviewer sessions, user switches stream picker.
+    - [ ] =scenarios/long-running-task-with-checkpoints.yaml= — extended
+      session with explicit checkpoints between phases.
+    - [ ] =scenarios/heartbeat-late-response.yaml= — heartbeat / anti-halting
+      flow surfaced in the editor.
+    - [ ] Per-editor scenario tests covering all eight original + three new
+      scenarios.
+
+*** Verification
+    - test_name: scenario_all_editors_presence_change
+      file: tests/ide-e2e/scenarios_presence_change.rs
+      description: Drives presence-change-mid-task.yaml against all three editors; channel-routing indicator updates correctly
+      status: pending
+    - test_name: scenario_all_editors_two_milestone_fleet
+      file: tests/ide-e2e/scenarios_two_milestone_fleet.rs
+      description: Drives two-milestone-with-fleet.yaml; fleet executors visible in WebUI integration; editor renders modified files across both milestones
+      status: pending
+    - test_name: scenario_all_editors_stream_switching
+      file: tests/ide-e2e/scenarios_stream_switching.rs
+      description: Drives multi-agent-task-stream-switching.yaml; stream picker switches the timeline source between implementer and reviewer sessions
+      status: pending
+
+** M47: Performance benchmarks + budgets
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M5 M10 M14
+   :END:
+
+   Establish the performance budgets called out in the PRDs and lock them in
+   as CI benchmarks. Catches regressions early.
+
+*** Goal
+
+    - Cold-start, idle CPU, and stress-test budgets enforced in CI.
+
+*** Deliverables
+    - [ ] Cold-start budget: VS Code under 300 ms; Emacs under 200 ms;
+      Neovim under 150 ms — from package load to first sidebar paint, daemon
+      pre-warmed.
+    - [ ] Idle-CPU budget: under 0.5 % on a quiet machine.
+    - [ ] Stress test: 50 tasks × 100 events/s for 5 min; rendering stays
+      under 16 ms/frame.
+    - [ ] Bench harness in =tests/ide-e2e/harness/bench/=.
+
+*** Verification
+    - test_name: bench_vscode_cold_start
+      file: ide-plugins/vscode/test/wdio/bench/cold-start.bench.ts
+      description: VS Code cold-start latency stays under 300 ms in CI median over 30 runs
+      status: pending
+    - test_name: bench_emacs_cold_start
+      file: tests/ide-e2e/harness/bench/emacs_cold_start.rs
+      description: Emacs cold-start latency stays under 200 ms in CI median over 30 runs
+      status: pending
+    - test_name: bench_neovim_cold_start
+      file: tests/ide-e2e/harness/bench/neovim_cold_start.rs
+      description: Neovim cold-start latency stays under 150 ms in CI median over 30 runs
+      status: pending
+    - test_name: bench_stress_50_tasks
+      file: tests/ide-e2e/harness/bench/stress.rs
+      description: 50 tasks × 100 events/s for 5 min; max frame time under 16 ms across all three editors
+      status: pending
+
+** M48: Documentation site updates + tutorial videos
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M42 M43 M44 M45
+   :END:
+
+   Update the [[file:../Docs-Site-PRD.md][docs site]] with an Editor Support
+   section: installation per editor, quickstart, configuration reference,
+   troubleshooting, share-URL guide.
+
+*** Goal
+
+    - A new user lands on the docs site and can install + use the extension
+      in their preferred editor in under 10 minutes.
+
+*** Deliverables
+    - [ ] =docs/editor-support/{vscode,emacs,vim}/installation.md=,
+      =quickstart.md=, =configuration.md=, =troubleshooting.md=.
+    - [ ] Sharing tutorial covering the URL scheme and the AHR carrying modes.
+    - [ ] Three short tutorial videos (one per editor) hosted on the docs site.
+    - [ ] Link out from each editor's settings UI to the relevant docs page.
+
+*** Verification
+    - test_name: verify_docs_site_lychee
+      file: lychee.toml
+      description: All links in the new editor-support docs resolve (existing lychee CI step)
+      status: pending
+    - test_name: verify_docs_search_indexing
+      file: docs-site CI
+      description: Docs site search returns the editor-support pages for queries like "install vscode extension", "agent-harbor emacs"
+      status: pending
