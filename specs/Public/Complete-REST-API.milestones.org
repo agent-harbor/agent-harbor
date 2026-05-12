@@ -35,7 +35,7 @@ of the REST surface, asserting on:
 ** Cross-references
 
 - [[file:REST-Service/API.md][REST-Service/API.md]] — the spec these milestones implement
-- [[file:Agent-Feedback.md][Agent-Feedback.md]] — feedback model, content directory, iframe protocol, agent SDK (drives M17)
+- [[file:Agent-Feedback.md][Agent-Feedback.md]] — feedback model, content directory, iframe protocol, feedback language wrappers (drives M17)
 - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — the test harness everything builds on
 - [[file:WebUI-PRD.md][WebUI-PRD.md]] §Task Details Page — the user-facing surface
 - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — the loop driver these endpoints serve
@@ -57,7 +57,7 @@ of the REST surface, asserting on:
 | TODO #10                     | M5          | HTML + PDF conversation export                                  |
 | TODO #11                     | M9          | snapshot-based diff API                                         |
 | TODO #12, 13, 14, 15, 16     | already     | chat-API consolidation onto sessions (landed earlier)           |
-| Rich feedback vision         | M17         | content directory, iframe, postMessage, agent SDK               |
+| Rich feedback vision         | M17         | content directory, iframe, postMessage, language wrappers               |
 
 * Milestones
 
@@ -620,7 +620,7 @@ the non-endpoint stance.
 - =specs/Public/Handling-AH-URL-Scheme.md= (cross-reference; ensure the
   scheme covers session-scoped IDE-launch URLs)
 
-** M17: Rich feedback subsystem (content directory + iframe + agent SDK)
+** M17: Rich feedback subsystem (content directory + iframe + feedback wrappers)
 :PROPERTIES:
 :status: pending
 :depends_on: M1
@@ -633,7 +633,7 @@ previews, diagrams, and custom forms; the WebUI displaying them in a
 sandboxed iframe; user input flowing back through a =postMessage=
 protocol. This milestone implements the full design from
 [[file:Agent-Feedback.md][Agent-Feedback.md]] — five feedback types, attachment model, content
-directory, iframe sandbox + CSP, postMessage protocol, agent SDK
+directory, iframe sandbox + CSP, postMessage protocol, feedback language
 wrappers in TypeScript and Python.
 
 Sized big enough to warrant five phases. They are independently
@@ -738,7 +738,7 @@ landable; phase 17.b unlocks the rest.
 - [ ] Manual playthrough of a =custom_form= scenario: drag a slider in
   the iframe, click Submit, verify the agent receives the expected JSON.
 
-*** Phase 17.d — Agent SDK (TypeScript + Python)
+*** Phase 17.d — Feedback language wrappers (TypeScript + Python)
 
 **** Deliverables
 - [ ] New package =@agent-harbor/feedback-sdk= (or fold into existing
@@ -754,7 +754,7 @@ landable; phase 17.b unlocks the rest.
   - raise typed exceptions =FeedbackTimeout=, =FeedbackWithdrawn=,
     =FeedbackExpired=;
   - convert response JSON to language-native shapes per type.
-- [ ] Documented in [[file:Agent-Feedback.md][Agent-Feedback.md §Agent SDK]].
+- [ ] Documented in [[file:Agent-Feedback.md][Agent-Feedback.md §Language wrappers for the feedback endpoints]].
 
 **** Verification
 - [ ] SDK unit tests against a mock REST server.
@@ -804,13 +804,291 @@ landable; phase 17.b unlocks the rest.
 - =webui/app/src/components/common/FeedbackInbox.tsx= (promote
   =MediaGallery= to a shared module)
 - =webui/app/src/hooks/useFeedbackIframe.ts= (new)
-- =bench/agent_harbor/sdk/feedback.py= (Python SDK)
-- =js-libs/rest-client/src/feedback.ts= (TypeScript SDK wrapper)
+- =bench/agent_harbor/sdk/feedback.py= (feedback language wrappers — part of M19)
+- =js-libs/rest-client/src/feedback.ts= (feedback language wrappers — part of M19)
+
+** M18: CLI cleanup — =ah session= alignment + REST parity
+:PROPERTIES:
+:status: pending
+:depends_on: M2
+:END:
+
+The CLI surface for sessions and tasks has drifted from the spec. The
+=ah session diff= subcommand still names a deprecated REST endpoint;
+=ah session timeline= and =ah session branch= are listed in API.md's
+alignment block but are absent from CLI.md proper; PR #420
+([[https://github.com/blocksense-network/agent-harbor/pull/420][gh/420]])
+adds seven solid lifecycle commands (=list=, =show=, =tail=, =prompt=,
+=stop=, =pause=, =resume=) but pre-dates the diff/snapshot/branch
+redesign and the feedback subsystem rewrite. This milestone lands the
+salvageable parts of #420, fills the remaining gaps, and brings CLI.md
+back in sync with the spec.
+
+*** Phase 18.a — salvage PR #420
+
+**** Deliverables
+- [ ] Rebase or rewrite the seven lifecycle subcommands from PR #420 on
+  top of the current main branch. Keep the structure (=SessionBackend=
+  trait with =Local= + =Remote= impls; =LocalSessionBackend= reading the
+  tmux/SQLite state; =RemoteSessionBackend= calling REST).
+- [ ] Drop any code that hits =GET /api/v1/sessions/{id}/diff= directly
+  (it is deprecated). The =diff= subcommand is handled in 18.c.
+- [ ] Drop any code that creates feedback via the legacy
+  =title/description/feedbackType=approval/options[string]= shape; the
+  feedback CLI commands land in 18.d.
+- [ ] Promote =--reason= on =stop= to a documented flag — pipe it
+  through to the REST call so the audit trail records the stop reason.
+- [ ] Add stdin support to =prompt=: when neither =--message= nor
+  =--message-file= is provided and stdin is not a TTY, read the prompt
+  from stdin.
+
+**** Verification
+- [ ] =cargo test --package ah-cli= clean.
+- [ ] Integration tests: =ah session list= against a running mock server
+  returns expected fields; =ah session prompt= round-trips through
+  =POST /sessions/{id}/prompt=.
+- [ ] Local-backend smoke test: tmux session created out-of-band is
+  surfaced by =ah session list= without a running daemon.
+
+*** Phase 18.b — CLI.md rewrite for sessions and tasks
+
+**** Deliverables
+- [ ] Replace the CLI.md =ah session= section with the seven lifecycle
+  subcommands as the canonical surface, plus the planned =diff=,
+  =timeline=, =branch=, =snapshots= cross-referenced to their milestones.
+- [ ] Add an explicit =ah task= section covering =new=, =get=,
+  =sessions=, =milestones=, =diff= (deprecated), =pause=, =resume=,
+  =stop=, =cancel=. =pause/resume/stop/cancel= are noted as fanning out
+  to sessions (depends on M2).
+- [ ] Add a "Session vs Task" subsection clarifying the containment
+  model: a task owns a DAG of sessions; lifecycle commands on a task
+  affect every actionable session; lifecycle commands on a session
+  affect only that session.
+- [ ] Mark the legacy =ah session audit= command (referenced at
+  CLI.md:4540 but never specified) as deferred to a future milestone
+  unless audit-log REST endpoints land first.
+
+**** Verification
+- [ ] Spec-only milestone; CI lint passes (=just check-specs=).
+
+*** Phase 18.c — expose snapshot / branch / diff CLI commands (depends on M7-M10)
+
+**** Deliverables
+- [ ] =ah snapshot list=, =ah snapshot create=, =ah snapshot diff <A> <B>=
+  against the M7 endpoints.
+- [ ] =ah branch list=, =ah branch create=, =ah branch diff <BRANCH_ID>=
+  against the M8 endpoints.
+- [ ] =ah session diff <SESSION_ID> [PATH]= switched from the deprecated
+  =/sessions/{id}/diff= to the M9 implementation (server side; the CLI
+  hits the same URL but the server returns snapshot-based results).
+- [ ] =ah session branch <SESSION_ID> <MOMENT>= calls the M10 endpoint.
+- [ ] =ah session timeline <SESSION_ID>= and =ah session snapshots <SESSION_ID>=
+  call M12 endpoints.
+
+**** Verification
+- [ ] Each command's REST call matches the spec contract; integration
+  tests against the running server validate round-trips.
+- [ ] CLI output formats (=--json=, =--format=) consistent with the
+  rest of the surface.
+
+*** Phase 18.d — expose feedback and manager-channel commands
+
+**** Deliverables
+- [ ] =ah feedback list [--task <TID>]= → =GET /tasks/{tid}/feedback=.
+- [ ] =ah feedback show <FID>= → =GET /tasks/{tid}/feedback/{fid}=.
+- [ ] =ah feedback respond <FID>= reads response JSON from =--json
+  <FILE>= or stdin; calls =POST /respond=. Validates against the type's
+  expected shape locally before submitting.
+- [ ] =ah feedback content put|get|list|delete= mapping to the content
+  endpoints. Intended for CLI-driven agents that stage rich content
+  from a local directory.
+- [ ] =ah manager status= → =GET /manager/status=.
+- [ ] =ah manager channels list|create|update|delete|test= → the
+  =/manager/channels[...]= endpoints.
+- [ ] =ah remote starting-points list|show|delete= → the
+  =/starting-points= endpoints.
+
+**** Verification
+- [ ] Integration tests against a running server validate every command
+  produces the expected REST call and renders the response.
+
+*** Phase 18.e — alignment-block CI lint
+
+**** Deliverables
+- [ ] CI step =just check-cli-rest-parity= that parses CLI.md, walks
+  every documented mapping line, and verifies the referenced REST
+  endpoint either exists in API.md (with no =Status: Planned=
+  admonition) or is annotated =planned, Mn= in the CLI.md mapping.
+- [ ] Same lint also checks API.md's "Alignment with CLI.md" section
+  for the inverse — every command listed has a matching CLI.md spec.
+
+**** Verification
+- [ ] Lint passes on the current tree.
+- [ ] Test fixture: a deliberately-stale mapping fails the lint with a
+  legible error.
+
+*** Key Source Files
+- =specs/Public/CLI.md=
+- =specs/Public/REST-Service/API.md= §Alignment with CLI.md (already
+  rewritten; this milestone keeps it true)
+- =crates/ah-cli/src/session.rs= (salvaged from PR #420)
+- =crates/ah-cli/src/task.rs= (extend)
+- =crates/ah-cli/src/feedback.rs= (new)
+- =crates/ah-cli/src/snapshot.rs= (new)
+- =crates/ah-cli/src/branch.rs= (new)
+- =crates/ah-cli/src/manager.rs= (new)
+- =Justfile= (=check-cli-rest-parity= target)
+
+** M19: TaskOrchestrationSDK — the manager-facing REST subset
+:PROPERTIES:
+:status: pending
+:depends_on: M1, M2, M17
+:END:
+
+The TaskOrchestrationSDK is the subset of the REST API the Manager Agent talks to
+so it can drive loops without managing infrastructure knobs (sandbox,
+fleet, runtime, agent/model selection — all set by the user at task
+creation). See [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] for the conceptual model, the
+capability surface, and the mapping to the full REST API. This
+milestone delivers the wire layer and the language wrappers.
+
+*** Phase 19.a — server-side SDK endpoints + token scope
+
+**** Deliverables
+- [ ] New auth scope =sdk= in =ah-rest-server/src/auth.rs=: tokens
+  carrying =scope: "sdk"= are accepted only on the endpoints listed in
+  [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md §Mapping to the full REST API]]. Calls to
+  out-of-scope endpoints return =403 Forbidden=.
+- [ ] Manager Agent bootstrap (in =handlers/tasks.rs::create_task=
+  agent-harbor path) mints an SDK token, embeds it in the agent's env
+  as =AH_SDK_TOKEN= and the SDK base URL as =AH_SDK_BASE_URL=.
+- [ ] New endpoints required by the SDK that don't exist yet:
+  - =POST /api/v1/tasks/{tid}/sub-sessions= — the simplified
+    spawn endpoint. Inherits =agents=, =sandbox=, =fleet=, =runtime=,
+    =output=, =llmProvider=, =delivery= from the parent task.
+  - =GET/PUT /api/v1/tasks/{tid}/loop-state= — manager scratchpad,
+    `If-Match` optimistic concurrency.
+  - =POST /api/v1/tasks/{tid}/milestones/append= — typed milestone-file
+    append.
+  - =GET/PUT/POST /api/v1/tasks/{tid}/memory/*= — workspace-scoped
+    Agent Memory CRUD with per-file (1 MiB) and per-workspace (50 MiB)
+    caps.
+  - =POST /api/v1/manager/notifications= — outbound notification through
+    the user's active channel.
+  - =GET /api/v1/sdk= — capability discovery. Returns the SDK version,
+    the list of capabilities the holder is allowed to call, and the
+    server's limit configuration.
+- [ ] Existing endpoints that the SDK reuses verbatim get a small
+  marker in the OpenAPI metadata indicating they are SDK-callable.
+
+**** Verification
+- [ ] Token-scope unit tests: an SDK token on every non-SDK endpoint
+  returns =403=.
+- [ ] Spawn-session integration test: SDK call with =role= +
+  =prompt= produces a fully-formed sub-session that inherits the
+  parent task's =agents= and =sandbox= config.
+- [ ] Loop-state etag conflict test: two concurrent =writeLoopState=
+  calls with the same =If-Match= — one wins, the other gets =412=.
+
+*** Phase 19.b — TypeScript wrapper (`@agent-harbor/sdk`)
+
+**** Deliverables
+- [ ] New package =@agent-harbor/sdk= (or extension of the existing
+  =@agent-harbor/rest-client=) exposing the capability surface from
+  [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] under a single =sdk= namespace.
+- [ ] Auto-loads =AH_SDK_TOKEN= and =AH_SDK_BASE_URL= from env.
+- [ ] Typed exceptions: =SdkScopeViolation=, =LoopStateConflict=,
+  =FeedbackTimeout=, =FeedbackWithdrawn=, =FeedbackExpired=.
+- [ ] =sdk.subscribeEvents= returns an async iterator over SSE events.
+- [ ] =sdk.contextBudget()= reads the server's token-accounting
+  headers and surfaces them as a structured response.
+- [ ] Documentation and example loops (ONE-OFF, PLANNING, CUSTOM
+  LOOP, SPEC_WRITING) in the package README — derived from
+  [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md §Loop driver patterns]].
+
+**** Verification
+- [ ] Unit tests against a mock SDK server.
+- [ ] End-to-end: a small TypeScript loop driver runs a PLANNING
+  strategy through the SDK and the resulting session DAG matches the
+  expected shape.
+
+*** Phase 19.c — Python wrapper (`agent_harbor.sdk`)
+
+**** Deliverables
+- [ ] New module =agent_harbor.sdk= in =bench/agent_harbor/= (or a
+  new top-level =agent-harbor-sdk= Python package).
+- [ ] Mirrors the TypeScript surface call-for-call. Async-first.
+- [ ] Same env-var loading + typed exceptions.
+- [ ] Same docs + example loops.
+
+**** Verification
+- [ ] =pytest bench/tests/test_sdk.py= clean.
+- [ ] Round-trip parity test: a Python script using the SDK produces
+  the same on-disk loop-state and milestone-file output as a
+  TypeScript driver running the same scripted scenario.
+
+*** Phase 19.d — Manager Agent prompt update
+
+**** Deliverables
+- [ ] Update the Manager Agent's system prompt template
+  (=handlers/manager_agent.rs::build_manager_prompt= and the prompt
+  files it composes) to advertise the SDK rather than the full REST
+  API. The agent should *only* see the SDK capabilities.
+- [ ] Strip references to =sandbox=, =fleet=, =runtime=, =agents[]=,
+  =output= from the manager's tool list. These are infrastructure
+  decisions the user already made.
+- [ ] Add a short "what you cannot do" block to the prompt so the
+  manager doesn't waste turns trying =POST /tasks= or
+  =GET /executors=.
+
+**** Verification
+- [ ] LLM eval: a fixture set of "should the manager call X?"
+  questions has the expected pass rate against the updated prompt.
+- [ ] Manual playthrough: confirm the manager picks =spawnSession= +
+  =appendMilestoneEntry= for a PLANNING flow rather than reaching
+  for the full task-creation endpoint.
+
+*** Phase 19.e — Unified-E2E scenarios
+
+**** Deliverables
+- [ ] =scenarios/complete-rest-m19-scope.yaml= — Manager Agent tries
+  to call an out-of-scope endpoint; the server returns =403=; the
+  scenario asserts the SDK helper surfaces a =SdkScopeViolation= and
+  the manager moves on.
+- [ ] =scenarios/complete-rest-m19-planning.yaml= — full PLANNING
+  loop driven through the SDK end-to-end; assert every API call
+  carries an SDK token, every spawn inherits infrastructure config
+  from the parent task, the loop-state file ends with the expected
+  iteration count.
+- [ ] =scenarios/complete-rest-m19-custom-loop.yaml= — Curated
+  Backlog Loop driven through =contextFiles.append= and =spawnSession=;
+  assert no infrastructure-knob mutation ever leaves the SDK.
+- [ ] =scenarios/complete-rest-m19-notification.yaml= — manager
+  emits =channels.notify= and the orchestrator's wiremock captures
+  show the delivery channel resolved to the user's active channel.
+
+**** Verification
+- [ ] All four scenarios pass.
+- [ ] Coverage matrix from M14 marks every SDK endpoint exercised.
+
+*** Key Source Files
+- =specs/Public/Task-Orchestration-SDK.md= (conceptual spec, landed)
+- =specs/Public/REST-Service/API.md= (the full REST API surface)
+- =crates/ah-rest-server/src/auth.rs= (SDK scope)
+- =crates/ah-rest-server/src/handlers/sub_sessions.rs= (new)
+- =crates/ah-rest-server/src/handlers/loop_state.rs= (new)
+- =crates/ah-rest-server/src/handlers/memory.rs= (new)
+- =crates/ah-rest-server/src/handlers/notifications.rs= (new)
+- =crates/ah-rest-server/src/handlers/sdk.rs= (capability discovery; new)
+- =crates/ah-rest-server/src/handlers/manager_agent.rs= (prompt update)
+- =js-libs/rest-client/src/sdk.ts= (TaskOrchestrationSDK TypeScript wrapper)
+- =bench/agent_harbor/sdk/= (TaskOrchestrationSDK Python wrapper)
+- =tests/unified-e2e/scenarios/complete-rest-m19-*.yaml=
 
 ** M14: Unified-E2E harness expansion — scenario-per-capability
 :PROPERTIES:
 :status: pending
-:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M17
+:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M17, M18, M19
 :END:
 
 The current [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] describes one large scenario.

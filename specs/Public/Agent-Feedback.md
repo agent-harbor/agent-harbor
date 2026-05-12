@@ -17,8 +17,24 @@ covers four orthogonal concerns:
 3. The **iframe protocol** — how the agent-authored HTML communicates with
    the WebUI parent (`postMessage` envelope, helper library, security
    model).
-4. The **agent SDK** — language-agnostic HTTP contract plus thin
-   TypeScript / Python wrappers.
+4. The **wire contract and language wrappers** — the REST endpoints
+   themselves, plus the thin TypeScript / Python helpers agent code uses
+   to call them ergonomically.
+
+> **Terminology note.** Agent Harbor has two SDKs.
+>
+> - **AgentHarborSDK** — language wrappers (TypeScript, Python) covering
+>   the full REST API in [REST-Service/API.md](REST-Service/API.md).
+>   Used by external integrators, the WebUI, the CLI, and custom agents
+>   that need full control.
+> - **TaskOrchestrationSDK** — the narrower subset given to the Manager
+>   Agent for managing a partially-pre-configured task. See
+>   [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md).
+>
+> Feedback is one capability exposed by both SDKs. The TypeScript /
+> Python wrappers described later in this document are the feedback
+> bindings within those SDKs — they are part of the SDK delivery, not a
+> thing called "the SDK" on their own.
 
 The REST endpoints that back this design live in
 [REST-Service/API.md §Feedback](REST-Service/API.md#feedback). The execution
@@ -43,7 +59,7 @@ These need richer presentation than a text answer can carry: visual
 comparisons, side-by-side previews, interactive forms. They also need a
 durable record — the agent's audit trail must remember what the user was
 shown and what they decided. The feedback subsystem exists to support
-all of that with one shape, so the agent SDK is small, the WebUI has one
+all of that with one shape, so the TaskOrchestrationSDK is small, the WebUI has one
 renderer, and the server has one set of endpoints.
 
 ## Feedback types
@@ -165,7 +181,7 @@ host (the typical hosted-platform setup), the agent uploads files via
 REST: `PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`.
 The server writes them to the on-disk path and serves them the same way.
 
-The Agent SDK (below) hides the distinction — callers always pass a local
+The TaskOrchestrationSDK (and AgentHarborSDK) hides the distinction — callers always pass a local
 path or an inline string; the SDK uploads if needed.
 
 ## Iframe rendering and the `postMessage` protocol
@@ -279,7 +295,7 @@ above.
 
 ```
 ┌──────────────────┐    create     ┌──────────────────────┐    upload    ┌───────────────────┐
-│  Agent SDK code  │──────────────▶│  POST /tasks/{tid}/  │             │  PUT /…/content/ │
+│  SDK code        │──────────────▶│  POST /tasks/{tid}/  │             │  PUT /…/content/ │
 │  (TS / Python)   │               │  feedback            │             │  {path}           │
 └──────────────────┘               └──────────────────────┘             └───────────────────┘
         │                                                                          │
@@ -327,10 +343,11 @@ withdrawn  — Agent or supervisor cancelled the request.
 `answered`. The spec uses `answered` consistently. WebUI components
 treat them as one and the same.)
 
-## Agent SDK — language-agnostic HTTP contract
+## Wire contract — language-agnostic HTTP calls
 
-Every SDK ultimately reduces to four HTTP calls. Any agent in any
-language can implement them directly.
+Every language wrapper ultimately reduces to four HTTP calls. Any agent
+in any language can implement them directly without depending on a
+specific binding.
 
 ### 1. Create the request
 
@@ -430,7 +447,14 @@ The agent reads `response` and acts on it. For `custom_form`, the agent
 is responsible for validating the shape — the server does no schema
 enforcement.
 
-## Agent SDK — language wrappers
+## Language wrappers for the feedback endpoints
+
+These ergonomic helpers wrap the four wire calls above. They are
+shipped as part of the broader [TaskOrchestrationSDK](Task-Orchestration-SDK.md) — when the
+Manager Agent's prompt is constructed the `feedback.*` namespace is
+one of the capabilities the SDK advertises. The same wrappers are
+usable from any agent code (not just the manager), but the manager is
+the canonical caller.
 
 ### TypeScript
 

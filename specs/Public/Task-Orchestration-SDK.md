@@ -1,0 +1,583 @@
+---
+title: Task Orchestration SDK
+status: Draft
+last_updated: 2026-05-12
+---
+
+# Task Orchestration SDK
+
+Agent Harbor ships **two** SDKs, both exposing the same REST surface
+through ergonomic language wrappers but with different scopes:
+
+| SDK                      | Scope                                                                                                 | Audience                                                                                           |
+| ------------------------ | ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| **AgentHarborSDK**       | The full REST API surface in [REST-Service/API.md](REST-Service/API.md).                              | External integrators, the WebUI, the CLI, third-party tools, custom agents that need full control. |
+| **TaskOrchestrationSDK** | A subset of AgentHarborSDK — only operations needed to orchestrate a _partially pre-configured task_. | The Manager Agent. Wired automatically when the server bootstraps a manager session.               |
+
+This document specifies the **TaskOrchestrationSDK**. The
+AgentHarborSDK is documented implicitly by API.md — anything an
+external caller can do, the AgentHarborSDK can do, and the language
+wrappers (TypeScript at `js-libs/rest-client/`, Python at
+`bench/agent_harbor/`) mirror the REST contract one-to-one.
+
+## What the TaskOrchestrationSDK is
+
+The TaskOrchestrationSDK is the surface a **Manager Agent** sees once
+it has been spawned. Infrastructure decisions — sandbox profile, fleet
+shape, executor host pinning, agent/model selection, runtime type,
+output format, LLM provider, delivery strategy — were all made by the
+user when they created the task. The Manager Agent does not need to
+re-make those decisions; the server fills them in on every SDK call
+from the parent task's configuration.
+
+What the Manager _does_ need is a focused set of orchestration
+primitives: spawn a sub-session of a given role with a prompt, ask for
+human feedback, read or write task state, query Agent Memory, run a
+semantic search, send a notification through the user's active
+channel. The TaskOrchestrationSDK is exactly that set.
+
+The purpose of the narrower surface is the same as the purpose of a
+good Unix command: focus and ergonomics. A Manager Agent that has to
+remember a sandbox profile, a fleet selector, a runtime version, an
+output flavor, _and_ a prompt is a Manager Agent that occasionally
+gets one of them wrong. The SDK takes those decisions off the table so
+the agent's tool budget is spent on the work that actually depends on
+its reasoning: which strategy, which role, what prompt, when to stop.
+
+> **Why two SDKs and not one with a permission flag?** Because the
+> wrappers are different. AgentHarborSDK has a `createTask` method
+> that takes the full task configuration. TaskOrchestrationSDK has a
+> `spawnSession(role, prompt)` method that takes the _role and prompt
+> only_. Same underlying HTTP, but the surface a Manager Agent reasons
+> about is fundamentally simpler. Mixing them would re-introduce the
+> tool-budget problem.
+
+## Where the SDK fits in the system
+
+```
+┌────────────────────────────────────────────────────────────────────┐
+│                       User (human / WebUI / CLI)                   │
+│                                                                    │
+│ POST /api/v1/tasks {                                               │
+│   prompt, agents[], sandbox, fleet, runtime, output, delivery,     │
+│   taskExecutor: "agent-harbor", workspace, llmProvider, …          │
+│ }                                                                  │
+└────────────────────────────────┬───────────────────────────────────┘
+                                 │
+                                 ▼
+                  ┌──────────────────────────┐
+                  │  ah-rest-server +        │
+                  │  loop driver bootstrap   │ ◀── reads the task context once
+                  └────────────┬─────────────┘     and caches it
+                               │
+                               ▼
+                  ┌──────────────────────────┐
+                  │     Manager Agent        │
+                  │     (the actual LLM)     │
+                  │                          │
+                  │  Has access ONLY to the  │
+                  │  TaskOrchestrationSDK endpoints     │
+                  │  below.                  │
+                  └────────────┬─────────────┘
+                               │
+                               ▼
+       ┌──────────────────────────────────────────────────┐
+       │              TaskOrchestrationSDK endpoints                 │
+       │                                                  │
+       │  spawnSession(role, prompt)                      │
+       │  pauseSession / resumeSession / stopSession      │
+       │  branchSession(moment, prompt)                   │
+       │  ask / queue feedback                            │
+       │  readMilestoneFile / appendMilestoneEntry        │
+       │  writeLoopState / readLoopState                  │
+       │  contextFiles.{list,get,put,append,delete}       │
+       │  memory.{search,read,write}                      │
+       │  semanticSearch(query)                           │
+       │  channels.notify(category, body)                 │
+       │  sse.subscribe(sessionId)                        │
+       └──────────────────────────────────────────────────┘
+                               │
+                               ▼ (each call resolves to)
+       ┌──────────────────────────────────────────────────┐
+       │       Full REST API + filled-in task context     │
+       │                                                  │
+       │  POST /api/v1/sessions  with agent, sandbox,     │
+       │  runtime, output, delivery, llmProvider all      │
+       │  copied from the parent task.                    │
+       └──────────────────────────────────────────────────┘
+```
+
+The Manager Agent never sees `sandbox`, `fleet`, `runtime`, `output`,
+`agents[]`, or `delivery`. The server does.
+
+## What the SDK is — and is not
+
+| Concern                               | Set by        | Visible to Manager? |
+| ------------------------------------- | ------------- | ------------------- |
+| Repository / workspace                | Task creation | Yes (read-only)     |
+| Agents to use (claude / codex / …)    | Task creation | No                  |
+| Model selection (sonnet / o3 / …)     | Task creation | No                  |
+| Sandbox profile + limits              | Task creation | No                  |
+| Fleet shape / executor pinning        | Task creation | No                  |
+| Runtime type (devcontainer / local)   | Task creation | No                  |
+| Output format / flavor                | Task creation | No                  |
+| LLM provider URL + API key            | Task creation | No                  |
+| Delivery mode (PR / branch / archive) | Task creation | No                  |
+| Execution **strategy** (planning, …)  | Manager       | Yes                 |
+| Sub-session **role**                  | Manager       | Yes                 |
+| Sub-session **prompt**                | Manager       | Yes                 |
+| Sub-session **parent / branch point** | Manager       | Yes                 |
+| Feedback content + question           | Manager       | Yes                 |
+| Milestone file content                | Manager       | Yes (read+write)    |
+| Agent Memory                          | Manager       | Yes (read+write)    |
+
+The SDK is intentionally **not** a way for the Manager to escape the
+task's infrastructure envelope. A Manager that wants to run an extra
+implementation on a Windows follower or switch to a more expensive
+model cannot — those decisions belong to the user and live in the
+task spec.
+
+A Manager that wants to ask the user "should we switch to a more
+expensive model for the next iteration?" _can_ — it issues a feedback
+request. If the user agrees, the user (or the platform) issues a
+follow-up task with the new config. The Manager doesn't reconfigure
+itself.
+
+## Capability surface
+
+Every TaskOrchestrationSDK capability resolves to one or more endpoints on the
+full REST API. The SDK either calls those endpoints with a smaller
+request body (most fields auto-filled from task context) or wraps
+several calls into a single ergonomic operation.
+
+### Session lifecycle
+
+#### `spawnSession`
+
+```
+POST /api/v1/tasks/{taskId}/sub-sessions
+Body:
+  {
+    "role": "implementation" | "coordinator" | "reviewer" | "supervisor"
+            | "research" | "planning",
+    "prompt": "Markdown text",
+    "parentSessionIds": [string]?,    // for branching / merging
+    "continuesFrom":    string?,       // for context-window compaction
+    "compactionPrompt": string?,       // injected at the start of a continuation
+    "labels":           Record<string,string>?,
+    "metadata":         object?,       // free-form, surfaced on the session record
+    "timeoutMinutes":   number?
+  }
+```
+
+The server constructs the full `CreateSessionRequest` by merging this
+body with the parent task's `agents`, `sandbox`, `fleet`, `runtime`,
+`output`, `llmProvider`, and `delivery` fields. Returns the
+`SessionInfo` shape from [REST-Service/API.md §Get Task Sessions (DAG)](REST-Service/API.md#get-task-sessions-dag).
+
+`role` is required and is the _one_ discriminator the Manager cares
+about — it picks the prompt template, the timeout class, and the
+post-completion handler on the server side.
+
+#### `pauseSession` / `resumeSession` / `stopSession` / `cancelSession`
+
+Thin wrappers over the existing per-session lifecycle endpoints. Same
+shape as the REST endpoints. Listed here so the SDK is complete; no
+parameter reduction needed because the per-session calls don't take
+infrastructure knobs.
+
+#### `branchSession`
+
+```
+POST /api/v1/sessions/{id}/branch
+Body:
+  {
+    "moment_id": string,    // a moment id from the session timeline
+    "prompt":    string,
+    "role":      string?    // defaults to the source session's role
+  }
+```
+
+Creates a new branch from a specific moment in an existing session.
+Snapshot, fleet, sandbox etc. are inherited from the source session.
+Backs the WebUI's click-to-branch and edit-to-branch features but
+also lets the Manager fork its own execution (e.g. "try two
+implementation strategies in parallel from the same review point").
+
+#### `subscribeEvents`
+
+The Manager subscribes to the SSE stream for any of its sub-sessions
+to drive iteration. Same endpoint as the full API
+(`GET /api/v1/sessions/{id}/events`); the SDK provides an iterator
+abstraction in the language wrappers.
+
+### Task state
+
+#### `readTask` / `readTaskSessions` / `readMilestones`
+
+Three read-only convenience calls over the existing endpoints. They
+give the Manager its situational awareness on every wake-up.
+
+#### `readLoopState` / `writeLoopState`
+
+Loop state is the Manager's own scratchpad — the iteration counter,
+the chosen execution strategy, the last reviewer set, anything else
+the Manager wants to remember across its (stateless) sessions. It is
+persisted to `.ah/loop-state/loop-state.json` in the workspace.
+
+```
+GET /api/v1/tasks/{taskId}/loop-state
+→ 200 { stateJson: any, etag: string }
+
+PUT /api/v1/tasks/{taskId}/loop-state
+Headers: If-Match: "<etag>"
+Body: any JSON
+→ 200 { etag: string }
+```
+
+Optimistic concurrency via `If-Match` keeps two concurrently-firing
+Manager invocations from clobbering each other.
+
+#### `appendMilestoneEntry`
+
+```
+POST /api/v1/tasks/{taskId}/milestones/append
+Body:
+  {
+    "type": "deliverable_marked_done" | "milestone_started" | "milestone_completed"
+          | "manager_note" | "supervisor_decision",
+    "milestoneId": string,
+    "payload":     object
+  }
+```
+
+A typed append-only operation on the `.milestones.org` file (parsed
+and re-emitted by the server, preserving formatting). Cheaper and
+safer than fetching the whole file, mutating it in the Manager's
+context window, and writing it back.
+
+### Context files
+
+The Manager has full access to the [Context Files API](REST-Service/API.md#task-context-files).
+This is where the user-instruction inbox lives, and where loop drivers
+write their curated backlog, dispatcher prompt template, learned
+context cache, and process observations. Spelled out here for
+completeness; the calls are identical to the full REST API because the
+context-files surface is already auth-scoped and free of
+infrastructure knobs:
+
+- `contextFiles.list(taskId)`
+- `contextFiles.get(taskId, name)`
+- `contextFiles.put(taskId, name, content, etag?)`
+- `contextFiles.append(taskId, name, text)`
+- `contextFiles.delete(taskId, name)`
+
+### Feedback
+
+The Manager uses the [Agent Feedback Subsystem](Agent-Feedback.md) to
+solicit human input. The SDK exposes:
+
+- `feedback.ask(request)` — blocking; returns the user's response.
+- `feedback.queue(request)` — non-blocking; returns a request id the
+  Manager can check later.
+- `feedback.get(feedbackId)` — read current state.
+- `feedback.withdraw(feedbackId)` — cancel a still-pending request.
+
+The request body is unchanged from the REST contract (`type`,
+`question`, `attachments`, `options`, `contentDir`, `timeout`); the
+SDK wrappers handle content uploads automatically when `contentDir`
+points at a local directory the agent has prepared.
+
+### Agent Memory
+
+Per [Manager-Agent.md §Session Lifecycle](Manager-Agent.md#session-lifecycle),
+the Manager loads memory files in its CONTEXT RECONSTRUCTION phase and
+appends new entries in its PERSIST phase. The SDK gives it:
+
+- `memory.search(query, limit?)` — semantic-index-backed search across
+  the workspace's `.ah/memory/` tree. Returns ranked matches with
+  filename, snippet, score.
+- `memory.read(filename)` — full file contents.
+- `memory.write(filename, content)` — atomic write. Filenames must
+  match `^[a-z0-9][a-z0-9\-]{0,62}\.md$`.
+- `memory.append(filename, entry)` — append a new section to an
+  existing memory file.
+
+The server enforces a per-file size cap (1 MiB) and a per-workspace
+cap (50 MiB) — Manager Agents that try to use memory as a paste-bin
+trip a `413` and have to summarize.
+
+### Semantic search
+
+Already exposed on the full API at `POST /api/v1/semantic-search`.
+The SDK wraps it with a default `limit: 5` matching the Manager's
+context budget and routes results through the same ranking as the
+WebUI's semantic-search panel.
+
+### Communication channels
+
+```
+POST /api/v1/manager/notifications
+Body:
+  {
+    "category": "status" | "completion" | "blocker" | "info",
+    "urgency":  "low" | "medium" | "high",
+    "title":    string,
+    "body":     string,
+    "links":    Array<{ label: string, href: string }>?
+  }
+```
+
+Sends a notification through the user's currently-active communication
+channel (Slack, Telegram, voice, …) per their notification preferences
+(see [Communication-Channels.md](Communication-Channels.md)). The
+Manager does not pick a channel — the server does, based on user
+presence at send time.
+
+This is the _outbound_ counterpart to a feedback request. Use a
+notification when no response is needed; use feedback when one is.
+
+### Context budget hints
+
+Two helpers that have no REST analogue — they live entirely in the
+language wrappers but are documented here because the Manager treats
+them as part of its tool surface:
+
+- `sdk.contextBudget()` — returns
+  `{ totalTokens, usedTokens, remainingTokens }` for the current
+  Manager session. Used by the Manager to decide whether it has room
+  to read another memory file or whether it should compact.
+- `sdk.requestCompaction(reason)` — flags the current session for
+  compaction at the next natural break. The loop driver picks it up,
+  spawns a continuation session with a `compactionPrompt`, and
+  terminates the current one.
+
+## Authentication and scope
+
+When the server launches a Manager Agent it issues a **task-scoped
+credential** that:
+
+- Carries the `taskId` as a claim.
+- Is accepted only on the SDK endpoints listed above.
+- Expires when the task reaches a terminal status.
+- Cannot be used to read other tasks or to call any endpoint outside
+  the SDK list (sandbox/fleet/runtime endpoints, admin endpoints,
+  onboarding endpoints, user preferences, billing).
+
+The credential is passed to the agent process via an environment
+variable (`AH_SDK_TOKEN`) that the language wrappers pick up
+automatically. Agents that bypass the wrappers and use raw HTTP must
+set the `Authorization: AhSdkToken <token>` header themselves.
+
+A Manager Agent cannot mint additional tokens. If it spawns
+sub-sessions, the server issues each sub-session its **own** scoped
+token with a still narrower scope: implementation/reviewer/etc.
+sessions can read the milestone file and context files but cannot
+spawn further sessions or send notifications. Only the Manager has
+loop-driver privileges.
+
+## Loop driver patterns the SDK supports
+
+Every long-horizon strategy from [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md)
+composes from the SDK primitives above:
+
+- **ONE-OFF.** `spawnSession(role: "implementation", prompt)`. Wait.
+  Done.
+- **PLANNING.** Read the milestone file, then, for each milestone:
+  `spawnSession(role: "implementation", …)` → `spawnSession(role:
+"coordinator", …)` → `spawnSession(role: "reviewer", …)` × N in
+  parallel → `spawnSession(role: "supervisor", parentSessionIds: [all
+reviewers])`. The supervisor decides CONTINUE / NEW_REVIEW_ROUND /
+  COMPLETE and the loop continues.
+- **RESEARCH-then-PLANNING.** `spawnSession(role: "research", …)`
+  first; thread its summary into the implementation prompt.
+- **CUSTOM LOOP / Curated Backlog.** Mostly context-file driven; the
+  Manager picks an item from `.ah/backlog.md`, spawns one impl session
+  per iteration, appends a `1.X` entry to the backlog when done, and
+  decides continue/stop. `appendMilestoneEntry` and `contextFiles.append`
+  are the workhorse calls.
+- **SPEC_WRITING.** Heavier use of `memory.write` (decisions, design
+  notes) and `feedback.ask` (user reviews the spec drafts) than the
+  other strategies.
+
+None of these need an endpoint not listed above.
+
+## Language wrappers
+
+Two thin wrappers ship with the platform. They are the same idea as
+the [feedback language wrappers](Agent-Feedback.md#language-wrappers-for-the-feedback-endpoints)
+— a small TypeScript surface and a small Python surface, both
+mechanically derived from the wire contract.
+
+### TypeScript
+
+```typescript
+import { sdk } from '@agent-harbor/sdk';
+
+// Spawn an implementation session and wait.
+const impl = await sdk.spawnSession({
+  role: 'implementation',
+  prompt: 'Complete milestone M2: implement OAuth2 refresh-token rotation.',
+});
+for await (const event of sdk.subscribeEvents(impl.id)) {
+  if (event.type === 'turn_complete' && event.final) break;
+}
+
+// Ask the user before merging.
+const { confirmed } = await sdk.feedback.ask({
+  type: 'confirmation',
+  question: 'Merge M2? Diff attached.',
+  attachments: [{ type: 'url', src: `/sessions/${impl.id}/diff` }],
+});
+
+// Persist the decision.
+await sdk.appendMilestoneEntry({
+  type: 'milestone_completed',
+  milestoneId: 'M2',
+  payload: { mergedBy: 'manager', userApproved: confirmed },
+});
+
+// Record a memory entry for the next manager session.
+await sdk.memory.append(
+  'decisions.md',
+  '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n',
+);
+```
+
+### Python
+
+```python
+from agent_harbor import sdk
+
+impl = await sdk.spawn_session(
+    role='implementation',
+    prompt='Complete milestone M2: implement OAuth2 refresh-token rotation.',
+)
+
+async for event in sdk.subscribe_events(impl['id']):
+    if event['type'] == 'turn_complete' and event.get('final'):
+        break
+
+confirmation = await sdk.feedback.ask(
+    type='confirmation',
+    question='Merge M2? Diff attached.',
+    attachments=[{'type': 'url', 'src': f"/sessions/{impl['id']}/diff"}],
+)
+
+await sdk.append_milestone_entry(
+    type='milestone_completed',
+    milestone_id='M2',
+    payload={'mergedBy': 'manager', 'userApproved': confirmation['confirmed']},
+)
+
+await sdk.memory.append('decisions.md',
+    '\n## 2026-05-12 M2 OAuth2\nUser approved refresh-token rotation.\n')
+```
+
+Both wrappers:
+
+- Auto-load `AH_SDK_TOKEN` and the SDK base URL from env vars set by
+  the server.
+- Default `timeout` parameters per strategy from the user's
+  configuration (e.g. `manager.heartbeat.feedback_timeout`).
+- Convert the `SessionInfo` / `MilestoneEntry` / `FeedbackResponse`
+  shapes into native types.
+- Raise typed exceptions for the SDK-specific error responses
+  (`SdkScopeViolation` if the Manager somehow ends up holding a token
+  on a non-SDK endpoint; `LoopStateConflict` if `writeLoopState` 412s).
+
+## Mapping to the full REST API
+
+Every SDK call lands on exactly one full-REST endpoint. The mapping
+is intentionally transparent — debugging the Manager is the same as
+debugging any REST client.
+
+| SDK call                           | Full REST endpoint                                           | Hidden knobs filled by server                                    |
+| ---------------------------------- | ------------------------------------------------------------ | ---------------------------------------------------------------- |
+| `spawnSession`                     | `POST /api/v1/tasks/{tid}/sub-sessions`                      | `agents`, `sandbox`, `fleet`, `runtime`, `output`, `llmProvider` |
+| `pauseSession` etc.                | `POST /api/v1/sessions/{id}/{pause,resume,stop}`             | —                                                                |
+| `branchSession`                    | `POST /api/v1/sessions/{id}/branch`                          | inherits source session's infrastructure config                  |
+| `subscribeEvents`                  | `GET  /api/v1/sessions/{id}/events`                          | —                                                                |
+| `readTask`                         | `GET  /api/v1/tasks/{tid}`                                   | —                                                                |
+| `readTaskSessions`                 | `GET  /api/v1/tasks/{tid}/sessions`                          | —                                                                |
+| `readMilestones`                   | `GET  /api/v1/tasks/{tid}/milestones`                        | —                                                                |
+| `appendMilestoneEntry`             | `POST /api/v1/tasks/{tid}/milestones/append`                 | —                                                                |
+| `readLoopState` / `writeLoopState` | `GET/PUT /api/v1/tasks/{tid}/loop-state`                     | —                                                                |
+| `contextFiles.*`                   | `GET/PUT/POST/DELETE /api/v1/tasks/{tid}/context-files/*`    | —                                                                |
+| `feedback.*`                       | the [feedback endpoint family](REST-Service/API.md#feedback) | —                                                                |
+| `memory.*`                         | `GET/PUT/POST /api/v1/tasks/{tid}/memory/*`                  | —                                                                |
+| `semanticSearch`                   | `POST /api/v1/semantic-search`                               | `limit` defaulted; workspace inherited                           |
+| `channels.notify`                  | `POST /api/v1/manager/notifications`                         | server resolves user's active channel                            |
+
+## Capability discovery
+
+`GET /api/v1/sdk` (only callable with an SDK token) returns the SDK
+version and the list of capabilities the holder is permitted to call.
+This lets the language wrappers fail fast on calls that aren't
+supported by the deployment (e.g. a self-hosted server without
+managed channels disables `channels.notify`).
+
+```json
+{
+  "version": "1.0",
+  "capabilities": [
+    "spawnSession",
+    "pauseSession",
+    "resumeSession",
+    "stopSession",
+    "cancelSession",
+    "branchSession",
+    "subscribeEvents",
+    "readTask",
+    "readTaskSessions",
+    "readMilestones",
+    "appendMilestoneEntry",
+    "readLoopState",
+    "writeLoopState",
+    "contextFiles",
+    "feedback",
+    "memory",
+    "semanticSearch",
+    "channels.notify",
+    "contextBudget",
+    "requestCompaction"
+  ],
+  "limits": {
+    "memoryPerFileBytes": 1048576,
+    "memoryTotalBytes": 52428800,
+    "feedbackTotalContentBytes": 524288000
+  }
+}
+```
+
+## Out of scope (and where to find it)
+
+- **Picking agents / models for sub-sessions.** Set by the user at
+  task creation. The Manager picks a `role` and the server consults
+  the task's `agents[]` to find the agent configured for that role.
+  See [REST-Service/API.md §Create Task / Session](REST-Service/API.md#create-task--session).
+- **Provisioning executors or changing fleet shape.** Static for the
+  duration of the task. Managers that need different hardware must
+  ask the user via feedback for a new task.
+- **Reading other tasks' data.** Tokens are task-scoped. The
+  workspace-scoped Manager state visible across tasks (e.g. shared
+  memory) lives in workspace-scoped paths and is read through
+  `memory.*` which the server scopes correctly.
+- **CLI ergonomics.** The CLI surface for humans is documented in
+  [CLI.md](CLI.md). The TaskOrchestrationSDK does not need a separate CLI —
+  Manager Agents call HTTP directly via the language wrappers.
+
+## Cross-references
+
+- [REST-Service/API.md](REST-Service/API.md) — the full REST API the
+  SDK is a subset of.
+- [Manager-Agent.md](Manager-Agent.md) — the Manager Agent itself,
+  its lifecycle, its prompt design, its heartbeat policy.
+- [Long-Horizon-Task-Execution.md](Long-Horizon-Task-Execution.md) —
+  the loop-driver strategies the SDK supports.
+- [Agent-Feedback.md](Agent-Feedback.md) — the feedback capability
+  in depth (the SDK exposes it as `feedback.*`).
+- [Communication-Channels.md](Communication-Channels.md) — channel
+  routing for the `channels.notify` capability.
+- [Complete-REST-API.milestones.org](Complete-REST-API.milestones.org)
+  §M19 — the implementation milestone for the SDK surface.

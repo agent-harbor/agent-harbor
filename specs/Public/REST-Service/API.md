@@ -1069,7 +1069,7 @@ Content (all formats share the same logical structure; presentation differs):
 Endpoints for the feedback subsystem agents use to request rich human
 input. The full conceptual model — types, attachments, content
 directory layout, iframe rendering, `postMessage` protocol, security
-model, and agent SDK shape — lives in [Agent-Feedback.md](../Agent-Feedback.md).
+model, and content/iframe contract — lives in [Agent-Feedback.md](../Agent-Feedback.md).
 This section is the REST contract.
 
 A feedback request flows through four stages:
@@ -3333,18 +3333,107 @@ curl -X POST "$BASE/api/v1/tasks" \
 
 ### Alignment with CLI.md (current)
 
-- `ah task` → `POST /api/v1/tasks` (returns `sessionId` usable for polling and SSE).
-- `ah session list|get|logs|events` → `GET /api/v1/sessions[/{id}]`, `GET /api/v1/sessions/{id}/logs`, `GET /api/v1/sessions/{id}/events`.
-- `ah session run <SESSION_ID> <IDE>` → local-only: emits an `ah://` deep link (see [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)) that the local AH daemon resolves into an IDE launch. No REST endpoint involved.
-- `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files` (list modified files).
-- `ah session diff <SESSION_ID> [FILE]` → `GET /api/v1/sessions/{id}/diff` (show file diffs).
-- `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline` (get session timeline and snapshots).
-- `ah session branch <SESSION_ID> <TIMESTAMP|SNAPSHOT_ID>` → `POST /api/v1/sessions/{id}/session-branch` (create session branch).
-- `ah session snapshots <SESSION_ID>` → `GET /api/v1/sessions/{id}/fs-snapshots` (list session snapshots).
-- `ah remote agents|runtimes|executors` → `GET /api/v1/agents`, `GET /api/v1/runtimes`, `GET /api/v1/executors`.
-- `ah remote repos|workspaces` → `GET /api/v1/repos`, `GET /api/v1/workspaces` (and `GET /api/v1/workspaces/{id}` for detail views).
-- `ah agent followers list` → QUIC `SessionFollowers` stream for real-time membership; the REST `GET /api/v1/sessions/{id}/info` endpoint remains available for static snapshots. QUIC keeps the connection open so membership and health changes arrive with minimal latency, matching the transport used elsewhere in the control plane.
-- `ah agent sync-fence|followers run` → leader‑executed over SSH; server observes via the control plane (QUIC) and rebroadcasts on session SSE.
+The CLI surface — its full command catalogue, flag conventions, and
+output formats — is specified in [CLI.md](../CLI.md). This table
+gives the REST mapping for the commands a CLI user can invoke
+against a running server. Commands marked **planned** are documented
+in CLI.md but back endpoints that have not yet shipped; the
+[Complete-REST-API milestone plan](../Complete-REST-API.milestones.org)
+§M18 tracks the cleanup work.
+
+Task-scoped commands:
+
+- `ah task new` → `POST /api/v1/tasks` (the response carries
+  `task_id` and an array of `session_ids` the user can subscribe to).
+- `ah task get <TASK_ID>` → `GET /api/v1/tasks/{id}`.
+- `ah task sessions <TASK_ID>` → `GET /api/v1/tasks/{id}/sessions`
+  (the session DAG).
+- `ah task milestones <TASK_ID>` → `GET /api/v1/tasks/{id}/milestones`.
+- `ah task diff <TASK_ID>` → `GET /api/v1/tasks/{id}/diff` — **deprecated**;
+  prefer `ah snapshot diff` or `ah session diff` (planned, M9).
+- `ah task pause|resume|stop <TASK_ID>` → `POST /api/v1/tasks/{id}/{pause,resume,stop}`
+  (fan-out to every actionable session in the task; see
+  [§Task-level Pause / Resume / Stop](#task-level-pause--resume--stop)).
+- `ah task cancel <TASK_ID>` → `DELETE /api/v1/tasks/{id}`.
+
+Session-scoped commands (PR #420 adds the lifecycle / inspection
+subset; see CLI.md):
+
+- `ah session list` → `GET /api/v1/sessions?task_id=...`.
+- `ah session show <SESSION_ID>` (alias `get`) → `GET /api/v1/sessions/{id}`.
+- `ah session tail <SESSION_ID>` (alias `logs`) → `GET /api/v1/sessions/{id}/logs`
+  with `--follow` upgrading to `GET /api/v1/sessions/{id}/events` (SSE).
+- `ah session prompt <SESSION_ID>` → `POST /api/v1/sessions/{id}/prompt`
+  with body sourced from `--message`, `--message-file`, or stdin.
+- `ah session pause|resume|stop <SESSION_ID>` (`stop` alias `cancel`) →
+  `POST /api/v1/sessions/{id}/{pause,resume,stop}`.
+- `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files`
+  (**planned**, M11).
+- `ah session diff <SESSION_ID> [PATH]` → `GET /api/v1/sessions/{id}/diff`
+  (snapshot-derived; **planned**, M9). Computes the diff between the
+  session's starting and ending snapshots.
+- `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline`
+  (**planned**, M12).
+- `ah session branch <SESSION_ID> <MOMENT>` → `POST /api/v1/sessions/{id}/branch`
+  (**planned**, M10) — forks a new session from a moment in the source.
+- `ah session snapshots <SESSION_ID>` → `GET /api/v1/sessions/{id}/fs-snapshots`
+  (**planned**, M12).
+- `ah session run <SESSION_ID> <IDE>` → **local-only**, no REST. Emits
+  an `ah://` deep link the local AH daemon resolves into an IDE launch
+  (see [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)).
+- `ah session attach <SESSION_ID>` → **local-only**, no REST. Attaches
+  to the terminal multiplexer hosting the session.
+
+Snapshot- and branch-scoped commands (planned, M7 + M8):
+
+- `ah snapshot list [--branch <BRANCH_ID> | --session <SESSION_ID>]` →
+  `GET /api/v1/snapshots`.
+- `ah snapshot create --branch <BRANCH_ID>` → `POST /api/v1/snapshots`.
+- `ah snapshot diff <A> <B>` → `GET /api/v1/snapshots/{a}/diff?against={b}`
+  (the canonical primitive for every other diff endpoint).
+- `ah branch list [--task <TASK_ID>]` → `GET /api/v1/branches`.
+- `ah branch create --from-snapshot <SNAPSHOT_ID>` → `POST /api/v1/branches`.
+- `ah branch diff <BRANCH_ID>` → `GET /api/v1/branches/{id}/diff`.
+
+Feedback commands (planned, M17):
+
+- `ah feedback list [--task <TASK_ID>]` → `GET /api/v1/tasks/{id}/feedback`.
+- `ah feedback show <FEEDBACK_ID>` → `GET /api/v1/tasks/{id}/feedback/{fid}`.
+- `ah feedback respond <FEEDBACK_ID> [--json <FILE>]` →
+  `POST /api/v1/tasks/{id}/feedback/{fid}/respond`.
+- `ah feedback content put|get|list|delete` →
+  `PUT/GET/DELETE /api/v1/tasks/{id}/feedback/{fid}/content/{path}`
+  (typically used by agents staging content from the CLI, not by humans).
+
+Manager / channel commands:
+
+- `ah manager status` → `GET /api/v1/manager/status`.
+- `ah manager channels list|create|delete|test` →
+  `GET/POST/DELETE/POST /api/v1/manager/channels[...]`.
+
+Capability and infrastructure commands:
+
+- `ah remote agents|runtimes|executors` → `GET /api/v1/agents`,
+  `GET /api/v1/runtimes`, `GET /api/v1/executors`.
+- `ah remote repos|workspaces` → `GET /api/v1/repos`,
+  `GET /api/v1/workspaces` (and `GET /api/v1/workspaces/{id}`).
+- `ah remote starting-points list|show|delete` →
+  `GET/DELETE /api/v1/starting-points[...]`.
+- `ah agent followers list` → QUIC `SessionFollowers` stream for
+  real-time membership; `GET /api/v1/sessions/{id}/info` for static
+  snapshots.
+- `ah agent sync-fence|followers run` → leader-executed over SSH; the
+  server observes via QUIC and rebroadcasts on session SSE.
+
+Local-only commands (no REST mapping):
+
+- `ah session attach`, `ah session run <IDE>` — terminal multiplexer
+  and IDE launch live on the user's machine.
+- `ah onboard *` — workflow against the local daemon.
+
+TaskOrchestrationSDK callers (the Manager Agent) talk to a narrower subset of
+these endpoints; see [Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md) for the SDK's
+capability surface and the knobs it auto-fills.
 
 SSE event taxonomy for sessions:
 
