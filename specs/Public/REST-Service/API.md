@@ -2082,7 +2082,7 @@ Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface 
 
 #### Session Timeline and Time-Travel
 
-> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for any endpoint in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/branches`, `/recording`. The `POST /api/v1/sessions/{id}/open/ide`, `GET .../workspace/download`, and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This subsystem underpins the WebUI's click-to-branch and edit-to-branch affordances (see [WebUI-PRD §Forking Behavior](../WebUI-PRD.md#task-details-page)); both UI features are demonstrable in Storybook but not wired to a backend in production until this section is implemented.
+> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for any endpoint in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/branches`, `/recording`. The `GET .../workspace/download` and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This subsystem underpins the WebUI's click-to-branch and edit-to-branch affordances (see [WebUI-PRD §Forking Behavior](../WebUI-PRD.md#task-details-page)); both UI features are demonstrable in Storybook but not wired to a backend in production until this section is implemented.
 
 Endpoints for session history navigation, branching, and time-travel functionality:
 
@@ -2390,11 +2390,12 @@ Endpoints for session history navigation, branching, and time-travel functionali
   }
   ```
 
-Additional workspace endpoints (for IDE integration and advanced features):
+Additional workspace endpoints:
 
-- `POST /api/v1/sessions/{id}/open/ide` → Launch IDE connected to workspace (existing endpoint enhanced).
 - `GET /api/v1/sessions/{id}/workspace/download` → Download workspace as archive.
 - `POST /api/v1/sessions/{id}/workspace/snapshot` → Create named snapshot of current workspace state.
+
+> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`ah://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `ah://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
 
 #### Tool Execution Pipelines
 
@@ -3208,7 +3209,7 @@ curl -X POST "$BASE/api/v1/tasks" \
 
 - `ah task` → `POST /api/v1/tasks` (returns `sessionId` usable for polling and SSE).
 - `ah session list|get|logs|events` → `GET /api/v1/sessions[/{id}]`, `GET /api/v1/sessions/{id}/logs`, `GET /api/v1/sessions/{id}/events`.
-- `ah session run <SESSION_ID> <IDE>` → `POST /api/v1/sessions/{id}/open/ide`.
+- `ah session run <SESSION_ID> <IDE>` → local-only: emits an `ah://` deep link (see [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)) that the local AH daemon resolves into an IDE launch. No REST endpoint involved.
 - `ah session files <SESSION_ID>` → `GET /api/v1/sessions/{id}/files` (list modified files).
 - `ah session diff <SESSION_ID> [FILE]` → `GET /api/v1/sessions/{id}/diff` (show file diffs).
 - `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline` (get session timeline and snapshots).

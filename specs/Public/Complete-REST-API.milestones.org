@@ -570,44 +570,58 @@ by M10.
 - =crates/agentfs/src/= (snapshot graph traversal)
 - =webui/app/src/components/task-details/SessionTimelineScrubber.tsx=
 
-** M13: IDE launch endpoint
+** M13: WebUI "Open IDE" button — local-only via the =ah://= URL scheme
 :PROPERTIES:
 :status: pending
 :depends_on:
 :END:
 
-The Task Details page has an "Open IDE" button (see WebUI-PRD.md). The
-endpoint =POST /api/v1/sessions/{id}/open/ide= is planned but unimplemented.
+The Task Details page has an "Open IDE" button (see [[file:WebUI-PRD.md][WebUI-PRD.md]]).
+Earlier drafts proposed a =POST /api/v1/sessions/{id}/open/ide= REST
+endpoint to back it; that approach is wrong. An IDE only exists on the
+user's local machine; a remote/hosted REST server has no way to launch a
+process there. The button is therefore a **client-side** affordance
+wired to the [[file:Handling-AH-URL-Scheme.md][=ah://= URL scheme]], with no server endpoint involved.
+This milestone simply wires the WebUI; the REST spec already documents
+the non-endpoint stance.
 
 *** Deliverables
-- [ ] =POST /api/v1/sessions/{id}/open/ide= — body
-  =({ ide?: "code" | "cursor" | "jetbrains", target?: "executor" | "local" })=.
-  Returns an =ah://= deep-link URI per [[file:Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]] that
-  the client can open to spawn the IDE.
-- [ ] Local mode: emits an =ah:= URL that the local =ah= protocol handler
-  resolves into a VS Code window (or similar).
-- [ ] Remote mode (executor target): emits an SSH-based link via the
-  executor's published port.
-- [ ] WebUI Open-IDE button calls the endpoint and either navigates to
-  the URI or surfaces it for the user to copy.
+- [ ] WebUI =OpenInIdeButton= synthesizes an =ah://= deep link from
+  =GET /api/v1/sessions/{id}= metadata: workspace path, executor host,
+  devcontainer config (when present), IDE choice from the user.
+- [ ] In **local mode** (=platform.mode === "local"=), clicking the button
+  navigates to the =ah://= URL; the user's local AH daemon (per
+  [[file:Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]]) resolves it and spawns the IDE.
+- [ ] In **remote/hosted mode**, clicking the button opens a popover with
+  the connection instructions the user can paste into their local terminal:
+  SSH command for plain workspaces, =code --remote ssh-remote+{host}=
+  for VS Code Remote, devcontainer "Reopen in Container" command when a
+  devcontainer is configured. No automatic launch.
+- [ ] The IDE preference (=code= / =cursor= / =jetbrains=) is stored in
+  user preferences (=GET/PUT /api/v1/user/preferences=) so the choice
+  persists across sessions.
 
 *** Verification
-- [ ] Unit tests for URL synthesis per IDE / target pair.
-- [ ] WebUI E2E: clicking Open IDE triggers a navigation to the right URI.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m13.yaml=: hit the
-  endpoint and assert the response URI matches the expected pattern for
-  the chosen executor.
+- [ ] WebUI Storybook stories for both local-mode (deep-link) and
+  remote-mode (instructions popover) variants.
+- [ ] Unit tests for the deep-link synthesizer covering every supported
+  IDE + workspace shape.
+- [ ] No new server-side handler, no new REST contract type. The button
+  works against the existing =GET /api/v1/sessions/{id}= and
+  =GET /api/v1/platform/capabilities= responses.
+- [ ] Unified-E2E coverage is not needed (no REST surface to cover);
+  Storybook coverage is sufficient.
 
 *** Key Source Files
-- =crates/ah-rest-server/src/handlers/sessions.rs= (new
-  =open_session_in_ide=)
-- =crates/ah-cli/src/url/= (URL scheme synthesis)
-- =webui/app/src/= (Open IDE button wiring)
+- =webui/app/src/components/task-details/OpenInIdeButton.tsx= (new)
+- =webui/app/src/lib/ah-url.ts= (deep-link synthesis helper)
+- =specs/Public/Handling-AH-URL-Scheme.md= (cross-reference; ensure the
+  scheme covers session-scoped IDE-launch URLs)
 
 ** M14: Unified-E2E harness expansion — scenario-per-capability
 :PROPERTIES:
 :status: pending
-:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M13
+:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12
 :END:
 
 The current [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] describes one large scenario.
@@ -648,7 +662,7 @@ scenario without re-implementing the orchestrator. The harness reaches
 ** M15: Spec hygiene pass — drop "Status: Planned" once each section ships
 :PROPERTIES:
 :status: pending
-:depends_on: M9, M11, M12, M13
+:depends_on: M9, M11, M12
 :END:
 
 The current API.md has =Status: Planned= admonitions on File Operations,
@@ -659,8 +673,9 @@ removed and any cross-referencing prose updated.
 *** Deliverables
 - [ ] M11 ships → drop the File Operations admonition.
 - [ ] M12 ships → drop the Session Timeline admonition (including the
-  =POST /open/ide=, =workspace/download=, =workspace/snapshot= sub-clause
-  that M13 covers).
+  =workspace/download= and =workspace/snapshot= sub-clause that the
+  timeline subsystem covers; the =open/ide= entry was already removed
+  from the spec when M13 was reframed as a client-only feature).
 - [ ] Tool Execution Pipelines remains planned at the end of M14; explicit
   follow-up milestone created in a separate file once design firms up.
 - [ ] Final pass over API.md: every endpoint's status reflects reality.
