@@ -1970,7 +1970,24 @@ impl fuser::Filesystem for AgentFsFuse {
                 // Perform lookup within the branch
                 match self.core.getattr_in_branch(branch_id, &client_pid, branch_path) {
                     Ok(attr) => {
-                        let ino = generate_inode(branch_id, branch_path);
+                        // Preserve the inode across rename(2): the kernel's
+                        // `d_move` keeps the source's inode bound to the new
+                        // dentry, so a fresh LOOKUP of the destination must
+                        // return that *same* inode rather than a freshly
+                        // hashed `generate_inode(branch, new_path)`.  If we
+                        // returned a different inode here, the kernel would
+                        // think the same dentry covers two distinct inodes
+                        // and intermittently send OPEN ops against the
+                        // d_moved one, whose adapter mapping was already
+                        // rewritten — surfacing as `E0463: can't find crate`
+                        // when cargo + rustc publishes an rmeta via
+                        // `rename(tmp, final)` and a sibling rustc opens
+                        // `final` via the still-cached old-inode dentry.
+                        let ino = self
+                            .paths
+                            .get(full_path.as_slice())
+                            .copied()
+                            .unwrap_or_else(|| generate_inode(branch_id, branch_path));
 
                         // Cache the path mapping
                         self.inodes.insert(ino, full_path.clone());
