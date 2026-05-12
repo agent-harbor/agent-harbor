@@ -2,16 +2,16 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M0 (webui/shared extraction) and in parallel start M34 (Linux retarget probe) — the probe binary characterizes retarget behavior before any editor commits to Model B's design. macOS Model B is dropped; macOS gets Model A (window-per-task) only.
-  :last_updated: 2026-05-12
+  :next_steps: Start M0-M3 foundation first. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :last_updated: 2026-05-13
   :current_milestone: M0
-  :executive_summary: VS Code / Emacs / Vim extensions surfacing the agent-harbor sidebar, with cross-machine branch sharing; live-retarget (Model B) is prototyped early on Linux and Windows with controlled probe binaries that characterize OS behavior before editor integration; macOS supports Model A (window-per-task) only because Model B would require AH-controlled IDE startup, which we don't require; every milestone is a scenario-driven E2E test where only the LLM is mocked
+  :executive_summary: Editor extensions share M0-M3 foundation, consume Complete-REST-API M8 for branch file preview, and treat live-retarget as privileged OS probe work before Model B gates editor delivery.
   :END:
 
 * Introduction
   :PROPERTIES:
   :initiative_goals: Ship VS Code, Emacs, and Vim/Neovim extensions that surface agent activity, task management, and workspace coupling at parity with the WebUI Task Details page; support cross-machine branch sharing via content-addressed identifiers; deliver all of this with a scenario-driven E2E test suite in which the LLM server is the only mocked component (mirroring tests/unified-e2e/Unified-E2E-Test-Design.md)
-  :related_specs: [[file:Editor-Support.md][Editor-Support.md]], [[file:VS-Code-Extension-PRD.md][VS-Code-Extension-PRD.md]], [[file:Emacs-Extension-PRD.md][Emacs-Extension-PRD.md]], [[file:Vim-Extension-PRD.md][Vim-Extension-PRD.md]], [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]], [[file:../WebUI-PRD.md][WebUI-PRD.md]], [[file:../Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../AgentFS/Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:../AgentFS/AgentFS-FsKit-Adapter.md][AgentFS-FsKit-Adapter.md]], [[file:../Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../Sandboxing/Local-Sandboxing-on-macOS.md][Local-Sandboxing-on-macOS.md]], [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../ah-agent-record.md][ah-agent-record.md]], [[file:../Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]], [[file:../Scenario-Format.md][Scenario-Format.md]], [[file:../REST-Service/API.md][REST-Service/API.md]], [[file:../Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../../../tests/unified-e2e/Unified-E2E-Test-Design.md][tests/unified-e2e/Unified-E2E-Test-Design.md]], [[file:../Milestones-Files.md][Milestones-Files.md]]
+  :related_specs: [[file:Editor-Support.md][Editor-Support.md]], [[file:VS-Code-Extension-PRD.md][VS-Code-Extension-PRD.md]], [[file:Emacs-Extension-PRD.md][Emacs-Extension-PRD.md]], [[file:Vim-Extension-PRD.md][Vim-Extension-PRD.md]], [[file:../AgentFS/Cross-Machine-Branch-Sharing.md][Cross-Machine-Branch-Sharing.md]], [[file:../WebUI-PRD.md][WebUI-PRD.md]], [[file:../Agent-Activity-TUI-PRD.md][Agent-Activity-TUI-PRD.md]], [[file:../AgentFS/Branch-Directory-Architecture.md][Branch-Directory-Architecture.md]], [[file:../AgentFS/AgentFS-FsKit-Adapter.md][AgentFS-FsKit-Adapter.md]], [[file:../Sandboxing/Local-Sandboxing-on-Linux.md][Local-Sandboxing-on-Linux.md]], [[file:../Sandboxing/Local-Sandboxing-on-macOS.md][Local-Sandboxing-on-macOS.md]], [[file:../Sandboxing/Local-Sandboxing-on-Windows.md][Local-Sandboxing-on-Windows.md]], [[file:../ah-agent-record.md][ah-agent-record.md]], [[file:../Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]], [[file:../Scenario-Format.md][Scenario-Format.md]], [[file:../REST-Service/API.md][REST-Service/API.md]], [[file:../Complete-REST-API.milestones.org][Complete-REST-API.milestones.org]], Complete-REST-API-M8, [[file:../Terminal-Multiplexers/TUI-Multiplexers-Overview.md][TUI-Multiplexers-Overview.md]], [[file:../../../tests/unified-e2e/Unified-E2E-Test-Design.md][tests/unified-e2e/Unified-E2E-Test-Design.md]], [[file:../Milestones-Files.md][Milestones-Files.md]]
   :END:
 
   This file plans the implementation of the three editor extensions plus the
@@ -74,7 +74,7 @@
         └──── Publishing & polish (M42-M48)
   #+end_example
 
-** Test naming and verification conventions
+  *Test naming and verification conventions.*
 
    - =scenario_*= — Rust scenario tests for Emacs/Vim, consumed by
      =tests/ide-e2e/{emacs,vim}/tests/scenario_*.rs=.
@@ -285,7 +285,7 @@
 ** M3: REST API extensions — change-manifest endpoints
    :PROPERTIES:
    :status: planned
-   :depends_on:
+   :depends_on: M1 M2
    :END:
 
    Add the REST endpoints the editor extensions consume for the editor-level
@@ -307,22 +307,17 @@
       bookkeeping (=from_branch=, =to_branch=, =retargeted=).
     - [ ] =POST /api/v1/sessions/<task-id>/sandbox-diff= (=?from=<id>&to=<id>=) —
       returns the same manifest without performing a retarget; used by Model C.
-    - [ ] =GET /api/v1/branches/<bid>/files/<path>= — serves a single file's
-      bytes from a local branch; used by Model C's =agentfs:= provider for
-      same-machine cross-task preview.
     - [ ] =POST /api/v1/sessions/<task-id>/stash= — stores a buffer's dirty
       contents under =.ah/stash/<task-id>/<basename>= keyed by =editor_pid=;
       used by Model B's graceful-refresh stash mode.
     - [ ] OpenAPI spec entries + integration into =specs/Public/REST-Service/API.md=.
+    - [ ] Document that branch file preview is an external dependency provided
+      by Complete-REST-API M8, not an editor-owned endpoint.
 
 *** Verification
     - test_name: e2e_rest_sandbox_diff_two_branches
       file: tests/ide-e2e/rest_api.rs
       description: ScenarioHarness spawns two branches with overlapping edits; sandbox-diff returns a manifest with the expected added/modified/deleted entries
-      status: pending
-    - test_name: e2e_rest_branches_files_serves_content
-      file: tests/ide-e2e/rest_api.rs
-      description: GET /branches/<bid>/files/<path> serves byte-identical content to what's on disk for an existing branch
       status: pending
     - test_name: e2e_rest_stash_round_trip
       file: tests/ide-e2e/rest_api.rs
@@ -332,7 +327,7 @@
 ** M4: VS Code extension scaffold + daemon discovery + status bar
    :PROPERTIES:
    :status: planned
-   :depends_on: M0
+   :depends_on: M0 M1 M2 M3
    :END:
 
    Bootstrap the VS Code extension under =ide-plugins/vscode/= with the
@@ -374,7 +369,7 @@
 ** M5: VS Code sidebar webview + Active Tasks accordion + Activity Timeline (read-only)
    :PROPERTIES:
    :status: planned
-   :depends_on: M0 M2 M4
+   :depends_on: M0 M1 M2 M3 M4
    :END:
 
    Build the sidebar webview hosting a SolidJS app that consumes
@@ -528,7 +523,7 @@
 ** M9: Emacs package scaffold — daemon discovery, REST, SSE, statusline indicator
    :PROPERTIES:
    :status: planned
-   :depends_on: M0
+   :depends_on: M0 M1 M2 M3
    :END:
 
    Bootstrap =agent-harbor.el= with PID-file discovery, =plz.el=-based REST
@@ -663,7 +658,7 @@
 ** M13: Neovim plugin scaffold — REST, SSE, daemon discovery, statusline
    :PROPERTIES:
    :status: planned
-   :depends_on: M0
+   :depends_on: M0 M1 M2 M3
    :END:
 
    Bootstrap =agent-harbor.nvim= with =vim.system= / =plenary.curl=-based REST,
@@ -965,7 +960,8 @@
 ** M22: VS Code Model C — =agentfs:= FileSystemProvider (cross-task preview)
    :PROPERTIES:
    :status: planned
-   :depends_on: M3 M5
+   :depends_on: M5
+   :external_prereqs: Complete-REST-API-M8
    :END:
 
    Implement the read-only =agentfs:= FileSystemProvider. Clicking an
@@ -980,7 +976,7 @@
 
 *** Deliverables
     - [ ] =FileSystemProvider= registered for scheme =agentfs=, backed by
-      =GET /branches/<bid>/files/<path>= (M3).
+      =GET /branches/<bid>/files/<path>= (Complete-REST-API M8).
     - [ ] =stat=, =readDirectory=, =readFile=; write methods throw =NoPermissions=.
     - [ ] Banner extension contributing a top-of-editor warning when an
       =agentfs:= file is open.
@@ -1319,7 +1315,7 @@
 
    Wire each editor's URI handler to call =POST /agentfs/imports= for
    =agent-harbor://fs/...= URLs and open the returned local mount path.
-   "Local-only" because rendezvous lands in M35.
+   "Local-only" because rendezvous lands later in M39.
 
 *** Goal
 
@@ -1417,6 +1413,11 @@
    already does =unshare(CLONE_NEWNS) + mount --make-private /= so no launcher
    changes are required.
 
+   This is a privileged feasibility milestone. It may be marked =blocked=
+   until the daemon packaging and CI runner can provide the required namespace
+   and =CAP_SYS_ADMIN= capabilities. Treat its output as a characterization
+   report that informs M37/M38, not as a normal editor-MVP prerequisite.
+
 *** Why this is frontloaded
 
     The whole Model B story rests on assumptions about what happens to open
@@ -1511,6 +1512,11 @@
    this milestone adds a per-process device-map mode the launcher opts into
    for retargetable editors.
 
+   This is a privileged feasibility milestone. It can proceed only on Windows
+   runners that allow the needed process-handle and device-map operations. Its
+   result should feed M37/M38 design decisions rather than silently becoming a
+   hard gate for the editor MVPs.
+
 *** Goal
 
     - The same sandbox-retarget API works on Windows; a per-process =W:= drive
@@ -1567,7 +1573,7 @@
 
 ** M36: macOS — Model B not supported (decision record)
    :PROPERTIES:
-   :status: decided
+   :status: planned
    :depends_on:
    :END:
 
@@ -1940,38 +1946,40 @@
    :depends_on: M5 M10 M14
    :END:
 
-   Establish the performance budgets called out in the PRDs and lock them in
-   as CI benchmarks. Catches regressions early.
+   Establish measured performance baselines first, then promote stable budgets
+   to CI gates after the harness has enough history to avoid flaky failures.
 
 *** Goal
 
-    - Cold-start, idle CPU, and stress-test budgets enforced in CI.
+    - Cold-start, idle CPU, and stress-test budgets are measured in CI and
+      initially reported as non-blocking warnings.
 
 *** Deliverables
-    - [ ] Cold-start budget: VS Code under 300 ms; Emacs under 200 ms;
-      Neovim under 150 ms — from package load to first sidebar paint, daemon
-      pre-warmed.
-    - [ ] Idle-CPU budget: under 0.5 % on a quiet machine.
-    - [ ] Stress test: 50 tasks × 100 events/s for 5 min; rendering stays
-      under 16 ms/frame.
+    - [ ] Cold-start baseline: VS Code, Emacs, and Neovim measured from package
+      load to first sidebar paint with the daemon pre-warmed. The initial PRD
+      targets are recorded as aspirational thresholds, not hard gates.
+    - [ ] Idle-CPU baseline measured on quiet CI and one local developer
+      machine; hard budget chosen only after variance is known.
+    - [ ] Stress baseline: 50 tasks × 100 events/s for 5 min records frame-time
+      distribution and dropped-event count. CI starts as warning-only.
     - [ ] Bench harness in =tests/ide-e2e/harness/bench/=.
 
 *** Verification
     - test_name: bench_vscode_cold_start
       file: ide-plugins/vscode/test/wdio/bench/cold-start.bench.ts
-      description: VS Code cold-start latency stays under 300 ms in CI median over 30 runs
+      description: VS Code cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
       status: pending
     - test_name: bench_emacs_cold_start
       file: tests/ide-e2e/harness/bench/emacs_cold_start.rs
-      description: Emacs cold-start latency stays under 200 ms in CI median over 30 runs
+      description: Emacs cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
       status: pending
     - test_name: bench_neovim_cold_start
       file: tests/ide-e2e/harness/bench/neovim_cold_start.rs
-      description: Neovim cold-start latency stays under 150 ms in CI median over 30 runs
+      description: Neovim cold-start benchmark records median and p95 over 30 CI runs; hard threshold is warning-only until baseline stabilizes
       status: pending
     - test_name: bench_stress_50_tasks
       file: tests/ide-e2e/harness/bench/stress.rs
-      description: 50 tasks × 100 events/s for 5 min; max frame time under 16 ms across all three editors
+      description: 50 tasks x 100 events/s for 5 min records frame-time distribution and dropped events across all three editors
       status: pending
 
 ** M48: Documentation site updates + tutorial videos

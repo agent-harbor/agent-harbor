@@ -1,1269 +1,694 @@
-#+TITLE: Complete REST API for Task Details + Resolve All API.md TODOs
-#+PROPERTY: next_steps Land M1-M2-M3-M5 (low-risk impl) then M6 (defaults refactor) and the AgentFS surfaces M7-M8 that unblock the snapshot/diff/timeline cluster M9-M12.
-#+PROPERTY: last_updated 2026-05-12
-#+PROPERTY: current_milestone M1
-#+PROPERTY: executive_summary Spec is complete (commits dcf2378d0, b945fdd02). Implementation, contract type updates, and E2E coverage remain.
+#+TITLE: Complete REST API for Task Details and API.md TODOs Milestones
 
 * Document
+  :PROPERTIES:
+  :next_steps: Land M0 first, then M1-M5. Keep M7-M8 coordinated with Editor-Support because they own the shared AgentFS branch/file contract used by editor previews.
+  :last_updated: 2026-05-13
+  :current_milestone: M0
+  :executive_summary: REST API spec is complete; implementation plan now starts with test-harness foundation and explicit subsystem guidance.
+  :END:
 
-This is the implementation-and-test plan that follows the REST-API spec
-completion landed in commits =dcf2378d0= and =b945fdd02=. Its goal: bring
-=ah-rest-server= and its clients to a state where **every feature on the
-WebUI Task Details page** has a working backend mechanism and **every one
-of the 16 user-added TODOs in [[file:REST-Service/API.md][REST-Service/API.md]] is fully resolved at
-both the spec and impl layers**.
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Implement the completed REST API spec, wire Task Details to real backend behavior, and close the API.md TODO audit with automated coverage.
+  :related_specs: specs/Public/REST-Service/API.md specs/Public/Agent-Feedback.md specs/Public/Task-Orchestration-SDK.md specs/Public/Session-Starting-Points.md specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md specs/Public/Editor-Support/Editor-Support.milestones.org tests/unified-e2e/Unified-E2E-Test-Design.md
+  :END:
 
-Each milestone delivers production code and at least one **Unified-E2E
-scenario** that exercises the new surface end-to-end. The scenario harness
-is the one defined in [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]]: a single test
-orchestrator launches the server, an =LlmMockServer=, fleet executors, and
-seeds the workspace; one =POST /api/v1/tasks= call kicks off a multi-role
-multi-session pipeline driven entirely by a YAML scenario file. The
-=LlmMockServer= is the only mocked component — everything else is real
-production code reacting to scripted LLM responses.
+This plan follows the REST API spec completion landed in commits =dcf2378d0=
+and =b945fdd02=. It covers the REST server, contract types, REST clients,
+WebUI Task Details wiring, CLI parity, and end-to-end coverage required to
+turn the planned surfaces in [[file:REST-Service/API.md][REST-Service/API.md]] into production behavior.
 
-Rather than maintain one giant scenario, we add one or more *focused*
-scenario YAMLs per milestone (named =scenarios/complete-rest-{milestone}.yaml=).
-Each scenario reuses the unified-e2e harness but exercises a narrow slice
-of the REST surface, asserting on:
+The implementation order is intentionally changed from the earlier draft:
+the unified E2E harness foundation is now M0 because most later milestones
+claim scenario coverage. Feature milestones may add focused scenario YAMLs
+only after M0 has made that workflow reusable.
 
-- the SSE event stream for the affected sessions,
-- the REST endpoints the milestone introduces or modifies,
-- the workspace filesystem and AgentFS state after the run,
-- the communication channels and feedback round-trips when applicable.
+Human validation points before implementation begins:
+- =GET /api/v1/branches/{id}/files/{path}= is owned here by M8. The
+  Editor-Support plan consumes it; it should not implement a competing
+  handler or contract type.
+- Task-management branch response types should use an AgentFS-specific name
+  such as =AgentFsBranchInfo=. The current contract already has repository
+  branch types named =BranchInfo=.
+- M17 is split enough to land incrementally, but SDK work in M19 should depend
+  only on the feedback subset it actually calls. If full iframe/custom-form
+  support is not required for the manager SDK MVP, relax that dependency.
+- M34/M35 in the Editor-Support plan remain OS research/probe work, not REST
+  prerequisites for this plan.
 
-** Cross-references
+Key references:
+- [[file:REST-Service/API.md][REST-Service/API.md]] is the normative REST contract.
+- [[file:Agent-Feedback.md][Agent-Feedback.md]] drives rich feedback types, content directories, and iframe behavior.
+- [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] drives the manager-facing SDK subset.
+- [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] defines snapshot and branch identifiers.
+- [[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]] consumes the branch/file and URL-scheme surfaces.
 
-- [[file:REST-Service/API.md][REST-Service/API.md]] — the spec these milestones implement
-- [[file:Agent-Feedback.md][Agent-Feedback.md]] — feedback model, content directory, iframe protocol, feedback language wrappers (drives M17)
-- [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] — the Manager Agent's REST subset (drives M19)
-- [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — the test harness everything builds on
-- [[file:WebUI-PRD.md][WebUI-PRD.md]] §Task Details Page — the user-facing surface
-- [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — the loop driver these endpoints serve
-- [[file:Session-Starting-Points.md][Session-Starting-Points.md]] — baseline + snapshot model M7 builds on
-- [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] — content-addressed snapshot/branch identifiers M7/M8 adopt
-- [[file:Editor-Support/Editor-Support.milestones.org][Editor-Support/Editor-Support.milestones.org]] — sibling 49-milestone plan for VS Code / Emacs / Vim integration
+Responsibility split with Editor-Support:
 
-** Relationship with the Editor-Support milestone plan
+| Concern                         | Owning plan                                                   |
+|---------------------------------+---------------------------------------------------------------|
+| Task REST surface               | This plan: tasks, sessions, snapshots, branches, feedback     |
+| AgentFS sync REST surface       | Editor-Support M28-M30: blobs, manifests, imports, sharing    |
+| Sandbox retarget/diff/stash     | Editor-Support M3, with OS feasibility in M34-M38             |
+| Branch file preview endpoint    | This plan M8; Editor-Support M22 consumes it                  |
+| Local =agent-harbor://task= URL | This plan M13                                                 |
+| Editor =agent-harbor://fs= URLs | Editor-Support M24/M31 and later rendezvous milestones        |
+| Unified REST E2E harness        | This plan M0                                                  |
 
-Two milestone plans live side by side and intentionally avoid overlap:
+TODO-to-milestone map:
 
-| Concern                                  | Owned by                                                          |
-|------------------------------------------+-------------------------------------------------------------------|
-| Task-management REST surface             | This plan (=/api/v1/tasks=, =/sessions=, =/snapshots=, =/branches=, =/feedback=, etc.) |
-| Cross-machine sync REST surface          | Editor-Support M28-M30 (=/api/v1/agentfs/blobs/=, =/agentfs/branches/{id}/manifest=, =/agentfs/imports=, =/agentfs/share=) |
-| OS-level live-retarget endpoint          | Editor-Support M3 (spec) + M34-M38 (probes + per-editor integration) of =POST /api/v1/sessions/{tid}/sandbox-retarget=     |
-| Read-only branch-diff manifest           | Editor-Support M22 / M23 of =POST /api/v1/sessions/{tid}/sandbox-diff=                                                      |
-| WebUI surfaces (Task Details, etc.)      | This plan                                                          |
-| VS Code / Emacs / Vim extensions         | Editor-Support                                                     |
-| Snapshot/branch *identifier* spec        | [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] (single source of truth, consumed by both plans) |
-| Unified E2E harness                      | Shared — Editor-Support M1 (=tests/ide-e2e/harness/=) and this plan's M14 (=tests/unified-e2e/=) build on the same scenario-YAML + LlmMockServer pattern. M14 covers REST surface; ide-e2e covers editor surface. The two suites complement each other; coverage matrix M16 walks both. |
+| Item                     | Resolved in | Notes                                                        |
+|--------------------------+-------------+--------------------------------------------------------------|
+| TODO #1                  | M3          | Drop =workspace.executionHostId= in favor of fleet pinning   |
+| TODO #4                  | M6          | Sandbox defaults and test-resiliency refactor                |
+| TODO #8                  | M2          | Task pause/resume/stop/cancel fan-out                        |
+| TODO #9                  | M4          | Binary AHR upload encoding                                   |
+| TODO #10                 | M5          | HTML and PDF conversation export                             |
+| TODO #11                 | M9          | Snapshot-based diff API                                      |
+| Rich feedback vision     | M17         | Content directory, iframe host, wrappers                     |
+| Manager SDK REST subset  | M19         | Scoped task-orchestration SDK endpoints and wrappers         |
+| Remaining spec-only TODOs| Already     | Landed in the REST spec completion commits                   |
 
-Things to keep in sync as both plans land:
-
-- M7/M8 identifier formats must exactly match [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] §Identifier Scheme. Editor-Support M28 implements the identifier generation; this plan's M7/M8 surfaces the identifiers via REST. They share the same on-disk store.
-- =GET /api/v1/branches/{id}/files/{path}= is delivered by M8 (this plan); Editor-Support M22 consumes it for VS Code Model C cross-task preview. M22's "needs spec sign-off" note clears once M8 ships.
-- The =agent-harbor://= URL scheme (Handling-AH-URL-Scheme.md) is the single deep-link surface used by both M13 (WebUI Open IDE button) and Editor-Support M24/M31 (cross-machine branch URLs). The scheme registers once; the handler dispatches by URL path (=task/...= vs =fs/...=).
-- The Editor-Support PRDs assume the same SSE event stream (and the same feedback-request event shape) as this plan's M17. Freeze the event schema before the editor MVPs (Editor-Support M4-M16) finalize their consumers.
-
-** TODO → milestone map
-
-| Item                         | Resolved in | What was the issue                                              |
-|------------------------------+-------------+-----------------------------------------------------------------|
-| TODO #1                      | M3          | =workspace.executionHostId= tautology vs =fleet.requiredHosts=    |
-| TODO #2                      | already     | workspace vs repository terminology (spec-only, landed earlier) |
-| TODO #3                      | already     | Output-Modes.md extraction (spec-only, landed earlier)          |
-| TODO #4                      | M6          | sandbox defaults (containers/VMs/debug + 80% memory)            |
-| TODO #5                      | already     | =manager-harness= engine documentation (spec-only)                |
-| TODO #6                      | already     | Session-Starting-Points cross-reference (spec-only)             |
-| TODO #7                      | already     | collapse =startup= role into =manager= (landed earlier)             |
-| TODO #8                      | M2          | implement task pause/resume/stop fan-out                        |
-| TODO #9                      | M4          | binary AHR upload encoding                                      |
-| TODO #10                     | M5          | HTML + PDF conversation export                                  |
-| TODO #11                     | M9          | snapshot-based diff API                                         |
-| TODO #12, 13, 14, 15, 16     | already     | chat-API consolidation onto sessions (landed earlier)           |
-| Rich feedback vision         | M17         | content directory, iframe, postMessage, language wrappers               |
+Verification standard for this plan:
+- A test named =e2e_complete_rest_*= should be a black-box journey through the
+  real REST server and production clients. The LLM server may be mocked by the
+  scenario harness; handlers, storage, SSE, AgentFS, REST clients, CLI, and
+  WebUI code should not be mocked.
+- Every E2E test should leave a compact evidence bundle: request ids, session
+  ids, SSE/history excerpts, relevant response headers, and filesystem or
+  AgentFS hashes. Failure output should point at the bundle path rather than
+  dumping logs inline.
+- User-facing changes need at least one browser or CLI black-box test. Unit and
+  handler integration tests are still required for edge cases, but they do not
+  prove the user journey by themselves.
+- Security and boundary behavior belongs in focused integration tests when it
+  would make the E2E test slow or brittle: auth scopes, malformed frames,
+  path traversal, malicious iframe origins, range headers, and concurrency
+  conflicts.
 
 * Milestones
 
-** M1: Wire existing REST endpoints into the WebUI Task Details page
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-The WebUI Task Details route at =webui/app/src/routes/(app)/tasks/[id].tsx=
-has three TODOs for endpoints that already exist on the server but are not
-wired in the client. This milestone closes those gaps so the page is fully
-functional against the current REST surface before any larger changes land.
+** M0: Unified-E2E harness foundation for REST scenarios
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
 
 *** Deliverables
-- [ ] =apiClient.promptSession(sessionId, text)= added to
-  =js-libs/rest-client/src/client.ts= against =POST /api/v1/sessions/{id}/prompt=.
-- [ ] The bottom Instructions Card =onSubmit= handler in =tasks/[id].tsx=
-  calls =promptSession= against the currently-focused leaf session (replaces
-  the TODO at [id].tsx:494-497).
-- [ ] The Hero Card stop button calls the existing =apiClient.stopSession=
-  (replaces the TODO at [id].tsx:498-501).
-- [ ] =apiClient.semanticSearch(workspacePath, query, limit?)= added against
-  =POST /api/v1/semantic-search=. The =SemanticSearchPanel= is wired to call
-  it and renders =RankedResult[]= as a clickable list.
-- [ ] The Manager-message popup uses =appendContextFile= (already done in
-  the previous Manager-Followup work). Confirm it survives this refactor.
+- [ ] Refactor the current =tests/unified-e2e= orchestrator into a reusable
+  harness so each REST milestone can add one focused scenario YAML without
+  duplicating server, LLM mock, executor, workspace seed, or assertion setup.
+- [ ] Define the scenario file contract for =complete-rest-*.yaml=: seed
+  files, scripted LLM responses, orchestrator-side REST actions, SSE
+  assertions, filesystem assertions, and optional WebUI assertions.
+- [ ] Add a coverage matrix under =tests/unified-e2e= mapping REST endpoints
+  in API.md to scenario names.
+- [ ] Add or update a =just= target for the reusable REST E2E suite.
 
 *** Verification
-- [ ] Unit tests for the three new client methods (mock fetch).
-- [ ] Webui Storybook stories exercise the new wiring; the bottom Instructions
-  Card produces a real REST call recorded by =MockApiClient=.
-- [ ] Production typecheck =yarn tsc --noEmit -p tsconfig.app.json= passes.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m1.yaml=: kick off a
-  single-iteration task, observe the activity timeline, then have the
-  orchestrator send a follow-up via =promptSession=, stop the session via
-  =stopSession=, and run a semantic search via =semanticSearch=. Verify
-  each REST call produces the expected SSE event(s).
+- test_name: e2e_complete_rest_harness_loads_scenario
+  description: Loads a focused complete-rest scenario, starts the real server and LlmMockServer, and executes a no-op REST assertion.
+  status: pending
+- test_name: verify_complete_rest_coverage_matrix
+  description: Fails when an implemented REST endpoint has no scenario mapping or when a scenario references a missing endpoint.
+  status: pending
+- test_name: e2e_complete_rest_harness_captures_evidence_bundle
+  description: Runs a deliberately failing focused scenario and verifies the harness writes a unique evidence directory with logs, request ids, SSE excerpts, and workspace snapshots while console output stays compact.
+  status: pending
 
-*** Key Source Files
-- =webui/app/src/routes/(app)/tasks/[id].tsx=
-- =webui/app/src/components/task-details/SemanticSearchPanel.tsx=
-- =js-libs/rest-client/src/client.ts=
-- =crates/ah-rest-server/src/handlers/sessions.rs= (=prompt_session=, =stop_session=)
-- =crates/ah-rest-server/src/handlers/semantic_search.rs=
+*** Implementation Details
+The existing unified E2E design describes one large scenario. This milestone
+should make the scenario runner a library-like harness before feature
+milestones depend on it. Keep the mock boundary at the LLM server only; the
+REST server, contract types, event stream, filesystem state, and workspace
+mutations should remain production code. The first implementation pass should
+inspect =tests/unified-e2e= and either extract a small reusable crate or keep
+the harness in that tree if introducing a crate adds unnecessary churn.
 
-** M2: Task-level pause / resume / stop / cancel fan-out (TODO 8)
-:PROPERTIES:
-:status: pending
-:depends_on: M1
-:END:
-
-The handlers =handlers/tasks.rs::pause_task= / =resume_task= currently
-return =501 Not Implemented=. The spec (commit b945fdd02) documents the
-fan-out semantics: iterate active sessions and forward to the per-session
-endpoint. This milestone implements them.
+** M1: Wire current Task Details REST gaps
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
 
 *** Deliverables
-- [ ] =pause_task= and =resume_task= replaced with fan-out implementations
-  that call =sessions.rs::pause_session= / =resume_session= for every
-  actionable session belonging to the task.
-- [ ] New handlers =stop_task= (graceful, =POST /api/v1/tasks/{id}/stop=)
-  and =cancel_task= (immediate, =DELETE /api/v1/tasks/{id}=) fan out to
-  the corresponding per-session endpoints.
-- [ ] Response shape matches the spec: =id=, =status=, =affectedSessions[]=,
-  =skippedSessions[]= with =status= aggregation rules
-  (=paused= / =partial= / =unchanged=).
-- [ ] =502 Bad Gateway= when at least one per-session call fails; partial
-  result still returned in the body.
-- [ ] Idempotent semantics: pausing an already-paused task returns =200=
-  with =status: "unchanged"=.
+- [ ] Add =apiClient.promptSession(sessionId, text)= for
+  =POST /api/v1/sessions/{id}/prompt=.
+- [ ] Wire the Task Details Instructions Card to submit prompts to the
+  currently focused leaf session rather than the task id.
+- [ ] Wire the Hero Card stop action to the existing session stop endpoint.
+- [ ] Remove stale semantic-search work from this milestone; semantic search
+  already exists in the server, REST client, and Task Details panel.
+- [ ] Preserve the existing manager-message context-file behavior while
+  touching the route.
 
 *** Verification
-- [ ] Unit tests covering: all sessions actionable, mixed states, all
-  sessions terminal (skip), per-session transport failure.
-- [ ] Integration test against the running server: create a multi-session
-  task, call =POST /tasks/{id}/pause=, verify each session transitions.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m2.yaml=: launch a
-  task with three concurrent leaf sessions (one impl + two reviewers).
-  Orchestrator calls =POST /tasks/{id}/pause= mid-flight, then
-  =POST /tasks/{id}/resume=. SSE asserts every session emits =pausing →
-  paused → resuming → running=. Final state: =DELETE /tasks/{id}=
-  with verification that no sessions remain in =running=.
+- test_name: test_rest_client_prompt_session
+  description: Mock-fetch unit test verifies promptSession calls POST /api/v1/sessions/{id}/prompt with the expected body.
+  status: pending
+- test_name: e2e_complete_rest_m1_task_details_prompt_and_stop
+  description: Browser-driven Task Details opens a real task with multiple sessions, submits a follow-up to the selected leaf session, stops that same session, and verifies REST calls, SSE/history events, and UI state all reference the leaf session id rather than the task id.
+  status: pending
+- test_name: test_task_details_selected_leaf_session_resolution
+  description: Unit test covers root-only, single-leaf, multi-leaf, and stale-selection cases for resolving the session id used by prompt and stop actions.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/tasks.rs= (=pause_task=, =resume_task=,
-  new =stop_task=, =cancel_task=)
-- =crates/ah-rest-server/src/server.rs= (route registration)
-- =crates/ah-rest-api-contract/src/types.rs= (response shape)
-- =crates/ah-rest-server/tests/=
+*** Implementation Details
+The server already has =handlers/sessions.rs::prompt_session= and
+=stop_session=. The REST client currently has =stopSession= but no
+=promptSession=; it also has a =sendMessage= helper pointing at a route that
+is not registered by the server. The WebUI route currently uses the URL id as
+both task id and session id in different calls, so the implementer must first
+identify the selected leaf session from the loaded task/session DAG and pass
+that id into prompt/stop operations. Keep semantic search out of scope except
+for regression coverage, because it is already wired.
 
-** M3: Drop =executionHostId= from =WorkspaceConfig= (TODO 1)
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-Per spec, single-host pinning is now expressed via a single-host =fleet=.
-The legacy =workspace.executionHostId= field is silently ignored. This
-milestone removes it from the contract and updates callers.
+** M2: Task-level pause, resume, stop, and cancel fan-out
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
 
 *** Deliverables
-- [ ] =WorkspaceConfig::execution_host_id= removed from
-  =crates/ah-rest-api-contract/src/types.rs=.
-- [ ] All callers in =ah-rest-server=, =ah-rest-client=, and the WebUI
-  migrate to =fleet.requiredHosts= (one-host fleet) where they previously
-  set the dropped field.
-- [ ] CLI flags =--executor= / =--host= (if any) updated in =ah-cli= to
-  emit =fleet.requiredHosts= instead.
-- [ ] The =Create Task= request example in API.md (already updated) stays
-  authoritative — drop any lingering JSON snippets in CLI.md / WebUI-PRD
-  that still mention =executionHostId=.
+- [ ] Replace task pause/resume stubs with fan-out over actionable sessions.
+- [ ] Add task stop and cancel behavior matching the REST spec.
+- [ ] Define aggregation fields for affected sessions, skipped sessions, and
+  partial failure results.
+- [ ] Make repeated lifecycle calls idempotent for terminal or already-matching
+  session states.
 
 *** Verification
-- [ ] =cargo check --package ah-rest-api-contract --package ah-rest-server
-  --package ah-rest-client= clean.
-- [ ] =yarn tsc --noEmit= clean for all webui packages.
-- [ ] Existing host-pinning integration tests refactored to declare a
-  one-host fleet explicitly (per the user's test-resiliency note in the
-  TODO header: tests SHOULD specify all parameters).
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m3.yaml=: task created
-  with =fleet: { mode: "single", requiredHosts: ["executor-2"] }=, verify
-  the chosen executor receives the work and others do not.
+- test_name: test_task_lifecycle_fanout_mixed_session_states
+  description: Unit test covers actionable, skipped, terminal, idempotent, and failed per-session lifecycle calls including partial failure aggregation.
+  status: pending
+- test_name: e2e_complete_rest_m2_pause_resume_task
+  description: Multi-session task with long-running agent work pauses every actionable session, proves no new tool output is emitted while paused, resumes to completion, and reports skipped terminal sessions.
+  status: pending
+- test_name: e2e_complete_rest_m2_cancel_kills_running_processes
+  description: Task cancel interrupts an agent command that is still running, verifies child processes are gone, SSE/history reports cancellation, and a repeated cancel is idempotent.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-api-contract/src/types.rs= (=WorkspaceConfig=)
-- =crates/ah-rest-server/src/handlers/tasks.rs= (provisioning code path)
-- =crates/ah-rest-client/src/=
-- =js-libs/rest-client/src/types.ts=
-- =webui/app/src/= (any place that constructed a request with the field)
+*** Implementation Details
+The task handlers currently return =NotImplemented= for pause/resume/cancel.
+Do not just call the existing session pause/resume helpers blindly: those
+helpers currently mark sessions as =Pausing= or =Resuming= without proving the
+runtime controller actually stops or resumes work. First define the session
+controller boundary that can drive =running -> pausing -> paused -> resuming
+-> running=, then have task-level fan-out call that boundary. Register any new
+routes in =crates/ah-rest-server/src/server.rs= and add contract response
+types in =crates/ah-rest-api-contract/src/types.rs=.
 
-** M4: Binary AHR upload encoding (TODO 9)
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-The recording-upstream endpoint changes from a base64-in-JSON envelope to
-a raw =application/vnd.ah.ahr-frames= binary body with sequence numbers in
-headers. Backward-compatible with the legacy JSON body.
+** M3: Drop =executionHostId= from =WorkspaceConfig=
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
 
 *** Deliverables
-- [ ] =handlers/recording.rs::append_recording= accepts both encodings.
-  Detects =Content-Type=; when =application/vnd.ah.ahr-frames= reads the
-  body as bytes and =X-AH-Last-Event-Seq= header for the sequence.
-- [ ] Optional =X-AH-Frame-Count= sanity check; mismatch → =400=.
-- [ ] Legacy JSON path retained verbatim; new path validated with the same
-  frame-prefix validator.
-- [ ] Rust client emits binary by default; falls back to JSON if a
-  configuration flag is set (eases rollout for old servers).
-- [ ] Spec example block in API.md (already updated) verified faithful to
-  impl.
+- [ ] Remove =WorkspaceConfig::execution_host_id= from the public contract.
+- [ ] Migrate callers to single-host =fleet.requiredHosts= where host pinning
+  is still needed.
+- [ ] Keep one-release backward compatibility for incoming JSON that still
+  contains =workspace.executionHostId=, accepting and ignoring it server-side.
+- [ ] Remove stale examples from specs, CLI docs, and WebUI fixtures.
 
 *** Verification
-- [ ] Round-trip unit test: send a 100-frame batch via both encodings,
-  assert =events.ahr= bytes are identical.
-- [ ] Streaming test: chunked upload of a multi-megabyte AHR file with
-  the binary encoding; verify peak memory usage is bounded (no whole-batch
-  buffering required server-side).
-- [ ] Legacy-JSON test: confirm existing callers still work without
-  modification.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m4.yaml=: leader agent
-  uploads its recording stream as a series of binary appends, then
-  =finalize=. Orchestrator downloads the resulting =events.ahr= and
-  replays it through =ah agent record --replay= verifying byte-equality.
+- test_name: test_create_task_accepts_legacy_execution_host_id
+  description: Server accepts a legacy create-task request containing workspace.executionHostId while ignoring the field.
+  status: pending
+- test_name: test_workspace_config_public_contract_omits_execution_host_id
+  description: Contract and generated TypeScript client types no longer expose workspace.executionHostId in public responses or new request builders.
+  status: pending
+- test_name: e2e_complete_rest_m3_single_host_fleet_pin
+  description: Task created through REST with fleet.requiredHosts runs only on the requested executor, while a legacy request containing workspace.executionHostId is accepted and still produces a response without that field.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/recording.rs=
-- =crates/ah-rest-api-contract/src/types.rs= (=RecordingAppendRequest= now
-  has two flavours)
-- =crates/ah-recorder/src/= (client-side encoder)
-- =js-libs/rest-client/src/client.ts= (binary path)
+*** Implementation Details
+Removing the field from the generated/shared type may break deserialization if
+the server type rejects unknown fields. If that is the case, introduce a
+server-only compatibility request wrapper or serde alias path while keeping the
+public response and client types clean. Search Rust, TypeScript, WebUI fixture,
+and CLI construction sites before removing the field.
 
-** M5: HTML + PDF conversation export (TODO 10)
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-Conversation export gains =format: "html"= and =format: "pdf"=. HTML is the
-primary new output (self-contained, inline-CSS). PDF reuses HTML through a
-headless renderer; servers without a renderer return =501=.
+** M4: Binary AHR upload encoding
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
 
 *** Deliverables
-- [ ] =handlers/sessions.rs::export_conversation= recognises =html= and =pdf=.
-- [ ] HTML output is one self-contained document with inline CSS, semantic
-  =data-role= attributes per section (per spec), and syntax-highlighted
-  diffs in file-edit sections.
-- [ ] Response body for =html= / =pdf= is raw (no JSON envelope) with
-  =Content-Type: text/html= / =application/pdf= and
-  =Content-Disposition: attachment; filename="session-{id}.{ext}"=.
-- [ ] =X-Ah-Session-Id= and =X-Ah-Export-Format= headers echo the input.
-- [ ] PDF rendering uses a configurable backend (Playwright/wkhtmltopdf/
-  Chromium-headless behind a feature flag); =501= when not built.
-- [ ] WebUI Task Details "Export" menu gains HTML and PDF options gated
-  on =GET /api/v1/platform/capabilities= (extend that response with a
-  =pdfExport= flag).
+- [ ] Accept =application/vnd.ah.ahr-frames= raw request bodies with
+  sequence metadata in headers.
+- [ ] Preserve the legacy JSON upload path for one release.
+- [ ] Validate optional frame count and sequence headers before appending.
+- [ ] Teach Rust and TypeScript clients to send binary by default with a
+  compatibility fallback.
 
 *** Verification
-- [ ] Snapshot tests for the HTML output of a fixed session transcript.
-- [ ] PDF render test in CI for Linux (skip on macOS unless headless
-  Chromium is installable in the sandbox).
-- [ ] WebUI test: HTML export downloads a file with the expected
-  Content-Disposition header.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m5.yaml=: run a
-  complete two-milestone task (extended from the unified-e2e baseline);
-  after =DEVELOPMENT_COMPLETE=, hit =GET .../conversation?format=html=
-  and =?format=pdf=; verify both download cleanly and contain every
-  section type produced during execution.
+- test_name: test_recording_append_binary_and_json_are_byte_equivalent
+  description: Appending the same frames through binary and legacy JSON paths produces identical AHR bytes.
+  status: pending
+- test_name: test_recording_append_rejects_malformed_binary_headers
+  description: Binary append rejects bad frame counts, stale sequence headers, truncated frame bodies, and unsupported content types without mutating the recording.
+  status: pending
+- test_name: e2e_complete_rest_m4_binary_recording_append
+  description: Real HTTP client streams binary AHR chunks, finalizes the session recording, restarts the server with the same DB and recordings directory, and verifies SSE/history replay matches the original event stream.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/sessions.rs= (=export_conversation=)
-- =crates/ah-rest-server/src/conversation_export/= (new module; HTML
-  renderer + PDF adapter)
-- =webui/app/src/components/task-details/ExportDialog.tsx=
+*** Implementation Details
+=handlers/recording.rs::append_recording= currently uses a JSON extractor,
+which necessarily buffers and deserializes the whole request. The binary path
+needs an Axum handler signature that can inspect headers and stream or bound
+read the body bytes directly. Factor frame-prefix validation into a shared
+helper so the binary and legacy JSON paths cannot diverge.
 
-** M6: Sandbox default policy + test resiliency refactor (TODO 4)
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-User flagged this as the riskiest change. The default value of =memory-max=
-becomes 80% of host physical memory at task creation, and
-containers/VMs/debug default to =true=. Per the user's note in the TODO,
-the goal is to make tests **specify all parameters explicitly** so the
-choice of defaults is just a policy that can be changed at any time.
-
-*** Phase 6a — make existing tests resilient (no behaviour change)
+** M5: HTML and PDF conversation export
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
 
 *** Deliverables
-- [ ] Audit every test that constructs a =SandboxConfig= (or invokes a CLI
-  that builds one) and ensure the full =limits= block, =containers=, =vm=,
-  =allow-kvm=, and =debug= fields are specified explicitly. Tests that
-  rely on the "current" default values are refactored to pass them.
-- [ ] Helper =test_default_sandbox_config()= in a shared test crate that
-  encodes the *test* defaults (independent of production defaults).
-  All tests now go through it.
-- [ ] Document the principle in =AGENTS.md= and =Sandboxing/*.md=: tests
-  SHOULD specify all sandbox parameters; defaults are policy.
+- [ ] Extend conversation export to support raw =text/html= and
+  =application/pdf= responses.
+- [ ] Add a self-contained HTML renderer with semantic section attributes and
+  inline styling suitable for later PDF rendering.
+- [ ] Add optional PDF rendering behind an explicit server capability flag.
+- [ ] Extend REST client/WebUI download helpers so non-JSON responses are not
+  parsed through the normal JSON request path.
+- [ ] Advertise PDF availability through platform capabilities.
 
 *** Verification
-- [ ] After the refactor, =cargo test --workspace= still passes with the
-  *old* defaults and with the *new* defaults — proving resilience.
+- test_name: test_conversation_export_html_snapshot
+  description: Fixed transcript renders deterministic self-contained HTML with every expected section.
+  status: pending
+- test_name: test_conversation_export_pdf_capability_gate
+  description: Server returns 501 and advertises pdfExport false when PDF rendering is unavailable, and returns raw application/pdf only when the renderer is configured.
+  status: pending
+- test_name: e2e_complete_rest_m5_conversation_export_downloads
+  description: Browser-driven Task Details exports a completed session containing text, tool output, file edits, and feedback; verifies markdown, raw HTML, and conditionally PDF downloads with correct headers and no JSON-envelope parsing.
+  status: pending
 
-*** Phase 6b — change the defaults
+*** Implementation Details
+The current handler returns a JSON envelope and rejects non-markdown formats.
+This milestone therefore spans server response construction, a raw/blob path in
+the TypeScript REST client, platform-capability plumbing, and WebUI download
+behavior. Treat PDF as optional infrastructure: servers without the renderer
+should return =501= and expose =pdfExport: false=.
+
+** M6: Sandbox default policy and test-resiliency refactor
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
 
 *** Deliverables
-- [ ] =SandboxConfig= field defaults updated in the contract and in
-  =ah-config-types= / =ah-core=.
-- [ ] =memory-max= default is computed lazily: when the request omits it,
-  the server queries =sysinfo= on the chosen executor host and substitutes
-  80% of total physical memory.
-- [ ] =memory-high= default becomes =memory-max / 2= when omitted.
-- [ ] CLI =--allow-containers/--allow-vms/--allow-kvm= default to =yes=.
-- [ ] Update =Sandboxing/Local-Sandboxing-on-Linux.md=, =Sandbox-Profiles.md=
-  to match.
+- [ ] Refactor tests so sandbox parameters are explicit and no test relies on
+  production defaults.
+- [ ] Add a shared test helper for stable test sandbox configuration.
+- [ ] Change production defaults: containers, VMs, debug enabled; memory max
+  defaults to 80 percent of host physical memory when omitted.
+- [ ] Update sandbox specs and CLI defaults.
 
 *** Verification
-- [ ] =cargo test --workspace= passes unchanged thanks to Phase 6a.
-- [ ] A focused test verifies the lazy memory computation against three
-  mocked host capacities (4 GiB, 16 GiB, 128 GiB).
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m6.yaml=: task creation
-  with no =sandbox.limits= block; assert the executor receives a
-  =memory-max= computed from its real RAM. Second sub-scenario: explicit
-  =limits.memory-max: "2G"= overrides the default.
+- test_name: test_sandbox_defaults_are_resolved_lazily_from_host_capacity
+  description: Mock host capacities produce the expected memory-max and memory-high defaults.
+  status: pending
+- test_name: test_sandbox_fixtures_specify_all_policy_fields
+  description: Repository tests and fixture builders that create SandboxConfig specify limits and feature toggles explicitly rather than relying on production defaults.
+  status: pending
+- test_name: e2e_complete_rest_m6_explicit_sandbox_overrides_default
+  description: Task creation against a real executor without sandbox limits gets values computed from the executor-reported host capacity, while explicit limits remain unchanged and are visible in the launched session metadata.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-api-contract/src/types.rs= (=SandboxConfig=, =SandboxLimits=)
-- =crates/ah-config-types/src/=
-- =crates/ah-core/src/= (host capacity query, default-resolution code path)
-- =crates/sandbox-core/src/=
-- All test files constructing =SandboxConfig=
+*** Implementation Details
+Do the test-resiliency refactor before changing behavior. The production
+default should be resolved at task creation or executor selection time, not by
+hard-coding a static value into the shared contract. Use the project =just=
+test targets rather than raw cargo invocations when verifying the refactor.
 
-** M7: AgentFS Snapshots REST surface — task-management view
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-Foundation for M9, M11, M12. Today AgentFS exposes snapshots through
-internal APIs and ACP messages; this milestone surfaces them on the
-**task-management** REST plane (=/api/v1/snapshots=). The
-**sync-layer** REST surface (=/api/v1/agentfs/snapshots/{id}/manifest=,
-=/api/v1/agentfs/blobs/{algo}/{hash}=, …) used for cross-machine
-sharing lives in a separate track ([[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]]
-M28–M30); the two surfaces coexist and reuse the same on-disk store.
+** M7: AgentFS snapshots REST surface for task management
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
 
 *** Deliverables
-- [ ] New module =handlers/snapshots.rs= with endpoints:
-  - =GET /api/v1/snapshots= (paginated list, scoped by task/session/branch
-    query params)
-  - =GET /api/v1/snapshots/{id}= (metadata: id, branchId, createdAt,
-    sizeBytes, parent, merkleRoot, contentAddressedId)
-  - =POST /api/v1/snapshots= (create from current state of a branch; body
-    has =branchId=, optional =label=)
-  - =DELETE /api/v1/snapshots/{id}= (reclaim)
-  - =GET /api/v1/snapshots/{a}/diff?against={b}= (unified diff between two
-    snapshots; reuses the diff response shape from the legacy
-    =/tasks/{id}/diff=)
-- [ ] Snapshot identifier scheme matches [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]]:
-  - Local id (UUIDv7-ish) for path routing within the REST resource.
-  - Content-addressed id =ah1s:<algo>:<root-hash>[:<size>]= surfaced as
-    =contentAddressedId= so the same snapshot can be referenced across
-    machines and in =agent-harbor://fs/snapshot/...= URLs.
-  - Merkle root (BLAKE3 by default) returned as =merkleRoot= for
-    integrity verification by clients.
-- [ ] Contract types =SnapshotInfo=, =SnapshotListResponse=, =CreateSnapshotRequest=,
-  =SnapshotDiffResponse=.
-- [ ] Backed by =agentfs= crate's snapshot primitives. Identifier
-  generation lives next to the on-disk store so the same value is used
-  by the task-management surface (this milestone) and the sync-layer
-  surface (Editor-Support M28-M30).
+- [ ] Add task-management snapshot endpoints under =/api/v1/snapshots=.
+- [ ] Surface both local ids and content-addressed =ah1s:= identifiers.
+- [ ] Add snapshot metadata, list, create, delete, and diff contract types.
+- [ ] Reuse AgentFS storage primitives instead of duplicating a snapshot store.
 
 *** Verification
-- [ ] Round-trip unit tests: create snapshot, list, diff against parent,
-  delete.
-- [ ] Identifier-scheme contract test: every response carries a valid
-  =ah1s:= id matching the regex in Cross-Machine-Branch-Sharing.md.
-- [ ] OpenAPI spec generated from contract validates.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m7.yaml=: run an
-  implementation session, take a snapshot at midpoint, finish, then call
-  the diff endpoint between midpoint and end. Assert the diff matches
-  what =git diff= would produce on the same workspace deltas, and that
-  the content-addressed ids round-trip through the URL handler.
+- test_name: test_agentfs_snapshot_identifier_round_trip
+  description: Snapshot responses carry valid ah1s identifiers matching the Cross-Machine Branch Sharing identifier rules.
+  status: pending
+- test_name: e2e_complete_rest_m7_snapshot_diff
+  description: Midpoint and final snapshots of a real session persist through server restart, rehash to the returned content-addressed ids, and diff to the same content as the workspace delta.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/snapshots.rs= (new)
-- =crates/ah-rest-server/src/server.rs= (route registration)
-- =crates/ah-rest-api-contract/src/types.rs= (snapshot contract types)
-- =crates/agentfs/src/= (snapshot primitives + content-addressed id)
-- =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md= (identifier
-  spec; this milestone implements the consumer side)
+*** Implementation Details
+Keep the task-management REST plane separate from the sync plane. This
+milestone should not implement =/api/v1/agentfs/blobs= or import lifecycle
+endpoints; those remain in Editor-Support M28-M30. The main implementation
+work is likely a thin REST adapter over AgentFS snapshot graph/storage APIs,
+plus contract types in =ah-rest-api-contract= and route registration in the
+server.
 
-** M8: AgentFS Branches REST surface — task-management view
-:PROPERTIES:
-:status: pending
-:depends_on: M7
-:END:
-
-Branches in AgentFS represent forking points for sessions. Currently
-only addressable internally; M8 exposes them on the **task-management**
-REST plane (=/api/v1/branches=) so M9 (diff), M10 (forking), M11 (file
-browsing), M12 (time-travel), and the editor extensions ([[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]]
-M22 cross-task preview, M37/M38 Model B live-retarget) can address
-branches by id. The **sync-layer** branch endpoints
-(=/api/v1/agentfs/branches/{id}/manifest=,
-=/api/v1/agentfs/branches/{id}/prefetch=, import lifecycle) live in
-Editor-Support M28–M30.
+** M8: AgentFS branches REST surface for task management
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
 
 *** Deliverables
-- [ ] New module =handlers/branches.rs= with endpoints:
-  - =GET /api/v1/branches= (paginated list scoped to task/session)
-  - =GET /api/v1/branches/{id}=
-  - =POST /api/v1/branches= (fork from a snapshot or another branch)
-  - =DELETE /api/v1/branches/{id}=
-  - =GET /api/v1/branches/{id}/diff= (returns the snapshot-diff between
-    branch base and head; convenience wrapper around the M7 endpoint)
-  - =GET /api/v1/branches/{id}/files/{path}= (serves a single file's
-    bytes from the branch's current head — resolves the open question
-    in Editor-Support M22 for VS Code Model C cross-task preview).
-    Supports =Range:= for large files; path-traversal-safe.
-- [ ] Branch identifier scheme matches [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]]:
-  - Local id =ah1b:<branch-uuid>:<base-snapshot-id>:<delta-root-hash>=
-    where =branch-uuid= is stable for the lifetime of the branch and
-    =delta-root-hash= recomputes on mutation.
-  - The delta hash is advertised only when sharing externally (so a
-    branch that has not been shared does not pay the hash bookkeeping
-    cost). Captured in a =deltaRootHash?= field, present when known.
-- [ ] Contract types =BranchInfo=, =BranchListResponse=, =CreateBranchRequest=.
-- [ ] A =BranchInfo= carries =baseSnapshotId=, =headSnapshotId=,
-  =parentBranchId?=, =taskId?=, =sessionId?=, =deltaRootHash?=.
+- [ ] Add branch list, get, create, delete, diff, and file-read endpoints
+  under =/api/v1/branches=.
+- [ ] Own =GET /api/v1/branches/{id}/files/{path}= for local branch file
+  preview; Editor-Support consumes this endpoint rather than reimplementing it.
+- [ ] Use AgentFS-specific contract names such as =AgentFsBranchInfo= to avoid
+  colliding with repository branch types already named =BranchInfo=.
+- [ ] Enforce path traversal protection and =Range= support for file reads.
 
 *** Verification
-- [ ] Branching unit tests: fork from snapshot, fork from branch, delete
-  branch with descendants (refuses unless =force=true=).
-- [ ] File-serve tests on =GET /branches/{id}/files/{path}= covering
-  text, binary, missing file, path traversal, and =Range= requests.
-- [ ] Identifier-scheme round-trip test: the id parses correctly back
-  into its three parts.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m8.yaml=: launch task,
-  fork the working branch at midpoint, run a different prompt on the
-  fork, verify both branches end with different head snapshots and the
-  branch-diff endpoint shows the divergence. Plus a cross-task preview
-  sub-scenario hitting =/branches/{id}/files/{path}= for a file in a
-  paused sibling branch.
+- test_name: test_agentfs_branch_file_read_path_safety
+  description: Branch file reads reject traversal and absolute paths while serving text, binary, and ranged content correctly.
+  status: pending
+- test_name: e2e_complete_rest_m8_branch_divergence
+  description: Forked branches end with different head snapshots; branch diff and GET /branches/{id}/files/{path} serve content from the selected branch head, not the live workspace or another branch.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/branches.rs= (new)
-- =crates/ah-rest-api-contract/src/types.rs= (branch contract types)
-- =crates/agentfs/src/= (branch primitives + content-addressed id)
-- =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md= (identifier
-  spec)
-- =specs/Public/Editor-Support/Editor-Support.milestones.org= M22
-  (consumer of =/branches/{id}/files/{path}= — coordinate to remove
-  M22's "needs spec sign-off" note once this milestone ships)
+*** Implementation Details
+Coordinate with Editor-Support M3/M22 before implementation. The editor plan
+should keep sandbox-retarget, sandbox-diff, and stash endpoints, while this
+milestone owns branch file reads and branch metadata. If AgentFS does not yet
+have branch primitives that can expose base/head snapshots and file content,
+add that reusable library surface first, then adapt it to REST.
 
-** M9: Snapshot-based diff API (TODO 11) — task-details diff source
-:PROPERTIES:
-:status: pending
-:depends_on: M7, M8
-:END:
-
-Replace =GET /api/v1/tasks/{id}/diff= as the primary diff source with the
-snapshot-based endpoints. The legacy endpoint stays for one release cycle
-emitting a =Deprecation:= header; new clients consume the new model.
+** M9: Snapshot-based diff API for Task Details
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M8
+   :END:
 
 *** Deliverables
-- [ ] =GET /api/v1/sessions/{id}/diff= — diff between the session's start
-  snapshot and (a) its end snapshot for completed sessions or (b) its
-  current branch head for running sessions.
-- [ ] =GET /api/v1/branches/{id}/diff= (already added in M8) — base vs head.
-- [ ] =GET /api/v1/snapshots/{a}/diff?against={b}= (already added in M7) —
-  general primitive.
-- [ ] Response shape per spec: =from=, =to=, =diff=, =stat=, =filesChanged=,
-  =linesAdded=, =linesRemoved=, optional =subject=.
-- [ ] WebUI Task Details =diffData= resource swaps from =getTaskDiff= to
-  =getSessionDiff(currentSessionId)= when a session is selected, falling
-  back to =getBranchDiff(rootBranchId)= for the task-level view.
-- [ ] Legacy =GET /api/v1/tasks/{id}/diff= adds =Deprecation:= and
-  =Sunset:= headers; logs a warning per call.
+- [ ] Add session, branch, and snapshot diff endpoints backed by AgentFS
+  snapshots.
+- [ ] Keep legacy =GET /api/v1/tasks/{id}/diff= for one release with
+  deprecation headers.
+- [ ] Switch Task Details diff loading to the selected session/branch diff
+  endpoint.
+- [ ] Return stable file stats and binary-file markers.
 
 *** Verification
-- [ ] Snapshot tests asserting the new endpoint produces the same =diff=
-  bytes as =git diff= over the same range, for representative cases:
-  - clean session (no edits) — empty diff
-  - new files only
-  - renamed files
-  - binary files (must include a binary patch marker)
-- [ ] WebUI E2E: task details page renders diff via the new endpoint.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m9.yaml=: multi-branch
-  task (parallel implementation agents) — assert each branch's diff is
-  computed independently and the page displays the correct branch.
+- test_name: test_snapshot_diff_matches_workspace_delta_cases
+  description: Snapshot diff covers empty, added, renamed, deleted, and binary file cases.
+  status: pending
+- test_name: e2e_complete_rest_m9_task_details_snapshot_diff
+  description: Browser-driven Task Details switches between branches and sessions, renders each diff through the snapshot-backed endpoint, and verifies the displayed diff remains stable after unrelated live workspace changes.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/snapshots.rs=, =branches.rs= (extend)
-- =crates/ah-rest-server/src/handlers/sessions.rs= (new =get_session_diff=)
-- =webui/app/src/routes/(app)/tasks/[id].tsx= (swap data source)
-- =webui/app/src/components/task-details/FileDiff.tsx= (cope with new shape)
+*** Implementation Details
+Avoid shelling out to =git diff= over the live workspace as the primary
+implementation. The legacy task diff handler can stay for compatibility, but
+new endpoints should diff explicit AgentFS snapshot or branch identities so
+running sessions and historical moments produce deterministic results.
 
-** M10: Session forking — click-to-branch / edit-to-branch
-:PROPERTIES:
-:status: pending
-:depends_on: M8
-:END:
-
-The WebUI Task Details design (see [[file:WebUI-PRD.md][WebUI-PRD.md]] §Forking Behavior) lets
-users fork a session from any point in the activity timeline. The backing
-endpoint is documented as planned in API.md; this milestone implements it.
+** M10: Session forking from a timeline moment
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M8
+   :END:
 
 *** Deliverables
-- [ ] =POST /api/v1/sessions/{id}/branch= — creates a new branch from a
-  specific moment in the source session. Body:
-  =({ moment_id, prompt, agent?, model? })=. Response: new
-  =SessionInfo= with =parentSessionIds=[origin] and
-  =baseSnapshotId=moment_id.
-- [ ] Moment ids are surfaced through the SSE event stream (each event
-  carries a moment id, see M12).
-- [ ] WebUI: click-to-branch button between activity timeline cards
-  posts to the new endpoint with the moment id of the preceding event.
-  Edit-to-branch on a previous user-instruction card pre-fills the
-  Instructions Card.
-- [ ] The new session inherits the parent's =taskId=; the task's session
-  DAG grows.
+- [ ] Add =POST /api/v1/sessions/{id}/branch= to fork from a specific moment
+  or snapshot.
+- [ ] Persist parent-session relationships so the task session DAG grows.
+- [ ] Add the minimal moment-id plumbing needed for fork points; M12 expands
+  this into the full timeline/time-travel surface.
+- [ ] Wire WebUI click-to-branch and edit-to-branch actions.
 
 *** Verification
-- [ ] Server unit tests: branch from a moment in the middle of a session,
-  verify the new session sees the file state as of that moment.
-- [ ] WebUI Storybook + E2E: hover between cards shows "fork here", click
-  produces the right REST call, optimistic UI shows the new session
-  immediately, real session appears in the DAG dropdown.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m10.yaml=: scripted
-  task that forks at iteration 2; assert both branches diverge and the
-  Session Navigator DAG reflects the split.
+- test_name: test_session_branch_from_midpoint_uses_expected_snapshot
+  description: Forking from a midpoint moment creates a child session whose base state matches that moment.
+  status: pending
+- test_name: e2e_complete_rest_m10_session_forking
+  description: Scripted task forks at iteration two from a real timeline moment, parent and child continue independently, their workspaces diverge, and REST plus WebUI session DAG views expose the same split.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/sessions.rs= (new =branch_session=)
-- =crates/agentfs/src/= (uses branch primitive from M8)
-- =webui/app/src/components/task-details/BranchInsertionPoint.tsx=
-- =webui/app/src/routes/(app)/tasks/[id].tsx=
+*** Implementation Details
+Do not make this milestone depend on the later full timeline milestone. It
+only needs a stable moment or snapshot reference for branch creation. The full
+timeline list, seek, bookmarks, recording download, and summarize endpoints
+remain M12.
 
 ** M11: Per-session file browsing surface
-:PROPERTIES:
-:status: pending
-:depends_on: M7
-:END:
-
-The planned File Operations and Diffs section in API.md describes per-file
-browsing, preview, and per-path diff. This milestone implements the subset
-the Task Details page actually needs today.
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7
+   :END:
 
 *** Deliverables
-- [ ] =GET /api/v1/sessions/{id}/files= (paginated, filter by status).
-- [ ] =GET /api/v1/sessions/{id}/files/{path}= (metadata for a single file).
-- [ ] =GET /api/v1/sessions/{id}/files/{path}/content= (raw file bytes at
-  the session's current head; supports =Range= header for large files).
-- [ ] =GET /api/v1/sessions/{id}/diff/{path}= (per-file unified diff
-  reusing the snapshot-diff primitive).
-- [ ] Optional: =GET /api/v1/sessions/{id}/files/search?q=...= (basic
-  filename / content substring search; defer regex to a follow-up).
-- [ ] Drop the spec's =Status: Planned= admonition on the relevant
-  subsections of API.md.
+- [ ] Add session file list, file metadata, content, and per-path diff
+  endpoints.
+- [ ] Support paginated listing, status filters, safe path normalization, and
+  ranged content responses.
+- [ ] Switch Task Details modified-file panels away from parsing one large diff
+  blob when per-file data is available.
 
 *** Verification
-- [ ] Unit tests: pagination, status filtering, large-file =Range= handling.
-- [ ] Path-traversal safety: =..= and absolute paths rejected with =400=.
-- [ ] WebUI: ModifiedFiles panel uses the new endpoints; FileDiff uses
-  the per-path diff endpoint instead of parsing the unified blob.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m11.yaml=: edit a
-  binary file in the workspace, browse it via =/files/{path}= with a
-  =Range:= request, then fetch its diff.
+- test_name: test_session_file_browsing_range_and_path_safety
+  description: File browsing handles pagination, status filters, Range requests, missing files, and traversal rejection.
+  status: pending
+- test_name: e2e_complete_rest_m11_binary_file_preview
+  description: Browser-driven Task Details opens metadata and ranged content for text and binary files from a selected session snapshot, while traversal and missing-file cases return safe REST errors.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/files.rs= (new)
-- =webui/app/src/components/task-details/FileDiff.tsx=
-- =webui/app/src/components/task-details/ModifiedFiles.tsx=
+*** Implementation Details
+Build one shared path-safety helper for branch and session file reads. The
+raw content endpoint should bypass JSON serialization and set accurate content
+type and range headers. Per-file diff should reuse the snapshot diff service
+from M9 rather than reparsing a full unified diff in the WebUI.
 
 ** M12: Session timeline and time-travel
-:PROPERTIES:
-:status: pending
-:depends_on: M7, M8
-:END:
-
-The Session Timeline and Time-Travel section in API.md describes 9
-endpoints; this milestone implements the ones the WebUI needs for the
-time-travel scrubber and the "session-branch from any moment" flow used
-by M10.
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M7 M8
+   :END:
 
 *** Deliverables
-- [ ] =GET /api/v1/sessions/{id}/timeline= — list of moments with their
-  snapshot ids and event references.
-- [ ] =GET /api/v1/sessions/{id}/fs-snapshots= — list of automatic
-  filesystem snapshots taken during the session.
-- [ ] =POST /api/v1/sessions/{id}/moments= — record a user-tagged moment
-  (named bookmark) at the current head.
-- [ ] =POST /api/v1/sessions/{id}/seek= — seek the session's workspace
-  to a prior moment (read-only view; writes require forking via M10).
-- [ ] =GET /api/v1/sessions/{id}/branches= — list of branches that
-  originated from this session.
-- [ ] =POST /api/v1/sessions/{id}/summarize= — emit a structured summary
-  of the session (used by the conversation export and by the WebUI hero
-  card "Show summary" button).
-- [ ] =GET /api/v1/sessions/{id}/recording= — download =events.ahr=
-  uploaded by M4.
-- [ ] Drop the =Status: Planned= admonition.
-- [ ] WebUI =SessionTimelineScrubber= component wired to =/timeline= +
-  =/seek=.
+- [ ] Add timeline, filesystem snapshots, user moments, seek, session
+  branches, summarize, and recording download endpoints.
+- [ ] Persist event-to-snapshot references needed by the timeline scrubber.
+- [ ] Wire Task Details timeline scrubber and session-branch-from-moment flow.
+- [ ] Remove planned-status admonitions from API.md only after the endpoints
+  ship.
 
 *** Verification
-- [ ] Snapshot tests for each timeline endpoint.
-- [ ] Seek round-trip test: seek to moment T, read workspace, seek back
-  to head, verify file state matches head.
-- [ ] Unified-E2E scenario =scenarios/complete-rest-m12.yaml=: long task
-  with several user-named moments; orchestrator scrubs the timeline
-  via REST, verifies =seek= reproduces the right filesystem state,
-  forks from a moment using M10's endpoint.
+- test_name: test_session_timeline_seek_round_trip
+  description: Seeking to a prior moment reproduces the expected filesystem state and seeking back restores head state.
+  status: pending
+- test_name: e2e_complete_rest_m12_time_travel_and_branch
+  description: Long task records named moments, restarts the server, scrubs the persisted timeline by REST, verifies read-only seek state, and forks from a selected moment without mutating the running branch.
+  status: pending
 
-*** Key Source Files
-- =crates/ah-rest-server/src/handlers/timeline.rs= (new)
-- =crates/agentfs/src/= (snapshot graph traversal)
-- =webui/app/src/components/task-details/SessionTimelineScrubber.tsx=
+*** Implementation Details
+Timeline data should be derived from durable session events and AgentFS
+snapshot ids, not from WebUI-only state. Define how a running session handles
+seek requests before implementing writes: read-only seek views are safer than
+mutating an active branch without forking.
 
-** M13: WebUI "Open IDE" button — local-only via the =agent-harbor://= URL scheme
-:PROPERTIES:
-:status: pending
-:depends_on:
-:END:
-
-The Task Details page has an "Open IDE" button (see [[file:WebUI-PRD.md][WebUI-PRD.md]]).
-Earlier drafts proposed a =POST /api/v1/sessions/{id}/open/ide= REST
-endpoint to back it; that approach is wrong. An IDE only exists on the
-user's local machine; a remote/hosted REST server has no way to launch a
-process there. The button is therefore a **client-side** affordance
-wired to the [[file:Handling-AH-URL-Scheme.md][=agent-harbor://= URL scheme]], with no server endpoint involved.
-This milestone simply wires the WebUI; the REST spec already documents
-the non-endpoint stance.
-
-The =agent-harbor://= scheme is shared infrastructure: this milestone
-covers the =agent-harbor://task/{taskId}?ide=...= gesture from the
-WebUI's Open IDE button; the sibling editor extensions register the
-same scheme for =agent-harbor://fs/branch/{bid}= and
-=agent-harbor://fs/snapshot/{sid}= deep links into cross-machine
-branches (see [[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]] M24 + M31, and
-[[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] for the cross-machine URL
-shapes). The handler dispatches by URL path; both consumers share one
-registration.
+** M13: WebUI Open IDE button via local URL scheme
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
 
 *** Deliverables
-- [ ] WebUI =OpenInIdeButton= synthesizes an =agent-harbor://= deep link from
-  =GET /api/v1/sessions/{id}= metadata: workspace path, executor host,
-  devcontainer config (when present), IDE choice from the user.
-- [ ] In **local mode** (=platform.mode === "local"=), clicking the button
-  navigates to the =agent-harbor://= URL; the user's local AH daemon (per
-  [[file:Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]]) resolves it and spawns the IDE.
-- [ ] In **remote/hosted mode**, clicking the button opens a popover with
-  the connection instructions the user can paste into their local terminal:
-  SSH command for plain workspaces, =code --remote ssh-remote+{host}=
-  for VS Code Remote, devcontainer "Reopen in Container" command when a
-  devcontainer is configured. No automatic launch.
-- [ ] The IDE preference (=code= / =cursor= / =jetbrains=) is stored in
-  user preferences (=GET/PUT /api/v1/user/preferences=) so the choice
-  persists across sessions.
+- [ ] Add an =OpenInIdeButton= that synthesizes =agent-harbor://task/...=
+  links in local mode.
+- [ ] Show remote/hosted connection instructions instead of attempting server
+  process launch.
+- [ ] Store IDE preference in user preferences.
+- [ ] Add no new server endpoint.
 
 *** Verification
-- [ ] WebUI Storybook stories for both local-mode (deep-link) and
-  remote-mode (instructions popover) variants.
-- [ ] Unit tests for the deep-link synthesizer covering every supported
-  IDE + workspace shape.
-- [ ] No new server-side handler, no new REST contract type. The button
-  works against the existing =GET /api/v1/sessions/{id}= and
-  =GET /api/v1/platform/capabilities= responses.
-- [ ] Unified-E2E coverage is not needed (no REST surface to cover);
-  Storybook coverage is sufficient.
+- test_name: test_open_ide_deep_link_synthesis
+  description: Deep-link helper produces correct local URLs for supported IDE and workspace shapes.
+  status: pending
+- test_name: story_task_details_open_ide_local_and_remote
+  description: Storybook covers local deep-link and remote instructions-popover variants.
+  status: pending
+- test_name: e2e_complete_rest_m13_browser_open_ide_modes
+  description: Browser-driven Task Details in local mode attempts an agent-harbor://task deep link without server calls, while hosted mode shows copyable SSH/remote IDE instructions and persists IDE preference.
+  status: pending
 
-*** Key Source Files
-- =webui/app/src/components/task-details/OpenInIdeButton.tsx= (new)
-- =webui/app/src/lib/ah-url.ts= (deep-link synthesis helper)
-- =specs/Public/Handling-AH-URL-Scheme.md= (cross-reference; ensure the
-  scheme covers session-scoped IDE-launch URLs)
+*** Implementation Details
+This milestone is intentionally client-only. The REST spec already rejects a
+server-side open-IDE endpoint because a hosted server cannot launch a process
+on the user's workstation. Reuse existing session metadata, platform
+capabilities, and user preferences; keep the =agent-harbor://fs= editor URL
+handling in the Editor-Support plan.
 
-** M17: Rich feedback subsystem (content directory + iframe + feedback wrappers)
-:PROPERTIES:
-:status: pending
-:depends_on: M1
-:END:
-
-The feedback endpoints today expose a thin CRUD surface (=create=,
-=list=, =get=, =respond=, =withdraw=) that does not yet realise the
-spec's vision: agents preparing rich HTML pages with screenshots, live
-previews, diagrams, and custom forms; the WebUI displaying them in a
-sandboxed iframe; user input flowing back through a =postMessage=
-protocol. This milestone implements the full design from
-[[file:Agent-Feedback.md][Agent-Feedback.md]] — five feedback types, attachment model, content
-directory, iframe sandbox + CSP, postMessage protocol, feedback language
-wrappers in TypeScript and Python.
-
-Sized big enough to warrant five phases. They are independently
-landable; phase 17.b unlocks the rest.
-
-*** Phase 17.a — contract types and spec alignment
-
-**** Deliverables
-- [ ] Update =CreateFeedbackRequest= in =ah-rest-api-contract= to
-  include =type: FeedbackType= (enum: =Question | Options | Confirmation
-  | Information | CustomForm=), =attachments: Vec&lt;MediaAttachment&gt;=,
-  =options: Vec&lt;FeedbackOption&gt;= where each option has its own
-  =attachments=, =timeout: Option&lt;String&gt;=, and =context:
-  Option&lt;serde_json::Value&gt;=.
-- [ ] New struct =MediaAttachment { type, src, width?, height?, caption? }=.
-- [ ] Extend =FeedbackOption= with =attachments: Option&lt;Vec&lt;MediaAttachment&gt;&gt;=
-  and =description: Option&lt;String&gt;=.
-- [ ] =FeedbackResponse= response payload becomes a polymorphic enum
-  matching the five types (or a wrapper =FeedbackResponsePayload=
-  carrying =response: serde_json::Value= plus =comment: Option&lt;String&gt;=
-  and the WebUI/server validates per type).
-- [ ] OpenAPI spec generated cleanly; existing clients that only used
-  the legacy =title/description/feedbackType/options[string]/choice=
-  fields continue to deserialise (legacy fields accepted via serde
-  alias for one release).
-
-**** Verification
-- [ ] =cargo test --package ah-rest-api-contract= passes.
-- [ ] Contract round-trip tests for every type's request and response
-  shape.
-- [ ] WebUI =rest-client= types regenerate cleanly; storybook stories
-  build.
-
-*** Phase 17.b — server-side content directory and iframe-safe serving
-
-**** Deliverables
-- [ ] =handlers/feedback.rs::serve_feedback_content= replaced with a
-  real implementation that maps =GET /content/{path}= to files under
-  =.ah/feedback/{tid}/{fid}/= with strict path-traversal handling.
-- [ ] New handlers =put_feedback_content=, =delete_feedback_content=,
-  =list_feedback_content=. Per-file 50 MiB cap, per-feedback 500 MiB
-  cap, both configurable.
-- [ ] =GET /api/v1/tasks/{tid}/feedback/{fid}/content/= dispatches on
-  =Accept= header: =text/html= returns =index.html=; =application/json=
-  returns the listing.
-- [ ] CSP header (=default-src 'self' 'unsafe-inline' data: blob: https:;
-  connect-src 'self'; frame-src 'self' https:; form-action 'none'=) on
-  every content response. MIME type derived from a server-side trusted
-  extension table.
-- [ ] New static endpoint =GET /api/v1/feedback-client.js= serving the
-  helper library (sourced from =crates/ah-rest-server/static/=). Long
-  cache headers, immutable URL versioning.
-- [ ] Filesystem auto-discovery: if the agent runs locally and writes
-  directly to =.ah/feedback/{tid}/{fid}/=, the content endpoints serve
-  the directory without an upload step. Detected via a server config
-  flag (=local_filesystem_feedback_writes_allowed=).
-
-**** Verification
-- [ ] Path-traversal tests: =..=, =//etc/passwd=, percent-encoded
-  variants, NULL bytes — all rejected with 400.
-- [ ] CSP header verified on every served content response.
-- [ ] =GET /api/v1/feedback-client.js= returns the helper with the
-  expected hash.
-- [ ] =Range:= request handling on large video files.
-- [ ] Unit + integration tests for =put/list/delete= round trips.
-
-*** Phase 17.c — WebUI iframe consumer and postMessage host
-
-**** Deliverables
-- [ ] =FeedbackResponseRenderer= (new component) routes by =type=:
-  - Structured types render standard controls; attachments render
-    inline via =MediaGallery= (already exists in =FeedbackInbox.tsx=,
-    promote it to a shared module).
-  - When =links.content= is present *and* the request has
-    =type: "custom_form"=, render an iframe with =src=links.content=
-    and =sandbox="allow-scripts"=.
-  - When =links.content= is present *and* the request is a structured
-    type, render the iframe **below** the standard controls as a rich
-    presentation layer (the user can use either; the iframe submitting
-    a response short-circuits the controls).
-- [ ] PostMessage host in =useFeedbackIframe= hook: listens for the
-  five message types defined in
-  [[file:Agent-Feedback.md][Agent-Feedback.md §Iframe protocol]], verifies =event.origin=
-  matches the API base URL, validates the =feedbackId= in the payload,
-  and forwards =submit= messages to =POST /respond=. Implements
-  =resize= by setting iframe height. Drops =cancel= back to the parent
-  by closing the dialog.
-- [ ] Send =ah.feedback.init= immediately after iframe =ready=, carrying
-  =taskId=, =feedbackId=, =locale=, =theme=.
-- [ ] Storybook stories for every type, including a =custom_form=
-  example with a small interactive page that uses the helper library.
-- [ ] Promote =FeedbackInbox='s =MediaGallery= subcomponent into a
-  reusable component shared between =FeedbackInbox=, the new renderer,
-  and any future feedback display surface.
-
-**** Verification
-- [ ] Storybook stories build.
-- [ ] Unit test for the =postMessage= host: malicious origins, wrong
-  =feedbackId=, malformed payloads — all dropped silently.
-- [ ] Visual regression tests for each type (side-by-side rendering of
-  the layout for two attachments, carousel rendering for wider ones).
-- [ ] Manual playthrough of a =custom_form= scenario: drag a slider in
-  the iframe, click Submit, verify the agent receives the expected JSON.
-
-*** Phase 17.d — Feedback language wrappers (TypeScript + Python)
-
-**** Deliverables
-- [ ] New package =@agent-harbor/feedback-sdk= (or fold into existing
-  =@agent-harbor/sdk=) exporting =feedback.ask()=, =feedback.queue()=,
-  =feedback.get()= per [[file:Agent-Feedback.md][Agent-Feedback.md §TypeScript]].
-- [ ] Python equivalent in =bench/agent_harbor= (or a new
-  =agent-harbor-sdk= package) with the same surface.
-- [ ] Both SDKs:
-  - call =POST .../feedback= and capture the returned id;
-  - if =contentDir= is set, walk it and =PUT .../content/{relpath}=
-    concurrently (4-way default);
-  - wait via SSE if an event bus is available, else poll every 2 s;
-  - raise typed exceptions =FeedbackTimeout=, =FeedbackWithdrawn=,
-    =FeedbackExpired=;
-  - convert response JSON to language-native shapes per type.
-- [ ] Documented in [[file:Agent-Feedback.md][Agent-Feedback.md §Language wrappers for the feedback endpoints]].
-
-**** Verification
-- [ ] SDK unit tests against a mock REST server.
-- [ ] Round-trip integration test: a small in-process agent uses the
-  TS SDK to ask =options=, the orchestrator responds via the WebUI
-  client, the SDK returns the parsed result.
-- [ ] Same round-trip in Python.
-
-*** Phase 17.e — Unified-E2E scenarios
-
-**** Deliverables
-- [ ] =scenarios/complete-rest-m17-question.yaml= — agent asks a
-  =question=, orchestrator responds with free text, agent receives it.
-- [ ] =scenarios/complete-rest-m17-options.yaml= — multi-attachment
-  options request, side-by-side layout, single selection.
-- [ ] =scenarios/complete-rest-m17-confirmation.yaml= — yes/no with
-  comment.
-- [ ] =scenarios/complete-rest-m17-information.yaml= — informational
-  ack.
-- [ ] =scenarios/complete-rest-m17-custom-form.yaml= — agent uploads
-  an =index.html= that includes the helper library, prompts the user
-  for arbitrary input via JS, posts back via =AhFeedback.submit=. The
-  orchestrator drives the iframe via a headless-browser harness (or
-  by directly POSTing the expected response shape; both modes
-  supported by the harness).
-- [ ] =scenarios/complete-rest-m17-late-response.yaml= — repeats the
-  delayed-response sub-scenario already in the unified-e2e design but
-  for a rich request, verifying timeout boundary behaviour and channel
-  routing changes (Slack → Telegram).
-
-**** Verification
-- [ ] All five scenarios pass.
-- [ ] Coverage matrix from M14 includes every endpoint added in 17.b
-  (content GET/PUT/DELETE/LIST, =/feedback-client.js=).
-- [ ] At least one scenario per feedback type — the matrix asserts
-  this.
-
-*** Key Source Files
-- =specs/Public/Agent-Feedback.md= (the single source of truth, already
-  landed)
-- =specs/Public/REST-Service/API.md= §Feedback (already landed)
-- =crates/ah-rest-api-contract/src/types.rs= (contract types)
-- =crates/ah-rest-server/src/handlers/feedback.rs= (handler impl)
-- =crates/ah-rest-server/static/feedback-client.js= (helper library, new)
-- =webui/app/src/components/task-details/FeedbackResponse.tsx=
-- =webui/app/src/components/task-details/FeedbackRequestCard.tsx=
-- =webui/app/src/components/common/FeedbackInbox.tsx= (promote
-  =MediaGallery= to a shared module)
-- =webui/app/src/hooks/useFeedbackIframe.ts= (new)
-- =bench/agent_harbor/sdk/feedback.py= (feedback language wrappers — part of M19)
-- =js-libs/rest-client/src/feedback.ts= (feedback language wrappers — part of M19)
-
-** M18: CLI cleanup — =ah session= alignment + REST parity
-:PROPERTIES:
-:status: pending
-:depends_on: M2
-:END:
-
-The CLI surface for sessions and tasks has drifted from the spec. The
-=ah session diff= subcommand still names a deprecated REST endpoint;
-=ah session timeline= and =ah session branch= are listed in API.md's
-alignment block but are absent from CLI.md proper; PR #420
-([[https://github.com/blocksense-network/agent-harbor/pull/420][gh/420]])
-adds seven solid lifecycle commands (=list=, =show=, =tail=, =prompt=,
-=stop=, =pause=, =resume=) but pre-dates the diff/snapshot/branch
-redesign and the feedback subsystem rewrite. This milestone lands the
-salvageable parts of #420, fills the remaining gaps, and brings CLI.md
-back in sync with the spec.
-
-*** Phase 18.a — salvage PR #420
-
-**** Deliverables
-- [ ] Rebase or rewrite the seven lifecycle subcommands from PR #420 on
-  top of the current main branch. Keep the structure (=SessionBackend=
-  trait with =Local= + =Remote= impls; =LocalSessionBackend= reading the
-  tmux/SQLite state; =RemoteSessionBackend= calling REST).
-- [ ] Drop any code that hits =GET /api/v1/sessions/{id}/diff= directly
-  (it is deprecated). The =diff= subcommand is handled in 18.c.
-- [ ] Drop any code that creates feedback via the legacy
-  =title/description/feedbackType=approval/options[string]= shape; the
-  feedback CLI commands land in 18.d.
-- [ ] Promote =--reason= on =stop= to a documented flag — pipe it
-  through to the REST call so the audit trail records the stop reason.
-- [ ] Add stdin support to =prompt=: when neither =--message= nor
-  =--message-file= is provided and stdin is not a TTY, read the prompt
-  from stdin.
-
-**** Verification
-- [ ] =cargo test --package ah-cli= clean.
-- [ ] Integration tests: =ah session list= against a running mock server
-  returns expected fields; =ah session prompt= round-trips through
-  =POST /sessions/{id}/prompt=.
-- [ ] Local-backend smoke test: tmux session created out-of-band is
-  surfaced by =ah session list= without a running daemon.
-
-*** Phase 18.b — CLI.md rewrite for sessions and tasks
-
-**** Deliverables
-- [ ] Replace the CLI.md =ah session= section with the seven lifecycle
-  subcommands as the canonical surface, plus the planned =diff=,
-  =timeline=, =branch=, =snapshots= cross-referenced to their milestones.
-- [ ] Add an explicit =ah task= section covering =new=, =get=,
-  =sessions=, =milestones=, =diff= (deprecated), =pause=, =resume=,
-  =stop=, =cancel=. =pause/resume/stop/cancel= are noted as fanning out
-  to sessions (depends on M2).
-- [ ] Add a "Session vs Task" subsection clarifying the containment
-  model: a task owns a DAG of sessions; lifecycle commands on a task
-  affect every actionable session; lifecycle commands on a session
-  affect only that session.
-- [ ] Mark the legacy =ah session audit= command (referenced at
-  CLI.md:4540 but never specified) as deferred to a future milestone
-  unless audit-log REST endpoints land first.
-
-**** Verification
-- [ ] Spec-only milestone; CI lint passes (=just check-specs=).
-
-*** Phase 18.c — expose snapshot / branch / diff CLI commands (depends on M7-M10)
-
-**** Deliverables
-- [ ] =ah snapshot list=, =ah snapshot create=, =ah snapshot diff <A> <B>=
-  against the M7 endpoints.
-- [ ] =ah branch list=, =ah branch create=, =ah branch diff <BRANCH_ID>=
-  against the M8 endpoints.
-- [ ] =ah session diff <SESSION_ID> [PATH]= switched from the deprecated
-  =/sessions/{id}/diff= to the M9 implementation (server side; the CLI
-  hits the same URL but the server returns snapshot-based results).
-- [ ] =ah session branch <SESSION_ID> <MOMENT>= calls the M10 endpoint.
-- [ ] =ah session timeline <SESSION_ID>= and =ah session snapshots <SESSION_ID>=
-  call M12 endpoints.
-
-**** Verification
-- [ ] Each command's REST call matches the spec contract; integration
-  tests against the running server validate round-trips.
-- [ ] CLI output formats (=--json=, =--format=) consistent with the
-  rest of the surface.
-
-*** Phase 18.d — expose feedback and manager-channel commands
-
-**** Deliverables
-- [ ] =ah feedback list [--task <TID>]= → =GET /tasks/{tid}/feedback=.
-- [ ] =ah feedback show <FID>= → =GET /tasks/{tid}/feedback/{fid}=.
-- [ ] =ah feedback respond <FID>= reads response JSON from =--json
-  <FILE>= or stdin; calls =POST /respond=. Validates against the type's
-  expected shape locally before submitting.
-- [ ] =ah feedback content put|get|list|delete= mapping to the content
-  endpoints. Intended for CLI-driven agents that stage rich content
-  from a local directory.
-- [ ] =ah manager status= → =GET /manager/status=.
-- [ ] =ah manager channels list|create|update|delete|test= → the
-  =/manager/channels[...]= endpoints.
-- [ ] =ah remote starting-points list|show|delete= → the
-  =/starting-points= endpoints.
-
-**** Verification
-- [ ] Integration tests against a running server validate every command
-  produces the expected REST call and renders the response.
-
-*** Phase 18.e — alignment-block CI lint
-
-**** Deliverables
-- [ ] CI step =just check-cli-rest-parity= that parses CLI.md, walks
-  every documented mapping line, and verifies the referenced REST
-  endpoint either exists in API.md (with no =Status: Planned=
-  admonition) or is annotated =planned, Mn= in the CLI.md mapping.
-- [ ] Same lint also checks API.md's "Alignment with CLI.md" section
-  for the inverse — every command listed has a matching CLI.md spec.
-
-**** Verification
-- [ ] Lint passes on the current tree.
-- [ ] Test fixture: a deliberately-stale mapping fails the lint with a
-  legible error.
-
-*** Key Source Files
-- =specs/Public/CLI.md=
-- =specs/Public/REST-Service/API.md= §Alignment with CLI.md (already
-  rewritten; this milestone keeps it true)
-- =crates/ah-cli/src/session.rs= (salvaged from PR #420)
-- =crates/ah-cli/src/task.rs= (extend)
-- =crates/ah-cli/src/feedback.rs= (new)
-- =crates/ah-cli/src/snapshot.rs= (new)
-- =crates/ah-cli/src/branch.rs= (new)
-- =crates/ah-cli/src/manager.rs= (new)
-- =Justfile= (=check-cli-rest-parity= target)
-
-** M19: TaskOrchestrationSDK — the manager-facing REST subset
-:PROPERTIES:
-:status: pending
-:depends_on: M1, M2, M17
-:END:
-
-The TaskOrchestrationSDK is the subset of the REST API the Manager Agent talks to
-so it can drive loops without managing infrastructure knobs (sandbox,
-fleet, runtime, agent/model selection — all set by the user at task
-creation). See [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] for the conceptual model, the
-capability surface, and the mapping to the full REST API. This
-milestone delivers the wire layer and the language wrappers.
-
-*** Phase 19.a — server-side SDK endpoints + token scope
-
-**** Deliverables
-- [ ] New auth scope =sdk= in =ah-rest-server/src/auth.rs=: tokens
-  carrying =scope: "sdk"= are accepted only on the endpoints listed in
-  [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md §Mapping to the full REST API]]. Calls to
-  out-of-scope endpoints return =403 Forbidden=.
-- [ ] Manager Agent bootstrap (in =handlers/tasks.rs::create_task=
-  agent-harbor path) mints an SDK token, embeds it in the agent's env
-  as =AH_SDK_TOKEN= and the SDK base URL as =AH_SDK_BASE_URL=.
-- [ ] New endpoints required by the SDK that don't exist yet:
-  - =POST /api/v1/tasks/{tid}/sub-sessions= — the simplified
-    spawn endpoint. Inherits =agents=, =sandbox=, =fleet=, =runtime=,
-    =output=, =llmProvider=, =delivery= from the parent task.
-  - =GET/PUT /api/v1/tasks/{tid}/loop-state= — manager scratchpad,
-    `If-Match` optimistic concurrency.
-  - =POST /api/v1/tasks/{tid}/milestones/append= — typed milestone-file
-    append.
-  - =GET/PUT/POST /api/v1/tasks/{tid}/memory/*= — workspace-scoped
-    Agent Memory CRUD with per-file (1 MiB) and per-workspace (50 MiB)
-    caps.
-  - =POST /api/v1/manager/notifications= — outbound notification through
-    the user's active channel.
-  - =GET /api/v1/sdk= — capability discovery. Returns the SDK version,
-    the list of capabilities the holder is allowed to call, and the
-    server's limit configuration.
-- [ ] Existing endpoints that the SDK reuses verbatim get a small
-  marker in the OpenAPI metadata indicating they are SDK-callable.
-
-**** Verification
-- [ ] Token-scope unit tests: an SDK token on every non-SDK endpoint
-  returns =403=.
-- [ ] Spawn-session integration test: SDK call with =role= +
-  =prompt= produces a fully-formed sub-session that inherits the
-  parent task's =agents= and =sandbox= config.
-- [ ] Loop-state etag conflict test: two concurrent =writeLoopState=
-  calls with the same =If-Match= — one wins, the other gets =412=.
-
-*** Phase 19.b — TypeScript wrapper (`@agent-harbor/sdk`)
-
-**** Deliverables
-- [ ] New package =@agent-harbor/sdk= (or extension of the existing
-  =@agent-harbor/rest-client=) exposing the capability surface from
-  [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] under a single =sdk= namespace.
-- [ ] Auto-loads =AH_SDK_TOKEN= and =AH_SDK_BASE_URL= from env.
-- [ ] Typed exceptions: =SdkScopeViolation=, =LoopStateConflict=,
-  =FeedbackTimeout=, =FeedbackWithdrawn=, =FeedbackExpired=.
-- [ ] =sdk.subscribeEvents= returns an async iterator over SSE events.
-- [ ] =sdk.contextBudget()= reads the server's token-accounting
-  headers and surfaces them as a structured response.
-- [ ] Documentation and example loops (ONE-OFF, PLANNING, CUSTOM
-  LOOP, SPEC_WRITING) in the package README — derived from
-  [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md §Loop driver patterns]].
-
-**** Verification
-- [ ] Unit tests against a mock SDK server.
-- [ ] End-to-end: a small TypeScript loop driver runs a PLANNING
-  strategy through the SDK and the resulting session DAG matches the
-  expected shape.
-
-*** Phase 19.c — Python wrapper (`agent_harbor.sdk`)
-
-**** Deliverables
-- [ ] New module =agent_harbor.sdk= in =bench/agent_harbor/= (or a
-  new top-level =agent-harbor-sdk= Python package).
-- [ ] Mirrors the TypeScript surface call-for-call. Async-first.
-- [ ] Same env-var loading + typed exceptions.
-- [ ] Same docs + example loops.
-
-**** Verification
-- [ ] =pytest bench/tests/test_sdk.py= clean.
-- [ ] Round-trip parity test: a Python script using the SDK produces
-  the same on-disk loop-state and milestone-file output as a
-  TypeScript driver running the same scripted scenario.
-
-*** Phase 19.d — Manager Agent prompt update
-
-**** Deliverables
-- [ ] Update the Manager Agent's system prompt template
-  (=handlers/manager_agent.rs::build_manager_prompt= and the prompt
-  files it composes) to advertise the SDK rather than the full REST
-  API. The agent should *only* see the SDK capabilities.
-- [ ] Strip references to =sandbox=, =fleet=, =runtime=, =agents[]=,
-  =output= from the manager's tool list. These are infrastructure
-  decisions the user already made.
-- [ ] Add a short "what you cannot do" block to the prompt so the
-  manager doesn't waste turns trying =POST /tasks= or
-  =GET /executors=.
-
-**** Verification
-- [ ] LLM eval: a fixture set of "should the manager call X?"
-  questions has the expected pass rate against the updated prompt.
-- [ ] Manual playthrough: confirm the manager picks =spawnSession= +
-  =appendMilestoneEntry= for a PLANNING flow rather than reaching
-  for the full task-creation endpoint.
-
-*** Phase 19.e — Unified-E2E scenarios
-
-**** Deliverables
-- [ ] =scenarios/complete-rest-m19-scope.yaml= — Manager Agent tries
-  to call an out-of-scope endpoint; the server returns =403=; the
-  scenario asserts the SDK helper surfaces a =SdkScopeViolation= and
-  the manager moves on.
-- [ ] =scenarios/complete-rest-m19-planning.yaml= — full PLANNING
-  loop driven through the SDK end-to-end; assert every API call
-  carries an SDK token, every spawn inherits infrastructure config
-  from the parent task, the loop-state file ends with the expected
-  iteration count.
-- [ ] =scenarios/complete-rest-m19-custom-loop.yaml= — Curated
-  Backlog Loop driven through =contextFiles.append= and =spawnSession=;
-  assert no infrastructure-knob mutation ever leaves the SDK.
-- [ ] =scenarios/complete-rest-m19-notification.yaml= — manager
-  emits =channels.notify= and the orchestrator's wiremock captures
-  show the delivery channel resolved to the user's active channel.
-
-**** Verification
-- [ ] All four scenarios pass.
-- [ ] Coverage matrix from M14 marks every SDK endpoint exercised.
-
-*** Key Source Files
-- =specs/Public/Task-Orchestration-SDK.md= (conceptual spec, landed)
-- =specs/Public/REST-Service/API.md= (the full REST API surface)
-- =crates/ah-rest-server/src/auth.rs= (SDK scope)
-- =crates/ah-rest-server/src/handlers/sub_sessions.rs= (new)
-- =crates/ah-rest-server/src/handlers/loop_state.rs= (new)
-- =crates/ah-rest-server/src/handlers/memory.rs= (new)
-- =crates/ah-rest-server/src/handlers/notifications.rs= (new)
-- =crates/ah-rest-server/src/handlers/sdk.rs= (capability discovery; new)
-- =crates/ah-rest-server/src/handlers/manager_agent.rs= (prompt update)
-- =js-libs/rest-client/src/sdk.ts= (TaskOrchestrationSDK TypeScript wrapper)
-- =bench/agent_harbor/sdk/= (TaskOrchestrationSDK Python wrapper)
-- =tests/unified-e2e/scenarios/complete-rest-m19-*.yaml=
-
-** M14: Unified-E2E harness expansion — scenario-per-capability
-:PROPERTIES:
-:status: pending
-:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M17, M18, M19
-:END:
-
-The current [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] describes one large scenario.
-M14 generalises the harness so each milestone above plugs in a focused
-scenario without re-implementing the orchestrator. The harness reaches
-"one scenario per REST capability" coverage.
+** M17: Rich feedback subsystem
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
 
 *** Deliverables
-- [ ] Refactor the test orchestrator into a reusable harness crate
-  =crates/unified-e2e-harness= (or extend the existing
-  =FleetTestOrchestrator=) so each scenario only specifies:
-  - the scenario YAML file,
-  - the workspace seed (files to drop in =.ah/= and the repo),
-  - the orchestrator-side actions (REST calls during execution),
-  - the layer-by-layer assertions (SSE, channels, files, REST snapshots).
-- [ ] Each milestone above contributes a scenario file under
-  =tests/unified-e2e/scenarios/= named =complete-rest-{milestone}.yaml=.
-- [ ] Top-level runner =just test-unified-e2e= runs all scenarios in
-  parallel where they don't share fixtures.
-- [ ] A coverage matrix doc =tests/unified-e2e/Coverage-Matrix.md=
-  enumerates every REST endpoint in API.md and points at the scenarios
-  that exercise it. Aim for 100% endpoint coverage by the end of M14.
+- [ ] Extend feedback contract types with =custom_form=, attachments,
+  structured response payloads, context, and timeout metadata.
+- [ ] Implement iframe-safe content serving under feedback content directories,
+  including path safety, MIME allowlist, CSP, and size limits.
+- [ ] Serve a versioned =feedback-client.js= helper.
+- [ ] Add WebUI structured renderers, custom-form iframe host, and
+  =postMessage= validation.
+- [ ] Add TypeScript and Python feedback wrappers or define the subset to be
+  folded into M19 SDK wrappers.
 
 *** Verification
-- [ ] =just test-unified-e2e= exits zero, runs in under 5 minutes
-  parallelised on a 4-core CI runner.
-- [ ] Coverage matrix doc has no =MISSING= entries.
-- [ ] Adding a new REST endpoint without a matching scenario fails a CI
-  lint step (=just check-rest-coverage=).
+- test_name: test_feedback_contract_round_trips_all_types
+  description: All feedback request and response variants serialize, validate, and reject invalid payloads.
+  status: pending
+- test_name: test_feedback_content_serving_security
+  description: Content server rejects traversal, applies CSP, enforces size limits, and serves the helper with a stable versioned URL.
+  status: pending
+- test_name: test_feedback_iframe_postmessage_security
+  description: WebUI iframe host accepts only valid feedback ids from the API origin and silently drops malicious origins, malformed payloads, and wrong-feedback submissions.
+  status: pending
+- test_name: e2e_complete_rest_m17_custom_form_feedback
+  description: Agent publishes rich custom-form content and attachments, WebUI renders the sandboxed iframe, submits through the helper postMessage protocol, SSE/history records the response, and the agent receives typed JSON.
+  status: pending
 
-*** Key Source Files
-- =tests/unified-e2e/= (whole tree)
-- =crates/unified-e2e-harness/= (new, or extension of an existing test
-  helper crate)
-- =tests/unified-e2e/Coverage-Matrix.md= (new)
-- =Justfile= (=test-unified-e2e= target)
+*** Implementation Details
+The current server has thin feedback CRUD and a =serve_feedback_content= stub.
+Phase the implementation internally: contract first, content service second,
+WebUI iframe host third, wrappers last. If M19 only needs simple
+question/options/confirmation feedback, record that narrower dependency before
+blocking the SDK on full custom-form support.
 
-** M15: Spec hygiene pass — drop "Status: Planned" once each section ships
-:PROPERTIES:
-:status: pending
-:depends_on: M9, M11, M12
-:END:
-
-The current API.md has =Status: Planned= admonitions on File Operations,
-Chat-then-removed (resolved), Session Timeline and Time-Travel, and Tool
-Execution Pipelines. As each section ships, the admonition must be
-removed and any cross-referencing prose updated.
+** M18: CLI cleanup and REST parity
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2 M7 M8 M9 M10 M12 M17
+   :END:
 
 *** Deliverables
-- [ ] M11 ships → drop the File Operations admonition.
-- [ ] M12 ships → drop the Session Timeline admonition (including the
-  =workspace/download= and =workspace/snapshot= sub-clause that the
-  timeline subsystem covers; the =open/ide= entry was already removed
-  from the spec when M13 was reframed as a client-only feature).
-- [ ] Tool Execution Pipelines remains planned at the end of M14; explicit
-  follow-up milestone created in a separate file once design firms up.
-- [ ] Final pass over API.md: every endpoint's status reflects reality.
+- [ ] Salvage session lifecycle commands from PR #420 where still compatible.
+- [ ] Rewrite CLI.md session/task sections to match the REST containment model.
+- [ ] Add snapshot, branch, diff, timeline, branch-from-session, feedback, and
+  manager-channel commands for the endpoints that exist by this point.
+- [ ] Add a CLI/REST parity lint that detects stale documented mappings.
 
 *** Verification
-- [ ] CI lint: any endpoint marked =Status: Planned= must have an
-  =issues/= or =milestones/= reference; bare planned admonitions fail.
-- [ ] No remaining =TODO:= lines in API.md (already true after the
-  Phase A-E spec commits; this milestone keeps it true).
+- test_name: test_cli_session_prompt_remote_backend
+  description: CLI session prompt sends POST /sessions/{id}/prompt through the remote backend.
+  status: pending
+- test_name: e2e_complete_rest_m18_cli_blackbox_against_server
+  description: Spawn the built ah CLI against a running REST server and exercise session prompt, task pause/resume, snapshot diff, branch file preview, feedback respond, and manager channel commands with --json output.
+  status: pending
+- test_name: verify_cli_rest_parity
+  description: CLI.md and API.md endpoint-command mappings agree, with planned entries explicitly annotated.
+  status: pending
 
-*** Key Source Files
-- =specs/Public/REST-Service/API.md=
+*** Implementation Details
+Do not revive stale PR #420 diff or feedback shapes. Keep the backend split
+that was useful there, but route diff commands through the snapshot-backed
+server behavior and feedback commands through the M17 payload shape. The parity
+lint should parse docs conservatively and fail with clear messages rather than
+attempting to infer undocumented mappings.
 
-** M16: Coverage and parity check
-:PROPERTIES:
-:status: pending
-:depends_on: M14, M15
-:END:
-
-Final gate. Verify that every Task Details feature documented in
-WebUI-PRD has a passing E2E and that every REST endpoint in API.md has
-both a handler and a scenario.
+** M19: TaskOrchestrationSDK manager-facing REST subset
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1 M2 M17
+   :END:
 
 *** Deliverables
-- [ ] =tests/unified-e2e/Coverage-Matrix.md= shows green for every
-  endpoint and every Task Details feature.
-- [ ] =GET /openapi.json= validates against the generated OpenAPI spec.
-- [ ] WebUI Task Details page renders correctly against a freshly-spawned
-  server with no fixtures other than what the scenarios produce.
-- [ ] All 16 user TODOs from the original API.md audit are formally
-  closed (link from this milestone back to commits).
+- [ ] Add an =sdk= auth scope and enforce allowlisted endpoint access.
+- [ ] Mint SDK tokens for manager agents and inject =AH_SDK_TOKEN= plus
+  =AH_SDK_BASE_URL= into their environment.
+- [ ] Add sub-session spawn, loop-state, milestone append, memory,
+  notification, and SDK capability-discovery endpoints.
+- [ ] Add TypeScript and Python SDK wrappers with typed errors and event
+  subscription helpers.
+- [ ] Update the Manager Agent prompt so it sees only SDK capabilities.
 
 *** Verification
-- [ ] =just check-rest-coverage= clean.
-- [ ] =just test-unified-e2e= clean.
-- [ ] Manual review against the gap report this plan was born from.
+- test_name: test_sdk_scope_rejects_non_sdk_endpoint
+  description: SDK token returns 403 on every endpoint outside the SDK allowlist.
+  status: pending
+- test_name: test_sdk_loop_state_etag_conflict
+  description: Concurrent loop-state writes with the same If-Match produce one success and one 412 conflict.
+  status: pending
+- test_name: e2e_complete_rest_m19_sdk_token_inside_manager_agent
+  description: Manager agent receives only AH_SDK_TOKEN and AH_SDK_BASE_URL, successfully calls allowed SDK endpoints, and gets 403 from a deliberately attempted full-REST infrastructure endpoint.
+  status: pending
+- test_name: e2e_complete_rest_m19_planning_loop
+  description: TypeScript and Python SDK drivers each run the same planning loop, spawn sub-sessions, append milestones, persist loop-state through restart, and never mutate infrastructure knobs.
+  status: pending
 
-*** Key Source Files
-- =tests/unified-e2e/Coverage-Matrix.md=
-- =specs/Public/REST-Service/API.md=
-- =specs/Public/WebUI-PRD.md= §Task Details Page
+*** Implementation Details
+Most M19 endpoints do not exist today. Implement them as a narrow manager API
+over existing task/session infrastructure rather than exposing full task
+creation knobs. The SDK token policy belongs in REST auth middleware or a
+small route guard so it is testable independently of the handlers. The manager
+prompt update should happen after the wire layer exists, otherwise evals will
+exercise a fictional tool surface.
+
+** M15: Spec hygiene pass after implementation milestones
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M9 M11 M12
+   :END:
+
+*** Deliverables
+- [ ] Remove =Status: Planned= admonitions only for API sections whose
+  handlers and tests have actually shipped.
+- [ ] Keep Tool Execution Pipelines marked planned unless a separate design and
+  milestone file exists.
+- [ ] Verify API.md has no stale TODOs or endpoint examples that contradict the
+  contract types.
+
+*** Verification
+- test_name: verify_rest_api_planned_status_annotations
+  description: API.md planned-status annotations either point to an active milestone or are removed after implementation lands.
+  status: pending
+- test_name: verify_rest_api_no_todo_markers
+  description: API.md contains no unresolved TODO markers.
+  status: pending
+
+*** Implementation Details
+This milestone is intentionally after the feature work it cleans up. Avoid
+removing planned markers early just to make the document look complete; those
+markers are useful until the server and tests exist.
+
+** M16: Coverage and parity final gate
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0 M1 M2 M3 M4 M5 M6 M7 M8 M9 M10 M11 M12 M13 M15 M17 M18 M19
+   :END:
+
+*** Deliverables
+- [ ] Coverage matrix is green for every Task Details feature and implemented
+  REST endpoint.
+- [ ] Generated OpenAPI output validates against contract types.
+- [ ] Task Details page renders against a freshly spawned server without
+  hand-seeded fixtures beyond scenario setup.
+- [ ] Every original API.md TODO is closed or moved to a separate tracked
+  milestone.
+
+*** Verification
+- test_name: verify_complete_rest_coverage_matrix_green
+  description: Coverage matrix has no missing implemented REST endpoints or Task Details features.
+  status: pending
+- test_name: e2e_complete_rest_task_details_full_surface
+  description: Fresh server, scripted multi-session task, browser Task Details, CLI spot checks, and final evidence bundle exercise the completed REST-backed surface from task creation through export and feedback completion.
+  status: pending
+
+*** Implementation Details
+This is a gate, not a feature milestone. It should mostly run existing checks,
+fill missing coverage holes, and make the final implementation/spec parity
+review explicit.
