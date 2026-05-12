@@ -641,6 +641,20 @@ fn build_fs_config(
 ) -> Result<FsConfig, FuseError> {
     let mut config = FsConfig::default();
     config.cache.writeback_cache = request.writeback_cache;
+    // Default `direct_io = true` for daemon-managed mounts.  These are
+    // always branch-path mounts under `/branches/<id>/...` used by
+    // build-style workloads (cargo, ninja, just) where multiple worker
+    // processes create and read each other's outputs.  Without
+    // `FOPEN_DIRECT_IO` the kernel page-caches reads against the size
+    // captured at CREATE time (FUSE protocol doesn't update `inode.size`
+    // from the WRITE reply) and reads short-circuit to EOF on
+    // freshly-written files — which surfaces as flaky
+    // `E0463: can't find crate` in parallel `cargo build`.  The
+    // performance trade-off (one FUSE round-trip per `read(2)` instead
+    // of being served from page cache) is bounded for build artifacts,
+    // and `AGENTFS_FUSE_DIRECT_IO=0` (or `direct_io: false` in a JSON
+    // config) opts out for read-mostly workloads.
+    config.cache.direct_io = true;
     config.backstore = backstore_from_request(&request.backstore, tmpfs_root)?;
     // Set default ownership to the requesting user so files are accessible
     config.security.default_uid = request.uid;
