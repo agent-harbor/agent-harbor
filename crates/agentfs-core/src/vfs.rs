@@ -4269,6 +4269,37 @@ impl FsCore {
                     return Err(FsError::AccessDenied);
                 }
 
+                // Eager Upperization for writable opens: when the handle
+                // is being opened for write/append/truncate and the
+                // underlying stream is still sharing its `ContentId` with
+                // a snapshot or sibling branch, clone-CoW the content
+                // now so the handle is bound to a *branch-private* upper
+                // before it leaves the API.  This is required for FUSE
+                // passthrough correctness — the FUSE adapter registers
+                // the handle's backing file with the kernel via
+                // `FUSE_DEV_IOC_BACKING_OPEN`, after which kernel
+                // `read(2)`/`write(2)` calls bypass our adapter entirely
+                // and operate on that backing file directly.  Without
+                // this pre-emptive copy-up, those direct writes would
+                // mutate the shared base content and corrupt every
+                // branch and snapshot still referring to it.
+                //
+                // Spec: AgentFS.md "Write path" / "Eager Upperization":
+                //   "When FD-forwarding is enabled, the system always
+                //    returns an upper handle.  If the path has not yet
+                //    been copied-up, the core creates the upper via
+                //    reflink/clone when available or by bounded copy."
+                //
+                // The check is cheap (one lock, one map lookup); the
+                // copy only fires when content was actually shared, so
+                // the common case (cargo creating a fresh refcount=1
+                // output file) does no extra work.  The regression test
+                // is `writable_open_of_shared_content_must_diverge_backing_paths`
+                // in `tests/mod.rs`.
+                if opts.write || opts.append || opts.truncate {
+                    self.eager_upperize_for_write(node_id)?;
+                }
+
                 // Create handle
                 let handle_id = self.allocate_handle_id();
                 let handle = Handle {
@@ -4287,6 +4318,59 @@ impl FsCore {
             Err(FsError::NotFound) => Err(FsError::NotFound),
             Err(e) => Err(e),
         }
+    }
+
+    /// Force a copy-up of every stream in `node_id` that's still sharing
+    /// its `ContentId` with another branch or snapshot.  See the comment
+    /// at the call site in `open_in_branch` for the full rationale —
+    /// briefly, this enforces the spec's "Eager Upperization" rule so
+    /// FUSE-passthrough writes can't bleed across CoW boundaries.
+    fn eager_upperize_for_write(&self, node_id: NodeId) -> FsResult<()> {
+        // First pass under the lock: collect the (stream_name, content_id)
+        // pairs that need cloning.  We can't hold the nodes lock across
+        // `storage.clone_cow` because the backstore may take its own
+        // locks; doing the clone outside avoids any chance of
+        // lock-ordering inversion under heavy concurrency.
+        let to_clone: Vec<(String, ContentId)> = {
+            let nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get(&node_id) else {
+                return Err(FsError::NotFound);
+            };
+            match &node.kind {
+                NodeKind::File { streams } => streams
+                    .iter()
+                    .filter(|(_, s)| self.is_content_shared(s))
+                    .map(|(name, s)| (name.clone(), s.content_id))
+                    .collect(),
+                _ => return Ok(()), // not a file — nothing to do
+            }
+        };
+
+        for (stream_name, old_content) in to_clone {
+            let new_content = self.storage.clone_cow(old_content)?;
+            // Second pass: under the lock again, re-check the stream
+            // still points at the same old content (another writer may
+            // have raced ahead of us and already cloned) and swap in
+            // the new content.  If the stream no longer matches, drop
+            // our clone — `clone_cow` already incremented refcount on
+            // the orphan, but `decrement_refcount` is currently
+            // dead-code so we accept the leak (it's bounded by the
+            // race window and dwarfed by what we'd lose in
+            // correctness if we skipped the check).
+            let mut nodes = self.nodes.lock().unwrap();
+            let Some(node) = nodes.get_mut(&node_id) else {
+                return Err(FsError::NotFound);
+            };
+            if let NodeKind::File { streams } = &mut node.kind {
+                if let Some(stream) = streams.get_mut(&stream_name) {
+                    if stream.content_id == old_content {
+                        stream.content_id = new_content;
+                        stream.mark_dirty();
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Check whether the current process is allowed to access a path with the requested intent.

@@ -2343,3 +2343,88 @@ fn test_rename_in_branch_is_atomic_under_concurrent_lookup() {
         "rename_in_branch violated atomicity: {dupes} snapshots saw both x and y across {renames} renames"
     );
 }
+
+/// Eager Upperization for FUSE passthrough: spec
+/// [AgentFS.md "Write path" + "Eager Upperization"] requires that when a
+/// writable handle is opened in a branch onto content that's shared
+/// across branches (the typical CoW state after `branch_create_from_snapshot`),
+/// the core materialise a *branch-private* upper *before* the FUSE
+/// adapter registers the backing FD for passthrough.  Otherwise the
+/// kernel's direct writes via `FUSE_PASSTHROUGH` would mutate the
+/// shared base content and corrupt sibling branches.
+///
+/// This test asserts that invariant: open the same path for write in
+/// two branches that share its content, get the backing path of each
+/// writable handle, and require them to be distinct.  Pre-fix the
+/// backing paths are identical (a single content file shared between
+/// branches), and the test fails — confirming that turning on FUSE
+/// passthrough by default would break CoW.  Post-fix the open path
+/// must perform a `clone_cow` and rebind the handle's stream to the
+/// new content before returning.
+#[test]
+fn writable_open_of_shared_content_must_diverge_backing_paths() {
+    use crate::config::BackstoreMode;
+    let temp_dir = tempfile::TempDir::new().unwrap();
+    let backstore_dir = temp_dir.path().join("backstore");
+    std::fs::create_dir_all(&backstore_dir).unwrap();
+
+    let config = FsConfig {
+        backstore: BackstoreMode::HostFs {
+            root: backstore_dir,
+            prefer_native_snapshots: false,
+        },
+        ..Default::default()
+    };
+    let core = FsCore::new(config).unwrap();
+    let pid = core.register_process(1000, 1000, 0, 0);
+
+    // Seed: a file in the default branch with refcount=1 content.
+    let h = core.create(&pid, Path::new("/shared.bin"), &rw_create()).unwrap();
+    core.write(&pid, h, 0, b"original").unwrap();
+    core.close(&pid, h).unwrap();
+
+    // Snapshot the current branch, then create two branches that share
+    // the snapshot's content (the on-disk representation of `/shared.bin`
+    // is a single backing file referenced by both branches).
+    let snap = core.snapshot_create(Some("eager-upperization")).unwrap();
+    let branch_a = core.branch_create_from_snapshot(snap, Some("a")).unwrap();
+    let branch_b = core.branch_create_from_snapshot(snap, Some("b")).unwrap();
+
+    // Open the file writable in BOTH branches.  After the spec's
+    // Eager Upperization rule, the backing paths returned for the two
+    // handles must differ — they must each point at a branch-private
+    // copy of the content so passthrough writes don't cross-contaminate.
+    let h_a = core.open_in_branch(branch_a, &pid, Path::new("/shared.bin"), &rw()).unwrap();
+    let h_b = core.open_in_branch(branch_b, &pid, Path::new("/shared.bin"), &rw()).unwrap();
+
+    let path_a = core.handle_backing_path(h_a);
+    let path_b = core.handle_backing_path(h_b);
+
+    // Both paths must exist (the backstore is HostFs).
+    let path_a = path_a.expect("branch a handle has a backing path on HostFs");
+    let path_b = path_b.expect("branch b handle has a backing path on HostFs");
+
+    assert_ne!(
+        path_a, path_b,
+        "Eager Upperization violation: branches A and B share backing path {path_a:?} for writable handles. \
+         Passthrough writes via the kernel would mutate both branches' view of the file. \
+         The fix is to clone-CoW shared content at open(write) time before returning a handle whose \
+         backing path will be exposed for passthrough I/O — see AgentFS.md \"Eager Upperization\"."
+    );
+
+    // Belt-and-suspenders: writing to branch B's handle must not be
+    // visible from branch A's content.
+    core.write(&pid, h_b, 0, b"mutated_in_b").unwrap();
+    core.close(&pid, h_b).unwrap();
+
+    let mut buf = [0u8; 32];
+    let n = core.read(&pid, h_a, 0, &mut buf).unwrap();
+    assert_eq!(
+        &buf[..n],
+        b"original",
+        "branch A's read after branch B's write returned {:?}, expected the original content — \
+         passthrough-style direct writes to a shared backing file have crossed branch boundaries.",
+        String::from_utf8_lossy(&buf[..n])
+    );
+    core.close(&pid, h_a).unwrap();
+}
