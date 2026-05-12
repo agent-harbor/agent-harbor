@@ -2552,7 +2552,16 @@ impl fuser::Filesystem for AgentFsFuse {
         }
 
         match result {
-            Ok(n) => reply.written(n as u32),
+            Ok(n) => {
+                // Invalidate the kernel's cached attrs for this inode so a
+                // subsequent stat/read from another process sees the new
+                // size rather than the (now-stale) value cached at CREATE
+                // / last GETATTR.  Without this, a sibling process opening
+                // the file within `attr_ttl_ms` reads zero bytes because
+                // the kernel short-circuits on the cached `size = 0`.
+                self.invalidate_inode_metadata(ino);
+                reply.written(n as u32);
+            }
             Err(e) => reply.error(errno_from_fs_error(&e)),
         }
     }

@@ -423,4 +423,216 @@ mod fuse_tests {
         let errs = errors.lock().unwrap();
         assert!(errs.is_empty(), "{} errors: {:?}", errs.len(), &errs[..]);
     }
+
+    /// Bisecting probe: 2 subprocesses, one writes a single file then waits,
+    /// the other reads it after the writer has finished.  If even this
+    /// trivial sequential cross-process pattern fails, the bug isn't
+    /// concurrency but plain cross-process file visibility.
+    #[test]
+    fn two_subprocesses_sequential_write_read() {
+        let Some(mount) = try_mount() else { return };
+        let root = mount.branch_root();
+        let file = root.join("simple.dat");
+
+        let writer = Command::new("bash")
+            .arg("-c")
+            .arg(format!("printf 'hello-cross-proc' > '{}'", file.display()))
+            .status()
+            .expect("writer spawn");
+        assert!(writer.success(), "writer failed: {writer:?}");
+
+        let reader = Command::new("bash")
+            .arg("-c")
+            .arg(format!("cat '{}'", file.display()))
+            .output()
+            .expect("reader spawn");
+        let stdout = String::from_utf8_lossy(&reader.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&reader.stderr).into_owned();
+        assert!(
+            reader.status.success(),
+            "reader failed: {:?}\nstderr: {stderr}",
+            reader.status
+        );
+        assert_eq!(
+            stdout, "hello-cross-proc",
+            "sequential cross-process read returned wrong content"
+        );
+    }
+
+    /// Slightly stronger: N subprocesses each write a unique file (no
+    /// sharing), then a SINGLE reader subprocess reads them all back.
+    /// Verifies bulk cross-process write visibility, independent of any
+    /// concurrent overlap.
+    #[test]
+    fn n_writers_then_one_reader() {
+        let Some(mount) = try_mount() else { return };
+        let root = mount.branch_root();
+        let deps = root.join("seq_deps");
+        fs::create_dir_all(&deps).expect("mkdir");
+
+        const PROCS: usize = 32;
+
+        let mut writers = Vec::with_capacity(PROCS);
+        for p in 0..PROCS {
+            let script = format!("printf 'content_p{p}' > '{}/p{p}.dat'", deps.display(),);
+            writers.push(
+                Command::new("bash")
+                    .arg("-c")
+                    .arg(&script)
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("writer spawn"),
+            );
+        }
+        for (p, mut w) in writers.into_iter().enumerate() {
+            let status = w.wait().expect("writer wait");
+            assert!(status.success(), "writer {p} failed: {status:?}");
+        }
+
+        // Now ONE reader process reads them all.
+        let mut reader_script = String::from("set -eu\n");
+        for p in 0..PROCS {
+            reader_script.push_str(&format!(
+                "got=$(cat '{}/p{p}.dat')\n\
+                 want='content_p{p}'\n\
+                 if [ \"$got\" != \"$want\" ]; then\n\
+                 \tprintf 'p%d: got %s want %s\\n' {p} \"$got\" \"$want\" >&2\n\
+                 \texit 1\n\
+                 fi\n",
+                deps.display(),
+            ));
+        }
+        let reader = Command::new("bash")
+            .arg("-c")
+            .arg(&reader_script)
+            .stderr(Stdio::piped())
+            .output()
+            .expect("reader output");
+        let stderr = String::from_utf8_lossy(&reader.stderr).into_owned();
+        assert!(
+            reader.status.success(),
+            "reader failed: {:?}\nstderr:\n{stderr}",
+            reader.status
+        );
+    }
+
+    /// Subprocess-driven reproducer for cargo's parallel `-j 32` build
+    /// failure.  Unlike the thread-based tests above, this spawns many
+    /// independent `bash` subprocesses so each FUSE op carries a *different*
+    /// client pid — the same situation cargo creates by fanning out rustc
+    /// child processes.
+    ///
+    /// Each subprocess does many `write` / `read` cycles against the same
+    /// shared `deps/` directory, mimicking the storm of CREATE / WRITE /
+    /// RELEASE / LOOKUP / OPEN ops that hits the FUSE adapter when 32
+    /// rustcs work in `target/deps`.  A subprocess fails if any of its own
+    /// writes round-trip wrong content, or if cross-process reads of a
+    /// sibling subprocess's file return ENOENT after the writer claimed
+    /// success.
+    ///
+    /// This is the synthetic reproducer for the residual `E0463: can't
+    /// find crate for X` failure in `just bench-ah-self-host-full`: if the
+    /// bug is a kernel/FUSE-adapter coherence race triggered by *process*
+    /// concurrency (per-pid identity registration, dentry cache
+    /// invalidation across pids, etc.), this test will surface it without
+    /// needing the 30-minute bench.
+    #[test]
+    fn many_subprocesses_concurrent_create_read() {
+        let Some(mount) = try_mount() else { return };
+        let root = mount.branch_root();
+        let deps = root.join("subproc_deps");
+        fs::create_dir_all(&deps).expect("mkdir subproc_deps");
+
+        const PROCS: usize = 32;
+        const ITERS: usize = 50;
+
+        // Each subprocess runs the same loop body keyed on its own id.
+        // Body: write its own file for iteration $i, read it back to
+        // self-check, then probe a sibling's (older) file from a
+        // different process slot.  The sibling-read is the
+        // cross-process visibility check that mirrors cargo+rustc.
+        let mut children = Vec::with_capacity(PROCS);
+        for p in 0..PROCS {
+            let script = format!(
+                r#"
+set -u
+deps='{deps}'
+proc={p}
+procs={PROCS}
+iters={ITERS}
+for i in $(seq 0 $((iters - 1))); do
+    own="$deps/p${{proc}}_i${{i}}.dat"
+    expected="p${{proc}}i${{i}}"
+    printf '%s' "$expected" > "$own"
+    got=$(cat "$own")
+    if [ "$got" != "$expected" ]; then
+        printf 'self-read p%d i%d: got %s want %s\n' "$proc" "$i" "$got" "$expected" >&2
+        exit 11
+    fi
+    # Cross-read: pick a sibling proc whose iteration we KNOW has
+    # already completed (its iter <= i-2 across the whole grid) and
+    # read its file.  After a sleep barrier outside this loop, every
+    # subprocess has passed iter $i for each prior iter.  Without
+    # such a barrier we instead read the SAME-iteration file of a
+    # sibling — that may not exist yet, so we skip if missing.
+    if [ "$i" -gt 0 ]; then
+        sib_p=$(( (proc + 1) % procs ))
+        sib_i=$(( i - 1 ))
+        sib="$deps/p${{sib_p}}_i${{sib_i}}.dat"
+        sib_expected="p${{sib_p}}i${{sib_i}}"
+        # The sibling may not have reached this iter yet — that's OK,
+        # we only care about a *spurious* ENOENT on a file that
+        # exists.  Spin briefly so genuine "not yet there" doesn't
+        # masquerade as the bug, then require the read to succeed.
+        deadline=$(( $(date +%s) + 10 ))
+        while [ ! -e "$sib" ]; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                printf 'sibling read p%d i%d: %s never appeared\n' "$proc" "$i" "$sib" >&2
+                exit 12
+            fi
+            # Yield: sub-second loop without sleep would spin too hot.
+            # (External `sleep` would itself cost a fork.)
+            :
+        done
+        sib_got=$(cat "$sib")
+        if [ "$sib_got" != "$sib_expected" ]; then
+            printf 'sibling read p%d i%d: %s got %s want %s\n' \
+                "$proc" "$i" "$sib" "$sib_got" "$sib_expected" >&2
+            exit 13
+        fi
+    fi
+done
+"#,
+                deps = deps.display(),
+            );
+
+            let child = Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bash subprocess");
+            children.push((p, child));
+        }
+
+        let mut failures = Vec::new();
+        for (p, child) in children {
+            let output = child.wait_with_output().expect("wait subprocess");
+            if !output.status.success() {
+                let code = output.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                failures.push(format!(
+                    "subprocess {p} exited with code {code}; stderr:\n{stderr}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "subprocess-driven stress reproducer found {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
 }
