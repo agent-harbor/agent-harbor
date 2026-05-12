@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M0 (webui/shared extraction) and in parallel start M34 (Linux retarget probe) — the probe binary characterizes retarget behaviour before any editor commits to Model B's design
+  :next_steps: Start M0 (webui/shared extraction) and in parallel start M34 (Linux retarget probe) — the probe binary characterizes retarget behavior before any editor commits to Model B's design. macOS Model B is dropped; macOS gets Model A (window-per-task) only.
   :last_updated: 2026-05-12
   :current_milestone: M0
-  :executive_summary: VS Code / Emacs / Vim extensions surfacing the agent-harbor sidebar, with cross-machine branch sharing; live-retarget (Model B) is prototyped early with controlled probe binaries that characterize OS behaviour before editor integration; every milestone is a scenario-driven E2E test where only the LLM is mocked
+  :executive_summary: VS Code / Emacs / Vim extensions surfacing the agent-harbor sidebar, with cross-machine branch sharing; live-retarget (Model B) is prototyped early on Linux and Windows with controlled probe binaries that characterize OS behavior before editor integration; macOS supports Model A (window-per-task) only because Model B would require AH-controlled IDE startup, which we don't require; every milestone is a scenario-driven E2E test where only the LLM is mocked
   :END:
 
 * Introduction
@@ -28,15 +28,19 @@
   =tests/ide-e2e/scenarios/= are shared across all three editor test suites.
 
   *Dependency graph (high level).* M0–M3 are foundation; every editor depends on
-  them. *Live-retarget prototyping (M34/M35/M36) runs in parallel with the
-  editor MVPs from day one* — these milestones are the highest-uncertainty work
-  in the plan, and their results (observed FD survival, watcher behavior, cache
+  them. *Live-retarget prototyping (M34/M35) runs in parallel with the editor
+  MVPs from day one* — these milestones are the highest-uncertainty work in the
+  plan, and their results (observed FD survival, watcher behavior, cache
   invalidation semantics) directly inform the per-editor Model B integration
   milestones (M37/M38). They are deliberately frontloaded so the editor MVPs
   can be designed against empirically-characterized OS primitives rather than
-  spec-derived guesses. Cross-machine sharing (M28–M33, M39–M40) is an
-  independent long-running track. The three editor MVPs (M4–M8 VS Code,
-  M9–M12 Emacs, M13–M16 Vim) develop in parallel once foundation lands.
+  spec-derived guesses. *macOS does not get a Model B probe or integration*:
+  Model B on macOS would require launching the IDE under an AH-controlled
+  chroot wrapper, which we do not require of end users. macOS gets Model A
+  (window-per-task) only. M36 is retained as a decision-record milestone
+  documenting why. Cross-machine sharing (M28–M33, M39–M40) is an independent
+  long-running track. The three editor MVPs (M4–M8 VS Code, M9–M12 Emacs,
+  M13–M16 Vim) develop in parallel once foundation lands.
 
   #+begin_example
   Foundation (M0-M3)
@@ -44,8 +48,9 @@
         ├──── (PARALLEL TRACK, START EARLY) Live-retarget prototypes
         │       ├──── Linux open_tree+move_mount + probe binary (M34)
         │       ├──── Windows ProcessDeviceMap + probe binary (M35)
-        │       ├──── macOS FSKit current-branch + probe binary (M36)
-        │       └──── Per-editor Model B integration (M37-M38)
+        │       ├──── macOS: Model B not supported — Model A only (M36 = decision record)
+        │       └──── Per-editor Model B integration (M37 VS Code Linux/Windows,
+        │            M38 Emacs/Vim sandboxed mode Linux/Windows)
         │       FEEDBACK: the probe binaries' characterization reports feed
         │                back into editor PRDs and constrain Model B's design
         │
@@ -137,7 +142,7 @@
     | Sync transport            | HTTP/1.1 over existing daemon       | Reuse ah webui's REST surface; no new transport        |
     | Linux retarget primitive  | open_tree(2) + move_mount(2)        | Modern API; no namespace-attach gymnastics             |
     | Windows retarget primitive| NtSetInformationProcess(ProcessDeviceMap) | Per-process; matches Windows Server silos pattern |
-    | macOS retarget primitive  | FSKit "current branch" XPC + chroot-at-wrapper | No live in-process remap available           |
+    | macOS retarget primitive  | _Not supported_ (Model A only)                | Model B requires AH-controlled IDE launch (chroot-at-wrapper); rejected as a user-experience requirement |
 
 * Milestones
 
@@ -1560,95 +1565,62 @@
       description: The characterization report at specs/Public/AgentFS/Retarget-Behavior-Windows.md exists, lints clean, and is cited by the editor PRDs
       status: pending
 
-** M36: Live-retarget prototype + characterization — macOS
+** M36: macOS — Model B not supported (decision record)
    :PROPERTIES:
-   :status: planned
-   :depends_on: M3
-   :external_prereqs: AgentFS FSKit adapter — current-branch attribute (see AgentFS-FsKit-Adapter.md)
+   :status: decided
+   :depends_on:
    :END:
 
-   *Frontloaded with the editor MVPs.* Implements the macOS mount-swap
-   approach (chroot the editor at a wrapper directory above the FSKit
-   mountpoint; tell the FSKit extension to swap its "current branch" view via
-   XPC) and runs the same probe-binary matrix as M34/M35. Because macOS lacks
-   live in-process remap entirely, this milestone is the riskiest of the
-   three — the probe binary's findings determine whether sub-option (2a)
-   (FSKit current-branch rebind, no unmount, vnodes preserved) is sufficient
-   or whether sub-option (2b) (unmount + remount with new FSKit volume) is
-   needed. The characterization report drives that decision.
+   *Decision record, not an implementation milestone.* macOS does not get
+   Model B (live in-window retarget). The only feasible macOS implementation
+   path required launching the user's editor under an AH-controlled chroot
+   wrapper (so the FSKit "current branch" mount could be swapped beneath it),
+   and we have decided we will not ask end users to launch their IDE in a
+   special way. macOS therefore supports *Model A (window-per-task) only* —
+   AH opens a new IDE window per task with controlled start-up parameters,
+   and there is no in-window task switch.
+
+   This milestone exists so future contributors can find the rationale
+   in-tree without having to reconstruct it from history. The corresponding
+   probe binary, FSKit current-branch XPC attribute, daemon-side retarget,
+   and =Retarget-Behavior-macOS.md= characterization report are *not* built.
+   If macOS ever exposes a per-process device-namespace primitive comparable
+   to Linux =open_tree+move_mount= or Windows =NtSetInformationProcess
+   (ProcessDeviceMap)=, this decision should be revisited.
 
 *** Goal
 
-    - The sandbox-retarget API works on macOS via FSKit current-branch XPC
-      rebinding (sub-option 2a) or volume-swap (sub-option 2b), whichever the
-      probe binary characterizes as more reliable.
-    - The probe's report =specs/Public/AgentFS/Retarget-Behavior-macOS.md=
-      includes a side-by-side comparison of 2a vs 2b under matched workloads
-      and an explicit recommendation for which to ship.
+    - The rationale for "no Model B on macOS" lives in this milestone and is
+      cross-referenced from the editor PRDs and the Editor-Support overview.
 
 *** Deliverables
-    - [ ] macOS sandbox launcher mode =chroot-at-wrapper=: chroot the editor
-      at =/var/sandbox/<sid>/root/=; mount the active branch's FSKit volume
-      at =/var/sandbox/<sid>/root/workspace=.
-    - [ ] AgentFS FSKit adapter: add a daemon-controlled "current branch"
-      attribute on the volume; XPC handler =setCurrentBranch(branchId)=.
-    - [ ] Daemon-side retarget supporting *both* sub-options 2a and 2b behind
-      a runtime flag, for A/B characterization.
-    - [ ] **Probe binary** macOS build exercising: file-descriptor matrix
-      (read, write, mmap'd shared, mmap'd private), FSEvents stream
-      registration, kqueue =EVFILT_VNODE= watches, =vnode_lookup= concurrency,
-      and =fcntl(F_FULLFSYNC)= during swap.
-    - [ ] Structured JSON report + side-by-side characterization document
-      =specs/Public/AgentFS/Retarget-Behavior-macOS.md= covering 2a and 2b
-      under the same probe matrix. The doc explicitly picks the sub-option
-      to ship and explains why.
-    - [ ] Decision-record entry in =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md=
-      noting the resolved choice (replaces the current "open question" item).
-    - [ ] CI matrix: probe runs against macOS 15 Sequoia (initial FSKit) and
-      latest macOS 16+ on Apple Silicon CI runners.
+    - [X] =specs/Public/Editor-Support/Editor-Support.md= platform table
+      records macOS as "not supported — Model A only" for Model B.
+    - [X] =VS-Code-Extension-PRD.md=, =Emacs-Extension-PRD.md=, and
+      =Vim-Extension-PRD.md= all reference this decision in their
+      Task-to-Workspace Coupling sections.
+    - [X] =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md= removes the
+      macOS-FSKit-volume-teardown open question (resolved by this decision).
 
 *** Verification
-    - test_name: e2e_retarget_probe_macos_xpc_rebind
-      file: tests/ide-e2e/retarget-probe/tests/macos.rs
-      description: Sub-option 2a — FSKit current-branch XPC rebind. Drive the probe matrix; characterize FD survival, FSEvents flag delivery (kFSEventStreamEventFlagMount/Unmount/MustScanSubDirs), kqueue NOTE_REVOKE behavior
-      status: pending
-    - test_name: e2e_retarget_probe_macos_volume_remount
-      file: tests/ide-e2e/retarget-probe/tests/macos.rs
-      description: Sub-option 2b — unmount + remount with different FSKit volume. Same probe matrix. Compare to 2a results; record the report
-      status: pending
-    - test_name: e2e_retarget_probe_macos_new_opens_see_new_branch
-      file: tests/ide-e2e/retarget-probe/tests/macos.rs
-      description: open(2) on /workspace/<known-changed-file> after retarget reads the new branch (under whichever sub-option ships)
-      status: pending
-    - test_name: e2e_retarget_probe_macos_during_swap_race
-      file: tests/ide-e2e/retarget-probe/tests/macos.rs
-      description: Stress: 1000 parallel retargets with continuous path lookups; no mixed-branch resolution
-      status: pending
-    - test_name: e2e_retarget_probe_macos_latency
-      file: tests/ide-e2e/retarget-probe/tests/macos.rs
-      description: Median end-to-end retarget latency under 50 ms (sub-option 2a — vnodes preserved); under 100 ms (sub-option 2b — unmount + remount)
-      status: pending
-    - test_name: verify_retarget_behavior_macos_doc_and_decision
-      description: The characterization report at specs/Public/AgentFS/Retarget-Behavior-macOS.md exists, contains the 2a/2b side-by-side, explicitly picks one to ship; the decision is cited in Cross-Machine-Branch-Sharing.md and in the editor PRDs
-      status: pending
-    - test_name: e2e_sandbox_retarget_macos
-      file: tests/ide-e2e/sandbox_retarget_macos.rs
-      description: Test program in the macOS AH sandbox chrooted at the wrapper, with /workspace pointing at branch A; retarget to branch B; open(2) on /workspace reads branch B; pre-existing fds still see branch A
+    - test_name: verify_macos_model_b_decision_recorded
+      description: Editor-Support.md, the three editor PRDs, and Cross-Machine-Branch-Sharing.md all consistently state that macOS does not support Model B
       status: pending
 
-** M37: VS Code Model B — graceful refresh integration
+** M37: VS Code Model B — graceful refresh integration (Linux + Windows)
    :PROPERTIES:
    :status: planned
-   :depends_on: M34 M35 M36 M5
+   :depends_on: M34 M35 M5
    :END:
 
    Wire VS Code's =GracefulRefreshVM= and graceful-refresh sequence to call
    =sandbox-retarget= and apply the returned manifest (close FDs, revert
    dirty buffers per policy, re-arm watchers, synthesize LSP
-   =workspace/didChangeWatchedFiles=, restart known LSPs).
+   =workspace/didChangeWatchedFiles=, restart known LSPs). *Linux and Windows
+   only*; macOS does not support Model B (see M36).
 
    *Design constraint*: this milestone is implemented *after* the
-   characterization reports from M34/M35/M36 land. Those reports' findings
+   characterization reports from M34 and M35 land. Those reports' findings
    (which FDs survive, which watchers fire, which kernel/OS versions behave
    anomalously) are quoted directly in the GracefulRefreshVM design decisions.
    If a probe finding contradicts an assumption baked into the editor PRDs,
@@ -1677,17 +1649,19 @@
       description: Dirty buffer with stash policy: switch focus stashes content to the daemon; switching back restores it
       status: pending
 
-** M38: Emacs + Vim sandboxed-mode operation under Model B
+** M38: Emacs + Vim sandboxed-mode operation under Model B (Linux + Windows)
    :PROPERTIES:
    :status: planned
-   :depends_on: M12 M16 M34 M35 M36
+   :depends_on: M12 M16 M34 M35
    :END:
 
    Optional power-user mode where Emacs or Neovim is launched inside the AH
-   sandbox and the daemon retargets the mount under it. The editor-side
-   graceful-refresh sequence (M12 / M16) is already implemented; this
-   milestone adds the launcher pathway and the sandboxed-mode UX (e.g. a
-   "running sandboxed" indicator on the header line / statusline).
+   sandbox and the daemon retargets the mount under it. *Linux and Windows
+   only*; macOS does not support Model B (see M36), so this milestone does
+   not add a macOS sandboxed-editor pathway. The editor-side graceful-refresh
+   sequence (M12 / M16) is already implemented; this milestone adds the
+   launcher pathway and the sandboxed-mode UX (e.g. a "running sandboxed"
+   indicator on the header line / statusline).
 
 *** Goal
 
