@@ -130,8 +130,7 @@ Request (multi-modal prompt, ACP-compatible):
     "resources": { "cpu": 4, "memoryMiB": 8192 }
   },
   "workspace": {
-    "snapshotPreference": ["zfs", "btrfs", "overlay", "copy"],
-    "executionHostId": "executor-a"
+    "snapshotPreference": ["zfs", "btrfs", "overlay", "copy"]
   },
   "agents": [
     {
@@ -179,7 +178,16 @@ Request (multi-modal prompt, ACP-compatible):
 }
 ```
 
-TODO: There is tautology in the above request. The executor host can be specified in two ways. I suggest dropping the `executorHostId` from `workspace` and handling the preference for a single executor by specifying a one computer fleet with `requiredHosts` pointing to the desired executor.
+**Pinning a task to a specific executor** is done through the `fleet` block by declaring a single-host fleet:
+
+```json
+"fleet": {
+  "mode": "single",
+  "requiredHosts": ["executor-a"]
+}
+```
+
+Earlier drafts of this request accepted a parallel `workspace.executionHostId` field for the same purpose; that field has been removed in favor of the unified `fleet.requiredHosts` mechanism so there is exactly one way to express host preference. Callers updating from the legacy field should move the value into `fleet.requiredHosts`. The contract type `WorkspaceConfig` will drop `execution_host_id` in a subsequent release; servers currently accept the field for backward compatibility but ignore it.
 
 **Workspace vs Repository.** Agent Harbor distinguishes between a **workspace** and a **repository**:
 
@@ -194,11 +202,11 @@ Notes:
 
 - `prompt` mirrors ACP `session/prompt` content blocks: `text`, `image` (by URI or base64), `audio`, and `resource` are allowed. A legacy string `prompt` is still accepted for backward compatibility and is treated as a single `{ "type": "text" }` block.
 
-- `output` is a required field that configures agent output behaviour. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
+- `output` is a required field that configures agent output behavior. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
   - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
   - `flavor`: one of `"native"`, `"ah"` (default: `"native"`).
   - `nonInteractive`: boolean (default: `false`).
-  - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honoured natively by the selected agent (rather than silently falling back to the closest supported combination).
+  - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honored natively by the selected agent (rather than silently falling back to the closest supported combination).
 
 - `agents` (required): Array of agent configurations for task execution. Each agent entry includes:
   - `agent`: Agent software specification
@@ -287,27 +295,27 @@ Notes:
     - `false` (default): Loopback-only networking
     - `true`: Outbound internet access enabled
   - `containers`: Allow rootless containers inside the sandbox
-    - `false` (default): Containers disabled
-    - `true`: Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories
+    - `true` (default): Enables `/dev/fuse`, delegated cgroup subtree, and pre-allowed storage directories. Agents commonly need containers (e.g. to run dev environments or build containers), so this is permissive by default.
+    - `false`: Containers disabled.
   - `vm`: Allow VMs inside the sandbox
-    - `false` (default): VMs disabled
-    - `true`: Allows running VMs with QEMU user-mode networking
-  - `allow-kvm`: Expose `/dev/kvm` for VM hardware acceleration (only effective when `vm` is enabled)
+    - `true` (default): Allows running VMs with QEMU user-mode networking.
+    - `false`: VMs disabled.
+  - `allow-kvm`: Expose `/dev/kvm` for VM hardware acceleration (only effective when `vm` is enabled).
+    - `true` (default on Linux hosts with `/dev/kvm` present): Hardware acceleration available.
+    - `false`: Forces VMs to use software emulation only.
   - `debug`: Enable debugging/ptrace inside the sandbox
-    - `true` (default): Debuggers can attach to sandbox processes
-    - `false`: ptrace disabled
+    - `true` (default): Debuggers can attach to sandbox processes — required for agents that drive debuggers as a tool.
+    - `false`: ptrace disabled.
   - `rw-paths`: Array of paths to bind-mount read-write (e.g., `["/home/user/project"]`)
   - `overlay-paths`: Array of paths to mount as overlayfs for apparent writes without modifying host
   - `blacklist-paths`: Array of paths blocked/hidden from the sandbox (e.g., `["~/.ssh", "~/.gnupg"]`)
   - `tmpfs-size`: Size limit for isolated `/tmp` tmpfs mount (e.g., `"256m"`, `"1G"`)
-  - `limits`: Resource limits via cgroups v2
+  - `limits`: Resource limits via cgroups v2. Default values are **policy** rather than contract — clients that care about exact limits should specify them explicitly in the request. Tests in particular SHOULD pass the full `limits` block so they are resilient to default-policy changes.
     - `pids-max`: Maximum number of processes (default: 1024)
-    - `memory-max`: Hard memory limit (default: `"2G"`)
-    - `memory-high`: Memory high watermark for reclaim (default: `"1G"`)
-    - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core)
-    - `io-max`: I/O throttle settings
-
-TODO: here, and inside the CLI interfaces, the default should allow containers, VMs and debugging. The default memory limits should depend on the target system's memory size (e.g. 80%)
+    - `memory-max`: Hard memory limit. Default is **80% of the executor host's physical memory** as reported by the platform at task creation time (e.g. `"12.8G"` on a 16 GiB host); the server computes the value when the field is omitted from the request. Specify an explicit value (`"2G"`, `"500m"`, …) to override.
+    - `memory-high`: Memory high watermark for reclaim. Default is **half of `memory-max`** (so 40% of physical memory when `memory-max` is also defaulted).
+    - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core). No default — unlimited unless specified.
+    - `io-max`: I/O throttle settings. No default — unlimited unless specified.
 
 - `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
   - `mode`: Fleet execution mode
@@ -633,32 +641,60 @@ Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for 
 
 > **Status: Reserved.** A handler exists at `handlers/sessions.rs::update_session` but currently returns `501 Not Implemented`. The endpoint is registered to lock in the canonical path for future session-metadata updates (e.g., labels, delivery configuration); request/response schema is not yet stable. Callers should not depend on it.
 
-#### Task-level Pause / Resume (reserved)
+#### Task-level Pause / Resume / Stop
 
 - `POST /api/v1/tasks/{id}/pause`
 - `POST /api/v1/tasks/{id}/resume`
+- `POST /api/v1/tasks/{id}/stop` (graceful) and `DELETE /api/v1/tasks/{id}` (immediate cancel)
 
-> **Status: Reserved (501).** Both endpoints are registered (`handlers/tasks.rs::pause_task`, `resume_task`) but always return `501 Not Implemented`. Task-level lifecycle is now driven by the loop driver via per-session pause/resume (`POST /api/v1/sessions/{id}/pause` / `resume`); a future revision may resurrect task-scoped control, in which case the request/response shapes will be:
->
-> Request (pause):
->
-> ```json
-> { "reason": "user requested pause" }
-> ```
->
-> Request (resume):
->
-> ```json
-> { "message": "continue from current state" }
-> ```
->
-> Response (both, when implemented):
->
-> ```json
-> { "id": "01HVZ6K9T1...", "status": "paused", "message": null }
-> ```
+Task-level lifecycle control fans out to every active session belonging to the task. The server iterates `GET /api/v1/tasks/{id}/sessions`, filters to sessions whose status is actionable, and calls the corresponding per-session endpoint on each one:
 
-TODO: This should be implemented. Pausing/Stopping a task is equivalent to pausing/stopping all sessions associated with this task
+- `POST /api/v1/tasks/{id}/pause` → `POST /api/v1/sessions/{sessionId}/pause` for every running/queued/provisioning/resuming session.
+- `POST /api/v1/tasks/{id}/resume` → `POST /api/v1/sessions/{sessionId}/resume` for every paused/pausing session.
+- `POST /api/v1/tasks/{id}/stop` → `POST /api/v1/sessions/{sessionId}/stop` (graceful) for every active session.
+- `DELETE /api/v1/tasks/{id}` → `DELETE /api/v1/sessions/{sessionId}` (immediate cancel) for every active session.
+
+Request body (pause):
+
+```json
+{ "reason": "user requested pause" }
+```
+
+Request body (resume):
+
+```json
+{ "message": "continue from current state" }
+```
+
+`reason` and `message` are optional context strings; when provided the server forwards them to each per-session call as the analogous field.
+
+Response `200 OK`:
+
+```json
+{
+  "id": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "status": "paused",
+  "affectedSessions": [
+    { "id": "01HVZ6K9T1...impl", "status": "paused" },
+    { "id": "01HVZ6K9T1...rev1", "status": "paused" }
+  ],
+  "skippedSessions": [
+    {
+      "id": "01HVZ6K9T1...sup",
+      "status": "completed",
+      "reason": "session already in terminal state"
+    }
+  ]
+}
+```
+
+- `status` summarizes the task's aggregate state after fan-out (`paused` when every still-actionable session was successfully paused; `partial` if at least one per-session call failed; `unchanged` if no sessions were eligible to act on).
+- `affectedSessions`: sessions on which the per-session call succeeded.
+- `skippedSessions`: sessions that were skipped (already in a terminal state, or rejected the call); each entry includes the current `status` and a short `reason`.
+
+Idempotency: pausing an already-paused task or stopping an already-stopped one returns `200 OK` with `status: "unchanged"` and the appropriate skipped list — never `4xx`.
+
+Response `404 Not Found` when the task does not exist. Response `502 Bad Gateway` when the per-session fan-out encountered transport errors for at least one session; the body still includes the partial result.
 
 #### Send Prompt to Existing Session
 
@@ -919,18 +955,15 @@ Lets a leader agent stream Agent Harbor Recording (AHR) frames to the server in 
 
   Append a batch of length-prefixed AHR record frames to the session's `events.ahr` file.
 
-  Request:
+  Request: `Content-Type: application/vnd.ah.ahr-frames` with the request body being the **raw binary frame buffer**. No JSON envelope, no base64 encoding — the body is bytes-on-the-wire matching exactly what is written to disk in `events.ahr`: a concatenation of length-prefixed records where each frame is `u32 little-endian length || record bytes`. The server validates the length prefixes and rejects malformed buffers.
 
-  ```json
-  {
-    "frames": "<base64-encoded bytes>",
-    "lastEventSeq": 4287
-  }
-  ```
+  Required request headers:
+  - `X-AH-Last-Event-Seq`: the highest event sequence number contained in this batch (decimal integer). Echoed back in the response so the leader can resume from the right point after disconnects.
 
-  TODO: I would prefer a more efficient binary encoding for the uploaded ARH data
-  - `frames`: a concatenation of length-prefixed AHR record frames in M10 format. Each frame is `u32 little-endian length || record bytes`. The server validates the length prefixes and rejects malformed buffers.
-  - `lastEventSeq`: the highest event sequence number contained in this batch. Echoed back in the response so the leader can resume from the right point after disconnects.
+  Optional request headers:
+  - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
+
+  Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
 
   Response `200 OK`:
 
@@ -938,7 +971,7 @@ Lets a leader agent stream Agent Harbor Recording (AHR) frames to the server in 
   { "acknowledgedSeq": 4287 }
   ```
 
-  Response `400 Bad Request` for malformed frames (truncated length prefix, mismatched record bytes). Response `501 Not Implemented` when the server has no AHR event writer configured for this deployment (e.g., a stateless gateway).
+  Response `400 Bad Request` for malformed frames (truncated length prefix, mismatched record bytes, frame-count mismatch). Response `415 Unsupported Media Type` if the body's content type is neither `application/vnd.ah.ahr-frames` nor `application/json`. Response `501 Not Implemented` when the server has no AHR event writer configured for this deployment (e.g., a stateless gateway).
 
 - `POST /api/v1/sessions/{id}/recording/finalize`
 
@@ -1001,9 +1034,14 @@ Export a session's conversation as a human-readable document.
 
 Query parameters:
 
-- `format`: Export format (default: `markdown`). Currently only `markdown` is supported.
+- `format`: Export format. One of:
+  - `"markdown"` (default): emitted in the JSON envelope below for backward compatibility.
+  - `"html"`: emitted as `text/html; charset=utf-8` directly in the response body (no JSON wrapping). The HTML is self-contained with inline CSS so it can be opened in any browser or downloaded as a `.html` file.
+  - `"pdf"`: emitted as `application/pdf` directly in the response body. The server renders the HTML output through a headless browser (or equivalent) — `"pdf"` is effectively `"html"` plus a render pass and inherits the same content. Servers without a PDF renderer return `501 Not Implemented`; the WebUI hides the PDF option in that case via `GET /api/v1/platform/capabilities` (a future flag).
+  - `"gherkin"`: emitted in the JSON envelope. Used by scenario-replay tooling; see [Scenario-Format.md](../Scenario-Format.md).
+  - `"json"`: emitted in the JSON envelope with the raw event stream as the content.
 
-Response:
+Response shape for `markdown`, `gherkin`, and `json`:
 
 ```json
 {
@@ -1013,18 +1051,18 @@ Response:
 }
 ```
 
-The markdown output includes:
+Response shape for `html` and `pdf`: the body is the raw document with the appropriate `Content-Type`; the session id and chosen format are echoed in `X-Ah-Session-Id` and `X-Ah-Export-Format` headers respectively. Servers SHOULD also set `Content-Disposition: attachment; filename="session-{id}.{ext}"` so browsers offer a sensible download name.
 
-- Session header with prompt, status, and timestamps
-- User input sections (`## User`)
-- Agent thinking sections (`## Agent (thinking)`)
-- Tool usage sections (`## Tool: {name}`) with arguments
-- Tool result sections with status and output
-- File edit sections (`## File Edit: {path}`) with line counts
-- Plan sections with entry status
-- Error sections
+Content (all formats share the same logical structure; presentation differs):
 
-TODO: We can easily add HTML as well and then we can support other formats like PDF by rendering the HTML
+- Session header with prompt, status, and timestamps.
+- User input sections (`## User` / `<section data-role="user">`).
+- Agent thinking sections (`## Agent (thinking)` / `<section data-role="thinking">`).
+- Tool usage sections (`## Tool: {name}` / `<section data-role="tool-use">`) with arguments.
+- Tool result sections with status and output.
+- File edit sections (`## File Edit: {path}` / `<section data-role="file-edit">`) with line counts and (in HTML/PDF) a syntax-highlighted unified-diff block.
+- Plan sections with entry status.
+- Error sections.
 
 #### Feedback
 
@@ -1323,7 +1361,17 @@ tree against HEAD. This captures all files written by agents during task executi
   - Currently returns ALL sessions for the task. Role-based filtering will be
     added when the loop driver tags sessions with role metadata.
 
-- `GET /api/v1/tasks/{id}/diff` - Get accumulated workspace diff.
+> **Conceptual note.** Diffs in Agent Harbor are properly **diffs between two snapshots**, not properties of tasks or sessions in their own right.
+>
+> - A **task** can have multiple concurrent AgentFS branches (multi-agent or multi-iteration tasks fork the workspace). There is no single "task diff" that captures what is happening across all branches.
+> - A **session** runs inside a single branch and has a starting snapshot and (for completed sessions) an ending snapshot. The "session diff" is the snapshot diff between those two anchors — a derivation, not a primary concept.
+> - A **branch** has a base snapshot (the snapshot it was forked from) and a head snapshot (its current tip). The "branch diff" is again a snapshot diff.
+>
+> The canonical diff endpoint is therefore `GET /api/v1/snapshots/{a}/diff?against={b}`, which the planned branch and snapshot REST surfaces will build on (see [Session Timeline and Time-Travel](#session-timeline-and-time-travel)). The current `GET /api/v1/tasks/{id}/diff` endpoint is a legacy convenience that picks an opinionated default (the primary branch's head vs HEAD on disk via `git diff`); it is preserved for backward compatibility with the existing Task Details page but **deprecated** in favor of the snapshot-based model.
+
+- `GET /api/v1/tasks/{id}/diff` — **Deprecated.** Get the accumulated workspace diff for a task.
+
+  > **Status: Deprecated.** This endpoint runs `git diff` against the on-disk workspace, which only makes sense when the task has a single active branch and the workspace is a git repository with at least one commit. For multi-branch tasks (parallel agents, arena mode, time-travel forks) the result is ill-defined. New clients should consume the snapshot-based diff model described above; this endpoint will be removed once the AgentFS branch and snapshot REST surfaces are implemented.
 
   Response `200 OK`:
 
@@ -1344,6 +1392,28 @@ tree against HEAD. This captures all files written by agents during task executi
   - The workspace must be a git repository with at least one commit (HEAD).
   - Untracked files are included via `git add -N` (intent-to-add) so they appear in the diff.
   - `filesChanged`, `linesAdded`, and `linesRemoved` are parsed from `git diff --numstat`.
+
+The replacement endpoints, all planned and not yet implemented:
+
+- `GET /api/v1/snapshots/{a}/diff?against={b}` — diff between two AgentFS snapshots. The fundamental primitive every other diff endpoint reduces to.
+- `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted.
+- `GET /api/v1/branches/{id}/diff` — convenience that computes the diff between the branch's base snapshot and its head. Equivalent to `/snapshots/{base}/diff?against={head}`.
+
+All three return the same response shape:
+
+```json
+{
+  "from": { "kind": "snapshot", "id": "snap-aaa" },
+  "to": { "kind": "snapshot", "id": "snap-bbb" },
+  "diff": "diff --git a/src/auth.ts b/src/auth.ts\n@@ ...",
+  "stat": " src/auth.ts | 12 +++++++-----\n 1 file changed, 7 insertions(+), 5 deletions(-)",
+  "filesChanged": 1,
+  "linesAdded": 7,
+  "linesRemoved": 5
+}
+```
+
+Where `from` and `to` describe the snapshots being compared. The session and branch convenience endpoints additionally include a `subject` field carrying the originating session id or branch id so clients can correlate. Implementation tracks the broader [AgentFS branch REST surface](#session-timeline-and-time-travel) — these endpoints will land together.
 
 #### Task Context Files
 
@@ -1829,7 +1899,7 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 #### File Operations and Diffs
 
-> **Status: Planned (unimplemented as of 2026-05).** None of the endpoints in this section currently have a handler in `ah-rest-server`. The Task Details page today obtains file change data via the simpler `GET /api/v1/tasks/{id}/diff` endpoint (see [Task Diff](#task-diff)) and the SSE event stream. The richer per-file browser and per-path diff endpoints described below remain as a design target; implementation will land alongside the broader workspace/file subsystem.
+> **Status: Planned (unimplemented as of 2026-05).** None of the endpoints in this section currently have a handler in `ah-rest-server`. The Task Details page today obtains file change data via the deprecated `GET /api/v1/tasks/{id}/diff` endpoint (see [Task Diff](#task-diff)) and the SSE event stream; the planned replacement is the snapshot-based diff family (`/snapshots/{a}/diff`, `/sessions/{id}/diff`, `/branches/{id}/diff`) described in the Task Diff section. The richer per-file browser endpoints described below remain as a design target; implementation will land alongside the broader workspace/file subsystem.
 
 Endpoints for TaskDetails page file browsing and diff viewing:
 
@@ -1991,11 +2061,9 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   - `recursive`: Include subdirectories (default: false)
   - `modified_only`: Show only files modified during session (default: false)
 
-TODO: I don't think tasks and sessions can have associated diffs. A task can have multiple active AgentFS branches, so it's not clear the diff from which branch should be displayed. sessions typically exist within a branch, so it's relatively pointless to show only their diff. The diff API can be built around branches and snapshots. Since sessions have starting and ending snapshots, it would be then trivial to calculate the diff of a session if necessary. Branches typically have diffs against their base (technically a branch diff is still a diff between snapshots).
-
 #### Chat Sessions
 
-Agent Harbor does **not** expose a dedicated chat API. "Online chat" sessions — for example, a transcribed conversation driven from the WebUI against a hosted model — are modelled as ordinary [Sessions](#create-task--session): they have a session id, accept follow-up prompts, emit events to the SSE stream, and can be forked along the same DAG that coding tasks use. The only difference is presentation: a chat UI lays out events as a vertical message stream rather than as an activity timeline. The shared session model gives chat the same branching, recording, and replay machinery as coding tasks for free.
+Agent Harbor does **not** expose a dedicated chat API. "Online chat" sessions — for example, a transcribed conversation driven from the WebUI against a hosted model — are modeled as ordinary [Sessions](#create-task--session): they have a session id, accept follow-up prompts, emit events to the SSE stream, and can be forked along the same DAG that coding tasks use. The only difference is presentation: a chat UI lays out events as a vertical message stream rather than as an activity timeline. The shared session model gives chat the same branching, recording, and replay machinery as coding tasks for free.
 
 The following table maps "chat operations" onto the existing session endpoints:
 
@@ -2010,7 +2078,7 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
 | Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
 
-Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favour of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
+Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favor of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
 
 #### Session Timeline and Time-Travel
 

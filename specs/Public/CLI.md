@@ -2348,9 +2348,11 @@ OPTIONS
   --type <local|devcontainer|vm>    Sandbox profile (default: local)
   --allow-egress <yes|no>           Override default egress policy (default: no)
   --allow-ingress <PORT[/PROTO]>    Allow inbound tunnels on specific ports (repeatable)
-  --allow-containers <yes|no>       Permit launching nested containers (default: no)
+  --allow-containers <yes|no>       Permit launching nested containers (default: yes)
   --allow-vms <yes|no>              Permit nested virtualization inside the sandbox
+                                    (default: yes)
   --allow-kvm <yes|no>              Expose /dev/kvm (implies --allow-vms)
+                                    (default: yes on Linux hosts where /dev/kvm exists)
   --mount-rw <PATH>...              Additional host paths to mount writable (policy checked)
   --mount-ro <PATH>...              Extra read-only mounts
   --overlay <PATH>...               Promote read-only paths to copy-on-write overlays
@@ -2441,8 +2443,8 @@ OPTIONS
                                  Sandbox profile to use (default: local)
   --devcontainer <PATH|TAG>     Devcontainer path or image/tag
   --allow-egress <yes|no>       Allow network egress from sandbox (default: no)
-  --allow-containers <yes|no>   Permit nested containers (default: no)
-  --allow-vms <yes|no>          Permit nested virtualization (default: no)
+  --allow-containers <yes|no>   Permit nested containers (default: yes)
+  --allow-vms <yes|no>          Permit nested virtualization (default: yes)
   --allow-web-search            Allow web search capabilities for supported agents
   --model <MODEL>               Model to use for the agent (overridable per agent)
   --codex-model <MODEL>         Model for Codex agent (default: gpt-5-codex)
