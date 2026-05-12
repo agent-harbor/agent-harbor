@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Start M0-M3 foundation first. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
+  :next_steps: Start M0-M3 foundation first, including the editor E2E evidence contract. Run M34/M35 only as privileged feasibility probes; do not make editor MVP delivery depend on live-retarget results until the probe reports are green.
   :last_updated: 2026-05-13
   :current_milestone: M0
-  :executive_summary: Editor extensions share M0-M3 foundation, consume Complete-REST-API M8 for branch file preview, and treat live-retarget as privileged OS probe work before Model B gates editor delivery.
+  :executive_summary: Editor milestones now require real-editor/real-daemon E2E evidence; branch preview consumes Complete-REST-API M8 and live-retarget remains probe-gated.
   :END:
 
 * Introduction
@@ -26,6 +26,22 @@
   launcher, communication channels, the editor processes themselves — runs in
   the same code paths as production. Scenario YAML files in
   =tests/ide-e2e/scenarios/= are shared across all three editor test suites.
+
+  *Editor E2E verification standard.* A test named =e2e_vscode_*= or
+  =scenario_*= is only considered end-to-end when it launches the real editor
+  process with the extension/package loaded, discovers a real =ah webui= daemon
+  through the production PID-file/port path, and consumes production REST and SSE
+  clients. The scenario harness may mock LLM responses only. Each editor E2E
+  test must assert both rendered UI state and daemon truth: task/session ids,
+  selected branch ids, SSE/history event counts, relevant REST response headers,
+  and file or AgentFS content hashes. Every failing E2E should leave a compact
+  evidence directory with editor logs, daemon logs, scenario YAML, request ids,
+  screen/DOM snapshots, and workspace/AgentFS hashes; console output should only
+  print the evidence path and a short summary.
+
+  Unit, ViewModel, page-object, and host-adapter tests are necessary but do not
+  prove the system works end to end. They must be paired with at least one
+  black-box editor scenario before a user-visible milestone is marked complete.
 
   *Dependency graph (high level).* M0–M3 are foundation; every editor depends on
   them. *Live-retarget prototyping (M34/M35) runs in parallel with the editor
@@ -234,6 +250,12 @@
     - test_name: test_editor_host_trait_compiles
       description: A no-op MockEditorHost implementation compiles and exposes the full trait surface
       status: pending
+    - test_name: test_editor_e2e_evidence_bundle_contract
+      description: A deliberately failing editor scenario writes one evidence directory containing daemon logs, editor logs, scenario YAML, request ids, screen/DOM snapshot, and workspace hashes while console output remains compact
+      status: pending
+    - test_name: test_scenario_harness_uses_real_daemon_not_mock_rest
+      description: Harness exposes only a real daemon base URL to editor hosts; tests cannot satisfy REST/SSE assertions by injecting a fake per-test REST surface
+      status: pending
 
 ** M2: Initial scenario YAML library — kick-off scenarios
    :PROPERTIES:
@@ -280,6 +302,9 @@
       status: pending
     - test_name: test_scenario_loads_in_llm_mock_server
       description: For each scenario YAML, LlmMockServer loads it and serves the first expected response with the correct role tag
+      status: pending
+    - test_name: test_scenario_declares_editor_e2e_assertions
+      description: Each editor scenario declares the expected task/session ids, activity-card sequence, branch ids, and file hashes that page-object tests must compare against daemon truth
       status: pending
 
 ** M3: REST API extensions — change-manifest endpoints
@@ -359,11 +384,11 @@
 *** Verification
     - test_name: e2e_vscode_activation_smoke
       file: ide-plugins/vscode/test/wdio/specs/smoke/activation.e2e.ts
-      description: Install .vsix into a clean VS Code Insiders; verify extension activates and the status-bar item appears with the correct text after the harness starts the daemon
+      description: Install .vsix into a clean VS Code Insiders, discover the harness-started daemon via the PID file, call the real health/capabilities endpoints, and verify the status-bar item reflects daemon disconnect/reconnect without a mocked REST client
       status: pending
     - test_name: e2e_vscode_daemon_auto_start
       file: ide-plugins/vscode/test/wdio/specs/smoke/daemon-discovery.e2e.ts
-      description: With no daemon running, activation triggers auto-launch; status bar reports connected within 5 seconds
+      description: With no daemon running, activation triggers auto-launch through the configured ah binary, writes/discovers the PID file, and status bar reports connected within 5 seconds; evidence records the spawned process id and port
       status: pending
 
 ** M5: VS Code sidebar webview + Active Tasks accordion + Activity Timeline (read-only)
@@ -397,11 +422,11 @@
 *** Verification
     - test_name: e2e_vscode_sidebar_renders_single_task
       file: ide-plugins/vscode/test/wdio/specs/scenarios/single-task-impl-then-review.e2e.ts
-      description: With the single-task scenario loaded, the sidebar shows one task in the accordion and the timeline streams ≥4 cards (thought/read/ran/edited) within 15 s
+      description: With the single-task scenario loaded, the sidebar task id, selected session id, timeline cards, modified-file list, and running/completed states match daemon REST plus SSE/history within 15 s
       status: pending
     - test_name: e2e_vscode_webview_retains_context_when_hidden
       file: ide-plugins/vscode/test/wdio/specs/ui/webview-retention.e2e.ts
-      description: Switch away from the sidebar and back; timeline scroll position and focused task survive
+      description: Switch away from the sidebar, force additional SSE events while hidden, return, and verify scroll/focused task survive and no SSE events were missed or duplicated
       status: pending
     - test_name: vitest_active_tasks_accordion_vm
       file: webui/shared/src/viewmodel/active-tasks-accordion-vm.test.ts
@@ -436,7 +461,7 @@
 *** Verification
     - test_name: e2e_vscode_new_task_flow
       file: ide-plugins/vscode/test/wdio/specs/ui/new-task.e2e.ts
-      description: Click New Task → fill prompt → submit → new task appears in accordion within 5 s; first card streams within 10 s
+      description: Click New Task, fill prompt, submit through the real daemon, verify POST /tasks payload, returned task/session ids, accordion entry, first SSE card, and workspace branch metadata all agree
       status: pending
     - test_name: vitest_draft_card_vm_submission
       file: webui/shared/src/viewmodel/draft-card-vm.test.ts
@@ -470,11 +495,11 @@
 *** Verification
     - test_name: e2e_vscode_feedback_immediate_response
       file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-immediate-response.e2e.ts
-      description: Drives the scenario; sidebar surfaces feedback request, test types response, supervisor advances to completion
+      description: Drives the scenario; sidebar surfaces feedback request, test submits through REST, SSE/history records feedback_responded, supervisor receives the response in context, and task advances to completion
       status: pending
     - test_name: e2e_vscode_feedback_delayed_response
       file: ide-plugins/vscode/test/wdio/specs/scenarios/feedback-request-delayed-response.e2e.ts
-      description: Same as above but with a 5 s response delay; verify the pending-state visuals persist and the loop driver waits
+      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist for 5 s, no supervisor completion occurs before the REST response, and completion occurs after SSE/history records feedback_responded
       status: pending
     - test_name: vitest_reply_input_vm
       file: webui/shared/src/viewmodel/reply-input-vm.test.ts
@@ -513,11 +538,11 @@
 *** Verification
     - test_name: e2e_vscode_model_a_focus_existing_window
       file: ide-plugins/vscode/test/wdio/specs/workspace/window-per-task.e2e.ts
-      description: Open window A (rooted at task-A); open window B (rooted at task-B); from window B's sidebar click task-A → window A becomes focused (assertable via WDIO's multi-window support)
+      description: Open window A rooted at task-A branch and window B rooted at task-B branch; from B click task-A, verify A is focused and its filesystem root, selected branch id, and sample file hash match task-A
       status: pending
     - test_name: e2e_vscode_model_a_open_new_window
       file: ide-plugins/vscode/test/wdio/specs/workspace/window-per-task.e2e.ts
-      description: From a single-window session, click task-B in the sidebar → a second VS Code window opens rooted at task-B's branch
+      description: From a single-window session, click task-B and verify a second VS Code window opens rooted at task-B's branch path, not the live workspace or task-A branch
       status: pending
 
 ** M9: Emacs package scaffold — daemon discovery, REST, SSE, statusline indicator
@@ -548,7 +573,7 @@
 *** Verification
     - test_name: scenario_emacs_daemon_smoke
       file: tests/ide-e2e/emacs/tests/smoke.rs
-      description: ScenarioHarness with an empty scenario; Emacs's header-line indicator transitions to "AH ● connected" within 5 s
+      description: ScenarioHarness with an empty scenario launches real Emacs, discovers daemon via PID file, calls real health/capabilities endpoints, and header-line indicator transitions to "AH ● connected" within 5 s
       status: pending
     - test_name: test_emacs_rest_client_round_trip
       file: tests/ide-e2e/emacs/tests/smoke.rs
@@ -580,7 +605,7 @@
 *** Verification
     - test_name: scenario_emacs_renders_single_task
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
-      description: Drives single-task-impl-then-review.yaml; SidePanel page object reports task count 1 and timeline contains ≥4 cards within 15 s
+      description: Drives single-task-impl-then-review.yaml; SidePanel page object reports task/session ids, timeline card sequence, modified-file list, and status transitions matching daemon REST plus SSE/history within 15 s
       status: pending
     - test_name: scenario_emacs_accordion_collapsed_dropdown
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
@@ -611,15 +636,15 @@
 *** Verification
     - test_name: scenario_emacs_feedback_immediate
       file: tests/ide-e2e/emacs/tests/scenario_feedback_immediate.rs
-      description: Drives feedback-request-immediate-response.yaml; Emacs reply input submits, supervisor advances
+      description: Drives feedback-request-immediate-response.yaml; Emacs reply input submits through REST, SSE/history records feedback_responded, supervisor receives the response, and the task completes
       status: pending
     - test_name: scenario_emacs_feedback_delayed
       file: tests/ide-e2e/emacs/tests/scenario_feedback_delayed.rs
-      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist; late response delivered correctly
+      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist, supervisor does not advance before response, and late response is delivered through daemon history to the supervisor
       status: pending
     - test_name: scenario_emacs_new_task_flow
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
-      description: C-c h n opens task entry; submit triggers POST /tasks; new task appears in accordion
+      description: C-c h n opens task entry; submit triggers real POST /tasks, returned task/session ids appear in accordion, first SSE card streams, and branch metadata matches daemon response
       status: pending
 
 ** M12: Emacs workspace re-rooting + change-manifest consumer
@@ -648,11 +673,11 @@
 *** Verification
     - test_name: scenario_emacs_branch_switch_clean_buffers
       file: tests/ide-e2e/emacs/tests/scenario_branch_switch.rs
-      description: Two parallel tasks with overlapping edits; switching focus reverts the affected open buffer through the new mount and leaves unmodified buffers untouched
+      description: Two parallel tasks with overlapping edits; switching focus applies the daemon manifest, buffer contents and default-directory move to the new branch hash, unmodified buffers survive, and no old-branch bytes remain visible
       status: pending
     - test_name: scenario_emacs_branch_switch_modified_prompt
       file: tests/ide-e2e/emacs/tests/scenario_branch_switch.rs
-      description: With agent-harbor-on-switch-modified=prompt, switching focus while a buffer is dirty opens the dialog; selecting "save and switch" preserves user content
+      description: With agent-harbor-on-switch-modified=prompt, switching focus while dirty opens the dialog; save-and-switch writes a daemon stash entry, retargets, and switching back restores the exact dirty content hash
       status: pending
 
 ** M13: Neovim plugin scaffold — REST, SSE, daemon discovery, statusline
@@ -679,7 +704,7 @@
 *** Verification
     - test_name: scenario_neovim_daemon_smoke
       file: tests/ide-e2e/vim/tests/smoke.rs
-      description: ScenarioHarness with an empty scenario; Neovim statusline reports connected within 5 s
+      description: ScenarioHarness with an empty scenario launches real Neovim, discovers daemon via PID file, calls real health/capabilities endpoints, and statusline reports connected within 5 s
       status: pending
 
 ** M14: Neovim side panel + accordion + timeline (read-only)
@@ -708,7 +733,7 @@
 *** Verification
     - test_name: scenario_neovim_renders_single_task
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
-      description: Single-task scenario; SidePanel page object reports task count 1 and timeline contains ≥4 cards within 15 s
+      description: Single-task scenario; SidePanel page object reports task/session ids, timeline card sequence, modified-file list, and status transitions matching daemon REST plus SSE/history within 15 s
       status: pending
 
 ** M15: Neovim task entry float + reply overlay + feedback flow
@@ -734,15 +759,15 @@
 *** Verification
     - test_name: scenario_neovim_feedback_immediate
       file: tests/ide-e2e/vim/tests/scenario_feedback_immediate.rs
-      description: Drives feedback-request-immediate-response.yaml in Neovim
+      description: Drives feedback-request-immediate-response.yaml; Neovim reply overlay submits through REST, SSE/history records feedback_responded, supervisor receives the response, and the task completes
       status: pending
     - test_name: scenario_neovim_feedback_delayed
       file: tests/ide-e2e/vim/tests/scenario_feedback_delayed.rs
-      description: Drives feedback-request-delayed-response.yaml in Neovim
+      description: Drives feedback-request-delayed-response.yaml; pending-state visuals persist, supervisor does not advance before response, and late response is delivered through daemon history to the supervisor
       status: pending
     - test_name: scenario_neovim_new_task_flow
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
-      description: :AgentHarborNew opens the float; submit posts /tasks; new task appears in accordion
+      description: :AgentHarborNew opens the float; submit triggers real POST /tasks, returned task/session ids appear in accordion, first SSE card streams, and branch metadata matches daemon response
       status: pending
 
 ** M16: Neovim workspace re-rooting + change-manifest consumer
@@ -771,11 +796,11 @@
 *** Verification
     - test_name: scenario_neovim_branch_switch_clean_buffers
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
-      description: Two parallel tasks; switching focus reverts the affected buffer through the new mount and preserves cursor position
+      description: Two parallel tasks; switching focus applies the daemon manifest, buffer bytes and tab cwd move to the new branch hash, cursor position is preserved, and no old-branch bytes remain visible
       status: pending
     - test_name: scenario_neovim_branch_switch_modified_prompt
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
-      description: With on_switch_modified='prompt', switching with a dirty buffer opens the dialog; "save and switch" preserves content
+      description: With on_switch_modified='prompt', switching with a dirty buffer opens the dialog; save-and-switch writes a daemon stash entry, retargets, and switching back restores the exact dirty content hash
       status: pending
     - test_name: scenario_neovim_lsp_didchange_emitted
       file: tests/ide-e2e/vim/tests/scenario_branch_switch.rs
@@ -815,11 +840,11 @@
 *** Verification
     - test_name: test_page_objects_parse_emacs_side_panel
       file: tests/ide-e2e/harness/tests/page_object_emacs.rs
-      description: With a real Emacs running the single-task scenario, every page object's parse() returns the expected structure
+      description: With a real Emacs running the single-task scenario, every page object's parse() returns structures that match daemon task/session ids, timeline history, and focused branch metadata
       status: pending
     - test_name: test_page_objects_parse_neovim_side_panel
       file: tests/ide-e2e/harness/tests/page_object_neovim.rs
-      description: Same, against Neovim
+      description: With a real Neovim running the single-task scenario, every page object's parse() returns structures that match daemon task/session ids, timeline history, and focused branch metadata
       status: pending
 
 ** M18: Multiplexer-routed "Open in new instance" — Emacs + Vim
@@ -853,7 +878,7 @@
       status: pending
     - test_name: scenario_neovim_open_new_instance_zellij
       file: tests/ide-e2e/vim/tests/multiplexer_dispatch.rs
-      description: Same, Neovim under zellij
+      description: Neovim running under a zellij fixture; trigger open-in-new-instance, verify a new zellij pane/window opens with cwd rooted at the selected task branch and daemon-selected branch id
       status: pending
 
 ** M19: Emacs Magit / vc integration
@@ -880,11 +905,11 @@
 *** Verification
     - test_name: scenario_emacs_magit_section
       file: tests/ide-e2e/emacs/tests/magit_integration.rs
-      description: Drives single-task scenario with Magit fixture; magit-status shows the Agent Harbor section with the agent-edited files listed
+      description: Drives single-task scenario with Magit fixture; magit-status shows Agent Harbor section files matching daemon modified-file metadata and branch/base hashes
       status: pending
     - test_name: scenario_emacs_checkpoint
       file: tests/ide-e2e/emacs/tests/magit_integration.rs
-      description: c on an Agent Harbor section row opens a commit buffer; C-c C-c calls /checkpoint; verify the daemon recorded the checkpoint with the supplied message
+      description: c on an Agent Harbor section row opens a commit buffer; C-c C-c calls /checkpoint, daemon records message plus branch id, and Magit refreshes to the post-checkpoint state
       status: pending
 
 ** M20: Vim git plugin bridges — gitsigns, fugitive, neogit
@@ -910,15 +935,15 @@
 *** Verification
     - test_name: scenario_neovim_gitsigns_refresh_on_reroot
       file: tests/ide-e2e/vim/tests/gitsigns_integration.rs
-      description: With gitsigns loaded, after reroot the gutter signs match the new branch's diff state (verified via gitsigns.get_hunks())
+      description: With gitsigns loaded, after reroot the gutter signs match daemon diff state for the new branch (verified via gitsigns.get_hunks and branch hashes)
       status: pending
     - test_name: scenario_neovim_fugitive_refresh
       file: tests/ide-e2e/vim/tests/fugitive_integration.rs
-      description: With vim-fugitive loaded, :Git status output reflects the new branch's working tree after reroot
+      description: With vim-fugitive loaded, :Git status output reflects the daemon-selected branch working tree after reroot and does not show files from the previous branch
       status: pending
     - test_name: scenario_neovim_neogit_refresh
       file: tests/ide-e2e/vim/tests/neogit_integration.rs
-      description: With neogit.nvim loaded, the status buffer is re-fetched on reroot
+      description: With neogit.nvim loaded, status buffer is re-fetched on reroot and file list/hash evidence matches the new daemon branch
       status: pending
 
 ** M21: VS Code SCM provider + QuickDiffProvider
@@ -946,15 +971,15 @@
 *** Verification
     - test_name: e2e_vscode_scm_lists_agent_edits
       file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
-      description: With single-task scenario, the SCM panel shows our Agent Harbor group with the agent-edited files
+      description: With single-task scenario, the SCM panel shows the Agent Harbor group with daemon-reported modified files, and each listed resource path/branch id matches the selected task branch
       status: pending
     - test_name: e2e_vscode_quickdiff_gutter
       file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
-      description: Opening an agent-edited file shows diff markers in the gutter; clicking one opens the inline diff against the merge-base
+      description: Opening an agent-edited file shows diff markers; clicking one opens the inline diff against the merge-base content hash returned by the daemon, not the live workspace
       status: pending
     - test_name: e2e_vscode_scm_checkpoint
       file: ide-plugins/vscode/test/wdio/specs/scm/per-task-scm.e2e.ts
-      description: Typing a commit message in the SCM input and submitting calls /checkpoint
+      description: Typing a commit message in the SCM input submits /checkpoint, daemon records the checkpoint with message and branch id, and the SCM panel reflects the post-checkpoint state
       status: pending
 
 ** M22: VS Code Model C — =agentfs:= FileSystemProvider (cross-task preview)
@@ -984,7 +1009,7 @@
 *** Verification
     - test_name: e2e_vscode_cross_task_preview
       file: ide-plugins/vscode/test/wdio/specs/scenarios/cross-task-preview.e2e.ts
-      description: Drives cross-task-preview.yaml; click an edited card from the non-focused task → file opens read-only with banner; content matches the daemon's file bytes
+      description: Drives cross-task-preview.yaml; click an edited card from the non-focused task, read through the real agentfs FileSystemProvider, verify read-only enforcement, banner text, selected branch id, and file bytes/hash match GET /branches/{id}/files/{path}
       status: pending
 
 ** M23: Emacs + Vim cross-task preview (read-only buffer / float)
@@ -1012,11 +1037,11 @@
 *** Verification
     - test_name: scenario_emacs_cross_task_preview
       file: tests/ide-e2e/emacs/tests/scenario_cross_task_preview.rs
-      description: Drives cross-task-preview.yaml in Emacs
+      description: Drives cross-task-preview.yaml in Emacs; opening a non-focused task file creates a read-only buffer with banner, default-directory on the foreign branch, and bytes/hash matching daemon branch-file content
       status: pending
     - test_name: scenario_neovim_cross_task_preview
       file: tests/ide-e2e/vim/tests/scenario_cross_task_preview.rs
-      description: Drives cross-task-preview.yaml in Neovim
+      description: Drives cross-task-preview.yaml in Neovim; opening a non-focused task file creates a read-only preview with banner, branch-local cwd, and bytes/hash matching daemon branch-file content
       status: pending
 
 ** M24: URI handlers — =agent-harbor://task/...= and =agent-harbor://fs/...=
@@ -1047,15 +1072,15 @@
 *** Verification
     - test_name: e2e_vscode_uri_handler_task
       file: ide-plugins/vscode/test/wdio/specs/uri/uri-handler.e2e.ts
-      description: Open agent-harbor://task/<id> via the OS URL handler; VS Code window for that task is focused (or opened)
+      description: Open agent-harbor://task/<id> via the OS URL handler; VS Code focuses or opens the task window, selects the matching daemon task/session id, and roots at the task branch path
       status: pending
     - test_name: scenario_emacs_org_link
       file: tests/ide-e2e/emacs/tests/scenario_single_task.rs
-      description: Visit [[ah:task/<id>]] in an Org buffer; side window focuses that task
+      description: Visit [[ah:task/<id>]] in an Org buffer; side window focuses that daemon task id and displays the matching selected session and branch metadata
       status: pending
     - test_name: scenario_neovim_uri_open
       file: tests/ide-e2e/vim/tests/scenario_single_task.rs
-      description: :AgentHarborGoto agent-harbor://task/<id> focuses the task
+      description: :AgentHarborGoto agent-harbor://task/<id> focuses that daemon task id and displays the matching selected session and branch metadata
       status: pending
 
 ** M25: VS Code Model D — Multi-root worktree workspace (opt-in)
@@ -1087,7 +1112,7 @@
 *** Verification
     - test_name: e2e_vscode_model_d_adds_folder
       file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
-      description: With workspaceMode=multi-root-worktrees, focusing a second task adds it as a non-first workspace folder; onDidChangeWorkspaceFolders fires once; existing extension host survives
+      description: With workspaceMode=multi-root-worktrees, focusing a second task adds its branch as a non-first workspace folder; onDidChangeWorkspaceFolders fires once, existing extension host survives, and sample file hashes match each branch
       status: pending
     - test_name: e2e_vscode_model_d_scoped_search
       file: ide-plugins/vscode/test/wdio/specs/workspace/multi-root.e2e.ts
@@ -1130,15 +1155,15 @@
 *** Verification
     - test_name: e2e_vscode_chat_sessions_appear
       file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
-      description: With surface=chat-sessions or both, the Chat view sessions list shows the agent-harbor tasks with correct statuses
+      description: With surface=chat-sessions or both, the Chat view sessions list shows daemon task/session ids with statuses matching REST and SSE/history
       status: pending
     - test_name: e2e_vscode_chat_session_content
       file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
-      description: Opening a session as chat editor tab renders the activity timeline as a flattened chat message stream
+      description: Opening a session as chat editor tab renders activity messages whose ordering, role labels, and content hashes match the daemon history for that session
       status: pending
     - test_name: e2e_vscode_changed_files_panel
       file: ide-plugins/vscode/test/wdio/specs/ui/chat-sessions.e2e.ts
-      description: Agent HQ Changes panel lists the task's modified files
+      description: Agent HQ Changes panel lists daemon-reported modified files and opens each one against the correct task branch
       status: pending
 
 ** M27: Voice input — all three editors
@@ -1169,15 +1194,15 @@
 *** Verification
     - test_name: e2e_vscode_voice_click_to_talk
       file: ide-plugins/vscode/test/wdio/specs/ui/voice.e2e.ts
-      description: With a fixture audio source returning a known transcript, clicking record and stopping sends the expected reply to the focused task
+      description: With a fixture audio source returning a known transcript, clicking record and stopping sends the transcript to the focused task through REST, emits the expected SSE/history event, and advances the waiting feedback state
       status: pending
     - test_name: scenario_emacs_voice_click_to_talk
       file: tests/ide-e2e/emacs/tests/voice.rs
-      description: Same, in Emacs (audio source mocked via a fixture wav file)
+      description: Emacs records a fixture wav file, receives the known transcript, sends it to the focused task through REST, emits the expected SSE/history event, and advances the waiting feedback state
       status: pending
     - test_name: scenario_neovim_voice_click_to_talk
       file: tests/ide-e2e/vim/tests/voice.rs
-      description: Same, in Neovim
+      description: Neovim records a fixture wav file, receives the known transcript, sends it to the focused task through REST, emits the expected SSE/history event, and advances the waiting feedback state
       status: pending
 
 ** M28: AgentFS CAS blob store + identifier scheme
@@ -1296,7 +1321,7 @@
 *** Verification
     - test_name: e2e_agentfs_import_lazy_fetch
       file: tests/ide-e2e/agentfs_import.rs
-      description: ScenarioHarness starts two daemons; daemon A imports a branch from daemon B; readdir succeeds without blob fetches; reading a file fetches and verifies the blob; subsequent reads are local
+      description: ScenarioHarness starts two daemons; daemon A imports a branch from daemon B; readdir succeeds without blob fetches, first read fetches and verifies the blob, subsequent reads are local, and evidence records fetch counts and hashes
       status: pending
     - test_name: e2e_agentfs_import_tamper_detection
       file: tests/ide-e2e/agentfs_import.rs
@@ -1330,15 +1355,15 @@
 *** Verification
     - test_name: e2e_vscode_remote_branch_import
       file: ide-plugins/vscode/test/wdio/specs/scenarios/remote-branch-import.e2e.ts
-      description: Drives remote-branch-import.yaml; VS Code opens a window at the imported branch and the file explorer renders the manifest tree
+      description: Drives remote-branch-import.yaml with two real daemons; VS Code opens the imported branch, file explorer matches the manifest tree, reading files materializes verified blobs, and source-daemon-offline behavior is surfaced clearly
       status: pending
     - test_name: scenario_emacs_remote_branch_import
       file: tests/ide-e2e/emacs/tests/scenario_remote_import.rs
-      description: Same in Emacs
+      description: Emacs opens a remote-branch URL with two real daemons, verifies manifest/hash data, records lazy-fetch evidence, and surfaces source-daemon-offline errors clearly
       status: pending
     - test_name: scenario_neovim_remote_branch_import
       file: tests/ide-e2e/vim/tests/scenario_remote_import.rs
-      description: Same in Neovim
+      description: Neovim opens a remote-branch URL with two real daemons, verifies manifest/hash data, records lazy-fetch evidence, and surfaces source-daemon-offline errors clearly
       status: pending
 
 ** M32: AHR slim mode — =vcs-delta= payload
@@ -1648,11 +1673,11 @@
 *** Verification
     - test_name: e2e_vscode_model_b_live_retarget
       file: ide-plugins/vscode/test/wdio/specs/workspace/live-retarget.e2e.ts
-      description: With workspaceMode=single-window-live-retarget, focusing a different task swaps the workspace; open editor reloads from new branch; gutter diff updates; window is not reloaded
+      description: With workspaceMode=single-window-live-retarget, focusing a different task calls sandbox-retarget, workspace bytes/hash change to the new branch, open editor reloads, watchers/LSP receive manifest-equivalent notifications, gutter diff updates, and the window is not reloaded
       status: pending
     - test_name: e2e_vscode_model_b_dirty_buffer_stash
       file: ide-plugins/vscode/test/wdio/specs/workspace/live-retarget.e2e.ts
-      description: Dirty buffer with stash policy: switch focus stashes content to the daemon; switching back restores it
+      description: Dirty buffer with stash policy switches focus, writes exact dirty bytes to daemon stash, retargets, and switching back restores the same content hash without leaking it to the wrong branch
       status: pending
 
 ** M38: Emacs + Vim sandboxed-mode operation under Model B (Linux + Windows)
@@ -1686,11 +1711,11 @@
 *** Verification
     - test_name: e2e_emacs_sandboxed_retarget
       file: tests/ide-e2e/emacs/tests/sandboxed_retarget.rs
-      description: Launch Emacs sandboxed at branch A; switch focused task; daemon performs the mount swap; Emacs's existing buffer-refresh runs against the daemon manifest
+      description: Launch Emacs sandboxed at branch A; switch focused task; daemon performs mount/device retarget, Emacs refreshes from the manifest, buffer bytes/hash match branch B, and dirty-buffer stash policy still isolates branch A content
       status: pending
     - test_name: e2e_neovim_sandboxed_retarget
       file: tests/ide-e2e/vim/tests/sandboxed_retarget.rs
-      description: Same, Neovim
+      description: Launch Neovim sandboxed at branch A; switch focused task; daemon retargets the mount/device map, Neovim refreshes to branch B byte/hash state, watcher/LSP evidence is recorded, and dirty-buffer stash remains isolated
       status: pending
 
 ** M39: Cross-machine rendezvous via configurable AH backend
@@ -1778,11 +1803,11 @@
 *** Verification
     - test_name: scenario_vim9_single_task
       file: tests/ide-e2e/vim/tests/vim9_fallback.rs
-      description: Drives single-task-impl-then-review.yaml under Vim 9; read-path features all work
+      description: Drives single-task-impl-then-review.yaml under Vim 9; rendered task/session ids, timeline history, and modified-file hashes match daemon truth for read-path features
       status: pending
     - test_name: scenario_vim9_branch_switch
       file: tests/ide-e2e/vim/tests/vim9_fallback.rs
-      description: Reroot works under Vim 9; modified-buffer dialog falls back to plain split
+      description: Vim 9 reroot applies the daemon manifest, modified-buffer dialog falls back to a plain split, and branch byte/hash evidence matches the daemon-selected branch after switch
       status: pending
 
 ** M42: VS Code Marketplace + Open VSX publishing pipeline
@@ -1814,7 +1839,7 @@
       status: pending
     - test_name: e2e_ah_editor_install_vscode
       file: tests/ide-e2e/cli_install.rs
-      description: ah editor install vscode downloads the published .vsix and installs it via `code --install-extension`
+      description: ah editor install vscode downloads the published .vsix, installs it via code --install-extension, launches VS Code, discovers a real daemon, and passes the activation smoke scenario
       status: pending
 
 ** M43: Emacs MELPA submission
@@ -1840,7 +1865,7 @@
 *** Verification
     - test_name: e2e_ah_editor_install_emacs_melpa
       file: tests/ide-e2e/cli_install.rs
-      description: With a MELPA mirror fixture, ah editor install emacs adds the package and (emacs --batch (require 'agent-harbor)) succeeds
+      description: With a MELPA mirror fixture, ah editor install emacs adds the package, emacs --batch requires it, then a real Emacs daemon-smoke scenario discovers the real daemon
       status: pending
 
 ** M44: Vim plugin manager docs + =ah editor install vim=
@@ -1864,7 +1889,7 @@
 *** Verification
     - test_name: e2e_ah_editor_install_vim
       file: tests/ide-e2e/cli_install.rs
-      description: With a fixture lazy.nvim setup, ah editor install vim adds the right snippet and (nvim --headless -c "lua require('agent-harbor')" -c q) succeeds
+      description: With a fixture lazy.nvim setup, ah editor install vim adds the snippet, nvim --headless requires it, then a real Neovim daemon-smoke scenario discovers the real daemon
       status: pending
 
 ** M45: "Share this task" UX — WebUI, editors, CLI
@@ -1894,11 +1919,11 @@
       status: pending
     - test_name: scenario_emacs_share_task
       file: tests/ide-e2e/emacs/tests/share_task.rs
-      description: M-x agent-harbor-share-task on a task row produces a URL; that URL imports the snapshot on a second daemon
+      description: M-x agent-harbor-share-task on a task row produces a scoped URL; opening it on a second daemon imports the snapshot and file hashes match the shared branch
       status: pending
     - test_name: e2e_cli_branch_share
       file: tests/ide-e2e/cli_share.rs
-      description: ah branch share <bid> --expires 24h prints a URL; opening it imports the snapshot
+      description: ah branch share <bid> --expires 24h prints a URL; opening it imports the snapshot on a second daemon, enforces token expiry, and reproduces file hashes
       status: pending
 
 ** M46: Comprehensive scenario coverage saturation
@@ -1929,15 +1954,15 @@
 *** Verification
     - test_name: scenario_all_editors_presence_change
       file: tests/ide-e2e/scenarios_presence_change.rs
-      description: Drives presence-change-mid-task.yaml against all three editors; channel-routing indicator updates correctly
+      description: Drives presence-change-mid-task.yaml against all three editors; channel-routing indicator updates correctly and matches daemon presence/channel-routing history
       status: pending
     - test_name: scenario_all_editors_two_milestone_fleet
       file: tests/ide-e2e/scenarios_two_milestone_fleet.rs
-      description: Drives two-milestone-with-fleet.yaml; fleet executors visible in WebUI integration; editor renders modified files across both milestones
+      description: Drives two-milestone-with-fleet.yaml against all three editors; fleet executor events, modified files, branch ids, and milestone status transitions match daemon REST/SSE/history
       status: pending
     - test_name: scenario_all_editors_stream_switching
       file: tests/ide-e2e/scenarios_stream_switching.rs
-      description: Drives multi-agent-task-stream-switching.yaml; stream picker switches the timeline source between implementer and reviewer sessions
+      description: Drives multi-agent-task-stream-switching.yaml against all three editors; stream picker switches between implementer/reviewer sessions and visible cards exactly match each selected session history
       status: pending
 
 ** M47: Performance benchmarks + budgets
