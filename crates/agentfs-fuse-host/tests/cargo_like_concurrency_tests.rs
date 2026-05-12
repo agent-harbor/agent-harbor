@@ -516,6 +516,233 @@ mod fuse_tests {
         );
     }
 
+    /// Larger-file version of the subprocess stress test.  Rustc's `.rlib`
+    /// outputs are typically hundreds of KB to several MB — large enough
+    /// that the kernel splits writes into multiple `FUSE_WRITE` chunks
+    /// (4 MiB per chunk per the adapter's `max_write`).  If the inval-on-
+    /// write path misses chunks, or the kernel uses the size attribute
+    /// cached *between* WRITE chunks rather than after the final one, a
+    /// sibling read would see a truncated file even though the writer
+    /// finished successfully.
+    #[test]
+    fn many_subprocesses_large_file_create_read() {
+        let Some(mount) = try_mount() else { return };
+        let root = mount.branch_root();
+        let deps = root.join("large_deps");
+        fs::create_dir_all(&deps).expect("mkdir large_deps");
+
+        const PROCS: usize = 16;
+        const ITERS: usize = 20;
+        // ~512 KB per file — enough to span multiple FUSE_WRITE chunks
+        // at typical write(2) sizes, while still fitting comfortably in
+        // memory.
+        const PAYLOAD_KB: usize = 512;
+
+        let mut children = Vec::with_capacity(PROCS);
+        for p in 0..PROCS {
+            let script = format!(
+                r#"
+set -u
+deps='{deps}'
+proc={p}
+procs={PROCS}
+iters={ITERS}
+payload_kb={PAYLOAD_KB}
+# Generate a deterministic payload large enough to cross multiple
+# write chunks.  `head -c $((payload_kb * 1024)) </dev/zero` is fast
+# and binary-clean; the per-iteration tag is encoded in the first 32
+# bytes so reads can verify identity without diffing megabytes.
+for i in $(seq 0 $((iters - 1))); do
+    own="$deps/p${{proc}}_i${{i}}.rlib"
+    tag="P${{proc}}I${{i}}MAGIC"
+    {{
+        printf '%-32s' "$tag"
+        head -c $((payload_kb * 1024 - 32)) </dev/zero
+    }} > "$own"
+    # Self-check size + tag.
+    sz=$(stat -c %s "$own" 2>/dev/null || stat -f %z "$own")
+    if [ "$sz" != "$((payload_kb * 1024))" ]; then
+        printf 'self size p%d i%d: got %s want %d\n' "$proc" "$i" "$sz" "$((payload_kb * 1024))" >&2
+        exit 21
+    fi
+    got_tag=$(head -c 32 "$own" | tr -d ' ')
+    if [ "$got_tag" != "$tag" ]; then
+        printf 'self tag p%d i%d: got %s want %s\n' "$proc" "$i" "$got_tag" "$tag" >&2
+        exit 22
+    fi
+    # Cross-read a sibling's prior-iteration file.
+    if [ "$i" -gt 0 ]; then
+        sib_p=$(( (proc + 1) % procs ))
+        sib_i=$(( i - 1 ))
+        sib="$deps/p${{sib_p}}_i${{sib_i}}.rlib"
+        sib_tag="P${{sib_p}}I${{sib_i}}MAGIC"
+        deadline=$(( $(date +%s) + 15 ))
+        while [ ! -e "$sib" ]; do
+            if [ "$(date +%s)" -ge "$deadline" ]; then
+                printf 'sibling never appeared p%d i%d: %s\n' "$proc" "$i" "$sib" >&2
+                exit 23
+            fi
+            :
+        done
+        sib_sz=$(stat -c %s "$sib" 2>/dev/null || stat -f %z "$sib")
+        if [ "$sib_sz" != "$((payload_kb * 1024))" ]; then
+            printf 'sib size p%d i%d: %s got %s want %d\n' "$proc" "$i" "$sib" "$sib_sz" "$((payload_kb * 1024))" >&2
+            exit 24
+        fi
+        sib_got_tag=$(head -c 32 "$sib" | tr -d ' ')
+        if [ "$sib_got_tag" != "$sib_tag" ]; then
+            printf 'sib tag p%d i%d: %s got %s want %s\n' "$proc" "$i" "$sib" "$sib_got_tag" "$sib_tag" >&2
+            exit 25
+        fi
+    fi
+done
+"#,
+                deps = deps.display(),
+            );
+
+            let child = Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn large-file subprocess");
+            children.push((p, child));
+        }
+
+        let mut failures = Vec::new();
+        for (p, child) in children {
+            let output = child.wait_with_output().expect("wait subprocess");
+            if !output.status.success() {
+                let code = output.status.code().unwrap_or(-1);
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                failures.push(format!(
+                    "subprocess {p} exited with code {code}; stderr:\n{stderr}"
+                ));
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "large-file subprocess reproducer found {} failure(s):\n{}",
+            failures.len(),
+            failures.join("\n---\n")
+        );
+    }
+
+    /// The actual cargo reproducer: build a small multi-crate Rust
+    /// workspace *inside the FUSE mount* and verify it succeeds.  This is
+    /// the synthetic version of `just bench-ah-self-host-full`'s inner
+    /// loop, with the smallest possible workspace that still exercises
+    /// the parallel rustc + `--extern` rmeta/rlib pattern.
+    #[test]
+    fn cargo_build_small_workspace_inside_fuse() {
+        let Some(mount) = try_mount() else { return };
+        let root = mount.branch_root();
+        let project = root.join("mini_cargo");
+        fs::create_dir_all(project.join("src")).expect("mkdir mini_cargo/src");
+        fs::create_dir_all(project.join("dep_a").join("src")).expect("mkdir dep_a/src");
+        fs::create_dir_all(project.join("dep_b").join("src")).expect("mkdir dep_b/src");
+
+        // Workspace Cargo.toml
+        fs::write(
+            project.join("Cargo.toml"),
+            r#"
+[workspace]
+members = ["dep_a", "dep_b"]
+resolver = "2"
+
+[workspace.package]
+edition = "2021"
+
+[package]
+name = "mini_cargo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dep_a = { path = "dep_a" }
+dep_b = { path = "dep_b" }
+"#,
+        )
+        .expect("write Cargo.toml");
+
+        fs::write(
+            project.join("src").join("lib.rs"),
+            "pub fn run() { dep_a::a(); dep_b::b(); }\n",
+        )
+        .expect("write lib.rs");
+
+        fs::write(
+            project.join("dep_a").join("Cargo.toml"),
+            "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("dep_a Cargo.toml");
+        fs::write(
+            project.join("dep_a").join("src").join("lib.rs"),
+            "pub fn a() {}\n",
+        )
+        .expect("dep_a lib.rs");
+
+        fs::write(
+            project.join("dep_b").join("Cargo.toml"),
+            "[package]\nname = \"dep_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\ndep_a = { path = \"../dep_a\" }\n",
+        )
+        .expect("dep_b Cargo.toml");
+        fs::write(
+            project.join("dep_b").join("src").join("lib.rs"),
+            "pub fn b() { dep_a::a(); }\n",
+        )
+        .expect("dep_b lib.rs");
+
+        // Run cargo build with high parallelism, repeatedly.  If any run
+        // fails with E0463 or similar, we have a reproducer for the
+        // bench failure.
+        const RUNS: usize = 5;
+        let mut failures = Vec::new();
+        for run in 0..RUNS {
+            // Clean between runs so each is a cold build.
+            let _ = fs::remove_dir_all(project.join("target"));
+
+            let output = Command::new("cargo")
+                .arg("build")
+                .arg("--workspace")
+                .arg("-j")
+                .arg("32")
+                .current_dir(&project)
+                .env("CARGO_PROFILE_DEV_DEBUG", "0")
+                .env("AH_TEST_RESOURCE_GUARD", "1")
+                .stderr(Stdio::piped())
+                .stdout(Stdio::piped())
+                .output()
+                .expect("spawn cargo");
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                failures.push(format!(
+                    "run {run}: cargo build failed with {:?}\nstderr (tail):\n{}",
+                    output.status,
+                    stderr
+                        .lines()
+                        .rev()
+                        .take(20)
+                        .collect::<Vec<_>>()
+                        .into_iter()
+                        .rev()
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "{}/{} cargo runs failed:\n{}",
+            failures.len(),
+            RUNS,
+            failures.join("\n===\n")
+        );
+    }
+
     /// Subprocess-driven reproducer for cargo's parallel `-j 32` build
     /// failure.  Unlike the thread-based tests above, this spawns many
     /// independent `bash` subprocesses so each FUSE op carries a *different*
