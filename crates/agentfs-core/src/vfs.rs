@@ -3722,8 +3722,20 @@ impl FsCore {
     /// lock so external observers never see the child briefly absent from
     /// both parents.
     ///
-    /// Returns `Err(AlreadyExists)` if `(dst_parent, dst_name)` is occupied
-    /// — callers must clear it (rmdir/unlink) *before* invoking this.
+    /// If `(dst_parent, dst_name)` is already occupied, the destination is
+    /// **atomically replaced** (POSIX `rename(2)` overwrite semantics): the
+    /// previously-linked node is unlinked from its slot in the same lock
+    /// acquisition as the link of `child_id`, so a concurrent reader of the
+    /// destination never observes a transient `ENOENT`.  The displaced node
+    /// id (if any) is returned so the caller can complete its post-unlink
+    /// cleanup (nlink decrement, handle-delete bookkeeping, and removal of
+    /// the node from `self.nodes` when it has no remaining hard links and no
+    /// open file handles).
+    ///
+    /// Type-compatibility between `child_id` and any existing destination
+    /// (file-replaces-file, empty-dir-replaces-empty-dir, etc.) is the
+    /// caller's responsibility — `FsCore::rename` validates this before
+    /// invoking the helper.
     fn move_child_atomically(
         &self,
         src_parent: NodeId,
@@ -3731,44 +3743,156 @@ impl FsCore {
         dst_parent: NodeId,
         dst_name: &str,
         child_id: NodeId,
-    ) -> FsResult<()> {
+    ) -> FsResult<Option<NodeId>> {
         let mut nodes = self.nodes.lock().unwrap();
 
-        // Reject upfront if destination is taken — keeps the operation
-        // truly transactional (we don't want a half-rename if the link
-        // fails after the unlink).
-        if let Some(parent_node) = nodes.get(&dst_parent) {
-            if let NodeKind::Directory { children } = &parent_node.kind {
-                if children.contains_key(dst_name) {
-                    return Err(FsError::AlreadyExists);
+        // Validate destination parent is a directory.
+        match nodes.get(&dst_parent) {
+            Some(p) => match &p.kind {
+                NodeKind::Directory { .. } => {}
+                NodeKind::File { .. } | NodeKind::Symlink { .. } => {
+                    return Err(FsError::NotADirectory);
                 }
-            } else {
+            },
+            None => return Err(FsError::NotFound),
+        }
+
+        // Verify the source link still exists *and* points at `child_id`.
+        // We do this before any mutation so we can return `NotFound` without
+        // having to roll back a partial move.
+        let src_ok = match nodes.get(&src_parent) {
+            Some(p) => match &p.kind {
+                NodeKind::Directory { children } => children.get(src_name) == Some(&child_id),
+                _ => false,
+            },
+            None => false,
+        };
+        if !src_ok {
+            return Err(FsError::NotFound);
+        }
+
+        // Single-step swap inside the destination's children map.  Using
+        // `HashMap::insert` returns the displaced entry (if any) atomically
+        // under the same lock, so external observers see either the old
+        // destination or the new destination — never neither.
+        let (sec, nsec) = Self::current_time_components();
+        let displaced = {
+            let parent = nodes.get_mut(&dst_parent).expect("dst_parent existence rechecked above");
+            let NodeKind::Directory { children } = &mut parent.kind else {
                 return Err(FsError::NotADirectory);
+            };
+            let displaced = children.insert(dst_name.to_string(), child_id);
+            parent.times.mtime = sec;
+            parent.times.mtime_nsec = nsec;
+            parent.times.ctime = sec;
+            parent.times.ctime_nsec = nsec;
+            displaced
+        };
+
+        // Remove the source link.  At this point both parents still have a
+        // link to `child_id` (we haven't unlinked the source yet, only added
+        // the new link).  Removing the source from the source parent — under
+        // the same lock — completes the move.  This is the second half of
+        // the atomic move and matches POSIX rename(2): readdir on the source
+        // parent must no longer show `src_name`, but readdir on the
+        // destination parent always shows `dst_name`.
+        let removed = {
+            let parent = nodes.get_mut(&src_parent).expect("src_parent existence rechecked above");
+            let NodeKind::Directory { children } = &mut parent.kind else {
+                return Err(FsError::NotADirectory);
+            };
+            let removed = children.remove(src_name);
+            parent.times.mtime = sec;
+            parent.times.mtime_nsec = nsec;
+            parent.times.ctime = sec;
+            parent.times.ctime_nsec = nsec;
+            removed
+        };
+        debug_assert_eq!(removed, Some(child_id));
+
+        // If the source and destination were *different* directories and
+        // `child_id` is itself a directory, the parents' nlink counts move
+        // with the entry: the source loses a `..` reference and the
+        // destination gains one.  When the source and destination parents
+        // are the same node we end up with a no-op delta.
+        let child_is_dir = matches!(
+            nodes.get(&child_id).map(|n| &n.kind),
+            Some(NodeKind::Directory { .. })
+        );
+        if child_is_dir && src_parent != dst_parent {
+            if let Some(p) = nodes.get_mut(&src_parent) {
+                p.nlink = p.nlink.saturating_sub(1);
             }
-        } else {
-            return Err(FsError::NotFound);
+            if let Some(p) = nodes.get_mut(&dst_parent) {
+                p.nlink = p.nlink.saturating_add(1);
+            }
         }
 
-        // Unlink from source; if the child isn't there, the rename is
-        // a no-op / source-not-found and we surface NotFound to match the
-        // pre-refactor behavior (`unlink_child_from_parent` would silently
-        // skip and then `link_child_into_parent` would proceed, leaving an
-        // orphan reference).
-        let removed = Self::unlink_child_from_parent_locked(&mut nodes, src_parent, src_name);
-        if removed.is_none() {
-            return Err(FsError::NotFound);
+        // If the destination's `dst_name` slot held an existing entry, the
+        // newly-inserted `child_id` overwrote it in the children map.  The
+        // displaced node now has one fewer link.  Decrement its nlink under
+        // the same lock; if the displaced node is a directory, the parent
+        // also loses one nlink (the previous entry's `..` link).  Removal of
+        // the displaced node from `self.nodes` only happens when it has no
+        // remaining links *and* no open file handles — the open-handle
+        // check requires `self.handles`, which is acquired by the caller
+        // (see `unlink_displaced_after_rename` below).
+        if let Some(displaced_id) = displaced {
+            let displaced_was_dir = matches!(
+                nodes.get(&displaced_id).map(|n| &n.kind),
+                Some(NodeKind::Directory { .. })
+            );
+            if let Some(n) = nodes.get_mut(&displaced_id) {
+                n.nlink = n.nlink.saturating_sub(1);
+                n.times.ctime = sec;
+                n.times.ctime_nsec = nsec;
+            }
+            if displaced_was_dir {
+                if let Some(p) = nodes.get_mut(&dst_parent) {
+                    p.nlink = p.nlink.saturating_sub(1);
+                }
+            }
         }
-
-        // Link into destination — must succeed under the same lock.
-        Self::link_child_into_parent_locked(&mut nodes, dst_parent, dst_name, child_id)?;
 
         // Bump ctime on the moved node since its name/path changed.
         if let Some(node) = nodes.get_mut(&child_id) {
-            let (sec, nsec) = Self::current_time_components();
             node.times.ctime = sec;
             node.times.ctime_nsec = nsec;
         }
-        Ok(())
+        Ok(displaced)
+    }
+
+    /// Finishes the unlink of a node that was atomically displaced by an
+    /// overwriting `rename(2)`.  Returns once the displaced node's
+    /// open-handle bookkeeping has been adjusted and — if the node has no
+    /// remaining links and no live handles — the node has been removed from
+    /// `self.nodes`.
+    ///
+    /// Split from `move_child_atomically` so the rename helper can keep its
+    /// single `self.nodes` lock scope; this function takes both locks
+    /// separately, which is fine because by the time it runs the displaced
+    /// node is already detached from every parent and no observer can reach
+    /// it via path lookup.
+    fn unlink_displaced_after_rename(&self, displaced_id: NodeId) {
+        let mut handles = self.handles.lock().unwrap();
+        let has_open_handles = handles.values().any(|h| h.node_id == displaced_id);
+        if has_open_handles {
+            for handle in handles.values_mut() {
+                if handle.node_id == displaced_id {
+                    if let HandleType::File { deleted, .. } = &mut handle.kind {
+                        *deleted = true;
+                    }
+                }
+            }
+        }
+        drop(handles);
+        if !has_open_handles {
+            let mut nodes = self.nodes.lock().unwrap();
+            let nlink = nodes.get(&displaced_id).map(|n| n.nlink).unwrap_or(0);
+            if nlink == 0 {
+                nodes.remove(&displaced_id);
+            }
+        }
     }
 
     fn increment_link_count(&self, node_id: NodeId) {
@@ -8324,24 +8448,25 @@ impl FsCore {
             self.check_dir_permissions(pid, dst_parent_id, dest_node.as_ref())?;
         }
 
-        if let Some(dest_node) = dest_node {
-            match dest_node.kind {
-                NodeKind::Directory { .. } => {
-                    self.rmdir(pid, new)?;
-                }
-                _ => {
-                    self.unlink(pid, new)?;
-                }
-            }
+        // Single-lock atomic move that also handles overwrite-by-rename:
+        // previously the rename helper rejected an occupied destination, so
+        // this site had to `unlink`/`rmdir` the destination first.  That
+        // intermediate state — destination temporarily absent, source still
+        // present — let a concurrent `lookup`/`open` of the destination see
+        // `ENOENT`, which is exactly the POSIX violation that surfaces as
+        // `E0463: can't find crate` when cargo+rustc publishes an rmeta via
+        // `rename(tmp, final)` while a sibling rustc is reading `final`.
+        //
+        // `move_child_atomically` now swaps the destination's children entry
+        // in one operation under the nodes lock and returns the displaced
+        // node id (if any) so we can complete the unlink bookkeeping after
+        // the atomic step.  See `move_child_atomically` for the full
+        // contract.
+        let displaced =
+            self.move_child_atomically(src_parent_id, &src_name, dst_parent_id, &new_name, src_id)?;
+        if let Some(displaced_id) = displaced {
+            self.unlink_displaced_after_rename(displaced_id);
         }
-
-        // Single-lock atomic move; previously this was two separate
-        // helpers, each acquiring `self.nodes.lock()` independently, which
-        // briefly left the node attached to no parent — POSIX rename(2) is
-        // not allowed to do that, and a concurrent `lookup`/`getattr`
-        // (e.g. from a parallel rustc reading its `--extern` rmeta files)
-        // saw `NotFound` on both paths.
-        self.move_child_atomically(src_parent_id, &src_name, dst_parent_id, &new_name, src_id)?;
 
         // If using a host filesystem backstore, also rename the physical file.
         // This ensures that fd_open can find the file at its new path.
@@ -8795,30 +8920,35 @@ impl FsCore {
         self.check_dir_permissions(pid, old_parent_id, None)?;
         self.check_dir_permissions(pid, new_parent_id, None)?;
 
-        // Check if destination exists
+        // Check if destination exists, and if so, validate type
+        // compatibility before letting `move_child_atomically` perform an
+        // atomic swap.  Empty-directory-replaces-empty-directory is OK; a
+        // non-empty destination directory is `Busy`.
         if let Ok((new_node_id, _)) = self.resolve_path_impl(branch, new, user_opt) {
             let nodes = self.nodes.lock().unwrap();
             let new_node = nodes.get(&new_node_id).ok_or(FsError::NotFound)?;
-            match (&old_node_id, &new_node.kind) {
-                (_, NodeKind::Directory { children }) if !children.is_empty() => {
+            if let NodeKind::Directory { children } = &new_node.kind {
+                if !children.is_empty() {
                     return Err(FsError::Busy);
                 }
-                _ => {}
             }
-            drop(nodes);
-            self.unlink_child_from_parent(new_parent_id, new_name);
-            self.nodes.lock().unwrap().remove(&new_node_id);
         }
 
-        // Atomic move under a single `self.nodes` lock — see notes on
-        // `rename` above; this is the per-branch analogue.
-        self.move_child_atomically(
+        // Atomic move (with overwrite) under a single `self.nodes` lock —
+        // see `move_child_atomically` for the full contract.  Prior to this
+        // refactor we did a separate `unlink_child_from_parent` + `nodes.remove`
+        // before the move, which exposed a window where the destination was
+        // briefly absent from its parent's children map.
+        let displaced = self.move_child_atomically(
             old_parent_id,
             &old_name,
             new_parent_id,
             new_name,
             old_node_id,
         )?;
+        if let Some(displaced_id) = displaced {
+            self.unlink_displaced_after_rename(displaced_id);
+        }
 
         Ok(())
     }
