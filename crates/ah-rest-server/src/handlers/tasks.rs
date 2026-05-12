@@ -428,8 +428,8 @@ pub async fn create_task(
             let mut startup_request = request.clone();
             startup_request.working_copy_mode = Some("in_place".to_string());
             let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
-                ServerError::Internal(format!("Failed to create startup session: {}", e))
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create manager session");
+                ServerError::Internal(format!("Failed to create manager session: {}", e))
             })?;
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()
@@ -548,8 +548,8 @@ pub async fn create_task(
             let mut startup_request = request.clone();
             startup_request.working_copy_mode = Some("in_place".to_string());
             let startup_session_ids = state.session_store.create_session(&startup_request).await.map_err(|e| {
-                tracing::error!(error = %e, task_id = %task_id, "Failed to create startup session");
-                ServerError::Internal(format!("Failed to create startup session: {}", e))
+                tracing::error!(error = %e, task_id = %task_id, "Failed to create manager session");
+                ServerError::Internal(format!("Failed to create manager session: {}", e))
             })?;
 
             let mut executor_config = ah_core::task_executor::ExecutorConfig::builder()

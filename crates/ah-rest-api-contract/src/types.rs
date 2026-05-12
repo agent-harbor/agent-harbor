@@ -890,7 +890,7 @@ pub struct CreateTaskResponse {
     /// Only present when the request included a `fleet` configuration.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fleet: Option<crate::fleet::FleetAssignment>,
-    /// Current execution phase from the loop driver (e.g., "startup",
+    /// Current execution phase from the loop driver (e.g., "manager",
     /// "implementation", "review", "completed").
     ///
     /// Read from `.ah/loop-state/loop-state.json` in the task's workspace.
@@ -2748,7 +2748,7 @@ pub struct LongHorizonTaskResponse {
     pub updated_at: String,
     /// Links to related resources
     pub links: TaskResourceLinks,
-    /// Current execution phase from the loop driver (e.g., "startup",
+    /// Current execution phase from the loop driver (e.g., "manager",
     /// "implementation", "review", "completed").
     ///
     /// Read from the loop-state.json file in the task's dump directory.

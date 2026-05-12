@@ -44,7 +44,6 @@
 /** Session role in the orchestration loop. */
 export type SessionRole =
   | 'manager'
-  | 'startup'
   | 'implementation'
   | 'coordinator'
   | 'reviewer'
@@ -163,7 +162,6 @@ export const MAX_SESSION_NAME_LENGTH = 40;
 /** Display order and labels for role groups. */
 const ROLE_GROUP_ORDER: Array<{ role: SessionRole | 'unknown'; label: string }> = [
   { role: 'manager', label: 'Manager' },
-  { role: 'startup', label: 'Startup' },
   { role: 'implementation', label: 'Implementation' },
   { role: 'coordinator', label: 'Coordination' },
   { role: 'reviewer', label: 'Reviews' },

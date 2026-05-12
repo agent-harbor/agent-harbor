@@ -2415,26 +2415,19 @@ OPTIONS
   --prompt <TEXT>               Prompt text to pass to the agent (required with --non-interactive)
   --from-snapshot <SNAPSHOT_ID> Snapshot to restore before starting
   --output-format <text|basic-text|json|stream-json>
-                                 Output format and TUI style (default: text)
-                                 text: Full animated TUI with live updates, progress bars, etc.
-                                 basic-text: Line-by-line stdout appending without cursor
-                                        movement or animations. Suitable for scripting.
-                                 json: Single JSON object emitted at completion
-                                 stream-json: Newline-delimited JSON events streamed in real-time
-                                 Note: Specifying the global --json flag implies
-                                       --output-format=json.
-  --non-interactive             Agent executes a single turn and exits.
-                                 In ACP mode, Agent Harbor exits when the agent turn ends.
-                                 Equivalent to `codex exec`, `claude -p`, `cursor-agent -p`, etc.
-                                 The global --non-interactive flag also enables this.
-  --agent-ui-style <native|ah>  Agent UI style (default: native)
-                                 native: Use agent's native TUI and output schema
-                                 ah: Use Agent Harbor's unified TUI and schema.
-                                     Aliases for "ah": "agent-harbor", "agent harbor" (case insensitive)
-                                     When combined with agents that support ACP, this
-                                     enables the Agent Activity TUI with structured
-                                     display of thoughts, tool calls, and file edits.
-  --strict-output-spec          Fail if agent doesn't support requested output config
+                                 Output format and TUI style (default: text).
+                                 See [Output-Modes.md](Output-Modes.md) for the full
+                                 definition of each value. Specifying the global --json
+                                 flag implies --output-format=json.
+  --non-interactive             Agent executes a single turn and exits (default: false).
+                                 See [Output-Modes.md](Output-Modes.md). Equivalent to
+                                 `codex exec`, `claude -p`, `cursor-agent -p`, etc. The
+                                 global --non-interactive flag also enables this.
+  --agent-ui-style <native|ah>  Output schema (default: native). See [Output-Modes.md](Output-Modes.md).
+                                 Aliases for "ah": "agent-harbor", "agent harbor"
+                                 (case insensitive).
+  --strict-output-spec          Fail if the agent does not natively support the
+                                 requested output config (default: warn + fall back).
   --llm-api <URI>               Custom LLM API URI for agent backend
   --llm-api-key <KEY>           API key for custom LLM API
   --llm-api-proxy-url <URL>     LLM API proxy URL

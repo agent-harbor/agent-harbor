@@ -35,7 +35,6 @@ export interface SessionGraphProps {
 
 const ROLE_COLORS: Record<string, string> = {
   manager: '#c084fc',
-  startup: '#60a5fa',
   implementation: '#22d3ee',
   coordinator: '#fb923c',
   reviewer: '#4ade80',
@@ -47,7 +46,6 @@ const ROLE_COLORS: Record<string, string> = {
 
 const ROLE_ABBR: Record<string, string> = {
   manager: 'MGR',
-  startup: 'START',
   implementation: 'IMPL',
   coordinator: 'COORD',
   reviewer: 'REV',

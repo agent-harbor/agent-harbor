@@ -15,10 +15,10 @@
 
 ### Architecture Overview
 
-- **API Server (stateless)**: Exposes REST + SSE/WebSocket endpoints to localhost only by default. Optionally persists state in a database. Also known as the server (same code path as `ah server`).
+- **API Server**: Exposes REST + SSE/WebSocket endpoints to localhost only by default. Optionally persists state in a database. Also known as the server (same code path as `ah server`).
 - **WebUI Integration**: When launched via `ah webui`, the SSR server acts as a proxy for all `/api/v1/*` requests, forwarding them to the server. This enables the SSR server to implement user access policies and security controls. The daemon runs either as an in-process component (local mode) or as a subprocess/sidecar.
 - **Executors**: One or many worker processes/hosts that provision workspaces and run agents.
-- **Workspace provisioning**: Uses ZFS/Btrfs snapshots when available; falls back to OverlayFS or copy; can orchestrate devcontainers.
+- **Workspace provisioning**: Uses AgentFS branches when available; can orchestrate devcontainers.
 - **Transport**: JSON over HTTPS; events over SSE (preferred) and WebSocket (optional).
 - **Identity & Access**: API Keys, OIDC/JWT, optional mTLS; project‑scoped RBAC.
 - **Observability**: Structured logs, metrics, traces; per‑session logs streaming.
@@ -33,7 +33,7 @@
 
 ### Lifecycle States
 
-`queued → provisioning → running → pausing → paused → resuming → stopping → stopped → completed | failed | cancelled`
+`queued → provisioning → running → pausing → paused → resuming → running → stopping → stopped → completed | failed | cancelled`
 
 ### Security and Tenancy
 
@@ -179,22 +179,26 @@ Request (multi-modal prompt, ACP-compatible):
 }
 ```
 
+TODO: There is tautology in the above request. The executor host can be specified in two ways. I suggest dropping the `executorHostId` from `workspace` and handling the preference for a single executor by specifying a one computer fleet with `requiredHosts` pointing to the desired executor.
+
+**Workspace vs Repository.** Agent Harbor distinguishes between a **workspace** and a **repository**:
+
+- A **repository** is a single VCS root (a Git repo, identified by `url` + `branch` + optional `commit`). The `repo` field on this request describes the repository the agent will operate on.
+- A **workspace** is the broadest local scope — a directory that contains one or more repository roots as children. Workspaces own the resources tasks consume: the Agent Memory, the Manager Agent instance, and the set of running tasks themselves. See [Workspaces.md](../Workspaces.md) for the full definition, the workspace auto-detection algorithm, and server registration semantics.
+- Single-repository workspaces (the common case) are implicit: the repo root is its own workspace. The `repo` field in this request body is sufficient. Multi-repository workspaces are auto-detected on the executor side per [Workspaces.md §Auto-Detection Algorithm](../Workspaces.md#auto-detection-algorithm); future revisions of this request will allow callers to declare the workspace explicitly when they want to override detection.
+- Within a workspace, the **semantic index** is maintained per-repository (a workspace-level search fans out across constituent repo indexes). Memory files and Manager Agent state are workspace-scoped.
+
+The `workspace` field on this request configures workspace-level _execution preferences_ (snapshot backend, host pinning) rather than identifying the workspace itself — the workspace identity comes from the repo URL + the executor's local directory layout.
+
 Notes:
 
 - `prompt` mirrors ACP `session/prompt` content blocks: `text`, `image` (by URI or base64), `audio`, and `resource` are allowed. A legacy string `prompt` is still accepted for backward compatibility and is treated as a single `{ "type": "text" }` block.
 
-- `output` is a required field that configures agent output behavior:
-  - `format`: Controls output serialization format and TUI style
-    - `"text"` (default): Full animated TUI with live updates, progress bars, etc.
-    - `"basic-text"`: Simple line-by-line text output without cursor movement or animations
-    - `"json"`: Single JSON object emitted at completion
-    - `"stream-json"`: Newline-delimited JSON events streamed in real-time
-  - `flavor`: Controls output schema
-    - `"native"` (default): Use the agent's native output format/schema
-    - `"ah"`: Normalize output to Agent Harbor's unified schema
-  - `nonInteractive`: Controls whether the agent exits after the first turn
-    - `false` (default): Agent remains running for follow-up prompts
-    - `true`: Agent Harbor exits when the agent turn ends (equivalent to `--print` mode in claude-code, `exec` in codex, etc.)
+- `output` is a required field that configures agent output behaviour. See [Output-Modes.md](../Output-Modes.md) for the full definition of each option; this request accepts the following JSON fields:
+  - `format`: one of `"text"`, `"basic-text"`, `"json"`, `"stream-json"` (default: `"text"`).
+  - `flavor`: one of `"native"`, `"ah"` (default: `"native"`).
+  - `nonInteractive`: boolean (default: `false`).
+  - `strict`: boolean (optional, default: `false`). When `true`, the server returns `400 Bad Request` if the requested combination cannot be honoured natively by the selected agent (rather than silently falling back to the closest supported combination).
 
 - `agents` (required): Array of agent configurations for task execution. Each agent entry includes:
   - `agent`: Agent software specification
@@ -303,6 +307,8 @@ Notes:
     - `cpu-max`: CPU quota/period (e.g., `"80000 100000"` = 80% of one core)
     - `io-max`: I/O throttle settings
 
+TODO: here, and inside the CLI interfaces, the default should allow containers, VMs and debugging. The default memory limits should depend on the target system's memory size (e.g. 80%)
+
 - `fleet` is an optional field that configures multi-OS fleet execution (see [Multi-OS Testing](../Multi-OS-Testing.md)):
   - `mode`: Fleet execution mode
     - `"single"` (default): Execute on a single executor
@@ -331,7 +337,8 @@ Notes:
 
   - `engine`: Execution mode
     - `"native"` (default for REST API): Execute directly — the server creates sessions and spawns agents immediately.
-    - `"agent-harbor"`: Launch the TypeScript Loop Driver for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: startup agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty.
+    - `"agent-harbor"` (alias `"ah"`): Launch the TypeScript Loop Driver for orchestrated multi-phase execution. The loop driver manages the full session lifecycle: manager agent → strategy selection → implementation → review → supervisor approval. Sessions are created by the loop driver via the REST API, so `session_ids` in the response will be empty.
+    - `"manager-harness"` (alias `"mh"`, experimental): Orchestrated execution via the Manager Harness — an LLM-driven coordinator that uses the REST API to spawn and supervise sessions. Coexists with `"agent-harbor"` as an alternative loop strategy; see [Long-Horizon Task Execution §Manager Agent Execution Modes](../Long-Horizon-Task-Execution.md#manager-agent-execution-modes) for the relationship between the two engines.
   - `nodejsInterpreter` (optional): Node.js interpreter for the loop driver
     - `"auto"` (default): Try Electron first, fall back to system `node`
     - `"electron"`: Use bundled Electron binary
@@ -439,11 +446,10 @@ The server implements a sophisticated task execution workflow designed for perfo
    - Configuration parameters are forwarded: `--config <server_config>` is added to both the record and start commands
    - Process output is captured by the recorder and stored in the database
 
-5. **Snapshot Cache Strategy**:
-   - Cache is global across all repositories managed by the server
-   - Each repository can have an optional lower quota than the global limit
-   - LRU eviction ensures the cache stays within disk capacity limits
-   - Snapshots are keyed by repository URL and commit hash
+5. **Starting Points and Snapshot Cache**:
+   - Workspace baselines (clean clone, clean build, dirty capture) are managed as **starting points** with a dedicated lifecycle, storage backend, and cost-based selection policy. See [Session-Starting-Points.md](../Session-Starting-Points.md) for the full design, including the three starting-point types, environment models (ephemeral vs long-lived), and the cost model used to pick among cached baselines.
+   - The REST surface for managing starting points lives at `/api/v1/starting-points/*` (see [Starting Points](#starting-points)). On task creation the server resolves an appropriate starting point — either a pre-existing one matching the requested repo + commit + build flavour, or a fresh one created on demand — and provisions the task workspace from it.
+   - The cache is global across all repositories managed by the server with per-repository quotas; LRU eviction keeps the cache within configured disk limits. Snapshots are keyed by `(repoUrl, baseCommit, kind)` where `kind` is one of `clean-clone`, `clean-build`, or `dirty` (per [Session-Starting-Points §Starting Point Types](../Session-Starting-Points.md#starting-point-types)).
 
 #### Get Task
 
@@ -478,7 +484,7 @@ Response `200 OK`:
 
 Optional fields (present only when available):
 
-- `phase`: Current execution phase from the loop driver's `loop-state.json` file. Values: `startup`, `implementation`, `coordination`, `review`, `supervision`, `planning`, `completed`, `failed`, `paused`. Absent for one-off tasks or before the loop driver starts.
+- `phase`: Current execution phase from the loop driver's `loop-state.json` file. Values: `manager`, `implementation`, `coordination`, `review`, `supervision`, `planning`, `completed`, `failed`, `paused`. Absent for one-off tasks or before the loop driver starts. (The `manager` phase covers what older drafts called the "startup" phase — i.e., the Manager Agent bootstrapping the task; see [Manager-Agent.md](../Manager-Agent.md) for the role definition.)
 - `executive_summary`: Human-readable summary of task progress from the loop driver. Absent when not written by the loop driver.
 - `elapsed_ms`: Milliseconds elapsed since `created_at`. Server-computed.
 
@@ -525,7 +531,7 @@ Response `200 OK`:
 
 Field semantics:
 
-- `role`: one of `manager`, `startup`, `implementation`, `coordinator`, `reviewer`, `supervisor`, `research`, `planning`, or `null` for sessions whose role is not assigned by the loop driver.
+- `role`: one of `manager`, `implementation`, `coordinator`, `reviewer`, `supervisor`, `research`, `planning`, or `null` for sessions whose role is not assigned by the loop driver. (Older drafts also listed `startup` as a distinct role; it has been collapsed into `manager` per [Manager-Agent.md §Relationship to the Start-Up Agent](../Manager-Agent.md#relationship-to-the-start-up-agent).)
 - `iteration`: loop iteration number this session belongs to (1-based). `null` for sessions created outside the iteration loop.
 - `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`.
 - `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
@@ -651,6 +657,8 @@ Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for 
 > ```json
 > { "id": "01HVZ6K9T1...", "status": "paused", "message": null }
 > ```
+
+TODO: This should be implemented. Pausing/Stopping a task is equivalent to pausing/stopping all sessions associated with this task
 
 #### Send Prompt to Existing Session
 
@@ -920,6 +928,7 @@ Lets a leader agent stream Agent Harbor Recording (AHR) frames to the server in 
   }
   ```
 
+  TODO: I would prefer a more efficient binary encoding for the uploaded ARH data
   - `frames`: a concatenation of length-prefixed AHR record frames in M10 format. Each frame is `u32 little-endian length || record bytes`. The server validates the length prefixes and rejects malformed buffers.
   - `lastEventSeq`: the highest event sequence number contained in this batch. Echoed back in the response so the leader can resume from the right point after disconnects.
 
@@ -1014,6 +1023,8 @@ The markdown output includes:
 - File edit sections (`## File Edit: {path}`) with line counts
 - Plan sections with entry status
 - Error sections
+
+TODO: We can easily add HTML as well and then we can support other formats like PDF by rendering the HTML
 
 #### Feedback
 
@@ -1980,525 +1991,26 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   - `recursive`: Include subdirectories (default: false)
   - `modified_only`: Show only files modified during session (default: false)
 
-#### Chat and Context Management
+TODO: I don't think tasks and sessions can have associated diffs. A task can have multiple active AgentFS branches, so it's not clear the diff from which branch should be displayed. sessions typically exist within a branch, so it's relatively pointless to show only their diff. The diff API can be built around branches and snapshots. Since sessions have starting and ending snapshots, it would be then trivial to calculate the diff of a session if necessary. Branches typically have diffs against their base (technically a branch diff is still a diff between snapshots).
 
-> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for any endpoint in this section. The Task Details page currently sends follow-up messages via `POST /api/v1/sessions/{id}/prompt` (see [Send Prompt to Existing Session](#send-prompt-to-existing-session)) and reads conversation history from the SSE event stream (`GET /api/v1/sessions/{id}/events`). The chat/threads/attachments/suggestions surface described below is a future design target. Context-window usage today is surfaced through the SSE `turn_complete` events and aggregated client-side by the WebUI footer.
+#### Chat Sessions
 
-Endpoints for interactive chat interface with agents:
+Agent Harbor does **not** expose a dedicated chat API. "Online chat" sessions — for example, a transcribed conversation driven from the WebUI against a hosted model — are modelled as ordinary [Sessions](#create-task--session): they have a session id, accept follow-up prompts, emit events to the SSE stream, and can be forked along the same DAG that coding tasks use. The only difference is presentation: a chat UI lays out events as a vertical message stream rather than as an activity timeline. The shared session model gives chat the same branching, recording, and replay machinery as coding tasks for free.
 
-- `GET /api/v1/sessions/{id}/chat` → Get chat history for the session.
+The following table maps "chat operations" onto the existing session endpoints:
 
-  Response `200 OK`:
+| Chat operation                      | Use the session endpoint                                                                                        |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Start a new chat                    | `POST /api/v1/tasks` (or `POST /api/v1/sessions`) with the desired agent and prompt                             |
+| Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                         |
+| Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
+| Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
+| Branch the conversation             | Session forking (planned — see [Session Timeline and Time-Travel](#session-timeline-and-time-travel))           |
+| Attach files / images to a message  | `prompt` content blocks (`{ "type": "image", … }`, `{ "type": "resource", … }`); no separate attachments API    |
+| Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
+| Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
 
-  ```json
-  {
-    "messages": [
-      {
-        "id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-        "role": "user",
-        "content": "Please fix the authentication logic in src/auth.ts",
-        "timestamp": "2025-01-01T12:00:00Z",
-        "attachments": []
-      },
-      {
-        "id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
-        "role": "assistant",
-        "content": "I'll analyze the authentication code and fix the issues I find.",
-        "timestamp": "2025-01-01T12:00:05Z",
-        "attachments": [],
-        "tool_calls": [
-          {
-            "id": "call_01HVZ6K9T1N8S6M3V3Q3F0X5B9",
-            "type": "function",
-            "function": {
-              "name": "read_file",
-              "arguments": {
-                "target_file": "src/auth.ts"
-              }
-            }
-          }
-        ]
-      }
-    ],
-    "total": 2
-  }
-  ```
-
-  Query parameters:
-  - `limit`: Maximum messages to return (default: 50, max: 200)
-  - `before`: Return messages before this message ID
-  - `after`: Return messages after this message ID
-
-- `POST /api/v1/sessions/{id}/chat/messages` → Send a message to the agent.
-
-  Request:
-
-  ```json
-  {
-    "content": "Please review and fix the authentication logic",
-    "attachments": [
-      {
-        "type": "file",
-        "file_path": "src/auth.ts",
-        "content": "function authenticate(user) { ... }"
-      }
-    ],
-    "context_files": ["src/auth.ts", "tests/auth.test.ts"],
-    "tools_enabled": ["read_file", "search_codebase", "run_terminal_cmd"],
-    "model_override": "claude-3-5-sonnet-20241022"
-  }
-  ```
-
-  Response `201 Created`:
-
-  ```json
-  {
-    "id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-    "role": "user",
-    "content": "Please review and fix the authentication logic",
-    "timestamp": "2025-01-01T12:00:00Z",
-    "attachments": [...],
-    "context_files": ["src/auth.ts", "tests/auth.test.ts"],
-    "tools_enabled": ["read_file", "search_codebase", "run_terminal_cmd"],
-    "model_override": "claude-3-5-sonnet-20241022"
-  }
-  ```
-
-- `GET /api/v1/sessions/{id}/context` → Get current context window usage and configuration.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "context_window": {
-      "total_tokens": 8192,
-      "used_tokens": 3456,
-      "remaining_tokens": 4736,
-      "percentage_used": 42.2,
-      "input_tokens": 2048,
-      "output_tokens": 1408
-    },
-    "context_files": [
-      {
-        "path": "src/auth.ts",
-        "tokens": 512,
-        "last_modified": "2025-01-01T12:05:00Z"
-      },
-      {
-        "path": "tests/auth.test.ts",
-        "tokens": 256,
-        "last_modified": "2025-01-01T12:10:00Z"
-      }
-    ],
-    "enabled_tools": ["read_file", "search_codebase", "run_terminal_cmd"],
-    "active_model": {
-      "type": "claude-3-5-sonnet-20241022",
-      "context_window": 8192,
-      "input_pricing": 0.003,
-      "output_pricing": 0.015
-    }
-  }
-  ```
-
-- `PUT /api/v1/sessions/{id}/context` → Update context configuration.
-
-  Request:
-
-  ```json
-  {
-    "add_files": ["src/utils.ts"],
-    "remove_files": ["tests/old.test.ts"],
-    "enable_tools": ["grep_search"],
-    "disable_tools": ["run_terminal_cmd"],
-    "model_override": "gpt-4"
-  }
-  ```
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "context_window": { ... },
-    "context_files": [ ... ],
-    "enabled_tools": [ ... ],
-    "active_model": { ... }
-  }
-  ```
-
-- `GET /api/v1/sessions/{id}/models` → Get available models and their capabilities.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "models": [
-      {
-        "id": "claude-3-5-sonnet-20241022",
-        "name": "Claude 3.5 Sonnet",
-        "provider": "anthropic",
-        "context_window": 8192,
-        "input_pricing": 0.003,
-        "output_pricing": 0.015,
-        "capabilities": ["function_calling", "vision", "code_execution"],
-        "status": "available"
-      },
-      {
-        "id": "gpt-4",
-        "name": "GPT-4",
-        "provider": "openai",
-        "context_window": 8192,
-        "input_pricing": 0.03,
-        "output_pricing": 0.06,
-        "capabilities": ["function_calling", "vision"],
-        "status": "available"
-      }
-    ]
-  }
-  ```
-
-- `POST /api/v1/sessions/{id}/chat/messages/{messageId}/retry` → Retry a failed message or regenerate response.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
-    "role": "assistant",
-    "content": "Let me try a different approach to fix the authentication logic.",
-    "timestamp": "2025-01-01T12:01:00Z",
-    "attachments": [],
-    "tool_calls": [...]
-  }
-  ```
-
-- `DELETE /api/v1/sessions/{id}/chat/messages/{messageId}` → Delete a message from chat history.
-
-  Response `204 No Content`
-
-#### Advanced Chat Features
-
-> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for the workspace-search-files, paginated chat browsing, message-edit, or thread-branching endpoints below. These remain as a design target alongside the [Chat and Context Management](#chat-and-context-management) section.
-
-Additional endpoints for sophisticated chat interface functionality:
-
-- `GET /api/v1/sessions/{id}/workspace/search/files?q={query}&type={type}&limit={limit}` → Search and autocomplete file paths in workspace.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "query": "src/auth",
-    "files": [
-      {
-        "path": "src/auth.ts",
-        "type": "file",
-        "size_bytes": 2048,
-        "last_modified": "2025-01-01T12:05:00Z",
-        "is_modified": true,
-        "preview": "function authenticate(user) {\n  if (!user) {\n    throw new Error('User required');\n  }\n  // ...",
-        "relevance_score": 0.95
-      },
-      {
-        "path": "src/auth-utils.ts",
-        "type": "file",
-        "size_bytes": 1024,
-        "last_modified": "2025-01-01T12:00:00Z",
-        "is_modified": false,
-        "preview": "export function validateToken(token) {\n  return token && token.length > 0;\n}",
-        "relevance_score": 0.87
-      }
-    ],
-    "directories": [
-      {
-        "path": "src/auth/",
-        "type": "directory",
-        "file_count": 3,
-        "last_modified": "2025-01-01T12:05:00Z"
-      }
-    ],
-    "total": 5
-  }
-  ```
-
-  Query parameters:
-  - `q`: Search query (supports fuzzy matching, partial paths)
-  - `type`: Filter by type (`file`, `directory`, `both`) (default: both)
-  - `limit`: Maximum results (default: 20, max: 100)
-  - `include_preview`: Include file content preview (default: true for files under 10KB)
-  - `modified_only`: Show only files modified during session (default: false)
-
-- `GET /api/v1/sessions/{id}/files/{filePath}/preview` → Get file content preview for attachment consideration.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "path": "src/auth.ts",
-    "content_preview": "function authenticate(user) {\n  if (!user) {\n    throw new Error('User required');\n  }\n\n  if (!user.isActive) {\n    throw new Error('User not active');\n  }\n\n  return true;\n}",
-    "language": "typescript",
-    "size_bytes": 2048,
-    "lines": 15,
-    "estimated_tokens": 128,
-    "is_binary": false,
-    "encoding": "utf-8"
-  }
-  ```
-
-  Query parameters:
-  - `max_lines`: Maximum lines to preview (default: 20, max: 50)
-  - `max_bytes`: Maximum bytes to preview (default: 5000, max: 10000)
-
-- `POST /api/v1/sessions/{id}/chat/messages/{messageId}/attachments` → Add file attachments to an existing message.
-
-  Request:
-
-  ```json
-  {
-    "attachments": [
-      {
-        "type": "file",
-        "file_path": "src/auth.ts",
-        "include_full_content": true,
-        "preview_lines": 20
-      },
-      {
-        "type": "image",
-        "data_url": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAA...",
-        "filename": "screenshot.png"
-      }
-    ]
-  }
-  ```
-
-  Response `201 Created`:
-
-  ```json
-  {
-    "id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-    "attachments": [
-      {
-        "id": "att-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
-        "type": "file",
-        "file_path": "src/auth.ts",
-        "content": "function authenticate(user) { ... }",
-        "size_bytes": 2048,
-        "token_count": 128
-      }
-    ]
-  }
-  ```
-
-- `GET /api/v1/sessions/{id}/chat/messages/{messageId}/attachments/{attachmentId}` → Get specific attachment content.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "id": "att-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
-    "type": "file",
-    "file_path": "src/auth.ts",
-    "content": "function authenticate(user) {\n  if (!user) {\n    throw new Error('User required');\n  }\n  // ... full file content",
-    "size_bytes": 2048,
-    "token_count": 128,
-    "created_at": "2025-01-01T12:00:00Z"
-  }
-  ```
-
-- `DELETE /api/v1/sessions/{id}/chat/messages/{messageId}/attachments/{attachmentId}` → Remove attachment from message.
-
-  Response `204 No Content`
-
-- `PUT /api/v1/sessions/{id}/chat/messages/{messageId}` → Edit an existing message.
-
-  Request:
-
-  ```json
-  {
-    "content": "Updated message content",
-    "attachments": [
-      {
-        "id": "att-01HVZ6K9T1N8S6M3V3Q3F0X5B8",
-        "include_full_content": false,
-        "preview_lines": 10
-      }
-    ]
-  }
-  ```
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-    "content": "Updated message content",
-    "edited_at": "2025-01-01T12:05:00Z",
-    "attachments": [...]
-  }
-  ```
-
-- `GET /api/v1/sessions/{id}/chat/threads` → Get conversation threads for branching discussions.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "threads": [
-      {
-        "id": "thread-01HVZ6K9T1N8S6M3V3Q3F0X5B7",
-        "title": "Authentication fixes",
-        "message_count": 5,
-        "last_activity": "2025-01-01T12:10:00Z",
-        "participants": ["user", "assistant"],
-        "status": "active"
-      }
-    ],
-    "total": 1
-  }
-  ```
-
-- `POST /api/v1/sessions/{id}/chat/threads` → Create a new conversation thread.
-
-  Request:
-
-  ```json
-  {
-    "title": "Database optimization",
-    "initial_message": {
-      "content": "Let's discuss optimizing the database queries",
-      "context_files": ["src/database.ts"]
-    }
-  }
-  ```
-
-  Response `201 Created`:
-
-  ```json
-  {
-    "id": "thread-01HVZ6K9T1N8S6M3V3Q3F0X5B9",
-    "title": "Database optimization",
-    "created_at": "2025-01-01T12:15:00Z",
-    "initial_message_id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B10"
-  }
-  ```
-
-- `GET /api/v1/sessions/{id}/chat/suggestions` → Get contextual suggestions for chat input.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "context_suggestions": [
-      {
-        "type": "file",
-        "title": "Fix authentication logic",
-        "description": "src/auth.ts has validation issues",
-        "file_path": "src/auth.ts",
-        "relevance": "high"
-      },
-      {
-        "type": "action",
-        "title": "Run tests",
-        "description": "Execute the test suite to verify changes",
-        "command": "npm test",
-        "relevance": "medium"
-      }
-    ],
-    "quick_actions": [
-      {
-        "id": "run_tests",
-        "label": "Run Tests",
-        "icon": "play",
-        "action": "run_terminal_cmd",
-        "params": { "command": "npm test" }
-      },
-      {
-        "id": "format_code",
-        "label": "Format Code",
-        "icon": "format",
-        "action": "run_terminal_cmd",
-        "params": { "command": "prettier --write ." }
-      }
-    ]
-  }
-  ```
-
-- `POST /api/v1/sessions/{id}/chat/stream` → Stream chat response in real-time (alternative to polling).
-
-  Headers:
-
-  ```
-  Content-Type: application/json
-  Accept: text/event-stream
-  ```
-
-  Request:
-
-  ```json
-  {
-    "content": "Please analyze this code",
-    "attachments": [...],
-    "context_files": ["src/auth.ts"],
-    "stream": true
-  }
-  ```
-
-  SSE Response:
-
-  ```
-  event: message_start
-  data: {"id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B7", "timestamp": "2025-01-01T12:00:00Z"}
-
-  event: content_delta
-  data: {"delta": "I'll analyze the authentication code"}
-
-  event: content_delta
-  data: {"delta": " and fix the issues I find."}
-
-  event: tool_call
-  data: {"tool_name": "read_file", "tool_args": {"target_file": "src/auth.ts"}}
-
-  event: message_complete
-  data: {"id": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B7", "final_content": "I'll analyze..."}
-  ```
-
-- `GET /api/v1/sessions/{id}/files/search` → Advanced file search for context inclusion.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "results": [
-      {
-        "path": "src/auth.ts",
-        "matches": [
-          {
-            "line": 5,
-            "content": "function authenticate(user) {",
-            "line_number": 5,
-            "match_type": "function_definition"
-          }
-        ],
-        "score": 0.95,
-        "language": "typescript"
-      }
-    ],
-    "facets": {
-      "languages": { "typescript": 15, "javascript": 8, "json": 3 },
-      "file_types": { ".ts": 15, ".js": 8, ".json": 3 },
-      "directories": { "src": 20, "tests": 6 }
-    },
-    "total": 26
-  }
-  ```
-
-  Query parameters:
-  - `q`: Search query (supports regex, fuzzy matching)
-  - `path`: Restrict search to specific paths
-  - `type`: File type filter (e.g., `ts`, `js`, `json`)
-  - `include_pattern`: Glob pattern for file inclusion
-  - `exclude_pattern`: Glob pattern for file exclusion
-  - `case_sensitive`: Case sensitive search (default: false)
-  - `limit`: Maximum results (default: 50, max: 200)
+Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface with its own messages, threads, attachments, suggestions, and per-session model catalogue endpoints; that surface has been retired in favour of consolidation on the session model above. The Manager-Followup popup in the WebUI is the canonical example of this consolidation: it submits via `appendContextFile` and surfaces results through the same SSE stream the rest of the Task Details page consumes.
 
 #### Session Timeline and Time-Travel
 

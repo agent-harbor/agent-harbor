@@ -367,7 +367,7 @@ export interface CreateTaskResponse {
     logs: string;
   };
   /**
-   * Current execution phase from the loop driver (e.g., "startup",
+   * Current execution phase from the loop driver (e.g., "manager",
    * "implementation", "review", "completed").
    * Undefined for one-off tasks or when the loop driver hasn't started.
    */
@@ -425,7 +425,7 @@ export interface TaskResponse {
     events: string;
   };
   /**
-   * Current execution phase from the loop driver (e.g., "startup",
+   * Current execution phase from the loop driver (e.g., "manager",
    * "implementation", "review", "completed").
    * Undefined for one-off tasks or when the loop driver hasn't started.
    */
