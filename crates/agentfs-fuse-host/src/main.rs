@@ -105,6 +105,28 @@ fn main() -> Result<()> {
         config.cache.writeback_cache = true;
     }
 
+    // Diagnostic env-var overrides for the kernel cache TTLs.  These let
+    // us A/B-test whether the residual `E0463` flakiness on the cargo
+    // bench is purely a cache-staleness timing issue (set both to 0 to
+    // disable kernel caching entirely; the bench will be slower but if
+    // it then passes, the principled fix is more reliable invalidation
+    // not a TTL change).  Not documented as a stable API.
+    if let Ok(v) = std::env::var("AGENTFS_FUSE_ATTR_TTL_MS") {
+        if let Ok(n) = v.parse::<u32>() {
+            config.cache.attr_ttl_ms = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AGENTFS_FUSE_ENTRY_TTL_MS") {
+        if let Ok(n) = v.parse::<u32>() {
+            config.cache.entry_ttl_ms = n;
+        }
+    }
+    if let Ok(v) = std::env::var("AGENTFS_FUSE_NEGATIVE_TTL_MS") {
+        if let Ok(n) = v.parse::<u32>() {
+            config.cache.negative_ttl_ms = n;
+        }
+    }
+
     // Apply overlay materialization mode from CLI
     config.overlay.materialization = args.overlay_materialization;
     info!(
