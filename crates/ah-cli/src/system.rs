@@ -110,6 +110,26 @@ pub enum SystemCommands {
         #[arg(long, default_value_t = 4096)]
         block_size: u64,
     },
+    /// Check whether this host can run AgentFS-FUSE in passthrough mode.
+    ///
+    /// FUSE passthrough lets the kernel route `read(2)`/`write(2)` for a
+    /// FUSE-served file descriptor directly to a backing file, bypassing
+    /// the userspace FUSE daemon for the hot I/O path.  It's the
+    /// canonical fix for the cross-process read-after-write race that
+    /// has shown up as flaky `E0463: can't find crate` on the AgentFS
+    /// bench.
+    ///
+    /// Prerequisites (Linux):
+    /// - kernel ≥ 6.9 (FUSE passthrough first shipped in 6.9)
+    /// - `CONFIG_FUSE_PASSTHROUGH=y` (or `=m`) in the running kernel
+    /// - `/dev/fuse` accessible to the FUSE daemon
+    /// - The FUSE daemon process holds `CAP_SYS_ADMIN` on its `/dev/fuse`
+    ///   fd (the agent-harbor daemon already runs as root via
+    ///   `sudo systemd-run`, so this is automatic).
+    ///
+    /// Exit code 0 = all prerequisites satisfied; non-zero = something
+    /// to fix.  Each failed check prints an actionable next step.
+    CheckFusePassthrough,
 }
 
 impl SystemCommands {
@@ -136,7 +156,211 @@ impl SystemCommands {
                 capacity_mb,
                 block_size,
             } => configure_fskit_backstore(mount_point, capacity_mb, block_size).await,
+            SystemCommands::CheckFusePassthrough => check_fuse_passthrough().await,
         }
+    }
+}
+
+/// Result of one prerequisite check.  `ok` is true when the check passed
+/// (the prerequisite is satisfied); `detail` is a short, actionable
+/// description shown to the user regardless of outcome.
+struct CheckResult {
+    label: &'static str,
+    ok: bool,
+    detail: String,
+}
+
+#[cfg(target_os = "linux")]
+async fn check_fuse_passthrough() -> Result<()> {
+    // CAP_SYS_ADMIN is informational only: we can't run a CAP_SYS_ADMIN
+    // op here from the CLI; instead we report whether the calling
+    // process *appears* privileged.  The real check is the daemon's
+    // own ability to negotiate `FUSE_PASSTHROUGH` at session init,
+    // which the daemon log will report.
+    let checks: Vec<CheckResult> = vec![
+        check_kernel_version(),
+        check_kernel_config(),
+        check_dev_fuse(),
+        check_cap_sys_admin_hint(),
+    ];
+
+    let mut all_ok = true;
+    for c in &checks {
+        let mark = if c.ok { "✓" } else { "✗" };
+        println!("{mark} {}: {}", c.label, c.detail);
+        all_ok &= c.ok;
+    }
+
+    if all_ok {
+        println!();
+        println!("All prerequisites satisfied.  Enable passthrough in the FUSE host with:");
+        println!("    AGENTFS_FUSE_PASSTHROUGH=1 just clean-restart-ah-fs-snapshots-daemon");
+        println!(
+            "Then verify negotiation in the daemon log: look for `Passthrough capability negotiated with kernel`."
+        );
+        Ok(())
+    } else {
+        println!();
+        eprintln!(
+            "One or more prerequisites failed; FUSE passthrough is not available on this host."
+        );
+        eprintln!("See the per-check `detail` line above for next steps.");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn check_fuse_passthrough() -> Result<()> {
+    println!("FUSE passthrough is a Linux-only kernel feature (≥ 6.9).");
+    println!("On macOS, AgentFS uses FSKit instead; on Windows, WinFsp.");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_kernel_version() -> CheckResult {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .unwrap_or_else(|_| String::from("<unknown>"));
+    let release_trim = release.trim();
+    let parsed = release_trim
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .take(2)
+        .filter_map(|s| s.parse::<u32>().ok())
+        .collect::<Vec<_>>();
+    let ok = parsed.len() == 2 && (parsed[0] > 6 || (parsed[0] == 6 && parsed[1] >= 9));
+    let detail = if ok {
+        format!("kernel {release_trim} (≥ 6.9)")
+    } else {
+        format!(
+            "kernel {release_trim} — FUSE passthrough requires 6.9 or newer. \
+             Upgrade your distro kernel; on NixOS, set `boot.kernelPackages = pkgs.linuxPackages_latest`."
+        )
+    };
+    CheckResult {
+        label: "kernel version",
+        ok,
+        detail,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_kernel_config() -> CheckResult {
+    use std::io::Read;
+    // Try `/proc/config.gz` first (most common), then `/boot/config-<release>`.
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let candidates: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from("/proc/config.gz"),
+        std::path::PathBuf::from(format!("/boot/config-{}", release)),
+    ];
+
+    let mut config_text = None;
+    for path in &candidates {
+        if !path.exists() {
+            continue;
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if path.extension().and_then(|s| s.to_str()) == Some("gz") {
+            let mut dec = flate2::read::GzDecoder::new(&bytes[..]);
+            let mut s = String::new();
+            if dec.read_to_string(&mut s).is_ok() {
+                config_text = Some(s);
+                break;
+            }
+        } else if let Ok(s) = std::str::from_utf8(&bytes) {
+            config_text = Some(s.to_string());
+            break;
+        }
+    }
+
+    match config_text {
+        Some(text) => {
+            let has_y = text.lines().any(|l| l == "CONFIG_FUSE_PASSTHROUGH=y");
+            let has_m = text.lines().any(|l| l == "CONFIG_FUSE_PASSTHROUGH=m");
+            if has_y || has_m {
+                CheckResult {
+                    label: "CONFIG_FUSE_PASSTHROUGH",
+                    ok: true,
+                    detail: format!("={}", if has_y { "y (built-in)" } else { "m (module)" }),
+                }
+            } else {
+                CheckResult {
+                    label: "CONFIG_FUSE_PASSTHROUGH",
+                    ok: false,
+                    detail: "not enabled in the running kernel — rebuild the kernel with \
+                             `CONFIG_FUSE_PASSTHROUGH=y` (or install a distro kernel that ships it; \
+                             mainline ≥ 6.9 enables it by default)."
+                        .to_string(),
+                }
+            }
+        }
+        None => CheckResult {
+            label: "CONFIG_FUSE_PASSTHROUGH",
+            ok: false,
+            detail: "could not read /proc/config.gz or /boot/config-<release>; \
+                     cannot determine whether passthrough is compiled in. \
+                     If the daemon's `Passthrough capability negotiated with kernel` log line \
+                     appears at startup, it's there."
+                .to_string(),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_dev_fuse() -> CheckResult {
+    let path = std::path::Path::new("/dev/fuse");
+    if !path.exists() {
+        return CheckResult {
+            label: "/dev/fuse",
+            ok: false,
+            detail: "missing — load the fuse module (`sudo modprobe fuse`) or \
+                     install your distro's `fuse3` package."
+                .to_string(),
+        };
+    }
+    // Try opening it read-write.  We close immediately; the goal is just
+    // to confirm the calling user can.
+    match std::fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(_) => CheckResult {
+            label: "/dev/fuse",
+            ok: true,
+            detail: "openable".to_string(),
+        },
+        Err(err) => CheckResult {
+            label: "/dev/fuse",
+            ok: false,
+            detail: format!(
+                "open failed: {err} — either the file's mode excludes your uid \
+                 (typical default is 0666 = world-rw; check `ls -l /dev/fuse`) or your \
+                 user lacks membership in the `fuse` group on distros that gate it."
+            ),
+        },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_cap_sys_admin_hint() -> CheckResult {
+    let euid = unsafe { libc::geteuid() };
+    let ok = euid == 0;
+    let detail = if ok {
+        "running as root (CAP_SYS_ADMIN available)".to_string()
+    } else {
+        format!(
+            "running as uid {euid} — passthrough negotiation requires CAP_SYS_ADMIN on the \
+             FUSE daemon's `/dev/fuse` fd.  The agent-harbor daemon is launched via \
+             `sudo systemd-run` in `scripts/start-ah-fs-snapshots-daemon.sh`, so it \
+             holds CAP_SYS_ADMIN regardless of who invokes the script.  This CLI check \
+             is informational only; the real verdict is in the daemon's startup log."
+        )
+    };
+    CheckResult {
+        label: "CAP_SYS_ADMIN",
+        ok: true, // informational
+        detail,
     }
 }
 

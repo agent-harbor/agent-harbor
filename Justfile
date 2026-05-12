@@ -1655,6 +1655,32 @@ build-fuse-test-binaries:
 build-fuse-host:
     ./scripts/build-fuse-host.sh
 
+# Verify this host can run AgentFS-FUSE in passthrough mode.
+#
+# Passthrough lets the kernel route read(2)/write(2) on a FUSE-served
+# file descriptor directly to a backing file, bypassing the userspace
+# FUSE daemon for hot I/O.  It's the canonical fix for the
+# cross-process read-after-write race that surfaces as flaky
+# `E0463: can't find crate` on the AgentFS bench.  Requires Linux
+# kernel >= 6.9 with `CONFIG_FUSE_PASSTHROUGH` and the daemon process
+# holding `CAP_SYS_ADMIN` on its `/dev/fuse` fd.
+#
+# Exit code 0 = good to go; non-zero = something to fix.  When all
+# prerequisites are satisfied the command also prints the env-var
+# incantation needed to flip passthrough on at the next daemon
+# restart.
+#
+# The check itself is read-only — it does not modify anything on the
+# host.  Re-running after a kernel upgrade or `modprobe fuse` is safe.
+user-fuse-setup:
+    {{ if os_family() == "windows" {
+         "echo 'FUSE passthrough is Linux-only; no setup needed on Windows.'"
+       } else {
+         "cargo build --quiet --release -p ah-cli && \
+          target/release/ah system check-fuse-passthrough"
+       }
+    }}
+
 # Run basic filesystem smoke tests against a mounted FUSE filesystem
 # Usage: just test-fuse-basic /mnt/agentfs
 # Note: Mount the filesystem first with: just mount-fuse /mnt/agentfs
