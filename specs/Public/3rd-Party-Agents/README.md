@@ -68,7 +68,11 @@ Therefore, Agent Harbor needs a consistent way to:
 - Do any agents require streaming audio in real time (e.g., voice coding assistants), and can our sandbox deliver low-latency audio channels?
 - How do we sanitize/validate media before passing it to the agent (especially for closed-source agents with security requirements)?
 
-## 6. Next Steps
+## 6. Monitoring Transport & Trust Injection Research
+
+- [Monitoring-Transport-Trust-and-Proxy-Research](Monitoring-Transport-Trust-and-Proxy-Research.md)
+
+## 7. Next Steps
 
 1. Assign owners for each research task above (ACP protocol review, per-agent audits, staging design, etc.).
 2. Track findings in this document (sections per agent/content type).
