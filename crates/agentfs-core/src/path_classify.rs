@@ -125,10 +125,23 @@ pub fn resolve_branch_path(path: &Path) -> ResolvedPath {
 
 /// Generates a unique inode number for a node within a branch.
 ///
-/// Algorithm: `(branch_id.0.rotate_left(32)) ^ path_hash`
-/// This ensures different branches get different inode ranges.
+/// Algorithm: `(branch_id.0.rotate_left(32)) ^ path_hash ^ node_id`
+///
+/// Including `node_id` is required for POSIX rename(2) semantics:
+/// when `rename(src, dst)` succeeds, the kernel's `d_move` keeps the
+/// source's inode bound to the destination's dentry.  If two different
+/// nodes ever shared the same inode (e.g. a freshly-`create`-d file at
+/// `src` after `rename(src, dst)`), the adapter's `inode -> path` map
+/// would collapse — kernel reads of `dst` (still bound to the moved
+/// inode) would race against the new `src`'s content.  That race
+/// surfaced as flaky `E0463: can't find crate` and zero-length-file
+/// reads on the AgentFS-FUSE cargo bench.
+///
+/// Mixing `path_hash` in *addition* to `node_id` keeps the original
+/// branch-cache-isolation property (different branches with the same
+/// node still get different inodes via `branch_id`).
 #[cfg(unix)]
-pub fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
+pub fn generate_inode(branch_id: BranchId, path: &Path, node_id: u64) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
     use std::os::unix::ffi::OsStrExt;
@@ -137,7 +150,7 @@ pub fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
     path.as_os_str().as_bytes().hash(&mut hasher);
     let path_hash = hasher.finish();
 
-    branch_id.0.rotate_left(32) ^ path_hash
+    branch_id.0.rotate_left(32) ^ path_hash ^ node_id
 }
 
 #[cfg(test)]

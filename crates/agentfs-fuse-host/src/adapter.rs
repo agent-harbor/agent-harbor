@@ -97,8 +97,8 @@ fn resolve_fuse_path(path: &Path) -> ResolvedPath {
     path_classify::resolve_branch_path(path)
 }
 
-fn generate_inode(branch_id: BranchId, path: &Path) -> u64 {
-    path_classify::generate_inode(branch_id, path)
+fn generate_inode(branch_id: BranchId, path: &Path, node_id: u64) -> u64 {
+    path_classify::generate_inode(branch_id, path, node_id)
 }
 
 /// Handle that lets the launcher thread install the kernel notifier after the FUSE
@@ -1926,7 +1926,10 @@ impl fuser::Filesystem for AgentFsFuse {
             // (mkdir, create, etc.) can resolve the parent path via inode_to_path().
             let branch_root_path = format!("/branches/{}", branch_id);
             let branch_root_bytes = branch_root_path.as_bytes().to_vec();
-            let ino = generate_inode(branch_id, Path::new("/"));
+            // The branch root is a synthetic directory with no rename/unlink
+            // hazard, so passing `0` as the node_id is fine — different
+            // branches still get distinct inodes via the `branch_id` term.
+            let ino = generate_inode(branch_id, Path::new("/"), 0);
             self.inodes.insert(ino, branch_root_bytes.clone());
             self.paths.insert(branch_root_bytes, ino);
             let attr = self.make_virtual_dir_attr(ino);
@@ -1970,7 +1973,12 @@ impl fuser::Filesystem for AgentFsFuse {
                 // Perform lookup within the branch
                 match self.core.getattr_in_branch(branch_id, &client_pid, branch_path) {
                     Ok(attr) => {
-                        let ino = generate_inode(branch_id, branch_path);
+                        let node_id = self
+                            .core
+                            .resolve_path_in_branch_public(branch_id, &client_pid, branch_path)
+                            .map(|(nid, _)| nid)
+                            .unwrap_or(0);
+                        let ino = generate_inode(branch_id, branch_path, node_id);
 
                         // Cache the path mapping
                         self.inodes.insert(ino, full_path.clone());
@@ -2119,9 +2127,9 @@ impl fuser::Filesystem for AgentFsFuse {
                 }
             }
             ResolvedPath::BranchRoot(branch_id) => {
-                // Return synthetic directory for branch root
-                // Use "/" as the path for the branch root
-                let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/")));
+                // Return synthetic directory for branch root.  Branch roots
+                // are synthetic — no rename hazard — so node_id=0 is fine.
+                let attr = self.make_virtual_dir_attr(generate_inode(branch_id, Path::new("/"), 0));
                 reply.attr(&self.attr_ttl, &attr);
             }
             ResolvedPath::NotFound | ResolvedPath::Root => {
@@ -2615,8 +2623,8 @@ impl fuser::Filesystem for AgentFsFuse {
             let branches = self.core.branch_list();
             for (i, branch) in branches.iter().enumerate().skip(offset as usize) {
                 let branch_name = format!("{}", branch.id);
-                // Use "/" as the path for the branch root
-                let branch_ino = generate_inode(branch.id, Path::new("/"));
+                // Branch root: synthetic, node_id=0 (see lookup/BranchRoot).
+                let branch_ino = generate_inode(branch.id, Path::new("/"), 0);
                 if reply.add(
                     branch_ino,
                     (i + 1) as i64,
@@ -2709,14 +2717,26 @@ impl fuser::Filesystem for AgentFsFuse {
                             }
                             entry_branch_path.push(&entry.name);
 
-                            // Generate inode for the entry
+                            // Generate inode for the entry, using node_id
+                            // so the inode is stable across rename and
+                            // distinct from any prior file at the same path.
                             let entry_ino = match self.core.getattr_in_branch(
                                 branch_id,
                                 &client_pid,
                                 &entry_branch_path,
                             ) {
                                 Ok(_attr) => {
-                                    let ino = generate_inode(branch_id, &entry_branch_path);
+                                    let node_id = self
+                                        .core
+                                        .resolve_path_in_branch_public(
+                                            branch_id,
+                                            &client_pid,
+                                            &entry_branch_path,
+                                        )
+                                        .map(|(nid, _)| nid)
+                                        .unwrap_or(0);
+                                    let ino =
+                                        generate_inode(branch_id, &entry_branch_path, node_id);
                                     // Cache the path mapping
                                     self.inodes.insert(ino, entry_path.clone());
                                     self.paths.insert(entry_path, ino);
@@ -2729,8 +2749,11 @@ impl fuser::Filesystem for AgentFsFuse {
                                         ?err,
                                         "readdir entry lookup failed"
                                     );
-                                    // Use a fallback inode
-                                    generate_inode(branch_id, &entry_branch_path)
+                                    // Use a fallback inode — node_id=0 here
+                                    // is only ever used when the entry is
+                                    // unresolvable, so collisions are
+                                    // tolerable.
+                                    generate_inode(branch_id, &entry_branch_path, 0)
                                 }
                             };
 
@@ -2799,14 +2822,26 @@ impl fuser::Filesystem for AgentFsFuse {
                             }
                             entry_branch_path.push(&entry.name);
 
-                            // Generate inode for the entry
+                            // Generate inode for the entry, using node_id
+                            // so the inode is stable across rename and
+                            // distinct from any prior file at the same path.
                             let entry_ino = match self.core.getattr_in_branch(
                                 branch_id,
                                 &client_pid,
                                 &entry_branch_path,
                             ) {
                                 Ok(_attr) => {
-                                    let ino = generate_inode(branch_id, &entry_branch_path);
+                                    let node_id = self
+                                        .core
+                                        .resolve_path_in_branch_public(
+                                            branch_id,
+                                            &client_pid,
+                                            &entry_branch_path,
+                                        )
+                                        .map(|(nid, _)| nid)
+                                        .unwrap_or(0);
+                                    let ino =
+                                        generate_inode(branch_id, &entry_branch_path, node_id);
                                     // Cache the path mapping
                                     self.inodes.insert(ino, entry_path.clone());
                                     self.paths.insert(entry_path, ino);
@@ -3011,7 +3046,12 @@ impl fuser::Filesystem for AgentFsFuse {
                 match getattr_result {
                     Ok(attr) => {
                         let ino = if let Some((branch_id, ref branch_path)) = branch_ctx {
-                            let ino = generate_inode(branch_id, branch_path);
+                            let node_id = self
+                                .core
+                                .resolve_path_in_branch_public(branch_id, &client_pid, branch_path)
+                                .map(|(nid, _)| nid)
+                                .unwrap_or(0);
+                            let ino = generate_inode(branch_id, branch_path, node_id);
                             self.inodes.insert(ino, full_path.clone());
                             self.paths.insert(full_path, ino);
                             ino
@@ -3119,7 +3159,12 @@ impl fuser::Filesystem for AgentFsFuse {
                     let ino = if let Some((branch_id, ref branch_path)) =
                         Self::resolve_branch_context(path)
                     {
-                        let ino = generate_inode(branch_id, branch_path);
+                        let node_id = self
+                            .core
+                            .resolve_path_in_branch_public(branch_id, &client_pid, branch_path)
+                            .map(|(nid, _)| nid)
+                            .unwrap_or(0);
+                        let ino = generate_inode(branch_id, branch_path, node_id);
                         self.inodes.insert(ino, full_path.clone());
                         self.paths.insert(full_path, ino);
                         ino
@@ -3394,7 +3439,12 @@ impl fuser::Filesystem for AgentFsFuse {
                     let ino_result = if let Some((branch_id, ref branch_path)) =
                         Self::resolve_branch_context(linkpath_obj)
                     {
-                        let ino = generate_inode(branch_id, branch_path);
+                        let node_id = self
+                            .core
+                            .resolve_path_in_branch_public(branch_id, &client_pid, branch_path)
+                            .map(|(nid, _)| nid)
+                            .unwrap_or(0);
+                        let ino = generate_inode(branch_id, branch_path, node_id);
                         self.inodes.insert(ino, linkpath.clone());
                         self.paths.insert(linkpath.clone(), ino);
                         Ok(ino)
