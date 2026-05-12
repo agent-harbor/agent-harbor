@@ -91,7 +91,7 @@ Verification standard for this plan:
 
 ** M0: Unified-E2E harness foundation for REST scenarios
    :PROPERTIES:
-   :status: complete
+   :status: completed
    :depends_on:
    :END:
 
@@ -108,14 +108,17 @@ Verification standard for this plan:
 
 *** Verification
 - test_name: e2e_complete_rest_harness_loads_scenario
+  file: tests/unified-e2e/tests/complete_rest_harness.rs
   description: Loads a focused complete-rest scenario, starts the real server and LlmMockServer, and executes a no-op REST assertion.
-  status: passed
+  status: passing
 - test_name: verify_complete_rest_coverage_matrix
+  file: tests/unified-e2e/tests/complete_rest_harness.rs
   description: Fails when an implemented REST endpoint has no scenario mapping or when a scenario references a missing endpoint.
-  status: passed
+  status: passing
 - test_name: e2e_complete_rest_harness_captures_evidence_bundle
+  file: tests/unified-e2e/tests/complete_rest_harness.rs
   description: Runs a deliberately failing focused scenario and verifies the harness writes a unique evidence directory with logs, request ids, SSE excerpts, and workspace snapshots while console output stays compact.
-  status: passed
+  status: passing
 
 *** Implementation Details
 The existing unified E2E design describes one large scenario. This milestone
