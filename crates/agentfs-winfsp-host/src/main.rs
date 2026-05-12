@@ -1246,6 +1246,7 @@ fn main() -> Result<()> {
                     enable_readdir_plus: true,
                     auto_cache: true,
                     writeback_cache: false,
+                    direct_io: false,
                 },
                 enable_xattrs: true,
                 enable_ads: true,

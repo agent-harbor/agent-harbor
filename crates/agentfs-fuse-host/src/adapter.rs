@@ -352,9 +352,18 @@ impl AgentFsFuse {
             root_bypass_permissions = config.security.root_bypass_permissions,
             "security policy"
         );
-        let force_direct_io = std::env::var("AGENTFS_FUSE_DIRECT_IO")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        // Direct-IO opts: respect both the config flag (set via
+        // `FsConfig`/JSON by the daemon or test harnesses) and the env-var
+        // override.  When either is on, every regular-file OPEN replies
+        // with `FOPEN_DIRECT_IO` so the kernel bypasses its page cache,
+        // which is currently the most reliable workaround for the
+        // FUSE-protocol gap where WRITE replies don't update the kernel's
+        // cached `inode.size`.  See project memory under cargo E0463 on
+        // AgentFS-FUSE bench for the full investigation.
+        let force_direct_io = config.cache.direct_io
+            || std::env::var("AGENTFS_FUSE_DIRECT_IO")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
         let core = Arc::new(FsCore::new(config.clone())?);
         let host_pid = std::process::id();
         let internal_pid = core.register_process_identity(host_pid, 0, 0, &[0]);

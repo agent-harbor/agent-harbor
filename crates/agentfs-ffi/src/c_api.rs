@@ -169,6 +169,7 @@ pub unsafe extern "C" fn af_fs_create(config_json: *const c_char, out_fs: *mut A
             enable_readdir_plus: true,
             auto_cache: true,
             writeback_cache: false,
+            direct_io: false,
         },
         enable_xattrs: true,
         enable_ads: false, // macOS uses xattrs instead of ADS
@@ -2743,6 +2744,7 @@ mod tests {
                 enable_readdir_plus: true,
                 auto_cache: true,
                 writeback_cache: false,
+                direct_io: false,
             },
             enable_xattrs: true,
             enable_ads: false,

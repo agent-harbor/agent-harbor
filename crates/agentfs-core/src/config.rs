@@ -60,6 +60,16 @@ pub struct CachePolicy {
     pub enable_readdir_plus: bool,
     pub auto_cache: bool,
     pub writeback_cache: bool,
+    /// Reply with `FOPEN_DIRECT_IO` for every regular-file open so the kernel
+    /// bypasses its page cache.  The trade-off: each `read(2)` round-trips
+    /// to userspace (slower hot reads), but the kernel's `inode.size`
+    /// short-circuit on `read(2)` is skipped, which fixes the
+    /// cross-process "reader sees zero-length file" race that the FUSE
+    /// protocol's WRITE reply can't close on its own (the reply doesn't
+    /// carry updated attrs).  Recommended for write-heavy build workloads
+    /// (cargo, ninja, …); leave off for read-mostly workloads.
+    #[serde(default)]
+    pub direct_io: bool,
 }
 
 impl Default for CachePolicy {
@@ -71,6 +81,7 @@ impl Default for CachePolicy {
             enable_readdir_plus: true,
             auto_cache: true,
             writeback_cache: false,
+            direct_io: false,
         }
     }
 }
