@@ -222,21 +222,37 @@ if command -v systemd-run >/dev/null 2>&1; then
     "${ALLOWED_ZFS_ARGS[@]}" \
     --allowed-btrfs-path "$CACHE_DIR/btrfs_mount"
 else
-  # Fallback for systems without systemd-run: still apply prlimit + choom,
-  # but the daemon lives under whatever cgroup sudo lands it in.
-  sudo -b \
-    PATH="$DAEMON_PATH" \
-    RUST_LOG=debug \
-    AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
-    AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
-    AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
-    AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
-    prlimit --nofile=131072:524288 --as=unlimited \
-    choom -n -1000 -- \
-    "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
-    "${ALLOWED_ZFS_ARGS[@]}" \
-    --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
-    >/dev/null 2>&1
+  # Fallback for systems without systemd-run.
+  if [ "$OS_NAME" = "Darwin" ]; then
+    # macOS does not provide prlimit/choom or systemd; launch the daemon directly.
+    sudo -b \
+      env \
+      PATH="$DAEMON_PATH" \
+      RUST_LOG=debug \
+      AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+      AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+      AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+      AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+      "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
+      "${ALLOWED_ZFS_ARGS[@]}" \
+      --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
+      >/dev/null 2>&1
+  else
+    # Linux: apply prlimit + choom when available, then run detached under sudo.
+    sudo -b \
+      PATH="$DAEMON_PATH" \
+      RUST_LOG=debug \
+      AGENTFS_FUSE_HOST_BIN="$HOST_BIN" \
+      AGENTFS_INTERPOSE_DAEMON_BIN="$INTERPOSE_DAEMON_BIN" \
+      AGENTFS_INTERPOSE_RUNTIME_DIR="$RUNTIME_INTERPOSE_DIR" \
+      AGENTFS_FUSE_RUNTIME_DIR="$FUSE_RUNTIME_DIR" \
+      prlimit --nofile=131072:524288 --as=unlimited \
+      choom -n -1000 -- \
+      "$DAEMON_BIN" --socket-path "$SOCKET_PATH" --log-level debug --log-dir "$LOG_DIR" \
+      "${ALLOWED_ZFS_ARGS[@]}" \
+      --allowed-btrfs-path "$CACHE_DIR/btrfs_mount" \
+      >/dev/null 2>&1
+  fi
 fi
 
 # Wait for daemon to be ready by polling with daemonctl ping
