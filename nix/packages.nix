@@ -104,6 +104,7 @@
         ../assets
         ../resources
         ../specs
+        ../vendor/agent-client-protocol-schema
       ];
 
       # Conditionally include webui CSR assets when they exist (built by CI before `nix build`).
