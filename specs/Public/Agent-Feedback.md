@@ -598,5 +598,12 @@ it as a timeline.
 - [Communication-Channels.md](Communication-Channels.md) — how feedback
   notifications are routed to the user's active channel (Slack, Telegram,
   voice).
+- [Task-Orchestration-SDK.md](Task-Orchestration-SDK.md) — the SDK
+  surface that exposes `feedback.ask` / `feedback.queue` to the Manager
+  Agent.
+- [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
+  — the editor extensions consume the same SSE feedback events and the
+  same iframe-rendering contract; the WebUI and the editors share one
+  feedback renderer at parity.
 - [Complete-REST-API.milestones.org](Complete-REST-API.milestones.org)
   §M17 — the implementation milestone for this design.

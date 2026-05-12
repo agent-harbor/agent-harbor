@@ -566,6 +566,18 @@ managed channels disables `channels.notify`).
 - **CLI ergonomics.** The CLI surface for humans is documented in
   [CLI.md](CLI.md). The TaskOrchestrationSDK does not need a separate CLI —
   Manager Agents call HTTP directly via the language wrappers.
+- **Editor / IDE integration.** VS Code, Emacs, and Vim/Neovim extensions
+  are daemon REST/SSE clients, not SDK consumers. They use the full
+  AgentHarborSDK (or raw REST) — the TaskOrchestrationSDK is for the
+  Manager Agent only. See [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
+  for the editor extension PRDs and
+  [Editor-Support/Editor-Support.milestones.org](Editor-Support/Editor-Support.milestones.org)
+  for the parallel implementation plan.
+- **Cross-machine branch sync.** The `/api/v1/agentfs/*` endpoint family
+  (CAS blobs, branch manifests, prefetch, import lifecycle, share URLs)
+  is _not_ exposed through the TaskOrchestrationSDK — managers don't
+  share branches across machines; users do, via the editor extensions
+  and the WebUI. See [AgentFS/Cross-Machine-Branch-Sharing.md](AgentFS/Cross-Machine-Branch-Sharing.md).
 
 ## Cross-references
 
@@ -579,5 +591,10 @@ managed channels disables `channels.notify`).
   in depth (the SDK exposes it as `feedback.*`).
 - [Communication-Channels.md](Communication-Channels.md) — channel
   routing for the `channels.notify` capability.
+- [Editor-Support/Editor-Support.md](Editor-Support/Editor-Support.md)
+  — sibling extension surface (daemon REST/SSE clients, not SDK consumers).
+- [AgentFS/Cross-Machine-Branch-Sharing.md](AgentFS/Cross-Machine-Branch-Sharing.md)
+  — content-addressed identifier scheme that flows into responses from
+  this SDK's snapshot/branch capabilities.
 - [Complete-REST-API.milestones.org](Complete-REST-API.milestones.org)
   §M19 — the implementation milestone for the SDK surface.

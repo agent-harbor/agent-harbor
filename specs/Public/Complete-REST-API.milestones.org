@@ -36,10 +36,35 @@ of the REST surface, asserting on:
 
 - [[file:REST-Service/API.md][REST-Service/API.md]] — the spec these milestones implement
 - [[file:Agent-Feedback.md][Agent-Feedback.md]] — feedback model, content directory, iframe protocol, feedback language wrappers (drives M17)
+- [[file:Task-Orchestration-SDK.md][Task-Orchestration-SDK.md]] — the Manager Agent's REST subset (drives M19)
 - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — the test harness everything builds on
 - [[file:WebUI-PRD.md][WebUI-PRD.md]] §Task Details Page — the user-facing surface
 - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — the loop driver these endpoints serve
 - [[file:Session-Starting-Points.md][Session-Starting-Points.md]] — baseline + snapshot model M7 builds on
+- [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] — content-addressed snapshot/branch identifiers M7/M8 adopt
+- [[file:Editor-Support/Editor-Support.milestones.org][Editor-Support/Editor-Support.milestones.org]] — sibling 49-milestone plan for VS Code / Emacs / Vim integration
+
+** Relationship with the Editor-Support milestone plan
+
+Two milestone plans live side by side and intentionally avoid overlap:
+
+| Concern                                  | Owned by                                                          |
+|------------------------------------------+-------------------------------------------------------------------|
+| Task-management REST surface             | This plan (=/api/v1/tasks=, =/sessions=, =/snapshots=, =/branches=, =/feedback=, etc.) |
+| Cross-machine sync REST surface          | Editor-Support M28-M30 (=/api/v1/agentfs/blobs/=, =/agentfs/branches/{id}/manifest=, =/agentfs/imports=, =/agentfs/share=) |
+| OS-level live-retarget endpoint          | Editor-Support M3 (spec) + M34-M38 (probes + per-editor integration) of =POST /api/v1/sessions/{tid}/sandbox-retarget=     |
+| Read-only branch-diff manifest           | Editor-Support M22 / M23 of =POST /api/v1/sessions/{tid}/sandbox-diff=                                                      |
+| WebUI surfaces (Task Details, etc.)      | This plan                                                          |
+| VS Code / Emacs / Vim extensions         | Editor-Support                                                     |
+| Snapshot/branch *identifier* spec        | [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] (single source of truth, consumed by both plans) |
+| Unified E2E harness                      | Shared — Editor-Support M1 (=tests/ide-e2e/harness/=) and this plan's M14 (=tests/unified-e2e/=) build on the same scenario-YAML + LlmMockServer pattern. M14 covers REST surface; ide-e2e covers editor surface. The two suites complement each other; coverage matrix M16 walks both. |
+
+Things to keep in sync as both plans land:
+
+- M7/M8 identifier formats must exactly match [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] §Identifier Scheme. Editor-Support M28 implements the identifier generation; this plan's M7/M8 surfaces the identifiers via REST. They share the same on-disk store.
+- =GET /api/v1/branches/{id}/files/{path}= is delivered by M8 (this plan); Editor-Support M22 consumes it for VS Code Model C cross-task preview. M22's "needs spec sign-off" note clears once M8 ships.
+- The =agent-harbor://= URL scheme (Handling-AH-URL-Scheme.md) is the single deep-link surface used by both M13 (WebUI Open IDE button) and Editor-Support M24/M31 (cross-machine branch URLs). The scheme registers once; the handler dispatches by URL path (=task/...= vs =fs/...=).
+- The Editor-Support PRDs assume the same SSE event stream (and the same feedback-request event shape) as this plan's M17. Freeze the event schema before the editor MVPs (Editor-Support M4-M16) finalize their consumers.
 
 ** TODO → milestone map
 
@@ -332,56 +357,81 @@ choice of defaults is just a policy that can be changed at any time.
 - =crates/sandbox-core/src/=
 - All test files constructing =SandboxConfig=
 
-** M7: AgentFS Snapshots REST surface
+** M7: AgentFS Snapshots REST surface — task-management view
 :PROPERTIES:
 :status: pending
 :depends_on:
 :END:
 
 Foundation for M9, M11, M12. Today AgentFS exposes snapshots through
-internal APIs and ACP messages; this milestone surfaces them on the REST
-plane. Currently planned-only per [[file:REST-Service/API.md][API.md §Session Timeline and Time-Travel]].
+internal APIs and ACP messages; this milestone surfaces them on the
+**task-management** REST plane (=/api/v1/snapshots=). The
+**sync-layer** REST surface (=/api/v1/agentfs/snapshots/{id}/manifest=,
+=/api/v1/agentfs/blobs/{algo}/{hash}=, …) used for cross-machine
+sharing lives in a separate track ([[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]]
+M28–M30); the two surfaces coexist and reuse the same on-disk store.
 
 *** Deliverables
 - [ ] New module =handlers/snapshots.rs= with endpoints:
   - =GET /api/v1/snapshots= (paginated list, scoped by task/session/branch
     query params)
   - =GET /api/v1/snapshots/{id}= (metadata: id, branchId, createdAt,
-    sizeBytes, parent)
+    sizeBytes, parent, merkleRoot, contentAddressedId)
   - =POST /api/v1/snapshots= (create from current state of a branch; body
     has =branchId=, optional =label=)
   - =DELETE /api/v1/snapshots/{id}= (reclaim)
   - =GET /api/v1/snapshots/{a}/diff?against={b}= (unified diff between two
     snapshots; reuses the diff response shape from the legacy
     =/tasks/{id}/diff=)
+- [ ] Snapshot identifier scheme matches [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]]:
+  - Local id (UUIDv7-ish) for path routing within the REST resource.
+  - Content-addressed id =ah1s:<algo>:<root-hash>[:<size>]= surfaced as
+    =contentAddressedId= so the same snapshot can be referenced across
+    machines and in =agent-harbor://fs/snapshot/...= URLs.
+  - Merkle root (BLAKE3 by default) returned as =merkleRoot= for
+    integrity verification by clients.
 - [ ] Contract types =SnapshotInfo=, =SnapshotListResponse=, =CreateSnapshotRequest=,
   =SnapshotDiffResponse=.
-- [ ] Backed by =agentfs= crate's snapshot primitives.
+- [ ] Backed by =agentfs= crate's snapshot primitives. Identifier
+  generation lives next to the on-disk store so the same value is used
+  by the task-management surface (this milestone) and the sync-layer
+  surface (Editor-Support M28-M30).
 
 *** Verification
 - [ ] Round-trip unit tests: create snapshot, list, diff against parent,
   delete.
+- [ ] Identifier-scheme contract test: every response carries a valid
+  =ah1s:= id matching the regex in Cross-Machine-Branch-Sharing.md.
 - [ ] OpenAPI spec generated from contract validates.
 - [ ] Unified-E2E scenario =scenarios/complete-rest-m7.yaml=: run an
   implementation session, take a snapshot at midpoint, finish, then call
   the diff endpoint between midpoint and end. Assert the diff matches
-  what =git diff= would produce on the same workspace deltas.
+  what =git diff= would produce on the same workspace deltas, and that
+  the content-addressed ids round-trip through the URL handler.
 
 *** Key Source Files
 - =crates/ah-rest-server/src/handlers/snapshots.rs= (new)
 - =crates/ah-rest-server/src/server.rs= (route registration)
 - =crates/ah-rest-api-contract/src/types.rs= (snapshot contract types)
-- =crates/agentfs/src/=
+- =crates/agentfs/src/= (snapshot primitives + content-addressed id)
+- =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md= (identifier
+  spec; this milestone implements the consumer side)
 
-** M8: AgentFS Branches REST surface
+** M8: AgentFS Branches REST surface — task-management view
 :PROPERTIES:
 :status: pending
 :depends_on: M7
 :END:
 
-Branches in AgentFS represent forking points for sessions. Currently only
-addressable internally; M8 exposes them so M9 (diff), M10 (forking), M11
-(file browsing), and M12 (time-travel) can address them by id.
+Branches in AgentFS represent forking points for sessions. Currently
+only addressable internally; M8 exposes them on the **task-management**
+REST plane (=/api/v1/branches=) so M9 (diff), M10 (forking), M11 (file
+browsing), M12 (time-travel), and the editor extensions ([[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]]
+M22 cross-task preview, M37/M38 Model B live-retarget) can address
+branches by id. The **sync-layer** branch endpoints
+(=/api/v1/agentfs/branches/{id}/manifest=,
+=/api/v1/agentfs/branches/{id}/prefetch=, import lifecycle) live in
+Editor-Support M28–M30.
 
 *** Deliverables
 - [ ] New module =handlers/branches.rs= with endpoints:
@@ -391,21 +441,44 @@ addressable internally; M8 exposes them so M9 (diff), M10 (forking), M11
   - =DELETE /api/v1/branches/{id}=
   - =GET /api/v1/branches/{id}/diff= (returns the snapshot-diff between
     branch base and head; convenience wrapper around the M7 endpoint)
+  - =GET /api/v1/branches/{id}/files/{path}= (serves a single file's
+    bytes from the branch's current head — resolves the open question
+    in Editor-Support M22 for VS Code Model C cross-task preview).
+    Supports =Range:= for large files; path-traversal-safe.
+- [ ] Branch identifier scheme matches [[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]]:
+  - Local id =ah1b:<branch-uuid>:<base-snapshot-id>:<delta-root-hash>=
+    where =branch-uuid= is stable for the lifetime of the branch and
+    =delta-root-hash= recomputes on mutation.
+  - The delta hash is advertised only when sharing externally (so a
+    branch that has not been shared does not pay the hash bookkeeping
+    cost). Captured in a =deltaRootHash?= field, present when known.
 - [ ] Contract types =BranchInfo=, =BranchListResponse=, =CreateBranchRequest=.
-- [ ] A branch carries =baseSnapshotId=, =headSnapshotId=, =parentBranchId?=,
-  =taskId?=, =sessionId?=.
+- [ ] A =BranchInfo= carries =baseSnapshotId=, =headSnapshotId=,
+  =parentBranchId?=, =taskId?=, =sessionId?=, =deltaRootHash?=.
 
 *** Verification
 - [ ] Branching unit tests: fork from snapshot, fork from branch, delete
   branch with descendants (refuses unless =force=true=).
+- [ ] File-serve tests on =GET /branches/{id}/files/{path}= covering
+  text, binary, missing file, path traversal, and =Range= requests.
+- [ ] Identifier-scheme round-trip test: the id parses correctly back
+  into its three parts.
 - [ ] Unified-E2E scenario =scenarios/complete-rest-m8.yaml=: launch task,
   fork the working branch at midpoint, run a different prompt on the
   fork, verify both branches end with different head snapshots and the
-  branch-diff endpoint shows the divergence.
+  branch-diff endpoint shows the divergence. Plus a cross-task preview
+  sub-scenario hitting =/branches/{id}/files/{path}= for a file in a
+  paused sibling branch.
 
 *** Key Source Files
 - =crates/ah-rest-server/src/handlers/branches.rs= (new)
-- =crates/agentfs/src/= (branch primitives — likely already there)
+- =crates/ah-rest-api-contract/src/types.rs= (branch contract types)
+- =crates/agentfs/src/= (branch primitives + content-addressed id)
+- =specs/Public/AgentFS/Cross-Machine-Branch-Sharing.md= (identifier
+  spec)
+- =specs/Public/Editor-Support/Editor-Support.milestones.org= M22
+  (consumer of =/branches/{id}/files/{path}= — coordinate to remove
+  M22's "needs spec sign-off" note once this milestone ships)
 
 ** M9: Snapshot-based diff API (TODO 11) — task-details diff source
 :PROPERTIES:
@@ -572,7 +645,7 @@ by M10.
 - =crates/agentfs/src/= (snapshot graph traversal)
 - =webui/app/src/components/task-details/SessionTimelineScrubber.tsx=
 
-** M13: WebUI "Open IDE" button — local-only via the =ah://= URL scheme
+** M13: WebUI "Open IDE" button — local-only via the =agent-harbor://= URL scheme
 :PROPERTIES:
 :status: pending
 :depends_on:
@@ -583,16 +656,26 @@ Earlier drafts proposed a =POST /api/v1/sessions/{id}/open/ide= REST
 endpoint to back it; that approach is wrong. An IDE only exists on the
 user's local machine; a remote/hosted REST server has no way to launch a
 process there. The button is therefore a **client-side** affordance
-wired to the [[file:Handling-AH-URL-Scheme.md][=ah://= URL scheme]], with no server endpoint involved.
+wired to the [[file:Handling-AH-URL-Scheme.md][=agent-harbor://= URL scheme]], with no server endpoint involved.
 This milestone simply wires the WebUI; the REST spec already documents
 the non-endpoint stance.
 
+The =agent-harbor://= scheme is shared infrastructure: this milestone
+covers the =agent-harbor://task/{taskId}?ide=...= gesture from the
+WebUI's Open IDE button; the sibling editor extensions register the
+same scheme for =agent-harbor://fs/branch/{bid}= and
+=agent-harbor://fs/snapshot/{sid}= deep links into cross-machine
+branches (see [[file:Editor-Support/Editor-Support.milestones.org][Editor-Support.milestones.org]] M24 + M31, and
+[[file:AgentFS/Cross-Machine-Branch-Sharing.md][AgentFS/Cross-Machine-Branch-Sharing.md]] for the cross-machine URL
+shapes). The handler dispatches by URL path; both consumers share one
+registration.
+
 *** Deliverables
-- [ ] WebUI =OpenInIdeButton= synthesizes an =ah://= deep link from
+- [ ] WebUI =OpenInIdeButton= synthesizes an =agent-harbor://= deep link from
   =GET /api/v1/sessions/{id}= metadata: workspace path, executor host,
   devcontainer config (when present), IDE choice from the user.
 - [ ] In **local mode** (=platform.mode === "local"=), clicking the button
-  navigates to the =ah://= URL; the user's local AH daemon (per
+  navigates to the =agent-harbor://= URL; the user's local AH daemon (per
   [[file:Handling-AH-URL-Scheme.md][Handling-AH-URL-Scheme.md]]) resolves it and spawns the IDE.
 - [ ] In **remote/hosted mode**, clicking the button opens a popover with
   the connection instructions the user can paste into their local terminal:

@@ -2521,7 +2521,7 @@ Additional workspace endpoints:
 - `GET /api/v1/sessions/{id}/workspace/download` → Download workspace as archive.
 - `POST /api/v1/sessions/{id}/workspace/snapshot` → Create named snapshot of current workspace state.
 
-> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`ah://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `ah://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
+> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `agent-harbor://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
 
 #### Tool Execution Pipelines
 
@@ -3379,7 +3379,7 @@ subset; see CLI.md):
 - `ah session snapshots <SESSION_ID>` → `GET /api/v1/sessions/{id}/fs-snapshots`
   (**planned**, M12).
 - `ah session run <SESSION_ID> <IDE>` → **local-only**, no REST. Emits
-  an `ah://` deep link the local AH daemon resolves into an IDE launch
+  an `agent-harbor://` deep link the local AH daemon resolves into an IDE launch
   (see [Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md)).
 - `ah session attach <SESSION_ID>` → **local-only**, no REST. Attaches
   to the terminal multiplexer hosting the session.
@@ -3434,6 +3434,31 @@ Local-only commands (no REST mapping):
 TaskOrchestrationSDK callers (the Manager Agent) talk to a narrower subset of
 these endpoints; see [Task-Orchestration-SDK.md](../Task-Orchestration-SDK.md) for the SDK's
 capability surface and the knobs it auto-fills.
+
+**IDE / editor extensions.** VS Code, Emacs, and Vim/Neovim extensions
+are daemon REST/SSE clients with their own dedicated endpoints — most
+notably:
+
+- `POST /api/v1/sessions/{taskId}/sandbox-retarget` — OS-level live-retarget
+  of the running editor's working copy to a different branch (Linux
+  `open_tree+move_mount`, Windows `NtSetInformationProcess`, macOS FSKit
+  volume swap; per-OS probes characterize the behaviour first).
+- `POST /api/v1/sessions/{taskId}/sandbox-diff?from=&to=` — read-only
+  branch-diff manifest for cross-task preview without a mount swap.
+- `POST /api/v1/sessions/{taskId}/checkpoint` — checkpoint the agent's
+  working state with a user-supplied message.
+- `GET /api/v1/branches/{branchId}/files/{path}` — single-file content for
+  VS Code's `FileSystemProvider` cross-task preview. Will live in this
+  spec's branches surface once [Complete-REST-API.milestones.org](../Complete-REST-API.milestones.org)
+  M8 lands.
+- The cross-machine sync family at `/api/v1/agentfs/*` — manifests, CAS
+  blobs, prefetch, import lifecycle, share-URL issuance. See
+  [AgentFS/Cross-Machine-Branch-Sharing.md](../AgentFS/Cross-Machine-Branch-Sharing.md)
+  for the full specification.
+
+The editor PRDs live at [Editor-Support/](../Editor-Support/) (VS Code,
+Emacs, Vim/Neovim) and the implementation plan at
+[Editor-Support/Editor-Support.milestones.org](../Editor-Support/Editor-Support.milestones.org).
 
 SSE event taxonomy for sessions:
 
