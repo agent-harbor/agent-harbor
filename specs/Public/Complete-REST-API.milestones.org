@@ -35,6 +35,7 @@ of the REST surface, asserting on:
 ** Cross-references
 
 - [[file:REST-Service/API.md][REST-Service/API.md]] — the spec these milestones implement
+- [[file:Agent-Feedback.md][Agent-Feedback.md]] — feedback model, content directory, iframe protocol, agent SDK (drives M17)
 - [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] — the test harness everything builds on
 - [[file:WebUI-PRD.md][WebUI-PRD.md]] §Task Details Page — the user-facing surface
 - [[file:Long-Horizon-Task-Execution.md][Long-Horizon-Task-Execution.md]] — the loop driver these endpoints serve
@@ -42,20 +43,21 @@ of the REST surface, asserting on:
 
 ** TODO → milestone map
 
-| API.md TODO  | Resolved in | What was the issue                                              |
-|--------------+-------------+-----------------------------------------------------------------|
-| #1           | M3          | =workspace.executionHostId= tautology vs =fleet.requiredHosts=    |
-| #2           | already     | workspace vs repository terminology (spec-only, landed earlier) |
-| #3           | already     | Output-Modes.md extraction (spec-only, landed earlier)          |
-| #4           | M6          | sandbox defaults (containers/VMs/debug + 80% memory)            |
-| #5           | already     | =manager-harness= engine documentation (spec-only)                |
-| #6           | already     | Session-Starting-Points cross-reference (spec-only)             |
-| #7           | already     | collapse =startup= role into =manager= (landed earlier)             |
-| #8           | M2          | implement task pause/resume/stop fan-out                        |
-| #9           | M4          | binary AHR upload encoding                                      |
-| #10          | M5          | HTML + PDF conversation export                                  |
-| #11          | M9          | snapshot-based diff API                                         |
-| #12, 13, 14, 15, 16 | already | chat-API consolidation onto sessions (landed earlier)        |
+| Item                         | Resolved in | What was the issue                                              |
+|------------------------------+-------------+-----------------------------------------------------------------|
+| TODO #1                      | M3          | =workspace.executionHostId= tautology vs =fleet.requiredHosts=    |
+| TODO #2                      | already     | workspace vs repository terminology (spec-only, landed earlier) |
+| TODO #3                      | already     | Output-Modes.md extraction (spec-only, landed earlier)          |
+| TODO #4                      | M6          | sandbox defaults (containers/VMs/debug + 80% memory)            |
+| TODO #5                      | already     | =manager-harness= engine documentation (spec-only)                |
+| TODO #6                      | already     | Session-Starting-Points cross-reference (spec-only)             |
+| TODO #7                      | already     | collapse =startup= role into =manager= (landed earlier)             |
+| TODO #8                      | M2          | implement task pause/resume/stop fan-out                        |
+| TODO #9                      | M4          | binary AHR upload encoding                                      |
+| TODO #10                     | M5          | HTML + PDF conversation export                                  |
+| TODO #11                     | M9          | snapshot-based diff API                                         |
+| TODO #12, 13, 14, 15, 16     | already     | chat-API consolidation onto sessions (landed earlier)           |
+| Rich feedback vision         | M17         | content directory, iframe, postMessage, agent SDK               |
 
 * Milestones
 
@@ -618,10 +620,197 @@ the non-endpoint stance.
 - =specs/Public/Handling-AH-URL-Scheme.md= (cross-reference; ensure the
   scheme covers session-scoped IDE-launch URLs)
 
+** M17: Rich feedback subsystem (content directory + iframe + agent SDK)
+:PROPERTIES:
+:status: pending
+:depends_on: M1
+:END:
+
+The feedback endpoints today expose a thin CRUD surface (=create=,
+=list=, =get=, =respond=, =withdraw=) that does not yet realise the
+spec's vision: agents preparing rich HTML pages with screenshots, live
+previews, diagrams, and custom forms; the WebUI displaying them in a
+sandboxed iframe; user input flowing back through a =postMessage=
+protocol. This milestone implements the full design from
+[[file:Agent-Feedback.md][Agent-Feedback.md]] — five feedback types, attachment model, content
+directory, iframe sandbox + CSP, postMessage protocol, agent SDK
+wrappers in TypeScript and Python.
+
+Sized big enough to warrant five phases. They are independently
+landable; phase 17.b unlocks the rest.
+
+*** Phase 17.a — contract types and spec alignment
+
+**** Deliverables
+- [ ] Update =CreateFeedbackRequest= in =ah-rest-api-contract= to
+  include =type: FeedbackType= (enum: =Question | Options | Confirmation
+  | Information | CustomForm=), =attachments: Vec&lt;MediaAttachment&gt;=,
+  =options: Vec&lt;FeedbackOption&gt;= where each option has its own
+  =attachments=, =timeout: Option&lt;String&gt;=, and =context:
+  Option&lt;serde_json::Value&gt;=.
+- [ ] New struct =MediaAttachment { type, src, width?, height?, caption? }=.
+- [ ] Extend =FeedbackOption= with =attachments: Option&lt;Vec&lt;MediaAttachment&gt;&gt;=
+  and =description: Option&lt;String&gt;=.
+- [ ] =FeedbackResponse= response payload becomes a polymorphic enum
+  matching the five types (or a wrapper =FeedbackResponsePayload=
+  carrying =response: serde_json::Value= plus =comment: Option&lt;String&gt;=
+  and the WebUI/server validates per type).
+- [ ] OpenAPI spec generated cleanly; existing clients that only used
+  the legacy =title/description/feedbackType/options[string]/choice=
+  fields continue to deserialise (legacy fields accepted via serde
+  alias for one release).
+
+**** Verification
+- [ ] =cargo test --package ah-rest-api-contract= passes.
+- [ ] Contract round-trip tests for every type's request and response
+  shape.
+- [ ] WebUI =rest-client= types regenerate cleanly; storybook stories
+  build.
+
+*** Phase 17.b — server-side content directory and iframe-safe serving
+
+**** Deliverables
+- [ ] =handlers/feedback.rs::serve_feedback_content= replaced with a
+  real implementation that maps =GET /content/{path}= to files under
+  =.ah/feedback/{tid}/{fid}/= with strict path-traversal handling.
+- [ ] New handlers =put_feedback_content=, =delete_feedback_content=,
+  =list_feedback_content=. Per-file 50 MiB cap, per-feedback 500 MiB
+  cap, both configurable.
+- [ ] =GET /api/v1/tasks/{tid}/feedback/{fid}/content/= dispatches on
+  =Accept= header: =text/html= returns =index.html=; =application/json=
+  returns the listing.
+- [ ] CSP header (=default-src 'self' 'unsafe-inline' data: blob: https:;
+  connect-src 'self'; frame-src 'self' https:; form-action 'none'=) on
+  every content response. MIME type derived from a server-side trusted
+  extension table.
+- [ ] New static endpoint =GET /api/v1/feedback-client.js= serving the
+  helper library (sourced from =crates/ah-rest-server/static/=). Long
+  cache headers, immutable URL versioning.
+- [ ] Filesystem auto-discovery: if the agent runs locally and writes
+  directly to =.ah/feedback/{tid}/{fid}/=, the content endpoints serve
+  the directory without an upload step. Detected via a server config
+  flag (=local_filesystem_feedback_writes_allowed=).
+
+**** Verification
+- [ ] Path-traversal tests: =..=, =//etc/passwd=, percent-encoded
+  variants, NULL bytes — all rejected with 400.
+- [ ] CSP header verified on every served content response.
+- [ ] =GET /api/v1/feedback-client.js= returns the helper with the
+  expected hash.
+- [ ] =Range:= request handling on large video files.
+- [ ] Unit + integration tests for =put/list/delete= round trips.
+
+*** Phase 17.c — WebUI iframe consumer and postMessage host
+
+**** Deliverables
+- [ ] =FeedbackResponseRenderer= (new component) routes by =type=:
+  - Structured types render standard controls; attachments render
+    inline via =MediaGallery= (already exists in =FeedbackInbox.tsx=,
+    promote it to a shared module).
+  - When =links.content= is present *and* the request has
+    =type: "custom_form"=, render an iframe with =src=links.content=
+    and =sandbox="allow-scripts"=.
+  - When =links.content= is present *and* the request is a structured
+    type, render the iframe **below** the standard controls as a rich
+    presentation layer (the user can use either; the iframe submitting
+    a response short-circuits the controls).
+- [ ] PostMessage host in =useFeedbackIframe= hook: listens for the
+  five message types defined in
+  [[file:Agent-Feedback.md][Agent-Feedback.md §Iframe protocol]], verifies =event.origin=
+  matches the API base URL, validates the =feedbackId= in the payload,
+  and forwards =submit= messages to =POST /respond=. Implements
+  =resize= by setting iframe height. Drops =cancel= back to the parent
+  by closing the dialog.
+- [ ] Send =ah.feedback.init= immediately after iframe =ready=, carrying
+  =taskId=, =feedbackId=, =locale=, =theme=.
+- [ ] Storybook stories for every type, including a =custom_form=
+  example with a small interactive page that uses the helper library.
+- [ ] Promote =FeedbackInbox='s =MediaGallery= subcomponent into a
+  reusable component shared between =FeedbackInbox=, the new renderer,
+  and any future feedback display surface.
+
+**** Verification
+- [ ] Storybook stories build.
+- [ ] Unit test for the =postMessage= host: malicious origins, wrong
+  =feedbackId=, malformed payloads — all dropped silently.
+- [ ] Visual regression tests for each type (side-by-side rendering of
+  the layout for two attachments, carousel rendering for wider ones).
+- [ ] Manual playthrough of a =custom_form= scenario: drag a slider in
+  the iframe, click Submit, verify the agent receives the expected JSON.
+
+*** Phase 17.d — Agent SDK (TypeScript + Python)
+
+**** Deliverables
+- [ ] New package =@agent-harbor/feedback-sdk= (or fold into existing
+  =@agent-harbor/sdk=) exporting =feedback.ask()=, =feedback.queue()=,
+  =feedback.get()= per [[file:Agent-Feedback.md][Agent-Feedback.md §TypeScript]].
+- [ ] Python equivalent in =bench/agent_harbor= (or a new
+  =agent-harbor-sdk= package) with the same surface.
+- [ ] Both SDKs:
+  - call =POST .../feedback= and capture the returned id;
+  - if =contentDir= is set, walk it and =PUT .../content/{relpath}=
+    concurrently (4-way default);
+  - wait via SSE if an event bus is available, else poll every 2 s;
+  - raise typed exceptions =FeedbackTimeout=, =FeedbackWithdrawn=,
+    =FeedbackExpired=;
+  - convert response JSON to language-native shapes per type.
+- [ ] Documented in [[file:Agent-Feedback.md][Agent-Feedback.md §Agent SDK]].
+
+**** Verification
+- [ ] SDK unit tests against a mock REST server.
+- [ ] Round-trip integration test: a small in-process agent uses the
+  TS SDK to ask =options=, the orchestrator responds via the WebUI
+  client, the SDK returns the parsed result.
+- [ ] Same round-trip in Python.
+
+*** Phase 17.e — Unified-E2E scenarios
+
+**** Deliverables
+- [ ] =scenarios/complete-rest-m17-question.yaml= — agent asks a
+  =question=, orchestrator responds with free text, agent receives it.
+- [ ] =scenarios/complete-rest-m17-options.yaml= — multi-attachment
+  options request, side-by-side layout, single selection.
+- [ ] =scenarios/complete-rest-m17-confirmation.yaml= — yes/no with
+  comment.
+- [ ] =scenarios/complete-rest-m17-information.yaml= — informational
+  ack.
+- [ ] =scenarios/complete-rest-m17-custom-form.yaml= — agent uploads
+  an =index.html= that includes the helper library, prompts the user
+  for arbitrary input via JS, posts back via =AhFeedback.submit=. The
+  orchestrator drives the iframe via a headless-browser harness (or
+  by directly POSTing the expected response shape; both modes
+  supported by the harness).
+- [ ] =scenarios/complete-rest-m17-late-response.yaml= — repeats the
+  delayed-response sub-scenario already in the unified-e2e design but
+  for a rich request, verifying timeout boundary behaviour and channel
+  routing changes (Slack → Telegram).
+
+**** Verification
+- [ ] All five scenarios pass.
+- [ ] Coverage matrix from M14 includes every endpoint added in 17.b
+  (content GET/PUT/DELETE/LIST, =/feedback-client.js=).
+- [ ] At least one scenario per feedback type — the matrix asserts
+  this.
+
+*** Key Source Files
+- =specs/Public/Agent-Feedback.md= (the single source of truth, already
+  landed)
+- =specs/Public/REST-Service/API.md= §Feedback (already landed)
+- =crates/ah-rest-api-contract/src/types.rs= (contract types)
+- =crates/ah-rest-server/src/handlers/feedback.rs= (handler impl)
+- =crates/ah-rest-server/static/feedback-client.js= (helper library, new)
+- =webui/app/src/components/task-details/FeedbackResponse.tsx=
+- =webui/app/src/components/task-details/FeedbackRequestCard.tsx=
+- =webui/app/src/components/common/FeedbackInbox.tsx= (promote
+  =MediaGallery= to a shared module)
+- =webui/app/src/hooks/useFeedbackIframe.ts= (new)
+- =bench/agent_harbor/sdk/feedback.py= (Python SDK)
+- =js-libs/rest-client/src/feedback.ts= (TypeScript SDK wrapper)
+
 ** M14: Unified-E2E harness expansion — scenario-per-capability
 :PROPERTIES:
 :status: pending
-:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12
+:depends_on: M1, M2, M3, M4, M5, M6, M7, M8, M9, M10, M11, M12, M17
 :END:
 
 The current [[file:../../tests/unified-e2e/Unified-E2E-Test-Design.md][Unified-E2E-Test-Design.md]] describes one large scenario.

@@ -1066,24 +1066,78 @@ Content (all formats share the same logical structure; presentation differs):
 
 #### Feedback
 
-Endpoints for managing feedback requests between agents and human supervisors. Agents create feedback requests when they need human input (e.g., approval of a strategy, clarification on requirements). Supervisors respond via the REST API or WebUI.
+Endpoints for the feedback subsystem agents use to request rich human
+input. The full conceptual model — types, attachments, content
+directory layout, iframe rendering, `postMessage` protocol, security
+model, and agent SDK shape — lives in [Agent-Feedback.md](../Agent-Feedback.md).
+This section is the REST contract.
 
-- `POST /api/v1/tasks/{id}/feedback` → Create a feedback request.
+A feedback request flows through four stages:
 
-  Request:
+1. **Create** — `POST .../feedback`. Returns an id and the URLs the
+   agent and the WebUI will use for the remaining stages.
+2. **Populate content** _(optional)_ — `PUT/DELETE/GET .../content/{path}`.
+   For requests that include rich media, agent-authored HTML, or an
+   interactive `custom_form`.
+3. **Serve content to the WebUI** — `GET .../content/` (HTML) and
+   `GET .../content/{path}` (assets). Served with strict CSP and read
+   by the WebUI inside a sandboxed iframe.
+4. **Respond** — `POST .../respond` from the WebUI, carrying the JSON
+   the user (or the iframe's `postMessage` handler) produced.
+
+##### Create a feedback request
+
+- `POST /api/v1/tasks/{taskId}/feedback`
+
+  Request body:
 
   ```json
   {
-    "title": "Approve implementation strategy",
-    "description": "I'd like to refactor the auth module using the strategy pattern. This will touch 5 files. Should I proceed?",
-    "feedbackType": "approval",
-    "context": {
-      "milestone": "M3-implementation",
-      "files": ["src/auth.ts", "src/auth-utils.ts"]
-    },
-    "options": ["approve", "reject", "revise"]
+    "type": "options",
+    "question": "Which dashboard layout should we implement?",
+    "attachments": [{ "type": "image", "src": "assets/comparison.svg", "caption": "UX metrics" }],
+    "options": [
+      {
+        "id": "sidebar",
+        "label": "Option A: Sidebar navigation",
+        "attachments": [
+          { "type": "image", "src": "assets/sidebar.png", "width": 600, "height": 400 },
+          { "type": "url", "src": "previews/sidebar/", "width": 600, "height": 400 }
+        ]
+      },
+      {
+        "id": "topnav",
+        "label": "Option B: Top navigation",
+        "attachments": [
+          { "type": "image", "src": "assets/topnav.png", "width": 600, "height": 400 },
+          { "type": "url", "src": "previews/topnav/", "width": 600, "height": 400 }
+        ]
+      }
+    ],
+    "timeout": "24h",
+    "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7"
   }
   ```
+
+  Field semantics:
+  - `type` _(required)_: one of `question`, `options`, `confirmation`,
+    `information`, `custom_form`. See [Agent-Feedback.md §Feedback types](../Agent-Feedback.md#feedback-types)
+    for the per-type response shapes.
+  - `question` _(required)_: Markdown text rendered above the controls.
+  - `attachments` _(optional)_: array of [`MediaAttachment`](../Agent-Feedback.md#attachment-data-model).
+    Allowed for every type. Cumulative limit per request: 50 MiB across
+    all attachments and content files combined.
+  - `options` _(required for `type: "options"`, ignored otherwise)_:
+    array of [`FeedbackOption`](../Agent-Feedback.md#options) entries.
+    Each option can carry its own `attachments`.
+  - `timeout` _(optional, default 24h)_: ISO-8601 duration or shorthand
+    (`24h`, `30m`). After expiry the server moves the request to
+    `expired` and emits a `feedback_expired` SSE event.
+  - `sessionId` _(optional)_: the session that created the request. Used
+    by the loop driver to route the response back via the system-message
+    channel.
+  - `context` _(optional)_: free-form JSON the WebUI uses for grouping
+    and display hints (e.g. milestone id, related file paths).
 
   Response `201 Created`:
 
@@ -1091,25 +1145,117 @@ Endpoints for managing feedback requests between agents and human supervisors. A
   {
     "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
     "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
-    "title": "Approve implementation strategy",
-    "description": "I'd like to refactor the auth module using the strategy pattern. This will touch 5 files. Should I proceed?",
-    "feedbackType": "approval",
+    "sessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "type": "options",
     "status": "pending",
-    "context": {
-      "milestone": "M3-implementation",
-      "files": ["src/auth.ts", "src/auth-utils.ts"]
-    },
-    "options": ["approve", "reject", "revise"],
-    "createdAt": "2025-09-30T17:10:00Z"
+    "question": "Which dashboard layout should we implement?",
+    "attachments": [
+      /* echoed */
+    ],
+    "options": [
+      /* echoed */
+    ],
+    "createdAt": "2026-05-12T10:00:00Z",
+    "expiresAt": "2026-05-13T10:00:00Z",
+    "links": {
+      "self": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6...",
+      "respond": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6.../respond",
+      "content": "/api/v1/tasks/01HVZ6.../feedback/fb-01HVZ6.../content/"
+    }
   }
   ```
 
-  Notes:
-  - `feedbackType`: One of `"approval"`, `"question"`, `"review"`, `"clarification"`
-  - `options`: Optional array of allowed response choices. When omitted, free-text responses are accepted.
-  - `context`: Optional metadata for UI rendering (milestone, files, session, etc.)
+  The `content` link is present when the request type is `custom_form`,
+  when any attachment has a relative `src`, or when the agent has
+  uploaded files via the content endpoints (below). Otherwise it is omitted.
 
-- `GET /api/v1/tasks/{id}/feedback` → List feedback requests for a task.
+##### Manage the content directory
+
+Agents can stage HTML, images, videos, and supporting data files for a
+feedback request under
+`.ah/feedback/{taskId}/{feedbackId}/`. Filesystem-co-located agents may
+write the directory directly; remote agents upload through these
+endpoints.
+
+- `PUT /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`
+
+  Upload (or replace) a single file. The body is the raw file bytes; the
+  request `Content-Type` is preserved as the file's MIME type for
+  reference, but the server always serves with a MIME type derived from
+  the extension via a trusted table (`png`, `svg`, `mp4`, `webm`,
+  `html`, `js`, `css`, `json`, `csv` are recognized; others default to
+  `application/octet-stream`).
+
+  Path constraints: `{path}` must be relative, must not contain `..`
+  segments, must not begin with `/`, and must match
+  `^[A-Za-z0-9._\-][A-Za-z0-9._\-/]{0,1023}$`. Parent directories are
+  created implicitly. Per-file cap: 50 MiB. Per-request total cap: 500
+  MiB.
+
+  Response `200 OK`:
+
+  ```json
+  { "path": "assets/sidebar.png", "size": 84231, "etag": "\"a1b2c3\"" }
+  ```
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content`
+
+  List the content directory.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "files": [
+      { "path": "index.html", "size": 4128, "lastModified": "...", "etag": "\"...\"" },
+      { "path": "assets/sidebar.png", "size": 84231, "lastModified": "...", "etag": "\"...\"" }
+    ],
+    "totalBytes": 88359
+  }
+  ```
+
+- `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`
+
+  Remove a single file.
+
+  Response `204 No Content`.
+
+##### Serve content to the WebUI
+
+The same path is read-served by the WebUI when it renders the feedback
+iframe. **These endpoints serve every response with the CSP and sandbox
+headers described in [Agent-Feedback.md §CSP applied to served content](../Agent-Feedback.md#csp-applied-to-served-content).**
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/`
+
+  When `Accept` matches `text/html`, returns `index.html` (or
+  `404 Not Found` if the directory has no `index.html`). When `Accept`
+  matches `application/json`, returns the file listing from the previous
+  section (equivalent to omitting the trailing slash and hitting
+  `.../content`).
+
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}/content/{path}`
+
+  Streams the file bytes. Supports the `Range:` header for partial reads
+  of large videos. Returns `404` if the file does not exist. Path
+  validation is identical to the `PUT` rules.
+
+- `GET /api/v1/feedback-client.js`
+
+  Returns the small JavaScript helper described in [Agent-Feedback.md §Helper library](../Agent-Feedback.md#helper-library).
+  Cached aggressively (`Cache-Control: public, max-age=31536000, immutable`).
+  Versioned via a hash in the build pipeline; older versions remain
+  available for a deprecation window.
+
+##### List / get / respond / withdraw
+
+- `GET /api/v1/tasks/{taskId}/feedback`
+
+  Returns the array of feedback requests for the task, with pagination
+  and filtering.
+
+  Query parameters: `status` (`pending`, `answered`, `expired`, `withdrawn`),
+  `type` (any of the five types), `page`, `perPage` (default 20).
 
   Response `200 OK`:
 
@@ -1117,102 +1263,82 @@ Endpoints for managing feedback requests between agents and human supervisors. A
   {
     "items": [
       {
-        "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
-        "title": "Approve implementation strategy",
-        "feedbackType": "approval",
+        "id": "fb-01HVZ6...",
+        "type": "options",
         "status": "pending",
-        "createdAt": "2025-09-30T17:10:00Z"
-      },
-      {
-        "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C2",
-        "title": "Clarify error handling requirements",
-        "feedbackType": "clarification",
-        "status": "responded",
-        "createdAt": "2025-09-30T17:05:00Z",
-        "respondedAt": "2025-09-30T17:08:00Z"
+        "question": "Which dashboard layout should we implement?",
+        "createdAt": "2026-05-12T10:00:00Z",
+        "links": { "self": "...", "respond": "...", "content": "..." }
       }
     ],
-    "total": 2
+    "total": 1
   }
   ```
 
-  Query parameters:
-  - `status`: Filter by status (`pending`, `responded`, `withdrawn`)
-  - `feedbackType`: Filter by type
-  - `page`, `perPage`: Pagination
+- `GET /api/v1/tasks/{taskId}/feedback/{feedbackId}`
 
-- `GET /api/v1/tasks/{id}/feedback/{fid}` → Get feedback request details.
+  Full request with `attachments`, `options`, and (once answered) the
+  `response` object.
+
+- `POST /api/v1/tasks/{taskId}/feedback/{feedbackId}/respond`
+
+  Submit the user's response.
+
+  Request body shape **depends on the feedback type**:
+
+  ```json
+  // type: "question"
+  { "response": { "text": "Use the sidebar layout — it matches our brand." },
+    "comment": "Optional free-text addendum" }
+
+  // type: "options"
+  { "response": { "selectedOptions": ["sidebar"] } }
+
+  // type: "confirmation"
+  { "response": { "confirmed": true } }
+
+  // type: "information"
+  { "response": { "acknowledged": true } }
+
+  // type: "custom_form" — agent-defined JSON
+  { "response": { "memoryBudgetMb": 4096, "reviewer": "alice@acme.dev" } }
+  ```
+
+  The optional top-level `comment` is preserved alongside any response
+  shape and surfaced in the audit trail.
 
   Response `200 OK`:
 
   ```json
   {
-    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
-    "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
-    "title": "Approve implementation strategy",
-    "description": "I'd like to refactor the auth module using the strategy pattern. This will touch 5 files. Should I proceed?",
-    "feedbackType": "approval",
-    "status": "responded",
-    "context": {
-      "milestone": "M3-implementation",
-      "files": ["src/auth.ts", "src/auth-utils.ts"]
-    },
-    "options": ["approve", "reject", "revise"],
-    "response": {
-      "choice": "approve",
-      "comment": "Looks good, proceed with the refactor.",
-      "respondedBy": "user@acme.dev",
-      "respondedAt": "2025-09-30T17:15:00Z"
-    },
-    "createdAt": "2025-09-30T17:10:00Z"
+    "id": "fb-01HVZ6...",
+    "status": "answered",
+    "response": { "selectedOptions": ["sidebar"] },
+    "comment": null,
+    "respondedBy": "user@acme.dev",
+    "respondedAt": "2026-05-12T10:05:00Z"
   }
   ```
 
-- `POST /api/v1/tasks/{id}/feedback/{fid}/respond` → Respond to a feedback request.
+  Side effects: the server appends an entry to the task's
+  `Feedback Log` in the milestone file (see [Agent-Feedback.md §Persistence and audit](../Agent-Feedback.md#persistence-and-audit))
+  and emits a `feedback_responded` SSE event on the task's session
+  stream.
 
-  Request:
+  Responding to a request that is already `answered`, `expired`, or
+  `withdrawn` returns `409 Conflict`.
 
-  ```json
-  {
-    "choice": "approve",
-    "comment": "Looks good, proceed with the refactor."
-  }
-  ```
+- `DELETE /api/v1/tasks/{taskId}/feedback/{feedbackId}`
+
+  Withdraw a pending request. Idempotent on requests already in
+  `withdrawn` state. Returns `409 Conflict` if the request has already
+  been `answered` or `expired`.
 
   Response `200 OK`:
 
   ```json
-  {
-    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
-    "status": "responded",
-    "response": {
-      "choice": "approve",
-      "comment": "Looks good, proceed with the refactor.",
-      "respondedBy": "user@acme.dev",
-      "respondedAt": "2025-09-30T17:15:00Z"
-    }
-  }
+  { "id": "fb-01HVZ6...", "status": "withdrawn", "withdrawnAt": "2026-05-12T10:02:00Z" }
   ```
-
-  Notes:
-  - `choice`: Must be one of the `options` defined in the feedback request, or omitted for free-text responses.
-  - Responding to an already-responded or withdrawn request returns `409 Conflict`.
-
-- `DELETE /api/v1/tasks/{id}/feedback/{fid}` → Withdraw a feedback request.
-
-  Response `200 OK`:
-
-  ```json
-  {
-    "id": "fb-01HVZ6K9T1N8S6M3V3Q3F0X5C1",
-    "status": "withdrawn",
-    "withdrawnAt": "2025-09-30T17:12:00Z"
-  }
-  ```
-
-  Notes:
-  - Only pending feedback requests can be withdrawn.
-  - Withdrawing an already-responded request returns `409 Conflict`.
 
 #### Milestone Progress
 
