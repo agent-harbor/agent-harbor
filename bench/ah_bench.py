@@ -1662,7 +1662,7 @@ _HOSTFS_BACKSTORE_PROJECTS = {"agent-harbor-full"}
 
 
 def _ensure_fuse_backstore_for_project(
-    project: ProjectDef, ah_binary: Path,
+    project: ProjectDef, ah_binary: Path, override: str = "auto",
 ) -> None:
     """For workloads too big to fit in the daemon's default InMemory backstore,
     remount the FUSE mount with a HostFs backstore (spills writes to disk).
@@ -1670,10 +1670,22 @@ def _ensure_fuse_backstore_for_project(
     over its Unix socket; both are unprivileged for a user that owns the
     daemon socket, so no sudo is needed here.
 
-    Triggered for ``agent-harbor-full`` (workspace target/ runs ~50 GiB),
-    a no-op for everything else.
+    ``override``:
+      - ``"auto"`` (default): switch to HostFs only for projects in the
+        allow-list (currently ``agent-harbor-full``).  Original behaviour.
+      - ``"hostfs"``: force HostFs for *every* project this run.
+      - ``"in-memory"``: force InMemory for every project this run
+        (remounts only if the daemon is currently on HostFs).
     """
-    if project.name not in _HOSTFS_BACKSTORE_PROJECTS:
+    if override == "auto":
+        if project.name not in _HOSTFS_BACKSTORE_PROJECTS:
+            return
+        desired = "hostfs"
+    elif override == "hostfs":
+        desired = "hostfs"
+    elif override == "in-memory":
+        desired = "in-memory"
+    else:
         return
     daemonctl = ah_binary.parent / "ah-fs-snapshots-daemonctl"
     if not daemonctl.exists():
@@ -1688,8 +1700,11 @@ def _ensure_fuse_backstore_for_project(
         return
     if r.returncode != 0:
         return
-    if "HostFs" in r.stdout:
-        return  # Already in the right mode.
+    current_hostfs = "HostFs" in r.stdout
+    if desired == "hostfs" and current_hostfs:
+        return  # Already on HostFs.
+    if desired == "in-memory" and not current_hostfs:
+        return  # Already on InMemory (or some other non-HostFs mode).
 
     # Need to remount. Discover the existing mount point so we can re-use it.
     mp = None
@@ -1711,28 +1726,26 @@ def _ensure_fuse_backstore_for_project(
     if not mp:
         return
 
-    # HostFs root under the bench tmp tree so it's cleanable.
-    hostfs_root = REPO_ROOT / "tmp" / "agentfs-hostfs"
-    hostfs_root.mkdir(parents=True, exist_ok=True)
-
-    print(f"  Remounting daemon FUSE with HostFs backstore at {hostfs_root} ...")
+    mount_cmd = [str(daemonctl), "fuse", "mount", "--mount-point", mp, "--allow-other"]
+    if desired == "hostfs":
+        # HostFs root under the bench tmp tree so it's cleanable.
+        hostfs_root = REPO_ROOT / "tmp" / "agentfs-hostfs"
+        hostfs_root.mkdir(parents=True, exist_ok=True)
+        mount_cmd += ["--backstore", "hostfs", "--hostfs-root", str(hostfs_root)]
+        print(f"  Remounting daemon FUSE with HostFs backstore at {hostfs_root} ...")
+    else:  # in-memory
+        mount_cmd += ["--backstore", "in-memory"]
+        print("  Remounting daemon FUSE with InMemory backstore ...")
     subprocess.run(
         [str(daemonctl), "fuse", "unmount"],
         capture_output=True, text=True, timeout=10,
     )
     r3 = subprocess.run(
-        [
-            str(daemonctl), "fuse", "mount",
-            "--mount-point", mp,
-            "--backstore", "hostfs",
-            "--hostfs-root", str(hostfs_root),
-            "--allow-other",
-        ],
-        capture_output=True, text=True, timeout=30,
+        mount_cmd, capture_output=True, text=True, timeout=30,
     )
     if r3.returncode != 0:
         print(
-            f"    WARNING: hostfs remount failed (rc={r3.returncode}); "
+            f"    WARNING: {desired} remount failed (rc={r3.returncode}); "
             f"continuing with the existing backstore: {r3.stderr[-300:]}",
             file=sys.stderr,
         )
@@ -2037,6 +2050,21 @@ def main() -> None:
         "--no-rebuild", action="store_true",
         help="Skip rebuilding Rust binaries (use existing binaries as-is).",
     )
+    parser.add_argument(
+        "--fuse-backstore", choices=["auto", "in-memory", "hostfs"], default="auto",
+        help=(
+            "Override which backstore the daemon's FUSE mount should use for "
+            "this bench invocation.  `auto` (default) keeps the historical "
+            "behaviour: project-defined projects in the hostfs allow-list "
+            "(currently just `agent-harbor-full`) auto-switch to HostFs; "
+            "everything else uses the daemon's pre-existing backstore.  "
+            "Set `in-memory` or `hostfs` explicitly to force one backstore "
+            "for ALL projects in this run.  HostFs persists content blobs "
+            "in `tmp/agentfs-hostfs` and is required when the bench's "
+            "writable workspace exceeds the daemon's `memory.max_bytes_in_memory` "
+            "budget (~64 GiB); InMemory is faster for small workloads."
+        ),
+    )
 
     args = parser.parse_args()
 
@@ -2222,12 +2250,15 @@ def main() -> None:
     for project_name, project in projects.items():
         print(f"=== Project: {project_name} ({project.category}) ===")
 
-        # If this project will exercise agentfs-fuse and its workload won't
-        # fit in the daemon's default InMemory backstore, ask the daemon to
-        # remount with HostFs now (no sudo needed; the daemon already owns
-        # the mount and exposes unmount/mount over its socket).
+        # If this project will exercise agentfs-fuse, ask the daemon to
+        # remount with the requested backstore now (no sudo needed; the
+        # daemon already owns the mount and exposes unmount/mount over
+        # its socket).  See `--fuse-backstore` and
+        # `_ensure_fuse_backstore_for_project` for the override matrix.
         if any(c.fs_snapshots == "agentfs-fuse" for c in configs):
-            _ensure_fuse_backstore_for_project(project, ah_binary)
+            _ensure_fuse_backstore_for_project(
+                project, ah_binary, override=args.fuse_backstore,
+            )
 
         # Clone into default cache for warmup and non-FS configs.
         default_repo_dir = clone_project(project, repo_cache)
