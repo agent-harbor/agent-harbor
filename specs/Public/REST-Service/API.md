@@ -76,6 +76,34 @@
 
 ### Endpoints
 
+#### Platform Capabilities
+
+- `GET /api/v1/platform/capabilities`
+
+Returns the deployment's runtime configuration so clients can show or hide features at startup. Always returns `200 OK`.
+
+Response:
+
+```json
+{
+  "mode": "local",
+  "auth": false,
+  "billing": false,
+  "teams": false,
+  "managedExecutors": false
+}
+```
+
+Field semantics:
+
+- `mode`: one of `"local"` (single user, no platform features), `"self_hosted"` (single-user platform features enabled, e.g., billing dashboards for the operator), or `"hosted"` (multi-tenant platform with full teams/billing).
+- `auth`: `true` if the server enforces authentication.
+- `billing`: `true` if billing-related endpoints (`/api/v1/billing/*`, customer portal, etc.) are wired and a billing portal URL is configured.
+- `teams`: `true` if multi-tenant org/team management is enabled.
+- `managedExecutors`: `true` if the server offers managed remote executors that clients can provision.
+
+WebUI clients call this on startup to gate platform-only UI (executor provisioning, org settings, billing pages) so a local-mode server doesn't show dead controls.
+
 #### Create Task / Session
 
 - `POST /api/v1/tasks`
@@ -456,6 +484,56 @@ Optional fields (present only when available):
 
 Response `404 Not Found` when the task does not exist.
 
+#### Get Task Sessions (DAG)
+
+- `GET /api/v1/tasks/{id}/sessions`
+
+Returns the directed-acyclic graph of sessions that belong to a task — every Manager, Implementation, Coordinator, Reviewer, Supervisor, Research, and Planning session ever spawned for this task, with their parent edges and compaction continuations. Used by the WebUI's [Session Navigator dropdown](../WebUI-PRD.md#task-details-page) and the [Live Agents Row](../WebUI-PRD.md#active-agents-row--manager-popup).
+
+Response `200 OK`:
+
+```json
+{
+  "taskId": "01HVZ6K9T1N8S6M3V3Q3F0X5A1",
+  "sessions": [
+    {
+      "id": "01HVZ6K9T1...",
+      "role": "manager",
+      "iteration": null,
+      "status": "running",
+      "startedAt": "2026-04-25T10:00:00Z",
+      "endedAt": null,
+      "parentSessionIds": [],
+      "continuesFrom": null,
+      "prompt": "Implement OAuth2 authentication"
+    },
+    {
+      "id": "01HVZ6K9T2...",
+      "role": "implementation",
+      "iteration": 1,
+      "status": "completed",
+      "startedAt": "2026-04-25T10:05:00Z",
+      "endedAt": "2026-04-25T10:45:00Z",
+      "parentSessionIds": ["01HVZ6K9T1..."],
+      "continuesFrom": null,
+      "prompt": null
+    }
+  ],
+  "total": 2
+}
+```
+
+Field semantics:
+
+- `role`: one of `manager`, `startup`, `implementation`, `coordinator`, `reviewer`, `supervisor`, `research`, `planning`, or `null` for sessions whose role is not assigned by the loop driver.
+- `iteration`: loop iteration number this session belongs to (1-based). `null` for sessions created outside the iteration loop.
+- `status`: `SessionStatus` enum — `queued`, `provisioning`, `running`, `pausing`, `paused`, `resuming`, `stopping`, `stopped`, `completed`, `failed`, `cancelled`.
+- `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
+- `continuesFrom`: id of the session this one continues from after a context-window compaction. Distinct from `parentSessionIds` — continuations are the _same logical session_ in a fresh context window, not a fork.
+- `prompt`: original launch prompt for this session if available. `null` for sessions whose prompt was derived from another session's output.
+
+Response `404 Not Found` when the task does not exist.
+
 #### List Sessions
 
 - `GET /api/v1/sessions?status=running&projectId=storefront&page=1&perPage=20`
@@ -542,6 +620,37 @@ Auth: same as other session endpoints (API key/JWT/tenant scoped). Intended for 
 
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
+
+#### Update Session (reserved)
+
+- `PUT /api/v1/sessions/{id}`
+
+> **Status: Reserved.** A handler exists at `handlers/sessions.rs::update_session` but currently returns `501 Not Implemented`. The endpoint is registered to lock in the canonical path for future session-metadata updates (e.g., labels, delivery configuration); request/response schema is not yet stable. Callers should not depend on it.
+
+#### Task-level Pause / Resume (reserved)
+
+- `POST /api/v1/tasks/{id}/pause`
+- `POST /api/v1/tasks/{id}/resume`
+
+> **Status: Reserved (501).** Both endpoints are registered (`handlers/tasks.rs::pause_task`, `resume_task`) but always return `501 Not Implemented`. Task-level lifecycle is now driven by the loop driver via per-session pause/resume (`POST /api/v1/sessions/{id}/pause` / `resume`); a future revision may resurrect task-scoped control, in which case the request/response shapes will be:
+>
+> Request (pause):
+>
+> ```json
+> { "reason": "user requested pause" }
+> ```
+>
+> Request (resume):
+>
+> ```json
+> { "message": "continue from current state" }
+> ```
+>
+> Response (both, when implemented):
+>
+> ```json
+> { "id": "01HVZ6K9T1...", "status": "paused", "message": null }
+> ```
 
 #### Send Prompt to Existing Session
 
@@ -793,6 +902,52 @@ Query parameters for events endpoint:
 - `since`, `until`: Time range filtering (ISO 8601 timestamps)
 - `page`, `perPage`: Pagination (default: 50, max: 200)
 - `sort`: Sort order (`asc`, `desc`) (default: desc for newest first)
+
+#### Session Recording Upstream (M10)
+
+Lets a leader agent stream Agent Harbor Recording (AHR) frames to the server in batches as it records — see [AHR-Event-Fusion](../AHR-Event-Fusion.md) for the recording format. Used to persist `events.ahr` server-side so it survives leader restarts and can be reconstructed after network loss.
+
+- `POST /api/v1/sessions/{id}/recording/append`
+
+  Append a batch of length-prefixed AHR record frames to the session's `events.ahr` file.
+
+  Request:
+
+  ```json
+  {
+    "frames": "<base64-encoded bytes>",
+    "lastEventSeq": 4287
+  }
+  ```
+
+  - `frames`: a concatenation of length-prefixed AHR record frames in M10 format. Each frame is `u32 little-endian length || record bytes`. The server validates the length prefixes and rejects malformed buffers.
+  - `lastEventSeq`: the highest event sequence number contained in this batch. Echoed back in the response so the leader can resume from the right point after disconnects.
+
+  Response `200 OK`:
+
+  ```json
+  { "acknowledgedSeq": 4287 }
+  ```
+
+  Response `400 Bad Request` for malformed frames (truncated length prefix, mismatched record bytes). Response `501 Not Implemented` when the server has no AHR event writer configured for this deployment (e.g., a stateless gateway).
+
+- `POST /api/v1/sessions/{id}/recording/finalize`
+
+  Marks the end of the recording stream and writes an `events.finalized` sidecar so consumers know the file is complete. Idempotent.
+
+  Request:
+
+  ```json
+  { "finalEventSeq": 4287 }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "finalizedAt": "2026-04-25T12:30:00Z" }
+  ```
+
+  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured.
 
 #### Paginated Event History
 
@@ -1179,6 +1334,116 @@ tree against HEAD. This captures all files written by agents during task executi
   - Untracked files are included via `git add -N` (intent-to-add) so they appear in the diff.
   - `filesChanged`, `linesAdded`, and `linesRemoved` are parsed from `git diff --numstat`.
 
+#### Task Context Files
+
+Task-associated context files are files in (or near) a task's workspace that the user is encouraged to inspect or edit while the task is running — for example a curated backlog, a dispatcher prompt template, a learned-context cache, an audit checklist, or a user-instruction inbox. The full design rationale lives in [Long-Horizon Task Execution §Context Files API](../Long-Horizon-Task-Execution.md#context-files-api); this section is the REST contract.
+
+The append endpoint backs the WebUI's [Manager-message popup](../WebUI-PRD.md#active-agents-row--manager-popup): the popup writes user follow-up to the task's `instructions` context file, which the Manager Agent reads on its next iteration.
+
+The API is **deliberately generic and abstract**. The daemon lists files by short stable names without hardcoding what each name means. Interpretation of edits is the manager agent's job; the daemon never parses file contents.
+
+- `GET /api/v1/tasks/{id}/context-files` → list registered + auto-discovered entries with filesystem metadata populated.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "files": [
+      {
+        "name": "backlog",
+        "path": "/work/migration-campaign/.ah/backlog.md",
+        "purpose": "Curated panel migration backlog",
+        "editable": true,
+        "appendOnly": false,
+        "lastModified": "2026-04-25T10:00:00Z",
+        "size": 12453,
+        "etag": "\"abc123\"",
+        "source": "registered"
+      },
+      {
+        "name": "instructions",
+        "path": "/work/migration-campaign/.ah/instructions.md",
+        "purpose": "User-instruction inbox the manager agent reads each iteration",
+        "editable": true,
+        "appendOnly": true,
+        "lastModified": "2026-04-25T11:30:00Z",
+        "size": 4096,
+        "etag": "\"def456\"",
+        "source": "registered"
+      }
+    ]
+  }
+  ```
+
+  Field semantics:
+  - `name`: Kebab-case identifier, unique per task. Must match `^[a-z0-9][a-z0-9-]{0,62}$`.
+  - `path`: Absolute filesystem path on the daemon host.
+  - `purpose`: One-line human description; used by UIs to label the entry.
+  - `editable`: `false` for files the loop driver owns exclusively (`PUT` returns `403`).
+  - `appendOnly`: `true` for inboxes / append-only logs. `PUT` returns `403`; use the sibling `POST .../append` endpoint instead.
+  - `etag`: Strong ETag derived from `path` + `mtime` + `size`. Used for `If-Match` on `PUT`.
+  - `source`: `"registered"` (declared at task creation via `taskContextFiles` on the `CreateTaskRequest`) or `"auto-discovered"` (the daemon scans `<workspace>/.ah/` one level deep and synthesizes entries for any non-hidden regular file whose name normalizes into a valid `name`). Registered entries win on `name` collisions.
+
+  Response `404 Not Found` when the task does not exist.
+
+- `GET /api/v1/tasks/{id}/context-files/{name}` → return UTF-8 text content of a specific context file.
+
+  Response `200 OK` with `Content-Type: text/plain; charset=utf-8`. Headers:
+  - `ETag`: strong ETag for use with `If-Match` on subsequent `PUT`.
+  - `Last-Modified`: HTTP date.
+
+  Response `400 Bad Request` if `name` does not match `^[a-z0-9][a-z0-9-]{0,62}$`. The handler **never treats `name` as a path segment** — it looks up the absolute path through the registered/auto-discovered list, so a name can never escape the workspace.
+
+  Response `404 Not Found` if the task does not exist or `name` is not in the listing.
+
+- `PUT /api/v1/tasks/{id}/context-files/{name}` → replace the file's contents.
+
+  Request body: raw UTF-8 text (`Content-Type: text/plain`). Optional request headers:
+  - `If-Match: "<etag>"`: optimistic concurrency. Returns `412 Precondition Failed` on mismatch.
+  - `If-Unmodified-Since: <http-date>`: alternative concurrency check. Returns `412` if the file has been modified since.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "name": "backlog",
+    "size": 12881,
+    "etag": "\"xyz789\""
+  }
+  ```
+
+  Response headers include the fresh `ETag` and `Last-Modified`. Writes are atomic (temp+rename).
+
+  Response `400 Bad Request` for invalid `name`. Response `403 Forbidden` if `editable: false` or `appendOnly: true` (use `POST .../append` for the latter). Response `404 Not Found` for unknown task or `name`.
+
+- `POST /api/v1/tasks/{id}/context-files/{name}/append` → append to an append-only inbox (or any editable file).
+
+  Request body:
+
+  ```json
+  { "text": "Pause the security reviewer; M2 acceptance criteria changed." }
+  ```
+
+  The daemon writes the bytes verbatim — callers are responsible for any leading/trailing newlines they want.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "name": "instructions",
+    "size": 4192,
+    "etag": "\"new789\"",
+    "appendedBytes": 64
+  }
+  ```
+
+  Behaviour notes:
+  - The handler creates the file (and any missing parent directories) if it does not yet exist; the listing entry just declares the intended path.
+  - No optimistic-concurrency check is performed on append — concurrent appends are serialized at the filesystem layer (`OpenOptions::append(true)`).
+  - Response `403 Forbidden` when both `editable: false` and `appendOnly: false` (i.e., the file is loop-driver-owned).
+
+  Response `400 Bad Request` for invalid `name`. Response `404 Not Found` for unknown task or `name`.
+
 #### User Preferences
 
 Per-user preferences stored server-side. In local (single-user) mode, preferences
@@ -1553,6 +1818,8 @@ Endpoints for querying a workspace's semantic index (hybrid BM25 + vector search
 
 #### File Operations and Diffs
 
+> **Status: Planned (unimplemented as of 2026-05).** None of the endpoints in this section currently have a handler in `ah-rest-server`. The Task Details page today obtains file change data via the simpler `GET /api/v1/tasks/{id}/diff` endpoint (see [Task Diff](#task-diff)) and the SSE event stream. The richer per-file browser and per-path diff endpoints described below remain as a design target; implementation will land alongside the broader workspace/file subsystem.
+
 Endpoints for TaskDetails page file browsing and diff viewing:
 
 - `GET /api/v1/sessions/{id}/files` → List all files modified during the session.
@@ -1714,6 +1981,8 @@ Endpoints for TaskDetails page file browsing and diff viewing:
   - `modified_only`: Show only files modified during session (default: false)
 
 #### Chat and Context Management
+
+> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for any endpoint in this section. The Task Details page currently sends follow-up messages via `POST /api/v1/sessions/{id}/prompt` (see [Send Prompt to Existing Session](#send-prompt-to-existing-session)) and reads conversation history from the SSE event stream (`GET /api/v1/sessions/{id}/events`). The chat/threads/attachments/suggestions surface described below is a future design target. Context-window usage today is surfaced through the SSE `turn_complete` events and aggregated client-side by the WebUI footer.
 
 Endpoints for interactive chat interface with agents:
 
@@ -1907,6 +2176,8 @@ Endpoints for interactive chat interface with agents:
   Response `204 No Content`
 
 #### Advanced Chat Features
+
+> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for the workspace-search-files, paginated chat browsing, message-edit, or thread-branching endpoints below. These remain as a design target alongside the [Chat and Context Management](#chat-and-context-management) section.
 
 Additional endpoints for sophisticated chat interface functionality:
 
@@ -2231,6 +2502,8 @@ Additional endpoints for sophisticated chat interface functionality:
 
 #### Session Timeline and Time-Travel
 
+> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for any endpoint in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/branches`, `/recording`. The `POST /api/v1/sessions/{id}/open/ide`, `GET .../workspace/download`, and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This subsystem underpins the WebUI's click-to-branch and edit-to-branch affordances (see [WebUI-PRD §Forking Behavior](../WebUI-PRD.md#task-details-page)); both UI features are demonstrable in Storybook but not wired to a backend in production until this section is implemented.
+
 Endpoints for session history navigation, branching, and time-travel functionality:
 
 - `GET /api/v1/sessions/{id}/timeline` → Get session timeline with moments and snapshots for time-travel navigation.
@@ -2544,6 +2817,8 @@ Additional workspace endpoints (for IDE integration and advanced features):
 - `POST /api/v1/sessions/{id}/workspace/snapshot` → Create named snapshot of current workspace state.
 
 #### Tool Execution Pipelines
+
+> **Status: Planned (unimplemented as of 2026-05).** The three endpoints below (`pipelines`, `steps`, `steps/.../stream`) are not yet handled by `ah-rest-server`. Per-step pipeline metadata is captured today by `ah agent record` and persisted to `events.ahr`, but is not yet exposed over REST. Clients that need pipeline inspection should consume the raw `events.ahr` file or the SSE `tool_execution` events until this surface is implemented.
 
 `ah agent record` captures shell pipelines (`cmd1 | cmd2 | …`) with per-step metadata. These REST endpoints expose that metadata so clients can inspect individual steps, stream their output, or present richer UI (e.g., per-step menus).
 
@@ -2958,6 +3233,86 @@ Accepted event types (minimum set):
   - `paths`: Immediate children only (no recursive scan), results from OS filesystem API
   - `commands`: Shell-driven completion with caching, ~30ms debounce
 
+#### Starting Points
+
+Starting points are pre-prepared workspace baselines that a task can launch from — typically a `clean-clone` of a repository at a specific commit, or a `clean-build` baseline where setup commands (dependency installation, code generation) have already run. Reusing a baseline avoids paying setup time on every task launch and improves benchmark reproducibility. The full design lives in [Session-Starting-Points.md](../Session-Starting-Points.md); this section is the REST contract.
+
+The endpoints require a `StartingPointProvider` to be configured on the server; deployments without one will see `501 Not Implemented`.
+
+- `POST /api/v1/starting-points` → create a new starting point.
+
+  Request:
+
+  ```json
+  {
+    "repoUrl": "https://github.com/example/repo.git",
+    "commit": "main",
+    "buildCommand": "just setup && just build",
+    "kind": "clean-build"
+  }
+  ```
+
+  Field semantics:
+  - `kind`: one of `clean-clone` (raw clone of `repoUrl` at `commit`), `clean-build` (clone + run `buildCommand` once, snapshot result), `dirty` (capture an existing working tree — currently rejected with `400`; CLI-only for now).
+  - `commit`: defaults to `"HEAD"` when omitted. Accepts branch names, tags, or SHAs.
+  - `buildCommand`: only meaningful for `clean-build`. Ignored for `clean-clone`.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "id": "sp-01HVZ6K9T1...",
+    "kind": "clean-build",
+    "repoUrl": "https://github.com/example/repo.git",
+    "baseCommit": "a1b2c3d4e5f6...",
+    "createdAt": "2026-04-25T10:00:00Z",
+    "diskUsageBytes": 524288000,
+    "creationDurationMs": 45000
+  }
+  ```
+
+  Response `400 Bad Request` for invalid `kind` or `dirty` (not supported via REST). Response `500 Internal Server Error` on git or build failures. Response `501 Not Implemented` if no provider is configured.
+
+- `GET /api/v1/starting-points?repo_url=<url>` → list starting points.
+
+  Query parameters:
+  - `repo_url` (optional): when present, returns only starting points for that repository. When omitted, returns all starting points across all repositories.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "startingPoints": [
+      {
+        "id": "sp-01HVZ6K9T1...",
+        "kind": "clean-build",
+        "repoUrl": "https://github.com/example/repo.git",
+        "baseCommit": "a1b2c3d4...",
+        "createdAt": "2026-04-25T10:00:00Z",
+        "diskUsageBytes": 524288000,
+        "creationDurationMs": 45000
+      }
+    ],
+    "count": 1
+  }
+  ```
+
+  Results are sorted newest-first. Response `501 Not Implemented` without a provider.
+
+- `GET /api/v1/starting-points/{id}` → fetch a specific starting point.
+
+  Response `200 OK` matches the per-entry shape from the list endpoint. Response `400 Bad Request` when the id is not found (provider returns "not found"). Response `501 Not Implemented` without a provider.
+
+- `DELETE /api/v1/starting-points/{id}` → reclaim disk by deleting a starting point.
+
+  Response `200 OK`:
+
+  ```json
+  { "deleted": "sp-01HVZ6K9T1..." }
+  ```
+
+  Response `400 Bad Request` if the id is not found. Response `501 Not Implemented` without a provider.
+
 #### Draft Task Management
 
 Drafts allow users to save incomplete task configurations for later completion and persistence across browser sessions.
@@ -3052,6 +3407,178 @@ The `ah remote` subcommands call the endpoints above and surface consistent colu
 Notes:
 
 - Sync‑fence and followers run are leader‑executed actions over SSH. They are not exposed as server‑triggered REST methods. The server observes progress via QUIC control‑plane events and rebroadcasts them on the session SSE stream.
+
+#### Onboarding Workflow
+
+The first-run onboarding flow lives under `/api/onboard/*` (note: **outside** the `/api/v1` namespace). The server drives a one-time setup wizard that detects installed multiplexers and agents, helps the user install the AH daemon and CLI symlink on macOS, imports credentials from existing browser sessions, and persists the resulting configuration. Aside from `GET /api/onboard/status`, every endpoint is platform- and state-dependent — handlers may legitimately return `501 Not Implemented` on unsupported platforms (e.g., macOS-specific daemon setup on Linux).
+
+- `GET /api/onboard/status` → return the full system state needed by the wizard.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "onboardingCompleted": false,
+    "platform": "darwin",
+    "daemon": {
+      "installed": true,
+      "running": true,
+      "plistPath": "~/Library/LaunchAgents/com.agentharbor.daemon.plist",
+      "socketPath": "~/.agent-harbor/daemon.sock"
+    },
+    "cliSymlink": {
+      "exists": true,
+      "path": "/usr/local/bin/ah",
+      "target": "/Applications/Agent Harbor.app/Contents/Resources/ah"
+    },
+    "fskitExtension": {
+      "activated": true,
+      "bundleId": "com.agentharbor.fskit"
+    },
+    "multiplexers": [{ "name": "tmux", "path": "/opt/homebrew/bin/tmux", "version": "3.4" }],
+    "agents": [
+      {
+        "name": "claude-code",
+        "installed": true,
+        "authenticated": true,
+        "configPath": "~/.claude/config.json"
+      }
+    ],
+    "currentConfig": {
+      "multiplexer": "tmux",
+      "agents": ["claude-code"]
+    }
+  }
+  ```
+
+  `daemon`, `cliSymlink`, and `fskitExtension` are `null` on non-macOS platforms. `currentConfig` is `null` until the user has completed `POST /api/onboard/select-tools` at least once.
+
+- `POST /api/onboard/system-setup` → install the daemon and create the CLI symlink (macOS only).
+
+  Request:
+
+  ```json
+  { "installDaemon": true, "createCliSymlink": true }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "daemonInstalled": true, "cliSymlinkCreated": true, "errors": [] }
+  ```
+
+  > **Status: Stub.** The handler currently returns a placeholder response with `errors: ["System setup not yet implemented"]`. Wire-up is pending. Response `501 Not Implemented` on non-macOS platforms.
+
+- `POST /api/onboard/select-tools` → persist the user's multiplexer and agent selections to the config file.
+
+  Request:
+
+  ```json
+  { "multiplexer": "tmux", "agents": ["claude-code", "codex"] }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "success": true, "configPath": "~/.config/agent-harbor/config.toml" }
+  ```
+
+  Response `400 Bad Request` if `agents` is empty.
+
+- `POST /api/onboard/import-credentials` → import login state for an AI service from a browser profile.
+
+  Request:
+
+  ```json
+  { "agent": "claude", "accountName": "user@example.com" }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  { "success": false, "importedFrom": null }
+  ```
+
+  > **Status: Stub.** The handler currently returns hardcoded `success: false`. Real credential import via `ah-credentials` is pending.
+
+- `GET /api/onboard/browser-profiles` → discover browser profiles with active AI service sessions.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "profiles": [
+      {
+        "browserName": "Google Chrome",
+        "profileName": "Default",
+        "profilePath": "~/Library/Application Support/Google/Chrome/Default",
+        "services": [
+          { "service": "ChatGPT", "hasCookies": true },
+          { "service": "Claude", "hasCookies": true }
+        ]
+      }
+    ]
+  }
+  ```
+
+  Only profiles with cookies for at least one supported AI service (ChatGPT, Claude, Gemini, Grok) are returned.
+
+- `POST /api/onboard/migrate-cookies` → copy AI-service cookies from one or more source browser profiles into AH's own cookie jar.
+
+  Request:
+
+  ```json
+  {
+    "profilePaths": ["~/Library/Application Support/Google/Chrome/Default"]
+  }
+  ```
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "results": [
+      {
+        "source": "~/Library/Application Support/Google/Chrome/Default",
+        "cookiesWritten": 47,
+        "cookiesSkipped": 3,
+        "warnings": []
+      }
+    ]
+  }
+  ```
+
+  Individual per-profile failures surface as entries in `warnings`; the endpoint itself does not error out. `cookiesSkipped` counts cookies that already existed in the AH cookie jar.
+
+- `POST /api/onboard/complete` → mark onboarding as completed in config.
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "success": true,
+    "onboardingCompletedAt": "2026-04-25T12:00:00Z"
+  }
+  ```
+
+  > **Status: Stub.** Currently returns hardcoded values; persistence to config is pending.
+
+- `POST /api/onboard/enable-fskit` → request user approval to activate the AgentFS FSKit extension (macOS only).
+
+  Response `200 OK`:
+
+  ```json
+  {
+    "success": true,
+    "newlyEnabled": true,
+    "activated": true,
+    "error": null
+  }
+  ```
+
+  - `newlyEnabled`: `true` if this call triggered the activation flow; `false` if it was already active.
+  - `activated`: post-call state of the extension.
+  - `error`: present on failure (`success: false`); the previous OSSystemExtensionManager flow required admin privileges, the new path does not.
 
 ### Authentication Examples
 
