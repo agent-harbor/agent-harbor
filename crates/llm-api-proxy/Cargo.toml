@@ -26,6 +26,7 @@ anyhow = "1.0"
 async-openai = "0.29"
 axum = { version = "0.8", features = ["ws"] }
 base64 = "0.22"
+bytes = "1"
 
 # SSZ encoding for binary protocol
 chrono = { version = "0.4", features = ["serde"] }
@@ -34,19 +35,21 @@ clap = { version = "4.0", features = ["derive"] }
 # Configuration
 config = "0.15"
 futures = "0.3"
+h2 = "0.4"
+http = "1"
 hyper = "1.0"
 rcgen = { workspace = true, features = ["x509-parser"] }
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
   "stream",
+  "http2",
   "multipart",
   "rustls-tls",
   "charset",
   "gzip",
 ] }
 rustls-pemfile = { workspace = true }
-tokio-util = "0.7"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -58,6 +61,7 @@ thiserror = "2.0"
 # Core async and HTTP
 tokio = { version = "1.0", features = ["full"] }
 tokio-rustls = "0.26"
+tokio-util = "0.7"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 

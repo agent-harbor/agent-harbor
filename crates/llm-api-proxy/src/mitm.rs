@@ -5,11 +5,11 @@
 //!
 //! This module intentionally implements only the first production replacement
 //! slice for mitmproxy: accept a local TCP connection redirected from an HTTPS
-//! origin, terminate TLS with process-provided CA material, parse one HTTP/1.1
-//! request, route by Host, forward to a configured upstream base URL, and
-//! return the upstream response. HTTP/2, ALPN negotiation, CONNECT proxying,
-//! streaming bodies, and provider-grade event fusion are intentionally left for
-//! follow-up work.
+//! origin, terminate TLS with process-provided CA material, route HTTP/1.1 or
+//! HTTP/2 requests by Host/`:authority`, forward to a configured upstream base
+//! URL, and stream the upstream response back to the client. CONNECT proxying,
+//! streaming request bodies, and provider-grade event fusion are intentionally
+//! left for follow-up work.
 
 use std::{
     collections::HashMap,
@@ -20,7 +20,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use chrono::Utc;
+use futures::{StreamExt, future::poll_fn};
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -40,6 +42,7 @@ use crate::notification_socket::{ExpectedEventRequest, LlmApiCallData};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+const RESPONSE_SUMMARY_BYTES: usize = 500;
 
 /// Route for one intercepted origin host.
 #[derive(Debug, Clone)]
@@ -126,7 +129,7 @@ impl TlsMitmProxy {
             .context("issue MITM listener certificate")?;
         let ca_der = first_pem_cert_der(&ca_cert_pem).context("decode CA cert PEM")?;
 
-        let tls_config =
+        let mut tls_config =
             ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
                 .with_safe_default_protocol_versions()
                 .context("configure MITM TLS protocol versions")?
@@ -139,6 +142,7 @@ impl TlsMitmProxy {
                     PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
                 )
                 .context("build MITM TLS server config")?;
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
 
         let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
         let listener = TcpListener::bind(config.listen_addr)
@@ -179,8 +183,11 @@ impl TlsMitmProxy {
             tokio::spawn(async move {
                 match acceptor.accept(stream).await {
                     Ok(mut tls_stream) => {
+                        let alpn_protocol =
+                            tls_stream.get_ref().1.alpn_protocol().map(<[u8]>::to_vec);
                         if let Err(error) = handle_tls_connection(
                             &mut tls_stream,
+                            alpn_protocol.as_deref(),
                             routes,
                             http_client,
                             capture_tx,
@@ -189,7 +196,10 @@ impl TlsMitmProxy {
                         .await
                         {
                             tracing::warn!(%peer_addr, %error, "raw TLS MITM connection failed");
-                            let _ = write_error_response(&mut tls_stream, 502, "Bad Gateway").await;
+                            if alpn_protocol.as_deref() != Some(b"h2") {
+                                let _ =
+                                    write_error_response(&mut tls_stream, 502, "Bad Gateway").await;
+                            }
                         }
                     }
                     Err(error) => {
@@ -262,6 +272,24 @@ pub fn issue_server_certificate(
 
 async fn handle_tls_connection<S>(
     stream: &mut S,
+    alpn_protocol: Option<&[u8]>,
+    routes: Arc<HashMap<String, MitmRoute>>,
+    http_client: reqwest::Client,
+    capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if alpn_protocol == Some(b"h2") {
+        return handle_h2_connection(stream, routes, http_client, capture_tx, event_tx).await;
+    }
+
+    handle_http11_connection(stream, routes, http_client, capture_tx, event_tx).await
+}
+
+async fn handle_http11_connection<S>(
+    stream: &mut S,
     routes: Arc<HashMap<String, MitmRoute>>,
     http_client: reqwest::Client,
     capture_tx: Option<broadcast::Sender<MitmCapture>>,
@@ -277,16 +305,12 @@ where
         .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
     let upstream_url = upstream_url(&route.upstream_base_url, &request.target)?;
 
-    let mut builder = http_client.request(
-        reqwest::Method::from_bytes(request.method.as_bytes())
-            .with_context(|| format!("unsupported method {}", request.method))?,
+    let mut builder = upstream_request_builder(
+        &http_client,
+        &request.method,
         upstream_url.clone(),
-    );
-    for (name, value) in &request.headers {
-        if should_forward_request_header(name) {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-    }
+        request.headers.iter().map(|(name, value)| (name.as_str(), value.as_str())),
+    )?;
     if !request.body.is_empty() {
         builder = builder.body(request.body.clone());
     }
@@ -294,9 +318,8 @@ where
     let response = builder.send().await.context("forward upstream request")?;
     let status = response.status();
     let headers = response.headers().clone();
-    let body = response.bytes().await.context("read upstream response body")?;
-
-    write_upstream_response(stream, status, &headers, &body).await?;
+    let (response_body_bytes, response_summary) =
+        write_http11_upstream_response_stream(stream, status, &headers, response).await?;
 
     let capture = MitmCapture {
         origin_host,
@@ -305,7 +328,7 @@ where
         path: request.target,
         status: status.as_u16(),
         request_body_bytes: request.body.len(),
-        response_body_bytes: body.len(),
+        response_body_bytes,
     };
     if let Some(tx) = capture_tx {
         let _ = tx.send(capture.clone());
@@ -314,7 +337,118 @@ where
         let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
             &capture,
             &request.body,
-            &body,
+            &response_summary,
+        )));
+    }
+
+    Ok(())
+}
+
+async fn handle_h2_connection<S>(
+    stream: &mut S,
+    routes: Arc<HashMap<String, MitmRoute>>,
+    http_client: reqwest::Client,
+    capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut connection = h2::server::handshake(stream).await.context("accept h2 connection")?;
+
+    while let Some(request) = connection.accept().await {
+        let (request, respond) = request.context("accept h2 request")?;
+        handle_h2_request(
+            request,
+            respond,
+            routes.clone(),
+            http_client.clone(),
+            capture_tx.clone(),
+            event_tx.clone(),
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
+async fn handle_h2_request(
+    request: http::Request<h2::RecvStream>,
+    mut respond: h2::server::SendResponse<Bytes>,
+    routes: Arc<HashMap<String, MitmRoute>>,
+    http_client: reqwest::Client,
+    capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+) -> Result<()> {
+    let (parts, mut body_stream) = request.into_parts();
+    let method = parts.method.to_string();
+    let target = parts.uri.path_and_query().map(|path| path.as_str()).unwrap_or("/");
+    let authority = parts
+        .uri
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| parts.headers.get(http::header::HOST).and_then(|value| value.to_str().ok()))
+        .ok_or_else(|| anyhow!("HTTP/2 request is missing :authority"))?;
+    let origin_host = normalize_host(authority);
+    let route = routes
+        .get(&origin_host)
+        .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
+    let upstream_url = upstream_url(&route.upstream_base_url, target)?;
+
+    let mut request_body = Vec::new();
+    while let Some(chunk) = body_stream.data().await {
+        let chunk = chunk.context("read h2 request body")?;
+        if request_body.len() + chunk.len() > MAX_BODY_BYTES {
+            bail!("HTTP body exceeds {} bytes", MAX_BODY_BYTES);
+        }
+        request_body.extend_from_slice(&chunk);
+    }
+
+    let mut builder = upstream_request_builder(
+        &http_client,
+        &method,
+        upstream_url.clone(),
+        parts
+            .headers
+            .iter()
+            .filter_map(|(name, value)| value.to_str().ok().map(|value| (name.as_str(), value))),
+    )?;
+    if !request_body.is_empty() {
+        builder = builder.body(request_body.clone());
+    }
+
+    let response = builder.send().await.context("forward upstream h2 request")?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let mut response_builder = http::Response::builder().status(status.as_u16());
+    for (name, value) in &headers {
+        if should_forward_response_header(name.as_str()) {
+            response_builder = response_builder.header(name.as_str(), value);
+        }
+    }
+    let response_head = response_builder.body(()).context("build h2 response head")?;
+    let mut send_stream =
+        respond.send_response(response_head, false).context("send h2 response head")?;
+    let (response_body_bytes, response_summary) =
+        send_h2_upstream_response_stream(&mut send_stream, response).await?;
+
+    let capture = MitmCapture {
+        origin_host,
+        upstream_url: upstream_url.to_string(),
+        method,
+        path: target.to_string(),
+        status: status.as_u16(),
+        request_body_bytes: request_body.len(),
+        response_body_bytes,
+    };
+    if let Some(tx) = capture_tx {
+        let _ = tx.send(capture.clone());
+    }
+    if let Some(tx) = event_tx {
+        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+            &capture,
+            &request_body,
+            &response_summary,
         )));
     }
 
@@ -436,6 +570,25 @@ fn upstream_url(base_url: &str, target: &str) -> Result<reqwest::Url> {
         .with_context(|| format!("join upstream base {} and target {}", base_url, target))
 }
 
+fn upstream_request_builder<'a>(
+    http_client: &reqwest::Client,
+    method: &str,
+    upstream_url: reqwest::Url,
+    headers: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Result<reqwest::RequestBuilder> {
+    let mut builder = http_client.request(
+        reqwest::Method::from_bytes(method.as_bytes())
+            .with_context(|| format!("unsupported method {}", method))?,
+        upstream_url,
+    );
+    for (name, value) in headers {
+        if should_forward_request_header(name) {
+            builder = builder.header(name, value);
+        }
+    }
+    Ok(builder)
+}
+
 fn host_from_absolute_target(target: &str) -> Option<String> {
     reqwest::Url::parse(target)
         .ok()
@@ -486,12 +639,12 @@ fn should_forward_response_header(name: &str) -> bool {
     )
 }
 
-async fn write_upstream_response<W>(
+async fn write_http11_upstream_response_stream<W>(
     writer: &mut W,
     status: reqwest::StatusCode,
     headers: &reqwest::header::HeaderMap,
-    body: &[u8],
-) -> Result<()>
+    response: reqwest::Response,
+) -> Result<(usize, Vec<u8>)>
 where
     W: AsyncWrite + Unpin,
 {
@@ -499,9 +652,7 @@ where
     writer
         .write_all(format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason).as_bytes())
         .await?;
-    writer
-        .write_all(format!("content-length: {}\r\n", body.len()).as_bytes())
-        .await?;
+    writer.write_all(b"transfer-encoding: chunked\r\n").await?;
     writer.write_all(b"connection: close\r\n").await?;
     for (name, value) in headers {
         if should_forward_response_header(name.as_str()) {
@@ -512,9 +663,79 @@ where
         }
     }
     writer.write_all(b"\r\n").await?;
-    writer.write_all(body).await?;
+
+    let mut response_body_bytes = 0_usize;
+    let mut response_summary = Vec::new();
+    let mut upstream_stream = response.bytes_stream();
+    while let Some(chunk) = upstream_stream.next().await {
+        let chunk = chunk.context("read upstream response chunk")?;
+        response_body_bytes += chunk.len();
+        append_response_summary(&mut response_summary, &chunk);
+        writer.write_all(format!("{:x}\r\n", chunk.len()).as_bytes()).await?;
+        writer.write_all(&chunk).await?;
+        writer.write_all(b"\r\n").await?;
+        writer.flush().await?;
+    }
+    writer.write_all(b"0\r\n\r\n").await?;
     writer.shutdown().await?;
+    Ok((response_body_bytes, response_summary))
+}
+
+async fn send_h2_upstream_response_stream(
+    send_stream: &mut h2::SendStream<Bytes>,
+    response: reqwest::Response,
+) -> Result<(usize, Vec<u8>)> {
+    let mut response_body_bytes = 0_usize;
+    let mut response_summary = Vec::new();
+    let mut upstream_stream = response.bytes_stream();
+    while let Some(chunk) = upstream_stream.next().await {
+        let chunk = chunk.context("read upstream response chunk")?;
+        response_body_bytes += chunk.len();
+        append_response_summary(&mut response_summary, &chunk);
+        send_h2_data(send_stream, Bytes::copy_from_slice(&chunk), false).await?;
+    }
+    send_h2_data(send_stream, Bytes::new(), true).await?;
+    Ok((response_body_bytes, response_summary))
+}
+
+async fn send_h2_data(
+    send_stream: &mut h2::SendStream<Bytes>,
+    mut data: Bytes,
+    end_stream: bool,
+) -> Result<()> {
+    if data.is_empty() {
+        send_stream.send_data(data, end_stream).context("send final h2 response data")?;
+        return Ok(());
+    }
+
+    while !data.is_empty() {
+        if send_stream.capacity() == 0 {
+            send_stream.reserve_capacity(data.len());
+            let capacity = poll_fn(|cx| send_stream.poll_capacity(cx))
+                .await
+                .ok_or_else(|| anyhow!("h2 response stream closed before capacity"))?
+                .context("reserve h2 response capacity")?;
+            if capacity == 0 {
+                continue;
+            }
+        }
+
+        let len = send_stream.capacity().min(data.len());
+        let chunk = data.split_to(len);
+        let last_chunk = data.is_empty();
+        send_stream
+            .send_data(chunk, end_stream && last_chunk)
+            .context("send h2 response data")?;
+    }
+
     Ok(())
+}
+
+fn append_response_summary(summary: &mut Vec<u8>, chunk: &[u8]) {
+    let remaining = RESPONSE_SUMMARY_BYTES.saturating_sub(summary.len());
+    if remaining > 0 {
+        summary.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+    }
 }
 
 async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>

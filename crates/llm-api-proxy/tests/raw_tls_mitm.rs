@@ -5,6 +5,7 @@
 
 use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 
+use bytes::Bytes;
 use llm_api_proxy::{
     mitm::{
         GeneratedCa, GeneratedServerCertificate, MitmRoute, TlsMitmConfig, TlsMitmProxy,
@@ -15,15 +16,16 @@ use llm_api_proxy::{
 use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{broadcast, mpsc},
+    time::{Duration, timeout},
 };
 use tokio_rustls::{
-    TlsAcceptor,
+    TlsAcceptor, TlsConnector,
     rustls::{
-        ServerConfig,
+        ClientConfig, RootCertStore, ServerConfig,
         crypto::aws_lc_rs,
-        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName},
     },
 };
 
@@ -76,6 +78,8 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
 
     let client = reqwest::Client::builder()
         .use_rustls_tls()
+        .http1_only()
+        .tls_built_in_root_certs(false)
         .add_root_certificate(
             reqwest::Certificate::from_pem(mitm_ca.cert_pem.as_bytes()).expect("mitm root cert"),
         )
@@ -126,9 +130,255 @@ async fn raw_tls_mitm_forwards_http11_request_and_emits_metadata() {
     mitm_task.abort();
 }
 
+#[tokio::test]
+async fn raw_tls_mitm_accepts_h2_client_and_forwards_to_local_upstream() {
+    let temp = tempdir().expect("tempdir");
+
+    let mitm_ca = generate_ca("agent-harbor-mitm-h2-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca =
+        generate_ca("agent-harbor-upstream-h2-test-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-h2-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let (upstream_addr, mut upstream_rx) = start_upstream_https(upstream_ca, upstream_leaf).await;
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let request_body = serde_json::json!({
+        "model": "h2-test-model",
+        "messages": [{"role": "user", "content": "hello over h2"}]
+    })
+    .to_string();
+    let (response, body) = send_h2_request(
+        mitm_addr,
+        &mitm_ca,
+        http::Request::builder()
+            .method("POST")
+            .uri("https://api.test.local/v1/messages?trace=h2")
+            .header("x-test-header", "h2-preserved")
+            .header("content-type", "application/json")
+            .body(Some(Bytes::from(request_body)))
+            .expect("build h2 request"),
+    )
+    .await
+    .expect("send h2 through mitm");
+
+    assert_eq!(response.status(), http::StatusCode::CREATED);
+    assert_eq!(
+        String::from_utf8(body).expect("response text"),
+        r#"{"ok":true,"source":"upstream"}"#
+    );
+
+    let observed = upstream_rx.recv().await.expect("upstream observed request");
+    assert!(observed.request_head.starts_with("POST /v1/messages?trace=h2 HTTP/1.1"));
+    assert!(observed.request_head.contains("x-test-header: h2-preserved"));
+    assert!(String::from_utf8_lossy(&observed.body).contains("\"model\":\"h2-test-model\""));
+
+    let capture = capture_rx.recv().await.expect("mitm capture metadata");
+    assert_eq!(capture.origin_host, "api.test.local");
+    assert_eq!(capture.method, "POST");
+    assert_eq!(capture.path, "/v1/messages?trace=h2");
+    assert_eq!(capture.status, 201);
+
+    mitm_task.abort();
+}
+
+#[tokio::test]
+async fn raw_tls_mitm_streams_sse_chunks_to_h2_client() {
+    let temp = tempdir().expect("tempdir");
+
+    let mitm_ca = generate_ca("agent-harbor-mitm-sse-test-ca").expect("generate mitm ca");
+    let (mitm_ca_cert_path, mitm_ca_key_path) =
+        write_ca_to_dir(&mitm_ca, temp.path()).expect("write mitm ca");
+
+    let upstream_ca =
+        generate_ca("agent-harbor-upstream-sse-test-ca").expect("generate upstream ca");
+    let upstream_leaf = issue_server_certificate(
+        &upstream_ca.cert_pem,
+        &upstream_ca.key_pem,
+        &["localhost".to_string()],
+    )
+    .expect("issue upstream leaf");
+    let upstream_ca_path = temp.path().join("upstream-sse-ca.pem");
+    std::fs::write(&upstream_ca_path, upstream_ca.cert_pem.as_bytes()).expect("write upstream ca");
+
+    let sse_chunks = vec!["data: first\n\n", "data: second\n\n", "data: [DONE]\n\n"];
+    let (upstream_addr, mut upstream_rx) = start_upstream_https_with_response(
+        upstream_ca,
+        upstream_leaf,
+        UpstreamResponse::Sse(sse_chunks),
+    )
+    .await;
+
+    let (capture_tx, mut capture_rx) = broadcast::channel(8);
+    let mitm = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: "127.0.0.1:0".parse().expect("listen addr"),
+        ca_cert_path: mitm_ca_cert_path,
+        ca_key_path: mitm_ca_key_path,
+        routes: HashMap::from([(
+            "api.test.local".to_string(),
+            MitmRoute {
+                upstream_base_url: format!("https://localhost:{}", upstream_addr.port()),
+            },
+        )]),
+        upstream_ca_cert_path: Some(upstream_ca_path),
+        capture_tx: Some(capture_tx),
+        event_tx: None,
+    })
+    .await
+    .expect("bind mitm");
+    let mitm_addr = mitm.local_addr().expect("mitm addr");
+    let mitm_task = tokio::spawn(mitm.run());
+
+    let (response, observed_chunks) = send_h2_streaming_request(
+        mitm_addr,
+        &mitm_ca,
+        http::Request::builder()
+            .method("GET")
+            .uri("https://api.test.local/v1/stream")
+            .body(None)
+            .expect("build h2 SSE request"),
+        3,
+    )
+    .await
+    .expect("send h2 sse through mitm");
+    assert_eq!(response.status(), http::StatusCode::OK);
+
+    assert_eq!(observed_chunks.len(), 3);
+    assert_eq!(observed_chunks[0], "data: first\n\n");
+    assert_eq!(observed_chunks[1], "data: second\n\n");
+    assert_eq!(observed_chunks[2], "data: [DONE]\n\n");
+
+    let observed = upstream_rx.recv().await.expect("upstream observed request");
+    assert!(observed.request_head.starts_with("GET /v1/stream HTTP/1.1"));
+
+    let capture = capture_rx.recv().await.expect("mitm capture metadata");
+    assert_eq!(capture.origin_host, "api.test.local");
+    assert_eq!(capture.method, "GET");
+    assert_eq!(capture.path, "/v1/stream");
+    assert_eq!(capture.status, 200);
+    assert_eq!(
+        capture.response_body_bytes,
+        "data: first\n\ndata: second\n\ndata: [DONE]\n\n".len()
+    );
+
+    mitm_task.abort();
+}
+
+async fn send_h2_request(
+    mitm_addr: SocketAddr,
+    mitm_ca: &GeneratedCa,
+    request: http::Request<Option<Bytes>>,
+) -> anyhow::Result<(http::Response<h2::RecvStream>, Vec<u8>)> {
+    let (response, chunks) =
+        send_h2_streaming_request(mitm_addr, mitm_ca, request, usize::MAX).await?;
+    Ok((response, chunks.concat().into_bytes()))
+}
+
+async fn send_h2_streaming_request(
+    mitm_addr: SocketAddr,
+    mitm_ca: &GeneratedCa,
+    request: http::Request<Option<Bytes>>,
+    max_chunks: usize,
+) -> anyhow::Result<(http::Response<h2::RecvStream>, Vec<String>)> {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(mitm_ca.cert_der.clone()))
+        .expect("add mitm root");
+    let mut tls_config =
+        ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("client tls protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    tls_config.alpn_protocols = vec![b"h2".to_vec()];
+
+    let connector = TlsConnector::from(Arc::new(tls_config));
+    let tcp = TcpStream::connect(mitm_addr).await?;
+    let server_name = ServerName::try_from("api.test.local".to_string()).expect("server name");
+    let tls = connector.connect(server_name, tcp).await?;
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+
+    let (mut client, connection) = h2::client::handshake(tls).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    let (parts, body) = request.into_parts();
+    let end_stream = body.is_none();
+    let request = http::Request::from_parts(parts, ());
+    let (response_fut, mut send_stream) = client.send_request(request, end_stream)?;
+    if let Some(body) = body {
+        send_stream.send_data(body, true)?;
+    }
+
+    let response = response_fut.await?;
+    let (parts, mut body_stream) = response.into_parts();
+    let mut chunks = Vec::new();
+    while chunks.len() < max_chunks {
+        let next_chunk = timeout(Duration::from_secs(2), body_stream.data()).await?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
+        chunks.push(String::from_utf8(chunk?.to_vec())?);
+    }
+    if max_chunks == usize::MAX {
+        while let Some(chunk) = body_stream.data().await {
+            chunks.push(String::from_utf8(chunk?.to_vec())?);
+        }
+    }
+
+    Ok((http::Response::from_parts(parts, body_stream), chunks))
+}
+
 async fn start_upstream_https(
     ca: GeneratedCa,
     leaf: GeneratedServerCertificate,
+) -> (SocketAddr, mpsc::Receiver<UpstreamObservedRequest>) {
+    start_upstream_https_with_response(
+        ca,
+        leaf,
+        UpstreamResponse::FixedJson(br#"{"ok":true,"source":"upstream"}"#),
+    )
+    .await
+}
+
+enum UpstreamResponse {
+    FixedJson(&'static [u8]),
+    Sse(Vec<&'static str>),
+}
+
+async fn start_upstream_https_with_response(
+    ca: GeneratedCa,
+    leaf: GeneratedServerCertificate,
+    response: UpstreamResponse,
 ) -> (SocketAddr, mpsc::Receiver<UpstreamObservedRequest>) {
     let tls_config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()
@@ -154,18 +404,41 @@ async fn start_upstream_https(
         tx.send(UpstreamObservedRequest { request_head, body })
             .await
             .expect("send observed request");
-        let body = br#"{"ok":true,"source":"upstream"}"#;
-        stream
-            .write_all(
-                format!(
-                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                )
-                .as_bytes(),
-            )
-            .await
-            .expect("write response head");
-        stream.write_all(body).await.expect("write response body");
+
+        match response {
+            UpstreamResponse::FixedJson(body) => {
+                stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await
+                    .expect("write response head");
+                stream.write_all(body).await.expect("write response body");
+            }
+            UpstreamResponse::Sse(chunks) => {
+                stream
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+                    )
+                    .await
+                    .expect("write SSE response head");
+                for chunk in chunks {
+                    stream
+                        .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                        .await
+                        .expect("write SSE chunk size");
+                    stream.write_all(chunk.as_bytes()).await.expect("write SSE chunk");
+                    stream.write_all(b"\r\n").await.expect("write SSE chunk end");
+                    stream.flush().await.expect("flush SSE chunk");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                stream.write_all(b"0\r\n\r\n").await.expect("write SSE end");
+            }
+        }
         stream.shutdown().await.expect("shutdown upstream stream");
     });
 
