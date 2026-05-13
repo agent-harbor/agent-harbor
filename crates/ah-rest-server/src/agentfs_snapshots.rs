@@ -46,6 +46,7 @@ pub struct CreateAgentFsBranch {
     pub from_snapshot: String,
     pub session_id: Option<String>,
     pub name: Option<String>,
+    pub workspace_path: Option<String>,
 }
 
 /// Persisted branch-head file bytes returned to the HTTP layer.
@@ -65,6 +66,7 @@ pub trait AgentFsSnapshotManager: Send + Sync {
     fn get_snapshot(&self, id: &str) -> ServerResult<SnapshotMetadata>;
     fn delete_snapshot(&self, id: &str) -> ServerResult<DeleteSnapshotResponse>;
     fn diff_snapshots(&self, id: &str, against: &str) -> ServerResult<SnapshotDiffResponse>;
+    fn materialize_snapshot(&self, id: &str, target_path: &Path) -> ServerResult<SnapshotMetadata>;
     fn create_branch(&self, request: CreateAgentFsBranch) -> ServerResult<AgentFsBranchInfo>;
     fn list_branches(
         &self,
@@ -806,12 +808,23 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         let base_id = Self::resolve_local_id_locked(&state, &request.from_snapshot)?;
         let base_record = Self::refresh_record_locked(&self.storage_root, &mut state, &base_id)?;
         self.persist_record(&base_record)?;
+        let (workspace_key, workspace_path) =
+            if let Some(workspace_path) = request.workspace_path.as_deref() {
+                let workspace_key = Self::canonical_workspace_path(workspace_path)?;
+                let workspace_path = workspace_key.to_string_lossy().to_string();
+                (workspace_key, workspace_path)
+            } else {
+                (
+                    base_record.workspace_key.clone(),
+                    base_record.workspace_path.clone(),
+                )
+            };
         let branch_id = Self::next_branch_id(&state)?;
         let now = Self::now_unix_ms();
         let record = BranchRecord {
             local_id: branch_id,
-            workspace_key: base_record.workspace_key.clone(),
-            workspace_path: base_record.workspace_path.clone(),
+            workspace_key,
+            workspace_path,
             session_id: request.session_id.or(base_record.session_id.clone()),
             name: request.name,
             base_snapshot_id: base_record.local_id.clone(),
@@ -824,6 +837,38 @@ impl AgentFsSnapshotManager for AgentFsSnapshotService {
         self.persist_branch_record(&record)?;
         state.branches.insert(record.local_id.clone(), record);
         Ok(contract)
+    }
+
+    fn materialize_snapshot(&self, id: &str, target_path: &Path) -> ServerResult<SnapshotMetadata> {
+        if !target_path.is_absolute() {
+            return Err(ServerError::BadRequest(format!(
+                "snapshot materialization path '{}' must be absolute",
+                target_path.display()
+            )));
+        }
+
+        let record = {
+            let mut state = self
+                .state
+                .lock()
+                .map_err(|_| ServerError::Internal("snapshot service lock poisoned".to_string()))?;
+            let local_id = Self::resolve_local_id_locked(&state, id)?;
+            let record = Self::refresh_record_locked(&self.storage_root, &mut state, &local_id)?;
+            self.persist_record(&record)?;
+            record
+        };
+
+        let source = self.content_path(&record.local_id);
+        ensure_snapshot_content_exists(&source, &record.local_id)?;
+        remove_path_if_exists(target_path)?;
+        fs::create_dir_all(target_path).map_err(|err| {
+            ServerError::Internal(format!(
+                "failed to create snapshot materialization directory '{}': {err}",
+                target_path.display()
+            ))
+        })?;
+        copy_dir_all(&source, target_path)?;
+        Ok(Self::to_contract(&record))
     }
 
     fn list_branches(
@@ -1639,6 +1684,18 @@ fn remove_dir_all_if_exists(path: impl AsRef<Path>) -> ServerResult<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(ServerError::Internal(format!(
             "failed to remove snapshot directory '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn remove_path_if_exists(path: &Path) -> ServerResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => remove_dir_all_if_exists(path),
+        Ok(_) => remove_file_if_exists(path.to_path_buf()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ServerError::Internal(format!(
+            "failed to inspect snapshot path '{}': {err}",
             path.display()
         ))),
     }

@@ -264,6 +264,14 @@ mod integration_tests {
             ended_at: None,
             agent_config: None,
             runtime_config: None,
+            parent_session_ids: None,
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
         };
         session_store.insert(&session).await.unwrap();
 

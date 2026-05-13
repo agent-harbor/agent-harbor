@@ -90,6 +90,8 @@ export interface ActivityTimelineProps {
   onEventSelect?: (eventId: string) => void;
   /** Callback when the hero stop button is clicked */
   onHeroStop?: () => void;
+  /** Callback when a branch insertion point is clicked */
+  onBranch?: (position: number, momentId?: string) => void;
   /** Optional class name for the container */
   class?: string;
   /** Whether to enable virtual scrolling (default: true for large lists) */
@@ -134,8 +136,8 @@ export interface ActivityTimelineViewProps {
   heroIsRunning?: boolean;
   /** Callback when hero stop button is clicked */
   onHeroStop?: () => void;
-  /** Callback when a branch insertion point is clicked (M8) */
-  onBranch?: (position: number) => void;
+  /** Callback when a branch insertion point is clicked */
+  onBranch?: (position: number, momentId?: string) => void;
   /** Whether branching is disabled (e.g., during processing) */
   branchingDisabled?: boolean;
 }
@@ -1058,7 +1060,9 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   // all cards after the fork point through the dimmedCardIds getter.
   const handleBranch = (position: number) => {
     const vm = timeline();
-    vm.setForkPosition(position);
+    const forkPosition = Math.max(0, position - 1);
+    vm.setForkPosition(forkPosition);
+    props.onBranch?.(position, vm.cards[forkPosition]?.id);
   };
 
   // ---------------------------------------------------------------------------

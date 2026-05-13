@@ -105,6 +105,10 @@ impl SessionStore for MockControlSessionStore {
                     ended_at: None,
                     parent_session_ids: vec![],
                     continues_from: None,
+                    forked_from: None,
+                    agentfs_branch_id: None,
+                    base_snapshot: None,
+                    head_snapshot: None,
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -149,6 +153,39 @@ impl SessionStore for MockControlSessionStore {
         }
 
         Ok(None)
+    }
+
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        _task_id: Option<String>,
+        _launch_params: Option<ah_local_db::TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        let session_id = session.session.id.clone();
+        let tenant_key = session
+            .session
+            .parent_session_ids
+            .first()
+            .and_then(|parent_id| self.mock_state.get_tenant_key_for_session(parent_id))
+            .unwrap_or_else(|| {
+                TenantKey::new(
+                    session.session.tenant_id.clone().unwrap_or_else(|| "default".to_string()),
+                    session.session.project_id.clone(),
+                )
+            });
+
+        let (tx, _) = broadcast::channel(128);
+        for event in &session.events {
+            let _ = tx.send(event.clone());
+        }
+
+        {
+            let mut tenant = self.mock_state.get_or_create_tenant(tenant_key.clone());
+            tenant.add_session(session.session);
+            tenant.add_broadcaster(session_id.clone(), tx);
+        }
+        self.mock_state.register_session(session_id, tenant_key);
+        Ok(())
     }
 
     async fn update_session(

@@ -131,6 +131,9 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             DeleteSnapshotResponse,
             SnapshotDiffQuery,
             SnapshotDiffResponse,
+            SessionForkPoint,
+            SessionBranchRequest,
+            SessionBranchResponse,
             // M8 — AgentFS task-management branches
             ListAgentFsBranchesQuery,
             CreateAgentFsBranchRequest,

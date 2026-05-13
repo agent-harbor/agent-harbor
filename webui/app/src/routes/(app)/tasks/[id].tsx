@@ -159,10 +159,14 @@ export default function TaskDetailsPage() {
     createSignal<SemanticSearchStatusResponse | null>(null);
   const [selectedSessionId, setSelectedSessionId] = createSignal<string | null>(null);
   const [selectedBranchId, setSelectedBranchId] = createSignal<string | null>(null);
+  const [pendingBranchPoint, setPendingBranchPoint] = createSignal<{
+    position: number;
+    momentId: string;
+  } | null>(null);
 
   // Fetch the task's session DAG so session-scoped actions can target the
   // focused leaf session rather than the logical task id from the route.
-  const [taskSessionsData] = createResource(taskId, async id => {
+  const [taskSessionsData, { refetch: refetchTaskSessions }] = createResource(taskId, async id => {
     if (!id) return null;
     try {
       return await apiClient.getTaskSessions(id);
@@ -233,6 +237,7 @@ export default function TaskDetailsPage() {
     if (sessionId !== lastFocusedSessionId) {
       lastFocusedSessionId = sessionId;
       setSelectedBranchId(null);
+      setPendingBranchPoint(null);
     }
   });
 
@@ -442,6 +447,22 @@ export default function TaskDetailsPage() {
 
     setPromptSubmissionState('submitting');
     try {
+      const branchPoint = pendingBranchPoint();
+      if (branchPoint) {
+        const response = await apiClient.branchSession(sessionId, {
+          momentId: branchPoint.momentId,
+          name: `branch-${branchPoint.position}`,
+          injectedMessage: text,
+        });
+        setSelectedSessionId(response.id);
+        setSelectedBranchId(response.branchId);
+        setPendingBranchPoint(null);
+        refetchTaskSessions();
+        setPromptSubmissionState('confirmed');
+        window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
+        return;
+      }
+
       const response = await apiClient.promptSession(sessionId, text);
       setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
       window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
@@ -449,6 +470,12 @@ export default function TaskDetailsPage() {
       console.error('Failed to submit prompt:', error);
       setPromptSubmissionState('idle');
     }
+  };
+
+  const handleTimelineBranch = (position: number, momentId?: string) => {
+    if (!momentId) return;
+    setPendingBranchPoint({ position, momentId });
+    setSelectedBranchId(null);
   };
 
   const handleStopFocusedSession = async () => {
@@ -981,12 +1008,17 @@ export default function TaskDetailsPage() {
               initialEvents={recentSessionEvents()}
               class="flex-1 min-h-0"
               onHeroStop={handleStopFocusedSession}
+              onBranch={handleTimelineBranch}
             />
             <div class="border-t border-bdr">
               <InstructionsCard
                 onSubmit={text => void handleSubmitPrompt(text)}
                 onStop={() => void handleStopFocusedSession()}
                 isProcessing={false}
+                isForkMode={pendingBranchPoint() !== null}
+                {...(pendingBranchPoint() !== null
+                  ? { placeholder: 'Continue from selected timeline moment...' }
+                  : {})}
                 submissionState={promptSubmissionState()}
               />
             </div>

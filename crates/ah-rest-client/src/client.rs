@@ -108,6 +108,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// List sessions belonging to a task.
+    pub async fn get_task_sessions(&self, task_id: &str) -> RestClientResult<TaskSessionsResponse> {
+        let url = format!("/api/v1/tasks/{}/sessions", task_id);
+        self.get(&url).await
+    }
+
     /// Pause all actionable sessions belonging to a task.
     pub async fn pause_task(
         &self,
@@ -241,6 +247,16 @@ impl RestClient {
     pub async fn diff_session(&self, session_id: &str) -> RestClientResult<SessionDiffResponse> {
         let url = format!("/api/v1/sessions/{}/diff", session_id);
         self.get(&url).await
+    }
+
+    /// Branch a session from a persisted AgentFS snapshot or minimal moment ID.
+    pub async fn branch_session(
+        &self,
+        session_id: &str,
+        request: &SessionBranchRequest,
+    ) -> RestClientResult<SessionBranchResponse> {
+        let url = format!("/api/v1/sessions/{}/branch", session_id);
+        self.post(&url, request).await
     }
 
     /// Read bytes from the selected AgentFS branch head snapshot.

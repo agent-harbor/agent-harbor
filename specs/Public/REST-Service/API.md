@@ -547,6 +547,9 @@ Field semantics:
 - `parentSessionIds`: array of parent session ids in the DAG. Empty for roots; multiple entries for merge nodes (e.g., a supervisor merging implementation + parallel reviewers).
 - `continuesFrom`: id of the session this one continues from after a context-window compaction. Distinct from `parentSessionIds` — continuations are the _same logical session_ in a fresh context window, not a fork.
 - `prompt`: original launch prompt for this session if available. `null` for sessions whose prompt was derived from another session's output.
+- `forkedFrom`: optional durable fork point for sessions created by `POST /api/v1/sessions/{id}/branch`, containing `parentSessionId`, optional `momentId`, the resolved snapshot reference, and optional AgentFS branch id.
+- `agentfsBranchId`: optional AgentFS branch backing this session's writable fork workspace.
+- `baseSnapshot` / `headSnapshot`: optional snapshot anchors for session diffs and fork DAG display.
 
 Response `404 Not Found` when the task does not exist.
 
@@ -563,6 +566,9 @@ Each session object includes:
 - `id`, `status`, `prompt`, `repo`, `runtime`, `agent`, `delivery`, `createdAt`, `updatedAt`
 - `parentSessionIds`: (optional) Array of parent session IDs for DAG topology. Empty/absent for root sessions, single entry for branches, multiple entries for merge nodes (e.g., supervisor merging impl + reviews).
 - `continuesFrom`: (optional) Session ID this session continues from due to context window compaction. Distinct from `parentSessionIds` — continuations are the same logical session, not a fork.
+- `forkedFrom`: (optional) Durable fork point for snapshot-backed session branches.
+- `agentfsBranchId`: (optional) AgentFS branch backing this session's writable fork workspace.
+- `baseSnapshot` / `headSnapshot`: (optional) Snapshot anchors for the session branch.
 - `recent_events`: Array of the last 3 events for active sessions (for SSR pre-population)
   - Only included for active sessions (`running`, `queued`, `provisioning`, `paused`)
   - Empty array `[]` for completed/failed/cancelled sessions
@@ -1542,6 +1548,42 @@ Implemented M9 session convenience endpoint:
 
 - `GET /api/v1/sessions/{id}/diff` — convenience that computes the diff between the session's starting snapshot and its ending snapshot (or the current head for sessions still running). Equivalent to `/snapshots/{start}/diff?against={end}` with the session's snapshot ids substituted.
 
+Implemented M10 session branching endpoint:
+
+- `POST /api/v1/sessions/{id}/branch` — forks a new session from a persisted AgentFS snapshot owned by the parent session. The request must include `snapshotId`, `momentId`, or both. A `momentId` is the minimal M10 fork reference and resolves against the parent session's snapshots by local snapshot id, content id, or snapshot `name`. Full timeline listing, seeking, bookmarks, recording download, and summarization remain planned for M12.
+
+  Request:
+
+  ```json
+  {
+    "momentId": "moment-file_edit-2026-05-13T10:00:02.000Z-hf8ulw",
+    "snapshotId": "snap-midpoint",
+    "name": "try-auth-alternative",
+    "injectedMessage": "Try a different approach to the auth fix"
+  }
+  ```
+
+  Response `201 Created`:
+
+  ```json
+  {
+    "id": "01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+    "name": "try-auth-alternative",
+    "parentSessionId": "01HVZ6K9T1N8S6M3V3Q3F0X5B7",
+    "parentSessionIds": ["01HVZ6K9T1N8S6M3V3Q3F0X5B7"],
+    "momentId": "moment-file_edit-2026-05-13T10:00:02.000Z-hf8ulw",
+    "snapshotId": "snap-midpoint",
+    "branchId": "branch-child-1",
+    "baseSnapshot": { "kind": "snapshot", "id": "snap-midpoint", "contentId": "ah1s:midpoint" },
+    "headSnapshot": { "kind": "snapshot", "id": "snap-midpoint", "contentId": "ah1s:midpoint" },
+    "workspaceMount": "/tmp/.ah-session-branches/01HVZ6K9T1N8S6M3V3Q3F0X5B8",
+    "status": "queued",
+    "injectedMessageId": "msg-01HVZ6K9T1N8S6M3V3Q3F0X5B9"
+  }
+  ```
+
+  The child workspace is materialized from the requested snapshot, not from the parent's current head. Parent/child DAG metadata is exposed through `parentSessionIds`, `forkedFrom`, `agentfsBranchId`, `baseSnapshot`, and `headSnapshot` on session and task-session responses.
+
 Snapshot diff returns:
 
 ```json
@@ -2225,7 +2267,7 @@ The following table maps "chat operations" onto the existing session endpoints:
 | Send a follow-up message            | [`POST /api/v1/sessions/{id}/prompt`](#send-prompt-to-existing-session)                                         |
 | Stream live messages                | [`GET /api/v1/sessions/{id}/events`](#logs-and-events) (SSE; user/agent/tool events appear in order)            |
 | Browse history                      | [`GET /api/v1/sessions/{id}/events/history`](#paginated-event-history)                                          |
-| Branch the conversation             | Session forking (planned — see [Session Timeline and Time-Travel](#session-timeline-and-time-travel))           |
+| Branch the conversation             | `POST /api/v1/sessions/{id}/branch` for snapshot-backed M10 forks; richer timeline controls remain M12          |
 | Attach files / images to a message  | `prompt` content blocks (`{ "type": "image", … }`, `{ "type": "resource", … }`); no separate attachments API    |
 | Available models / agents catalogue | [`GET /api/v1/agents`](#capability-discovery) and [`GET /api/v1/runtimes`](#capability-discovery)               |
 | Autocomplete (files, commands, …)   | [`GET /api/v1/repositories/{id}/autocomplete`](#repository-autocomplete) with optional `session_id` query param |
@@ -2234,7 +2276,7 @@ Earlier drafts of this spec proposed a parallel `/sessions/{id}/chat/*` surface 
 
 #### Session Timeline and Time-Travel
 
-> **Status: Planned (unimplemented as of 2026-05).** No handlers exist in `ah-rest-server` for the session-scoped endpoints in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/sessions/{id}/branches`, or `/recording`. The `GET .../workspace/download` and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This does not apply to the implemented M8 task-management branch surface at `/api/v1/branches`. The broader session time-travel subsystem underpins the WebUI's click-to-branch and edit-to-branch affordances (see [WebUI-PRD §Forking Behavior](../WebUI-PRD.md#task-details-page)); both UI features are demonstrable in Storybook but not wired to a backend in production until this section is implemented.
+> **Status: Planned except for the M10 minimal branch endpoint.** `POST /api/v1/sessions/{id}/branch` is implemented for snapshot-backed forking from a stable `snapshotId` or minimal `momentId`. No handlers exist in `ah-rest-server` for the broader session time-travel endpoints in this section: `/timeline`, `/fs-snapshots`, `/moments`, `/seek`, `/session-branch`, `/summarize`, `/sessions/{id}/branches`, or `/recording`. The `GET .../workspace/download` and `POST .../workspace/snapshot` endpoints described later in this section are likewise planned. This does not apply to the implemented M8 task-management branch surface at `/api/v1/branches`.
 
 Endpoints for session history navigation, branching, and time-travel functionality:
 
@@ -3401,7 +3443,8 @@ subset; see CLI.md):
 - `ah session timeline <SESSION_ID>` → `GET /api/v1/sessions/{id}/timeline`
   (**planned**, M12).
 - `ah session branch <SESSION_ID> <MOMENT>` → `POST /api/v1/sessions/{id}/branch`
-  (**planned**, M10) — forks a new session from a moment in the source.
+  (implemented M10) — forks a new session from a stable moment or snapshot in
+  the source.
 - `ah session snapshots <SESSION_ID>` → `GET /api/v1/sessions/{id}/fs-snapshots`
   (**planned**, M12).
 - `ah session run <SESSION_ID> <IDE>` → **local-only**, no REST. Emits

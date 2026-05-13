@@ -557,6 +557,10 @@ mod tests {
             ended_at: None,
             parent_session_ids: vec![],
             continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),

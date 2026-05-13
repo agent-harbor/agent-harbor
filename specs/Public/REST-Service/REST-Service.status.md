@@ -577,6 +577,11 @@ The production server task lifecycle has been fully implemented with comprehensi
 
 **Status**: Not Started
 
+Note: the narrower M10 endpoint `POST /api/v1/sessions/{id}/branch` is
+implemented for snapshot-backed forks from a stable `snapshotId` or minimal
+`momentId`. The `/session-branch` endpoint and full timeline/time-travel
+surface below remain planned.
+
 ### Deliverables
 
 - [ ] Implement GET /api/v1/sessions/{id}/timeline

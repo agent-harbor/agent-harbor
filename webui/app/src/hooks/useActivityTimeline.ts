@@ -120,11 +120,21 @@ export interface UseActivityTimelineOptions {
 /**
  * Generates a unique ID for an activity card based on event data.
  *
- * Uses timestamp and event type to create a deterministic ID.
+ * Uses timestamp, event type, and a deterministic event hash. These IDs double
+ * as the M10 minimal moment IDs used by session branching.
  */
+function hashString(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 function generateCardId(event: SessionEvent): string {
   const ts = 'ts' in event ? event.ts : new Date().toISOString();
-  return `card-${event.type}-${ts}-${Math.random().toString(36).slice(2, 7)}`;
+  return `moment-${event.type}-${ts}-${hashString(JSON.stringify(event))}`;
 }
 
 /**

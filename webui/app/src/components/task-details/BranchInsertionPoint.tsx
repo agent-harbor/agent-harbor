@@ -94,7 +94,10 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
       data-position={props.position}
     >
       {/* Hover detection zone - larger than visual indicator */}
-      <div class="absolute inset-x-0 -top-2 -bottom-2 z-10" aria-hidden="true" />
+      <div
+        class="pointer-events-none absolute inset-x-0 -top-2 -bottom-2 z-10"
+        aria-hidden="true"
+      />
 
       {/* Branch indicator */}
       <Show when={showIndicator()}>
@@ -105,7 +108,7 @@ export function BranchInsertionPoint(props: BranchInsertionPointProps): JSX.Elem
           onKeyDown={handleKeyDown}
           disabled={props.disabled}
           class={`
-            absolute inset-x-0 top-1/2 -translate-y-1/2
+            absolute inset-x-0 top-1/2 z-20 -translate-y-1/2
             flex items-center justify-center
             h-8 rounded-lg
             transition-all duration-200

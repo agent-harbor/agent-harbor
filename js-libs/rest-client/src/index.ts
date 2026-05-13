@@ -230,6 +230,7 @@ export type {
   ListSnapshotsQuery,
   CreateSnapshotRequest,
   SnapshotReference,
+  SessionForkPoint,
   SnapshotMetadata,
   ListSnapshotsResponse,
   DeleteSnapshotResponse,
@@ -238,6 +239,8 @@ export type {
   // AgentFS branch types
   ListAgentFsBranchesQuery,
   CreateAgentFsBranchRequest,
+  SessionBranchRequest,
+  SessionBranchResponse,
   AgentFsBranchReference,
   SessionReference,
   AgentFsBranchInfo,

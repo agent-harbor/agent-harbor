@@ -650,6 +650,14 @@ pub async fn create_task(
             ended_at: None,
             agent_config: agent.map(|a| serde_json::to_string(a).unwrap_or_default()),
             runtime_config: None,
+            parent_session_ids: Some("[]".to_string()),
+            continues_from: None,
+            forked_from_session_id: None,
+            forked_from_moment_id: None,
+            forked_from_snapshot_id: None,
+            agentfs_branch_id: None,
+            base_snapshot_id: None,
+            head_snapshot_id: None,
         };
 
         db_session_store.insert(&session_record).await.map_err(|e| {
@@ -1232,6 +1240,10 @@ pub async fn get_task_sessions(
             ended_at: s.ended_at.map(|dt| dt.to_rfc3339()),
             parent_session_ids: s.parent_session_ids,
             continues_from: s.continues_from,
+            forked_from: s.forked_from,
+            agentfs_branch_id: s.agentfs_branch_id,
+            base_snapshot: s.base_snapshot,
+            head_snapshot: s.head_snapshot,
             prompt: Some(s.task.prompt),
         })
         .collect();

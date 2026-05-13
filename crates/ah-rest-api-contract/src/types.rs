@@ -977,6 +977,35 @@ pub struct Session {
         default
     )]
     pub continues_from: Option<String>,
+    /// Durable fork point metadata for sessions created by branching from a
+    /// persisted timeline moment or AgentFS snapshot.
+    #[serde(
+        rename = "forkedFrom",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub forked_from: Option<SessionForkPoint>,
+    /// AgentFS branch backing this session's writable fork workspace.
+    #[serde(
+        rename = "agentfsBranchId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub agentfs_branch_id: Option<String>,
+    /// Snapshot used as this session branch's base filesystem state.
+    #[serde(
+        rename = "baseSnapshot",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub base_snapshot: Option<SnapshotReference>,
+    /// Current head snapshot for the backing AgentFS branch when known.
+    #[serde(
+        rename = "headSnapshot",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub head_snapshot: Option<SnapshotReference>,
     pub links: SessionLinks,
 }
 
@@ -3053,6 +3082,35 @@ pub struct TaskSessionInfo {
         default
     )]
     pub continues_from: Option<String>,
+    /// Durable fork point metadata for sessions created by branching from a
+    /// persisted timeline moment or AgentFS snapshot.
+    #[serde(
+        rename = "forkedFrom",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub forked_from: Option<SessionForkPoint>,
+    /// AgentFS branch backing this session's writable fork workspace.
+    #[serde(
+        rename = "agentfsBranchId",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub agentfs_branch_id: Option<String>,
+    /// Snapshot used as this session branch's base filesystem state.
+    #[serde(
+        rename = "baseSnapshot",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub base_snapshot: Option<SnapshotReference>,
+    /// Current head snapshot for the backing AgentFS branch when known.
+    #[serde(
+        rename = "headSnapshot",
+        skip_serializing_if = "Option::is_none",
+        default
+    )]
+    pub head_snapshot: Option<SnapshotReference>,
     /// The prompt/instruction for this session
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
@@ -3962,6 +4020,23 @@ pub struct SnapshotReference {
     pub content_id: String,
 }
 
+/// Stable fork point metadata for a branched session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionForkPoint {
+    /// Session that the child branched from.
+    pub parent_session_id: String,
+    /// Minimal timeline moment reference supplied by the client, when used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    /// Persisted AgentFS snapshot that defines the fork point.
+    pub snapshot: SnapshotReference,
+    /// AgentFS branch created for the child session's writable workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<String>,
+}
+
 /// Metadata for a task-management AgentFS snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
@@ -4090,6 +4165,68 @@ pub struct CreateAgentFsBranchRequest {
     /// Optional session association. Defaults to the source snapshot session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+}
+
+/// Request body for `POST /api/v1/sessions/{id}/branch`.
+///
+/// M10 intentionally accepts only stable persisted fork references. Full
+/// timeline listing, seeking, bookmarks, and recording downloads are M12.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchRequest {
+    /// Persisted AgentFS snapshot ID or `ah1s:` content identifier to fork from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    /// Minimal timeline moment ID. The server resolves it to a session snapshot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    /// Optional human-readable child session/branch name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional prompt/message injected into the child session.
+    #[serde(
+        rename = "injectedMessage",
+        alias = "prompt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub injected_message: Option<String>,
+}
+
+/// Response body for `POST /api/v1/sessions/{id}/branch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SessionBranchResponse {
+    /// Newly-created child session ID.
+    pub id: String,
+    /// Optional human-readable branch/session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Parent session used as the branch source.
+    pub parent_session_id: String,
+    /// Parent session IDs exposed for DAG rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parent_session_ids: Vec<String>,
+    /// Minimal timeline moment reference that resolved to the snapshot, if used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment_id: Option<String>,
+    /// Persisted AgentFS snapshot used as the fork source.
+    pub snapshot_id: String,
+    /// AgentFS branch backing the child session.
+    pub branch_id: String,
+    /// Branch base snapshot, equal to `snapshotId` at creation.
+    pub base_snapshot: SnapshotReference,
+    /// Branch head snapshot at creation.
+    pub head_snapshot: SnapshotReference,
+    /// Writable workspace mounted for the child session.
+    pub workspace_mount: String,
+    /// Initial child session status.
+    pub status: SessionStatus,
+    /// Message ID for the optional injected prompt when one was supplied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub injected_message_id: Option<String>,
 }
 
 /// AgentFS branch reference used in branch-derived responses.

@@ -463,25 +463,25 @@ running sessions and historical moments produce deterministic results.
 
 ** M10: Session forking from a timeline moment
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M8
    :END:
 
 *** Deliverables
-- [ ] Add =POST /api/v1/sessions/{id}/branch= to fork from a specific moment
+- [X] Add =POST /api/v1/sessions/{id}/branch= to fork from a specific moment
   or snapshot.
-- [ ] Persist parent-session relationships so the task session DAG grows.
-- [ ] Add the minimal moment-id plumbing needed for fork points; M12 expands
+- [X] Persist parent-session relationships so the task session DAG grows.
+- [X] Add the minimal moment-id plumbing needed for fork points; M12 expands
   this into the full timeline/time-travel surface.
-- [ ] Wire WebUI click-to-branch and edit-to-branch actions.
+- [X] Wire WebUI click-to-branch and edit-to-branch actions.
 
 *** Verification
 - test_name: test_session_branch_from_midpoint_uses_expected_snapshot
-  description: Forking from a midpoint moment creates a child session whose base state matches that moment.
-  status: pending
+  description: Forking from a midpoint moment creates a child session whose base state matches that moment and excludes later parent changes, with parent DAG metadata surviving restart.
+  status: passing
 - test_name: e2e_complete_rest_m10_session_forking
   description: Scripted task forks at iteration two from a real timeline moment, parent and child continue independently, their workspaces diverge, and REST plus WebUI session DAG views expose the same split.
-  status: pending
+  status: passing
 
 *** Implementation Details
 Do not make this milestone depend on the later full timeline milestone. It

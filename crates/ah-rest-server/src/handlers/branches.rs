@@ -44,6 +44,7 @@ pub async fn create_branch(
         from_snapshot: request.from_snapshot,
         session_id: request.session_id,
         name: request.name,
+        workspace_path: None,
     })?;
 
     Ok((StatusCode::CREATED, Json(branch)))

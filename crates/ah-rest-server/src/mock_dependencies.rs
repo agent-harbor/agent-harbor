@@ -418,6 +418,10 @@ impl SessionStore for ScenarioSessionStore {
                     ended_at: None,
                     parent_session_ids: vec![],
                     continues_from: None,
+                    forked_from: None,
+                    agentfs_branch_id: None,
+                    base_snapshot: None,
+                    head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),

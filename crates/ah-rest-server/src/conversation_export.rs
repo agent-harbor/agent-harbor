@@ -425,6 +425,10 @@ mod tests {
             ended_at: Some(Utc.with_ymd_and_hms(2026, 5, 13, 9, 5, 0).unwrap()),
             parent_session_ids: Vec::new(),
             continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
             links: SessionLinks {
                 self_link: "/api/v1/sessions/session-m5-html".to_string(),
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),

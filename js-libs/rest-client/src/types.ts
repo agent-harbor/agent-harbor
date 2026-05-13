@@ -567,6 +567,14 @@ export interface Session {
    * session split due to context window limits, not a fork in the DAG.
    */
   continuesFrom?: string;
+  /** Durable fork point metadata for snapshot-backed session branches. */
+  forkedFrom?: SessionForkPoint;
+  /** AgentFS branch backing this session's writable fork workspace. */
+  agentfsBranchId?: string;
+  /** Snapshot used as this session branch's base filesystem state. */
+  baseSnapshot?: SnapshotReference;
+  /** Current head snapshot for the backing AgentFS branch when known. */
+  headSnapshot?: SnapshotReference;
   /** HATEOAS links for related resources */
   links: {
     /** Link to this session */
@@ -613,6 +621,14 @@ export interface TaskSessionInfo {
   continuesFrom?: string;
   /** The prompt/instruction for this session */
   prompt?: string;
+  /** Durable fork point metadata for snapshot-backed session branches. */
+  forkedFrom?: SessionForkPoint;
+  /** AgentFS branch backing this session's writable fork workspace. */
+  agentfsBranchId?: string;
+  /** Snapshot used as this session branch's base filesystem state. */
+  baseSnapshot?: SnapshotReference;
+  /** Current head snapshot for the backing AgentFS branch when known. */
+  headSnapshot?: SnapshotReference;
 }
 
 /**
@@ -3375,6 +3391,13 @@ export interface SnapshotReference {
   contentId: string;
 }
 
+export interface SessionForkPoint {
+  parentSessionId: string;
+  momentId?: string;
+  snapshot: SnapshotReference;
+  branchId?: string;
+}
+
 export interface SnapshotMetadata {
   id: string;
   contentId: string;
@@ -3431,6 +3454,29 @@ export interface CreateAgentFsBranchRequest {
   fromSnapshot: string;
   name?: string;
   sessionId?: string;
+}
+
+export interface SessionBranchRequest {
+  snapshotId?: string;
+  momentId?: string;
+  name?: string;
+  injectedMessage?: string;
+  prompt?: string;
+}
+
+export interface SessionBranchResponse {
+  id: string;
+  name?: string;
+  parentSessionId: string;
+  parentSessionIds: string[];
+  momentId?: string;
+  snapshotId: string;
+  branchId: string;
+  baseSnapshot: SnapshotReference;
+  headSnapshot: SnapshotReference;
+  workspaceMount: string;
+  status: SessionStatus;
+  injectedMessageId?: string;
 }
 
 export interface AgentFsBranchReference {

@@ -15,7 +15,8 @@
 /// Version 10: Added repository_catalog and repository_metadata tables.
 /// Version 11: Added repository_id to drafts table.
 /// Version 12: Added branch_catalog table for branch metadata storage.
-pub const SCHEMA_VERSION: u32 = 12;
+/// Version 13: Added session DAG and snapshot-backed branch fork metadata.
+pub const SCHEMA_VERSION: u32 = 13;
 
 // Table names
 pub const TABLE_SCHEMA_MIGRATIONS: &str = "schema_migrations";

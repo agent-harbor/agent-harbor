@@ -170,6 +170,7 @@ export default defineConfig({
         '**/complete-rest-m1-task-details.spec.ts',
         '**/complete-rest-m5-conversation-export-downloads.spec.ts',
         '**/complete-rest-m9-task-details-snapshot-diff.spec.ts',
+        '**/complete-rest-m10-session-forking.spec.ts',
         '**/spec-suggestions.spec.ts',
       ],
     },

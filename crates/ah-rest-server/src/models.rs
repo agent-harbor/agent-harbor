@@ -93,6 +93,15 @@ pub trait SessionStore: Send + Sync {
         session_id: &str,
         session: &InternalSession,
     ) -> anyhow::Result<()>;
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        let _ = (task_id, launch_params);
+        self.update_session(&session.session.id, &session).await
+    }
     async fn delete_session(&self, session_id: &str) -> anyhow::Result<()>;
     async fn list_sessions(&self, filters: &FilterQuery) -> anyhow::Result<Vec<Session>>;
     async fn add_session_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()>;
@@ -252,6 +261,10 @@ impl SessionStore for InMemorySessionStore {
                     ended_at: None,
                     parent_session_ids: request.parent_session_id.iter().cloned().collect(),
                     continues_from: None,
+                    forked_from: None,
+                    agentfs_branch_id: None,
+                    base_snapshot: None,
+                    head_snapshot: None,
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
                         events: format!("/api/v1/sessions/{}/events", session_id),
@@ -288,6 +301,31 @@ impl SessionStore for InMemorySessionStore {
         }
 
         Ok(session_ids)
+    }
+
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        _task_id: Option<String>,
+        _launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        let session_id = session.session.id.clone();
+        let mut sessions = self.sessions.write().await;
+        sessions.insert(session_id.clone(), session.clone());
+        drop(sessions);
+
+        let (tx, _) = broadcast::channel(128);
+        for (idx, event) in session.events.iter().enumerate() {
+            let _ = tx.send(event.clone());
+            write_event_to_ahr(
+                self.ahr_event_writers.as_ref(),
+                &session_id,
+                event,
+                idx as u32,
+            );
+        }
+        self.broadcasters.write().await.insert(session_id, tx);
+        Ok(())
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
@@ -644,6 +682,37 @@ impl DatabaseSessionStore {
             runtime_config: Some(
                 serde_json::to_string(&session.session.runtime).unwrap_or("{}".to_string()),
             ),
+            parent_session_ids: Some(
+                serde_json::to_string(&session.session.parent_session_ids)
+                    .unwrap_or_else(|_| "[]".to_string()),
+            ),
+            continues_from: session.session.continues_from.clone(),
+            forked_from_session_id: session
+                .session
+                .forked_from
+                .as_ref()
+                .map(|fork| fork.parent_session_id.clone()),
+            forked_from_moment_id: session
+                .session
+                .forked_from
+                .as_ref()
+                .and_then(|fork| fork.moment_id.clone()),
+            forked_from_snapshot_id: session
+                .session
+                .forked_from
+                .as_ref()
+                .map(|fork| fork.snapshot.id.clone()),
+            agentfs_branch_id: session.session.agentfs_branch_id.clone(),
+            base_snapshot_id: session
+                .session
+                .base_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.id.clone()),
+            head_snapshot_id: session
+                .session
+                .head_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.id.clone()),
         }
     }
 
@@ -688,6 +757,36 @@ impl DatabaseSessionStore {
             });
 
         let session_id = record.id.clone();
+        let parent_session_ids = record
+            .parent_session_ids
+            .as_deref()
+            .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+            .unwrap_or_default();
+        let fork_snapshot =
+            record.forked_from_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
+                kind: "snapshot".to_string(),
+                id: snapshot_id.clone(),
+                content_id: String::new(),
+            });
+        let forked_from = match (record.forked_from_session_id.clone(), fork_snapshot.clone()) {
+            (Some(parent_session_id), Some(snapshot)) => Some(SessionForkPoint {
+                parent_session_id,
+                moment_id: record.forked_from_moment_id.clone(),
+                snapshot,
+                branch_id: record.agentfs_branch_id.clone(),
+            }),
+            _ => None,
+        };
+        let base_snapshot = record.base_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
+            kind: "snapshot".to_string(),
+            id: snapshot_id.clone(),
+            content_id: String::new(),
+        });
+        let head_snapshot = record.head_snapshot_id.as_ref().map(|snapshot_id| SnapshotReference {
+            kind: "snapshot".to_string(),
+            id: snapshot_id.clone(),
+            content_id: String::new(),
+        });
         InternalSession {
             session: Session {
                 id: record.id,
@@ -748,9 +847,12 @@ impl DatabaseSessionStore {
                 ended_at: record.ended_at.map(|s| {
                     DateTime::parse_from_rfc3339(&s).unwrap_or_else(|_| Utc::now().into()).into()
                 }),
-                // TODO: Persist and retrieve parent_session_ids/continues_from from database
-                parent_session_ids: vec![],
-                continues_from: None,
+                parent_session_ids,
+                continues_from: record.continues_from,
+                forked_from,
+                agentfs_branch_id: record.agentfs_branch_id,
+                base_snapshot,
+                head_snapshot,
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
                     events: format!("/api/v1/sessions/{}/events", session_id),
@@ -902,6 +1004,10 @@ impl SessionStore for DatabaseSessionStore {
                         ended_at: None,
                         parent_session_ids: request.parent_session_id.iter().cloned().collect(),
                         continues_from: None,
+                        forked_from: None,
+                        agentfs_branch_id: None,
+                        base_snapshot: None,
+                        head_snapshot: None,
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
                             events: format!("/api/v1/sessions/{}/events", session_id),
@@ -968,6 +1074,19 @@ impl SessionStore for DatabaseSessionStore {
                         runtime_config: Some(
                             serde_json::to_string(&request.runtime).unwrap_or("{}".to_string()),
                         ),
+                        parent_session_ids: Some(
+                            serde_json::to_string(
+                                &request.parent_session_id.iter().cloned().collect::<Vec<_>>(),
+                            )
+                            .unwrap_or_else(|_| "[]".to_string()),
+                        ),
+                        continues_from: None,
+                        forked_from_session_id: request.parent_session_id.clone(),
+                        forked_from_moment_id: None,
+                        forked_from_snapshot_id: None,
+                        agentfs_branch_id: None,
+                        base_snapshot_id: None,
+                        head_snapshot_id: None,
                     };
                     session_store.insert(&session_record).await?;
 
@@ -1001,6 +1120,44 @@ impl SessionStore for DatabaseSessionStore {
         }
 
         Ok(session_ids)
+    }
+
+    async fn insert_session(
+        &self,
+        session: InternalSession,
+        task_id: Option<String>,
+        launch_params: Option<TaskLaunchParamsRecord>,
+    ) -> anyhow::Result<()> {
+        let session_id = session.session.id.clone();
+        self.sessions.write().await.insert(session_id.clone(), session.clone());
+
+        let (tx, _) = broadcast::channel(128);
+        for (idx, event) in session.events.iter().enumerate() {
+            let _ = tx.send(event.clone());
+            write_event_to_ahr(
+                self.ahr_event_writers.as_ref(),
+                &session_id,
+                event,
+                idx as u32,
+            );
+        }
+        self.broadcasters.write().await.insert(session_id.clone(), tx);
+        self.events.write().await.insert(session_id.clone(), session.events.clone());
+
+        let tenant = ah_local_db::TenantContext::default();
+        let session_store = DbSessionStore::new(self.db.pool(), &tenant);
+        let task_store = DbTaskStore::new(self.db.pool(), &tenant);
+        let mut record = Self::internal_session_to_record(&session);
+        record.task_id = task_id;
+        record.workspace_path = Some(session.session.workspace.mount_path.clone());
+        session_store.insert(&record).await?;
+
+        if let Some(mut launch_params) = launch_params {
+            launch_params.session_id = session_id;
+            task_store.insert(&launch_params).await?;
+        }
+
+        Ok(())
     }
 
     async fn get_session(&self, session_id: &str) -> anyhow::Result<Option<InternalSession>> {
@@ -1084,6 +1241,30 @@ impl SessionStore for DatabaseSessionStore {
                 record.pid_agent = existing.pid_agent;
                 record.log_path = existing.log_path;
                 record.workspace_path = existing.workspace_path;
+                if record.parent_session_ids.as_deref() == Some("[]") {
+                    record.parent_session_ids = existing.parent_session_ids;
+                }
+                if record.continues_from.is_none() {
+                    record.continues_from = existing.continues_from;
+                }
+                if record.forked_from_session_id.is_none() {
+                    record.forked_from_session_id = existing.forked_from_session_id;
+                }
+                if record.forked_from_moment_id.is_none() {
+                    record.forked_from_moment_id = existing.forked_from_moment_id;
+                }
+                if record.forked_from_snapshot_id.is_none() {
+                    record.forked_from_snapshot_id = existing.forked_from_snapshot_id;
+                }
+                if record.agentfs_branch_id.is_none() {
+                    record.agentfs_branch_id = existing.agentfs_branch_id;
+                }
+                if record.base_snapshot_id.is_none() {
+                    record.base_snapshot_id = existing.base_snapshot_id;
+                }
+                if record.head_snapshot_id.is_none() {
+                    record.head_snapshot_id = existing.head_snapshot_id;
+                }
             }
             session_store.update(&record).await?;
         }

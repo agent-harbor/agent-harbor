@@ -272,6 +272,10 @@ impl Server {
                 "/sessions/:id/diff",
                 get(handlers::sessions::get_session_diff),
             )
+            .route(
+                "/sessions/:id/branch",
+                post(handlers::sessions::branch_session),
+            )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route("/sessions/:id", put(handlers::sessions::update_session))
             .route("/sessions/:id", delete(handlers::sessions::delete_session))

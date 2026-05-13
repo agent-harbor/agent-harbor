@@ -382,6 +382,15 @@ pub struct SessionRecord {
     pub ended_at: Option<String>,
     pub agent_config: Option<String>,
     pub runtime_config: Option<String>,
+    /// JSON array of parent session IDs for DAG topology.
+    pub parent_session_ids: Option<String>,
+    pub continues_from: Option<String>,
+    pub forked_from_session_id: Option<String>,
+    pub forked_from_moment_id: Option<String>,
+    pub forked_from_snapshot_id: Option<String>,
+    pub agentfs_branch_id: Option<String>,
+    pub base_snapshot_id: Option<String>,
+    pub head_snapshot_id: Option<String>,
 }
 
 /// Database model for task launch parameters (legacy).
@@ -722,9 +731,11 @@ impl<'a> SessionStore<'a> {
             INSERT OR REPLACE INTO sessions (
                 id, tenant_id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                 mux_session, mux_window, pane_left, pane_right, pid_agent, status,
-                log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
+                log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&record.id)
@@ -747,6 +758,14 @@ impl<'a> SessionStore<'a> {
         .bind(&record.ended_at)
         .bind(&record.agent_config)
         .bind(&record.runtime_config)
+        .bind(&record.parent_session_ids)
+        .bind(&record.continues_from)
+        .bind(&record.forked_from_session_id)
+        .bind(&record.forked_from_moment_id)
+        .bind(&record.forked_from_snapshot_id)
+        .bind(&record.agentfs_branch_id)
+        .bind(&record.base_snapshot_id)
+        .bind(&record.head_snapshot_id)
         .execute(self.pool)
         .await?;
         Ok(())
@@ -760,7 +779,9 @@ impl<'a> SessionStore<'a> {
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
-                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
             FROM sessions WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -783,7 +804,9 @@ impl<'a> SessionStore<'a> {
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
-                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
             FROM sessions WHERE task_id = ? AND tenant_id = ?
             ORDER BY started_at ASC
             "#,
@@ -822,6 +845,14 @@ impl<'a> SessionStore<'a> {
             ended_at: row.try_get(16)?,
             agent_config: row.try_get(17)?,
             runtime_config: row.try_get(18)?,
+            parent_session_ids: row.try_get(19)?,
+            continues_from: row.try_get(20)?,
+            forked_from_session_id: row.try_get(21)?,
+            forked_from_moment_id: row.try_get(22)?,
+            forked_from_snapshot_id: row.try_get(23)?,
+            agentfs_branch_id: row.try_get(24)?,
+            base_snapshot_id: row.try_get(25)?,
+            head_snapshot_id: row.try_get(26)?,
         })
     }
 
@@ -857,7 +888,10 @@ impl<'a> SessionStore<'a> {
             SET task_id = ?, repo_id = ?, workspace_id = ?, agent_id = ?, runtime_id = ?,
                 multiplexer_kind = ?, mux_session = ?, mux_window = ?, pane_left = ?,
                 pane_right = ?, pid_agent = ?, status = ?, log_path = ?, workspace_path = ?,
-                started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?
+                started_at = ?, ended_at = ?, agent_config = ?, runtime_config = ?,
+                parent_session_ids = ?, continues_from = ?, forked_from_session_id = ?,
+                forked_from_moment_id = ?, forked_from_snapshot_id = ?, agentfs_branch_id = ?,
+                base_snapshot_id = ?, head_snapshot_id = ?
             WHERE id = ? AND tenant_id = ?
             "#,
         )
@@ -879,6 +913,14 @@ impl<'a> SessionStore<'a> {
         .bind(&record.ended_at)
         .bind(&record.agent_config)
         .bind(&record.runtime_config)
+        .bind(&record.parent_session_ids)
+        .bind(&record.continues_from)
+        .bind(&record.forked_from_session_id)
+        .bind(&record.forked_from_moment_id)
+        .bind(&record.forked_from_snapshot_id)
+        .bind(&record.agentfs_branch_id)
+        .bind(&record.base_snapshot_id)
+        .bind(&record.head_snapshot_id)
         .bind(&record.id)
         .bind(self.tenant.tenant_id().as_str())
         .execute(self.pool)
@@ -906,7 +948,9 @@ impl<'a> SessionStore<'a> {
             r#"
             SELECT id, task_id, repo_id, workspace_id, agent_id, runtime_id, multiplexer_kind,
                    mux_session, mux_window, pane_left, pane_right, pid_agent, status,
-                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config
+                   log_path, workspace_path, started_at, ended_at, agent_config, runtime_config,
+                   parent_session_ids, continues_from, forked_from_session_id, forked_from_moment_id,
+                   forked_from_snapshot_id, agentfs_branch_id, base_snapshot_id, head_snapshot_id
             FROM sessions
             WHERE tenant_id = ?
             ORDER BY started_at DESC

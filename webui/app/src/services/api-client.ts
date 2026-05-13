@@ -9,6 +9,8 @@ import {
   type CreateTaskRequest,
   type CreateTaskResponse,
   type Session,
+  type SessionBranchRequest,
+  type SessionBranchResponse,
   type SessionPromptResponse,
   type SessionsListResponse,
   type DraftCreate,
@@ -254,6 +256,14 @@ export interface ApiClient {
   readonly diffSession: (sessionId: string) => Effect.Effect<SessionDiffResponse, Error>;
 
   /**
+   * Branches a session from a persisted snapshot or minimal moment ID.
+   */
+  readonly branchSession: (
+    sessionId: string,
+    request: SessionBranchRequest,
+  ) => Effect.Effect<SessionBranchResponse, Error>;
+
+  /**
    * Gets the underlying REST client (for advanced use cases).
    *
    * @returns Effect that yields the raw REST client
@@ -424,6 +434,12 @@ export function createApiClientService(client: typeof defaultApiClient) {
     diffSession: (sessionId: string) =>
       Effect.tryPromise({
         try: () => client.diffSession(sessionId),
+        catch: error => error as Error,
+      }),
+
+    branchSession: (sessionId: string, request: SessionBranchRequest) =>
+      Effect.tryPromise({
+        try: () => client.branchSession(sessionId, request),
         catch: error => error as Error,
       }),
 

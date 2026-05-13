@@ -12,10 +12,12 @@
 //! for each phase of the loop (implementation, coordinator, reviewer, supervisor).
 
 use crate::ServerResult;
+use crate::agentfs_snapshots::CreateAgentFsBranch;
 use crate::ahr_events;
 use crate::conversation_export;
 use crate::error::ServerError;
 use crate::handlers::tasks::validate_workspace_path;
+use crate::models::InternalSession;
 use crate::state::AppState;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_local_db::{TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext};
@@ -36,6 +38,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use futures::{Stream, StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{self, json};
+use std::path::PathBuf;
 use std::time::Duration;
 use std::{convert::Infallible, pin::Pin};
 use tokio::sync::broadcast::error::RecvError;
@@ -44,6 +47,96 @@ use tracing::warn;
 
 /// Maximum prompt size; mirrors ACP limits for parity with session/prompt.
 const MAX_CONTEXT_CHARS: usize = 16_000;
+
+fn snapshot_reference(snapshot: &SnapshotMetadata) -> SnapshotReference {
+    SnapshotReference {
+        kind: "snapshot".to_string(),
+        id: snapshot.id.clone(),
+        content_id: snapshot.content_id.clone(),
+    }
+}
+
+fn child_workspace_path(parent_workspace: &str, child_session_id: &str) -> ServerResult<PathBuf> {
+    let parent_workspace = PathBuf::from(parent_workspace);
+    if !parent_workspace.is_absolute() {
+        return Err(ServerError::BadRequest(format!(
+            "parent session workspace '{}' is not absolute",
+            parent_workspace.display()
+        )));
+    }
+
+    let base = parent_workspace.parent().map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    Ok(base.join(".ah-session-branches").join(child_session_id))
+}
+
+async fn resolve_branch_snapshot(
+    state: &AppState,
+    parent_session_id: &str,
+    request: &SessionBranchRequest,
+) -> ServerResult<SnapshotMetadata> {
+    if request.snapshot_id.is_none() && request.moment_id.is_none() {
+        return Err(ServerError::BadRequest(
+            "snapshotId or momentId is required".to_string(),
+        ));
+    }
+
+    let snapshot_by_id = request
+        .snapshot_id
+        .as_deref()
+        .map(|id| state.agentfs_snapshots.get_snapshot(id))
+        .transpose()?;
+
+    let snapshot_by_moment = if let Some(moment_id) = request.moment_id.as_deref() {
+        let snapshots = state
+            .agentfs_snapshots
+            .list_snapshots(&ListSnapshotsQuery {
+                workspace_path: None,
+                session_id: Some(parent_session_id.to_string()),
+                branch_id: None,
+            })?
+            .snapshots;
+        snapshots.into_iter().find(|snapshot| {
+            snapshot.id == moment_id
+                || snapshot.content_id == moment_id
+                || snapshot.name.as_deref() == Some(moment_id)
+        })
+    } else {
+        None
+    };
+
+    let snapshot = match (snapshot_by_id, snapshot_by_moment) {
+        (Some(snapshot), Some(moment_snapshot)) => {
+            if snapshot.id != moment_snapshot.id
+                && snapshot.content_id != moment_snapshot.content_id
+            {
+                return Err(ServerError::BadRequest(format!(
+                    "snapshotId '{}' does not match momentId '{}'",
+                    snapshot.id,
+                    request.moment_id.as_deref().unwrap_or_default()
+                )));
+            }
+            snapshot
+        }
+        (Some(snapshot), None) => snapshot,
+        (None, Some(snapshot)) => snapshot,
+        (None, None) => {
+            return Err(ServerError::NotFound(format!(
+                "moment '{}' did not resolve to a snapshot for session '{}'",
+                request.moment_id.as_deref().unwrap_or_default(),
+                parent_session_id
+            )));
+        }
+    };
+
+    if snapshot.session_id.as_deref() != Some(parent_session_id) {
+        return Err(ServerError::BadRequest(format!(
+            "snapshot '{}' does not belong to session '{}'",
+            snapshot.id, parent_session_id
+        )));
+    }
+
+    Ok(snapshot)
+}
 
 /// Create a new session within a task
 ///
@@ -123,6 +216,13 @@ pub async fn create_session(
         serde_json::to_string(&extended).ok()
     };
 
+    let mut parent_session_ids = request.parent_session_ids.clone();
+    if let Some(parent_id) = request.parent_session_id.as_ref() {
+        if !parent_session_ids.iter().any(|id| id == parent_id) {
+            parent_session_ids.push(parent_id.clone());
+        }
+    }
+
     let session_record = SessionRecord {
         id: session_id.clone(),
         task_id: request.task_id.clone(),
@@ -143,6 +243,14 @@ pub async fn create_session(
         ended_at: None,
         agent_config: request.agent.as_ref().map(|a| serde_json::to_string(a).unwrap_or_default()),
         runtime_config: runtime_config_json,
+        parent_session_ids: Some(serde_json::to_string(&parent_session_ids).unwrap_or_default()),
+        continues_from: request.continues_from.clone(),
+        forked_from_session_id: request.parent_session_id.clone(),
+        forked_from_moment_id: None,
+        forked_from_snapshot_id: None,
+        agentfs_branch_id: None,
+        base_snapshot_id: None,
+        head_snapshot_id: None,
     };
 
     session_store.insert(&session_record).await.map_err(|e| {
@@ -248,6 +356,170 @@ pub async fn get_session(
     } else {
         Err(ServerError::SessionNotFound(session_id))
     }
+}
+
+/// Create a child session from a persisted AgentFS snapshot or minimal moment ID.
+///
+/// `POST /api/v1/sessions/{id}/branch`
+///
+/// M10 deliberately resolves only stable persisted references. The child
+/// workspace is restored from that snapshot before an AgentFS branch is created,
+/// so later parent workspace changes cannot leak into the fork.
+pub async fn branch_session(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(parent_session_id): Path<String>,
+    Json(request): Json<SessionBranchRequest>,
+) -> ServerResult<(StatusCode, Json<SessionBranchResponse>)> {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+
+    let parent = state
+        .session_store
+        .get_session(&parent_session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.clone()))?;
+
+    let snapshot = resolve_branch_snapshot(&state, &parent_session_id, &request).await?;
+    let child_session_id = uuid::Uuid::new_v4().to_string();
+    let workspace_path =
+        child_workspace_path(&parent.session.workspace.mount_path, &child_session_id)?;
+    let workspace_mount = workspace_path.to_string_lossy().to_string();
+
+    state.agentfs_snapshots.materialize_snapshot(&snapshot.id, &workspace_path)?;
+
+    let branch_name = request
+        .name
+        .clone()
+        .or_else(|| request.moment_id.as_ref().map(|moment| format!("branch-{moment}")))
+        .unwrap_or_else(|| format!("branch-{}", &child_session_id[..8]));
+    let branch = state.agentfs_snapshots.create_branch(CreateAgentFsBranch {
+        from_snapshot: snapshot.id.clone(),
+        session_id: Some(child_session_id.clone()),
+        name: Some(branch_name.clone()),
+        workspace_path: Some(workspace_mount.clone()),
+    })?;
+
+    let now = chrono::Utc::now();
+    let status_event = SessionEvent::status(SessionStatus::Queued, now.timestamp_millis() as u64);
+    let base_snapshot = branch.base_snapshot.clone();
+    let head_snapshot = branch.head_snapshot.clone();
+    let injected_message_id = request
+        .injected_message
+        .as_ref()
+        .map(|_| format!("msg-{}", uuid::Uuid::new_v4()));
+    let prompt = request
+        .injected_message
+        .clone()
+        .unwrap_or_else(|| parent.session.task.prompt.clone());
+
+    let child_session = Session {
+        id: child_session_id.clone(),
+        tenant_id: parent.session.tenant_id.clone(),
+        project_id: parent.session.project_id.clone(),
+        task: TaskInfo {
+            prompt: prompt.clone(),
+            attachments: parent.session.task.attachments.clone(),
+            labels: parent.session.task.labels.clone(),
+        },
+        agent: parent.session.agent.clone(),
+        runtime: parent.session.runtime.clone(),
+        workspace: WorkspaceInfo {
+            snapshot_provider: parent.session.workspace.snapshot_provider.clone(),
+            mount_path: workspace_mount.clone(),
+            host: parent.session.workspace.host.clone(),
+            devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
+        },
+        vcs: parent.session.vcs.clone(),
+        sandbox: parent.session.sandbox.clone(),
+        llm_provider: parent.session.llm_provider.clone(),
+        status: SessionStatus::Queued,
+        started_at: None,
+        ended_at: None,
+        parent_session_ids: vec![parent_session_id.clone()],
+        continues_from: None,
+        forked_from: Some(SessionForkPoint {
+            parent_session_id: parent_session_id.clone(),
+            moment_id: request.moment_id.clone(),
+            snapshot: snapshot_reference(&snapshot),
+            branch_id: Some(branch.id.clone()),
+        }),
+        agentfs_branch_id: Some(branch.id.clone()),
+        base_snapshot: Some(base_snapshot.clone()),
+        head_snapshot: Some(head_snapshot.clone()),
+        links: SessionLinks {
+            self_link: format!("/api/v1/sessions/{}", child_session_id),
+            events: format!("/api/v1/sessions/{}/events", child_session_id),
+            logs: format!("/api/v1/sessions/{}/logs", child_session_id),
+        },
+    };
+
+    let child_internal = InternalSession {
+        session: child_session,
+        created_at: now,
+        updated_at: now,
+        logs: vec![],
+        events: vec![status_event],
+        observed_timeline: None,
+    };
+
+    let db_session_store = DbSessionStore::new(state.db.pool(), &tenant_ctx);
+    let parent_record = db_session_store
+        .get(&parent_session_id)
+        .await?
+        .ok_or_else(|| ServerError::SessionNotFound(parent_session_id.clone()))?;
+    let labels = if parent.session.task.labels.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&parent.session.task.labels).unwrap_or_default())
+    };
+    let launch_params = TaskLaunchParamsRecord {
+        id: 0,
+        session_id: child_session_id.clone(),
+        prompt,
+        repo_url: parent.session.vcs.repo_url.clone(),
+        branch: parent.session.vcs.branch.clone(),
+        commit: parent.session.vcs.commit.clone(),
+        delivery: None,
+        instances: Some(1),
+        labels,
+        browser_automation: 1,
+        browser_profile: None,
+        chatgpt_username: None,
+        codex_workspace: Some(workspace_mount.clone()),
+    };
+
+    state
+        .session_store
+        .insert_session(child_internal, parent_record.task_id, Some(launch_params))
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to persist branched session: {err}"))
+        })?;
+    state
+        .session_store
+        .register_parent_session(&child_session_id, &parent_session_id)
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!("failed to register session DAG parent: {err}"))
+        })?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SessionBranchResponse {
+            id: child_session_id,
+            name: Some(branch_name),
+            parent_session_id: parent_session_id.clone(),
+            parent_session_ids: vec![parent_session_id],
+            moment_id: request.moment_id,
+            snapshot_id: snapshot.id,
+            branch_id: branch.id,
+            base_snapshot,
+            head_snapshot,
+            workspace_mount,
+            status: SessionStatus::Queued,
+            injected_message_id,
+        }),
+    ))
 }
 
 /// Get a snapshot-backed diff for a session.

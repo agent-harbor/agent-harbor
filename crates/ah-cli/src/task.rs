@@ -959,6 +959,14 @@ impl TaskCreateArgs {
                 ended_at: None,
                 agent_config: Some(agent_meta.to_string()),
                 runtime_config: Some(workspace_meta.to_string()),
+                parent_session_ids: None,
+                continues_from: None,
+                forked_from_session_id: None,
+                forked_from_moment_id: None,
+                forked_from_snapshot_id: None,
+                agentfs_branch_id: None,
+                base_snapshot_id: None,
+                head_snapshot_id: None,
             };
 
             db_manager

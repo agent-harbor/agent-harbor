@@ -1,0 +1,437 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+use std::{
+    collections::HashMap,
+    fs::{self, File, metadata},
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild};
+use ah_rest_api_contract::{
+    CreateSnapshotRequest, CreateTaskRequest, OutputConfig, RepoConfig, RepoMode, RuntimeConfig,
+    RuntimeType, SessionBranchRequest,
+};
+use ah_rest_client::{AuthConfig, RestClient};
+use ah_rest_server::{
+    Server, ServerConfig, dependencies::DefaultServerDependencies, state::AppState,
+};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+struct TestLog {
+    path: PathBuf,
+    file: File,
+}
+
+impl TestLog {
+    fn new(name: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!("ah-rest-m10-{name}-{}.log", Uuid::new_v4()));
+        let file = File::create(&path).expect("create log file");
+        Self { path, file }
+    }
+
+    fn record(&mut self, msg: impl AsRef<str>) {
+        writeln!(self.file, "{}", msg.as_ref()).expect("write log line");
+    }
+}
+
+impl Drop for TestLog {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let size = metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "test log: {} ({} bytes)", self.path.display(), size);
+        }
+    }
+}
+
+struct RunningServer {
+    base_url: String,
+    handle: JoinHandle<()>,
+}
+
+impl RunningServer {
+    async fn stop(self) {
+        self.handle.abort();
+        let _ = self.handle.await;
+    }
+}
+
+async fn start_server(state: AppState) -> anyhow::Result<RunningServer> {
+    let mut config = state.config.clone();
+    config.bind_addr = "127.0.0.1:0".parse()?;
+    config.enable_cors = true;
+
+    let server = Server::with_state(config, state).await?;
+    let bound = server.bind().await?;
+    let addr = bound.local_addr();
+    let base_url = format!("http://{addr}");
+    let handle = tokio::spawn(async move {
+        bound.serve().await.expect("server should run");
+    });
+    wait_for_health(&base_url).await;
+
+    Ok(RunningServer { base_url, handle })
+}
+
+async fn wait_for_health(base_url: &str) {
+    let client = reqwest::Client::new();
+    let healthz = format!("{base_url}/api/v1/healthz");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+
+    loop {
+        if let Ok(response) = client.get(&healthz).send().await {
+            if response.status().is_success() {
+                return;
+            }
+        }
+
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "server did not become healthy at {healthz}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn sample_task_request(workspace: &Path, prompt: &str) -> CreateTaskRequest {
+    CreateTaskRequest {
+        tenant_id: None,
+        project_id: None,
+        prompt: prompt.to_string(),
+        repo: RepoConfig {
+            mode: RepoMode::None,
+            url: None,
+            branch: None,
+            commit: None,
+        },
+        runtime: RuntimeConfig {
+            runtime_type: RuntimeType::Local,
+            devcontainer_path: None,
+            resources: None,
+        },
+        workspace: None,
+        workspace_path: Some(workspace.to_string_lossy().to_string()),
+        working_copy_mode: Some("in_place".to_string()),
+        sandbox: None,
+        agents: vec![AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: "latest".to_string(),
+            },
+            model: "sonnet".to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: Some("Claude Sonnet".to_string()),
+            acp_stdio_launch_command: None,
+        }],
+        llm_provider: None,
+        statistics: None,
+        delivery: None,
+        output: OutputConfig::default(),
+        task_executor: None,
+        labels: HashMap::new(),
+        webhooks: Vec::new(),
+        fleet: None,
+        from_snapshot: None,
+        context_files: None,
+        task_context_files: None,
+        with_desktop: None,
+        allow_desktop_sharing: false,
+        parent_session_id: None,
+    }
+}
+
+async fn create_m10_server(temp: &Path) -> anyhow::Result<RunningServer> {
+    let config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse()?,
+        database_path: temp.join("rest.sqlite").to_string_lossy().to_string(),
+        recordings_dir: Some(temp.join("recordings")),
+        enable_cors: true,
+        ..ServerConfig::default()
+    };
+    let deps = DefaultServerDependencies::new_read_only(config).await?;
+    let (state, abort_handles) = deps.into_state_with_abort_handles();
+    assert!(
+        abort_handles.is_empty(),
+        "M10 tests use read-only dependencies and should not start task execution"
+    );
+    start_server(state).await
+}
+
+#[tokio::test]
+async fn test_session_branch_from_midpoint_uses_expected_snapshot() -> anyhow::Result<()> {
+    let mut log = TestLog::new("midpoint-snapshot");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("story.txt"), "base\n")?;
+
+    let server = create_m10_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(
+            &workspace,
+            "complete REST M10 midpoint branch",
+        ))
+        .await?;
+    let parent_session_id = task.session_ids.first().expect("session id").clone();
+
+    fs::write(workspace.join("story.txt"), "base\niteration-one\n")?;
+    let _first = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("moment-iteration-one".to_string()),
+        })
+        .await?;
+
+    fs::write(
+        workspace.join("story.txt"),
+        "base\niteration-one\niteration-two\n",
+    )?;
+    fs::write(workspace.join("midpoint-only.txt"), "visible at midpoint\n")?;
+    let midpoint = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("moment-iteration-two".to_string()),
+        })
+        .await?;
+
+    fs::write(
+        workspace.join("story.txt"),
+        "base\niteration-one\niteration-two\nparent-late\n",
+    )?;
+    fs::write(
+        workspace.join("parent-late.txt"),
+        "must not appear in child\n",
+    )?;
+    let parent_head = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("parent-head-after-fork-point".to_string()),
+        })
+        .await?;
+
+    let branch = client
+        .branch_session(
+            &parent_session_id,
+            &SessionBranchRequest {
+                snapshot_id: None,
+                moment_id: Some("moment-iteration-two".to_string()),
+                name: Some("midpoint-child".to_string()),
+                injected_message: Some("continue from iteration two".to_string()),
+            },
+        )
+        .await?;
+    log.record(format!(
+        "parent {} midpoint {} parent-head {} child {} branch {}",
+        parent_session_id, midpoint.id, parent_head.id, branch.id, branch.branch_id
+    ));
+
+    assert_eq!(branch.parent_session_id, parent_session_id);
+    assert_eq!(branch.parent_session_ids, vec![parent_session_id.clone()]);
+    assert_eq!(branch.moment_id.as_deref(), Some("moment-iteration-two"));
+    assert_eq!(branch.snapshot_id, midpoint.id);
+    assert_eq!(branch.base_snapshot.id, midpoint.id);
+    assert_eq!(branch.head_snapshot.id, midpoint.id);
+
+    let child_workspace = PathBuf::from(&branch.workspace_mount);
+    assert_eq!(
+        fs::read_to_string(child_workspace.join("story.txt"))?,
+        "base\niteration-one\niteration-two\n"
+    );
+    assert_eq!(
+        fs::read_to_string(child_workspace.join("midpoint-only.txt"))?,
+        "visible at midpoint\n"
+    );
+    assert!(
+        !child_workspace.join("parent-late.txt").exists(),
+        "child workspace must not include parent changes after the fork point"
+    );
+
+    let child = client.get_session(&branch.id).await?;
+    assert_eq!(child.parent_session_ids, vec![parent_session_id.clone()]);
+    assert_eq!(child.forked_from.as_ref().unwrap().snapshot.id, midpoint.id);
+    assert_eq!(
+        child.agentfs_branch_id.as_deref(),
+        Some(branch.branch_id.as_str())
+    );
+    assert_eq!(child.workspace.mount_path, branch.workspace_mount);
+
+    server.stop().await;
+
+    let restarted = create_m10_server(temp.path()).await?;
+    let restarted_client = RestClient::from_url(&restarted.base_url, AuthConfig::default())?;
+    let restarted_child = restarted_client.get_session(&branch.id).await?;
+    assert_eq!(
+        restarted_child.parent_session_ids,
+        vec![parent_session_id.clone()],
+        "session DAG parent edge should survive a server restart"
+    );
+    assert_eq!(
+        restarted_child.forked_from.as_ref().map(|fork| fork.parent_session_id.as_str()),
+        Some(parent_session_id.as_str())
+    );
+    assert_eq!(
+        restarted_child.forked_from.as_ref().map(|fork| fork.snapshot.id.as_str()),
+        Some(midpoint.id.as_str())
+    );
+
+    let task_sessions = restarted_client.get_task_sessions(&task.task_id).await?;
+    let child_summary = task_sessions
+        .sessions
+        .iter()
+        .find(|session| session.id == branch.id)
+        .expect("child session summary");
+    assert_eq!(child_summary.parent_session_ids, vec![parent_session_id]);
+    assert_eq!(
+        child_summary.forked_from.as_ref().map(|fork| fork.snapshot.id.as_str()),
+        Some(midpoint.id.as_str())
+    );
+
+    restarted.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn e2e_complete_rest_m10_session_forking() -> anyhow::Result<()> {
+    let mut log = TestLog::new("e2e-session-forking");
+    let temp = tempfile::tempdir()?;
+    let workspace = temp.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    fs::write(workspace.join("task.txt"), "start\n")?;
+
+    let server = create_m10_server(temp.path()).await?;
+    let client = RestClient::from_url(&server.base_url, AuthConfig::default())?;
+    let task = client
+        .create_task(&sample_task_request(&workspace, "complete REST M10 e2e"))
+        .await?;
+    let parent_session_id = task.session_ids.first().expect("session id").clone();
+
+    fs::write(workspace.join("task.txt"), "start\niteration-one\n")?;
+    client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("scripted-moment-one".to_string()),
+        })
+        .await?;
+
+    fs::write(
+        workspace.join("task.txt"),
+        "start\niteration-one\niteration-two\n",
+    )?;
+    let fork_snapshot = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("scripted-moment-two".to_string()),
+        })
+        .await?;
+
+    let child = client
+        .branch_session(
+            &parent_session_id,
+            &SessionBranchRequest {
+                snapshot_id: Some(fork_snapshot.id.clone()),
+                moment_id: Some("scripted-moment-two".to_string()),
+                name: Some("scripted-child".to_string()),
+                injected_message: Some("try alternate ending".to_string()),
+            },
+        )
+        .await?;
+
+    fs::write(
+        workspace.join("task.txt"),
+        "start\niteration-one\niteration-two\nparent-path\n",
+    )?;
+    fs::write(workspace.join("parent-only.txt"), "parent diverged\n")?;
+    let parent_after = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(parent_session_id.clone()),
+            branch_id: None,
+            name: Some("scripted-parent-after-branch".to_string()),
+        })
+        .await?;
+
+    let child_workspace = PathBuf::from(&child.workspace_mount);
+    fs::write(
+        child_workspace.join("task.txt"),
+        "start\niteration-one\niteration-two\nchild-path\n",
+    )?;
+    fs::write(child_workspace.join("child-only.txt"), "child diverged\n")?;
+    let child_after = client
+        .create_snapshot(&CreateSnapshotRequest {
+            workspace_path: None,
+            session_id: Some(child.id.clone()),
+            branch_id: Some(child.branch_id.clone()),
+            name: Some("scripted-child-after-branch".to_string()),
+        })
+        .await?;
+
+    let child_diff = client.diff_session(&child.id).await?;
+    log.record(format!(
+        "parent {} fork {} parent-after {} child {} child-after {}",
+        parent_session_id, fork_snapshot.id, parent_after.id, child.id, child_after.id
+    ));
+    assert!(child_diff.diff.contains("+child-path"));
+    assert!(child_diff.diff.contains("+child diverged"));
+    assert!(!child_diff.diff.contains("parent-path"));
+    assert!(!child_diff.diff.contains("parent diverged"));
+
+    let child_branch_file = client.read_agentfs_branch_file(&child.branch_id, "task.txt").await?;
+    assert_eq!(
+        String::from_utf8(child_branch_file.bytes)?,
+        "start\niteration-one\niteration-two\nchild-path\n"
+    );
+
+    let task_sessions = client.get_task_sessions(&task.task_id).await?;
+    let parent_summary = task_sessions
+        .sessions
+        .iter()
+        .find(|session| session.id == parent_session_id)
+        .expect("parent session summary");
+    let child_summary = task_sessions
+        .sessions
+        .iter()
+        .find(|session| session.id == child.id)
+        .expect("child session summary");
+    assert!(parent_summary.parent_session_ids.is_empty());
+    assert_eq!(
+        child_summary.parent_session_ids,
+        vec![parent_session_id.clone()]
+    );
+    assert_eq!(
+        child_summary.forked_from.as_ref().map(|fork| fork.snapshot.id.as_str()),
+        Some(fork_snapshot.id.as_str())
+    );
+    assert_eq!(
+        child_summary.agentfs_branch_id.as_deref(),
+        Some(child.branch_id.as_str())
+    );
+
+    assert!(
+        !child_workspace.join("parent-only.txt").exists(),
+        "child workspace must remain independent from later parent writes"
+    );
+    assert!(
+        !workspace.join("child-only.txt").exists(),
+        "parent workspace must remain independent from child writes"
+    );
+
+    server.stop().await;
+    Ok(())
+}

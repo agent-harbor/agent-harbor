@@ -103,6 +103,8 @@ import type {
   SemanticSearchStatusResponse,
   SendInvitationRequest,
   Session,
+  SessionBranchRequest,
+  SessionBranchResponse,
   SessionDiffResponse,
   SessionEventHandler,
   SessionPromptResponse,
@@ -1848,6 +1850,16 @@ export class ApiClient {
    */
   async diffSession(id: string): Promise<SessionDiffResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/diff`);
+  }
+
+  /**
+   * Branches a session from a persisted AgentFS snapshot or minimal moment ID.
+   */
+  async branchSession(id: string, request: SessionBranchRequest): Promise<SessionBranchResponse> {
+    return this.request(`/sessions/${encodeURIComponent(id)}/branch`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

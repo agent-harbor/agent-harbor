@@ -772,6 +772,10 @@ mod tests {
             ended_at: None,
             parent_session_ids: Vec::new(),
             continues_from: None,
+            forked_from: None,
+            agentfs_branch_id: None,
+            base_snapshot: None,
+            head_snapshot: None,
             links: ah_rest_api_contract::SessionLinks {
                 self_link: "self".into(),
                 events: "events".into(),
