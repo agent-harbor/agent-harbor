@@ -192,10 +192,8 @@ pub struct ResourceLimits {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct WorkspaceConfig {
-    #[serde(rename = "snapshotPreference")]
+    #[serde(rename = "snapshotPreference", default)]
     pub snapshot_preference: Vec<String>,
-    #[serde(rename = "executionHostId", skip_serializing_if = "Option::is_none")]
-    pub execution_host_id: Option<String>,
 }
 
 /// Delivery configuration

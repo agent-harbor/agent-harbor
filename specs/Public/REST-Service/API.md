@@ -187,7 +187,7 @@ Request (multi-modal prompt, ACP-compatible):
 }
 ```
 
-Earlier drafts of this request accepted a parallel `workspace.executionHostId` field for the same purpose; that field has been removed in favor of the unified `fleet.requiredHosts` mechanism so there is exactly one way to express host preference. Callers updating from the legacy field should move the value into `fleet.requiredHosts`. The contract type `WorkspaceConfig` will drop `execution_host_id` in a subsequent release; servers currently accept the field for backward compatibility but ignore it.
+Earlier drafts of this request accepted a parallel `workspace.executionHostId` field for the same purpose; that field has been removed in favor of the unified `fleet.requiredHosts` mechanism so there is exactly one way to express host preference. Callers updating from the legacy field should move the value into `fleet.requiredHosts`. Servers accept the legacy field for one release for backward compatibility but ignore it.
 
 **Workspace vs Repository.** Agent Harbor distinguishes between a **workspace** and a **repository**:
 
@@ -196,7 +196,7 @@ Earlier drafts of this request accepted a parallel `workspace.executionHostId` f
 - Single-repository workspaces (the common case) are implicit: the repo root is its own workspace. The `repo` field in this request body is sufficient. Multi-repository workspaces are auto-detected on the executor side per [Workspaces.md §Auto-Detection Algorithm](../Workspaces.md#auto-detection-algorithm); future revisions of this request will allow callers to declare the workspace explicitly when they want to override detection.
 - Within a workspace, the **semantic index** is maintained per-repository (a workspace-level search fans out across constituent repo indexes). Memory files and Manager Agent state are workspace-scoped.
 
-The `workspace` field on this request configures workspace-level _execution preferences_ (snapshot backend, host pinning) rather than identifying the workspace itself — the workspace identity comes from the repo URL + the executor's local directory layout.
+The `workspace` field on this request configures workspace-level _execution preferences_ such as snapshot backend selection rather than identifying the workspace itself — the workspace identity comes from the repo URL + the executor's local directory layout. Executor host pinning is configured through `fleet.requiredHosts`.
 
 Notes:
 

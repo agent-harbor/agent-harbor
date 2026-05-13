@@ -114,6 +114,14 @@ export interface Runtime {
 }
 
 /**
+ * Workspace-level execution preferences for task creation.
+ */
+export interface WorkspaceConfig {
+  /** Snapshot backends in preference order. */
+  snapshotPreference?: string[];
+}
+
+/**
  * Agent configuration for task execution.
  *
  * Specifies which AI agent to use and how to configure it.
@@ -159,6 +167,32 @@ export interface OutputConfig {
   nonInteractive?: boolean;
 }
 
+export type OperatingSystem = 'linux' | 'macos' | 'windows';
+
+export interface OsRequirement {
+  min: number;
+  max?: number;
+}
+
+export interface FleetShape {
+  linux?: OsRequirement;
+  macos?: OsRequirement;
+  windows?: OsRequirement;
+}
+
+export interface LeaderPreference {
+  os?: OperatingSystem;
+  host?: string;
+}
+
+export interface FleetConfig {
+  mode?: 'single' | 'multiOs';
+  shape?: FleetShape;
+  requiredHosts?: string[];
+  optionalHosts?: string[];
+  leader?: LeaderPreference;
+}
+
 // =============================================================================
 // Task Types
 // =============================================================================
@@ -179,6 +213,8 @@ export interface CreateTaskRequest {
   repo: Repository;
   /** Runtime configuration */
   runtime: Runtime;
+  /** Workspace execution preferences */
+  workspace?: WorkspaceConfig;
   /** Agent configuration(s) for task execution */
   agents: Agent[];
   /** Local filesystem path for in-place task execution */
@@ -198,6 +234,8 @@ export interface CreateTaskRequest {
     /** Webhook URL */
     url: string;
   }>;
+  /** Fleet assignment requirements for executor selection. */
+  fleet?: FleetConfig;
   /**
    * LLM provider configuration (API URL, key, style).
    *

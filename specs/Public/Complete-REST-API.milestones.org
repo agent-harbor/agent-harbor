@@ -221,28 +221,31 @@ SIGSTOP/SIGCONT/SIGTERM frames and durable session state changes.
 
 ** M3: Drop =executionHostId= from =WorkspaceConfig=
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-- [ ] Remove =WorkspaceConfig::execution_host_id= from the public contract.
-- [ ] Migrate callers to single-host =fleet.requiredHosts= where host pinning
+- [X] Remove =WorkspaceConfig::execution_host_id= from the public contract.
+- [X] Migrate callers to single-host =fleet.requiredHosts= where host pinning
   is still needed.
-- [ ] Keep one-release backward compatibility for incoming JSON that still
+- [X] Keep one-release backward compatibility for incoming JSON that still
   contains =workspace.executionHostId=, accepting and ignoring it server-side.
-- [ ] Remove stale examples from specs, CLI docs, and WebUI fixtures.
+- [X] Remove stale examples from specs, CLI docs, and WebUI fixtures.
 
 *** Verification
 - test_name: test_create_task_accepts_legacy_execution_host_id
+  file: crates/ah-rest-server/tests/complete_rest_m3_workspace_config.rs
   description: Server accepts a legacy create-task request containing workspace.executionHostId while ignoring the field.
-  status: pending
+  status: passing
 - test_name: test_workspace_config_public_contract_omits_execution_host_id
+  file: crates/ah-rest-api-contract/tests/public_contract_tests.rs
   description: Contract and generated TypeScript client types no longer expose workspace.executionHostId in public responses or new request builders.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m3_single_host_fleet_pin
+  file: crates/ah-rest-server/tests/complete_rest_m3_workspace_config.rs
   description: Task created through REST with fleet.requiredHosts runs only on the requested executor, while a legacy request containing workspace.executionHostId is accepted and still produces a response without that field.
-  status: pending
+  status: passing
 
 *** Implementation Details
 Removing the field from the generated/shared type may break deserialization if

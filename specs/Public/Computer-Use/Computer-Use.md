@@ -168,7 +168,7 @@ ah browser --os windows path/to/browser-script.ts
 
 When none of these flags are provided, the script runs locally on the current machine.
 
-The executor targeting reuses the existing fleet infrastructure: `GET /api/v1/executors` for discovery, `POST /api/v1/tasks` with `executionHostId` for dispatch, and the QUIC control plane for secure communication (see [REST-Service/API](../REST-Service/API.md) and [Executor-Enrollment](../Executor-Enrollment.md)).
+The executor targeting reuses the existing fleet infrastructure: `GET /api/v1/executors` for discovery, `POST /api/v1/tasks` with `fleet.requiredHosts` for dispatch, and the QUIC control plane for secure communication (see [REST-Service/API](../REST-Service/API.md) and [Executor-Enrollment](../Executor-Enrollment.md)).
 
 For MCP tools, the same targeting is available via optional parameters on every tool:
 

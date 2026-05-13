@@ -57,9 +57,15 @@ export type {
   // Configuration types
   Repository,
   Runtime,
+  WorkspaceConfig,
   Agent,
   Delivery,
   OutputConfig,
+  OperatingSystem,
+  OsRequirement,
+  FleetShape,
+  LeaderPreference,
+  FleetConfig,
   // Task types
   CreateTaskRequest,
   CreateTaskResponse,

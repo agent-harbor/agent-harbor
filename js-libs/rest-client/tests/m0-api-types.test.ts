@@ -37,6 +37,9 @@ import type {
   DocumentMeta as _DocumentMeta,
   MatchType,
   TaskDiffResponse,
+  CreateTaskRequest,
+  WorkspaceConfig,
+  FleetConfig,
 } from '../src/types.js';
 import { ApiClient } from '../src/client.js';
 
@@ -101,6 +104,31 @@ describe('test_executor_summary_types', () => {
   it('getFleetAvailability method exists on ApiClient', () => {
     const client = new ApiClient('http://localhost:8080/api/v1');
     expect(typeof client.getFleetAvailability).toBe('function');
+  });
+});
+
+describe('test_complete_rest_m3_task_request_types', () => {
+  it('CreateTaskRequest supports fleet.requiredHosts for host pinning', () => {
+    const fleet: FleetConfig = {
+      mode: 'single',
+      requiredHosts: ['linux-01'],
+    };
+    const workspace: WorkspaceConfig = {
+      snapshotPreference: ['zfs', 'btrfs'],
+    };
+    const request: CreateTaskRequest = {
+      prompt: 'Pin this task to a single executor',
+      repo: { mode: 'none' },
+      runtime: { type: 'local' },
+      workspace,
+      agents: [{ type: 'claude-code', version: 'latest' }],
+      output: { format: 'text', flavor: 'native' },
+      fleet,
+    };
+
+    expect(request.fleet?.requiredHosts).toEqual(['linux-01']);
+    expect(request.workspace?.snapshotPreference).toEqual(['zfs', 'btrfs']);
+    expect('executionHostId' in request.workspace!).toBe(false);
   });
 });
 
