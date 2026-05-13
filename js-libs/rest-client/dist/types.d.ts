@@ -691,6 +691,24 @@ export interface CreateSessionResponse {
         logs: string;
     };
 }
+export type AhrFrameBuffer = ArrayBuffer | ArrayBufferView | number[];
+export interface RecordingAppendRequest {
+    /** Concatenated `u32 little-endian length || AHR record bytes` frames. */
+    frames: AhrFrameBuffer;
+    /** Highest event sequence number contained in this batch. */
+    lastEventSeq: number;
+}
+export interface RecordingAppendResponse {
+    acknowledgedSeq?: number;
+    acknowledged_seq?: number;
+}
+export interface RecordingFinalizeRequest {
+    finalEventSeq: number;
+}
+export interface RecordingFinalizeResponse {
+    finalizedAt?: string;
+    finalized_at?: string;
+}
 /**
  * Agent error event.
  *

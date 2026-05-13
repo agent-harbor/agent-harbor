@@ -256,35 +256,39 @@ and CLI construction sites before removing the field.
 
 ** M4: Binary AHR upload encoding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-- [ ] Accept =application/vnd.ah.ahr-frames= raw request bodies with
+- [X] Accept =application/vnd.ah.ahr-frames= raw request bodies with
   sequence metadata in headers.
-- [ ] Preserve the legacy JSON upload path for one release.
-- [ ] Validate optional frame count and sequence headers before appending.
-- [ ] Teach Rust and TypeScript clients to send binary by default with a
+- [X] Preserve the legacy JSON upload path for one release.
+- [X] Validate optional frame count and sequence headers before appending.
+- [X] Teach Rust and TypeScript clients to send binary by default with a
   compatibility fallback.
 
 *** Verification
 - test_name: test_recording_append_binary_and_json_are_byte_equivalent
+  file: crates/ah-rest-server/tests/recording_append_m4.rs
   description: Appending the same frames through binary and legacy JSON paths produces identical AHR bytes.
-  status: pending
+  status: passing
 - test_name: test_recording_append_rejects_malformed_binary_headers
+  file: crates/ah-rest-server/tests/recording_append_m4.rs
   description: Binary append rejects bad frame counts, stale sequence headers, truncated frame bodies, and unsupported content types without mutating the recording.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m4_binary_recording_append
+  file: tests/unified-e2e/tests/complete_rest_m4_recording_append.rs
   description: Real HTTP client streams binary AHR chunks, finalizes the session recording, restarts the server with the same DB and recordings directory, and verifies SSE/history replay matches the original event stream.
-  status: pending
+  status: passing
 
 *** Implementation Details
-=handlers/recording.rs::append_recording= currently uses a JSON extractor,
-which necessarily buffers and deserializes the whole request. The binary path
-needs an Axum handler signature that can inspect headers and stream or bound
-read the body bytes directly. Factor frame-prefix validation into a shared
-helper so the binary and legacy JSON paths cannot diverge.
+=crates/ah-rest-server/src/handlers/recording.rs::append_recording= now
+dispatches on =Content-Type=, validates =X-AH-Last-Event-Seq= and
+=X-AH-Frame-Count= before append, and routes both binary and legacy JSON bodies
+through the shared =validate_length_prefixed_frames= helper. Binary-default
+client support lives in =crates/ah-rest-client/src/client.rs= and
+=js-libs/rest-client/src/client.ts=, with tracked TypeScript dist regenerated.
 
 ** M5: HTML and PDF conversation export
    :PROPERTIES:

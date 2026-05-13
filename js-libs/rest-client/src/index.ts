@@ -83,6 +83,11 @@ export type {
   VcsConfig,
   CreateSessionRequest,
   CreateSessionResponse,
+  AhrFrameBuffer,
+  RecordingAppendRequest,
+  RecordingAppendResponse,
+  RecordingFinalizeRequest,
+  RecordingFinalizeResponse,
   // Event types
   SessionEvent,
   StatusEvent,

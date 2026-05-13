@@ -4,13 +4,20 @@
 //! Main REST API client implementation
 
 use ah_rest_api_contract::*;
-use reqwest::{Client as HttpClient, Method, Response};
+use reqwest::{
+    Client as HttpClient, Method, Response, StatusCode,
+    header::{CONTENT_TYPE, HeaderMap},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use url::Url;
 
 use crate::auth::AuthConfig;
 use crate::error::{RestClientError, RestClientResult};
 use crate::sse::SessionEventStream;
+
+const AHR_FRAMES_CONTENT_TYPE: &str = "application/vnd.ah.ahr-frames";
+const HEADER_LAST_EVENT_SEQ: &str = "X-AH-Last-Event-Seq";
+const HEADER_FRAME_COUNT: &str = "X-AH-Frame-Count";
 
 /// REST API client for agent-harbor service
 #[derive(Debug, Clone)]
@@ -206,7 +213,14 @@ impl RestClient {
         body: &RecordingAppendRequest,
     ) -> RestClientResult<RecordingAppendResponse> {
         let url = format!("/api/v1/sessions/{}/recording/append", session_id);
-        self.post(&url, body).await
+        match self.recording_append_binary(&url, body).await {
+            Err(RestClientError::ServerError { status, .. })
+                if status == StatusCode::UNSUPPORTED_MEDIA_TYPE =>
+            {
+                self.post(&url, body).await
+            }
+            result => result,
+        }
     }
 
     /// Finalize the upstream session recording (M10).
@@ -455,6 +469,51 @@ impl RestClient {
         self.request(Method::DELETE, path, None::<&()>).await
     }
 
+    async fn recording_append_binary(
+        &self,
+        path: &str,
+        body: &RecordingAppendRequest,
+    ) -> RestClientResult<RecordingAppendResponse> {
+        let url = if path.starts_with("http") {
+            path.to_string()
+        } else {
+            self.base_url.join(path)?.to_string()
+        };
+
+        let auth_headers: HeaderMap =
+            self.auth.headers().map_err(|e| RestClientError::Auth(e.to_string()))?;
+        let mut request = self
+            .http_client
+            .post(&url)
+            .headers(auth_headers)
+            .header(CONTENT_TYPE, AHR_FRAMES_CONTENT_TYPE)
+            .header(HEADER_LAST_EVENT_SEQ, body.last_event_seq.to_string())
+            .body(body.frames.clone());
+
+        if let Some(frame_count) = count_length_prefixed_frames(&body.frames) {
+            request = request.header(HEADER_FRAME_COUNT, frame_count.to_string());
+        }
+
+        let response = request.send().await?;
+        if response.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            let detail = response
+                .text()
+                .await
+                .unwrap_or_else(|_| "binary upload unsupported".to_string());
+            return Err(RestClientError::ServerError {
+                status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                details: Box::new(ProblemDetails {
+                    problem_type: "unsupported-media-type".to_string(),
+                    title: "Unsupported Media Type".to_string(),
+                    status: Some(StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16()),
+                    detail,
+                    errors: Default::default(),
+                }),
+            });
+        }
+        self.handle_response(response).await
+    }
+
     async fn request<T: DeserializeOwned, B: serde::Serialize>(
         &self,
         method: Method,
@@ -525,9 +584,37 @@ impl RestClient {
     }
 }
 
+fn count_length_prefixed_frames(buf: &[u8]) -> Option<usize> {
+    let mut i = 0usize;
+    let mut count = 0usize;
+    while i < buf.len() {
+        if i + 4 > buf.len() {
+            return None;
+        }
+        let len = u32::from_le_bytes([buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]) as usize;
+        i += 4;
+        if i + len > buf.len() {
+            return None;
+        }
+        i += len;
+        count += 1;
+    }
+    Some(count)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ah_rest_api_contract::ProblemDetails;
+    use axum::{
+        Json, Router,
+        body::Bytes,
+        extract::State,
+        http::{HeaderMap, StatusCode as AxumStatusCode, header::CONTENT_TYPE},
+        response::IntoResponse,
+        routing::post,
+    };
+    use std::sync::{Arc, Mutex};
 
     /// Verifies that RestClient can be created from a URL string and properly normalizes
     /// the base URL with a trailing slash.
@@ -557,5 +644,242 @@ mod tests {
         let params = client.build_query_params(&filters);
         assert!(params.contains("status=running"));
         assert!(params.contains("agent=claude-code"));
+    }
+
+    #[derive(Clone, Debug)]
+    struct CapturedAppendRequest {
+        content_type: Option<String>,
+        last_event_seq: Option<String>,
+        frame_count: Option<String>,
+        body: Vec<u8>,
+    }
+
+    type CapturedRequests = Arc<Mutex<Vec<CapturedAppendRequest>>>;
+
+    async fn capture_append(
+        State(captured): State<CapturedRequests>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::response::Response {
+        let snapshot = CapturedAppendRequest {
+            content_type: headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned),
+            last_event_seq: headers
+                .get(HEADER_LAST_EVENT_SEQ)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned),
+            frame_count: headers
+                .get(HEADER_FRAME_COUNT)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned),
+            body: body.to_vec(),
+        };
+        captured.lock().expect("capture lock").push(snapshot);
+        Json(RecordingAppendResponse {
+            acknowledged_seq: 7,
+        })
+        .into_response()
+    }
+
+    async fn capture_append_with_415_once(
+        State(captured): State<CapturedRequests>,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> axum::response::Response {
+        let request_index = {
+            let mut guard = captured.lock().expect("capture lock");
+            let request_index = guard.len();
+            guard.push(CapturedAppendRequest {
+                content_type: headers
+                    .get(CONTENT_TYPE)
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned),
+                last_event_seq: headers
+                    .get(HEADER_LAST_EVENT_SEQ)
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned),
+                frame_count: headers
+                    .get(HEADER_FRAME_COUNT)
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToOwned::to_owned),
+                body: body.to_vec(),
+            });
+            request_index
+        };
+
+        if request_index == 0 {
+            (
+                AxumStatusCode::UNSUPPORTED_MEDIA_TYPE,
+                Json(ProblemDetails {
+                    problem_type: "unsupported".to_string(),
+                    title: "Unsupported Media Type".to_string(),
+                    status: Some(415),
+                    detail: "binary unsupported".to_string(),
+                    errors: Default::default(),
+                }),
+            )
+                .into_response()
+        } else {
+            Json(RecordingAppendResponse {
+                acknowledged_seq: 7,
+            })
+            .into_response()
+        }
+    }
+
+    async fn legacy_json_only_append(
+        State(captured): State<CapturedRequests>,
+        headers: HeaderMap,
+        Json(body): Json<RecordingAppendRequest>,
+    ) -> axum::response::Response {
+        captured.lock().expect("capture lock").push(CapturedAppendRequest {
+            content_type: headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned),
+            last_event_seq: headers
+                .get(HEADER_LAST_EVENT_SEQ)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned),
+            frame_count: headers
+                .get(HEADER_FRAME_COUNT)
+                .and_then(|value| value.to_str().ok())
+                .map(ToOwned::to_owned),
+            body: serde_json::to_vec(&body).expect("serialize captured JSON body"),
+        });
+        Json(RecordingAppendResponse {
+            acknowledged_seq: 7,
+        })
+        .into_response()
+    }
+
+    async fn spawn_capture_server(fallback_once: bool) -> (String, CapturedRequests) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let app = if fallback_once {
+            Router::new().route(
+                "/api/v1/sessions/:id/recording/append",
+                post(capture_append_with_415_once),
+            )
+        } else {
+            Router::new().route(
+                "/api/v1/sessions/:id/recording/append",
+                post(capture_append),
+            )
+        }
+        .with_state(captured.clone());
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind capture server");
+        let addr = listener.local_addr().expect("capture server addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("capture server");
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    async fn spawn_legacy_json_only_server() -> (String, CapturedRequests) {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route(
+                "/api/v1/sessions/:id/recording/append",
+                post(legacy_json_only_append),
+            )
+            .with_state(captured.clone());
+        let listener =
+            tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind capture server");
+        let addr = listener.local_addr().expect("capture server addr");
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("capture server");
+        });
+        (format!("http://{addr}"), captured)
+    }
+
+    #[tokio::test]
+    async fn recording_append_sends_binary_by_default() {
+        let (base_url, captured) = spawn_capture_server(false).await;
+        let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();
+        let frames = vec![1, 0, 0, 0, 42];
+
+        let response = client
+            .recording_append(
+                "session-1",
+                &RecordingAppendRequest {
+                    frames: frames.clone(),
+                    last_event_seq: 7,
+                },
+            )
+            .await
+            .expect("recording append");
+
+        assert_eq!(response.acknowledged_seq, 7);
+        let guard = captured.lock().expect("capture lock");
+        assert_eq!(guard.len(), 1);
+        let request = &guard[0];
+        assert_eq!(
+            request.content_type.as_deref(),
+            Some(AHR_FRAMES_CONTENT_TYPE)
+        );
+        assert_eq!(request.last_event_seq.as_deref(), Some("7"));
+        assert_eq!(request.frame_count.as_deref(), Some("1"));
+        assert_eq!(request.body, frames);
+    }
+
+    #[tokio::test]
+    async fn recording_append_falls_back_to_legacy_json_on_unsupported_media_type() {
+        let (base_url, captured) = spawn_capture_server(true).await;
+        let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();
+        let frames = vec![1, 0, 0, 0, 42];
+
+        let response = client
+            .recording_append(
+                "session-1",
+                &RecordingAppendRequest {
+                    frames: frames.clone(),
+                    last_event_seq: 7,
+                },
+            )
+            .await
+            .expect("recording append fallback");
+
+        assert_eq!(response.acknowledged_seq, 7);
+        let guard = captured.lock().expect("capture lock");
+        assert_eq!(guard.len(), 2);
+        assert_eq!(
+            guard[0].content_type.as_deref(),
+            Some(AHR_FRAMES_CONTENT_TYPE)
+        );
+        assert_eq!(guard[1].content_type.as_deref(), Some("application/json"));
+        let legacy_body: RecordingAppendRequest =
+            serde_json::from_slice(&guard[1].body).expect("legacy JSON body");
+        assert_eq!(legacy_body.frames, frames);
+        assert_eq!(legacy_body.last_event_seq, 7);
+    }
+
+    #[tokio::test]
+    async fn recording_append_falls_back_after_axum_plain_unsupported_media_type() {
+        let (base_url, captured) = spawn_legacy_json_only_server().await;
+        let client = RestClient::from_url(&base_url, AuthConfig::default()).unwrap();
+        let frames = vec![1, 0, 0, 0, 42];
+
+        let response = client
+            .recording_append(
+                "session-1",
+                &RecordingAppendRequest {
+                    frames: frames.clone(),
+                    last_event_seq: 7,
+                },
+            )
+            .await
+            .expect("recording append fallback");
+
+        assert_eq!(response.acknowledged_seq, 7);
+        let guard = captured.lock().expect("capture lock");
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].content_type.as_deref(), Some("application/json"));
+        let legacy_body: RecordingAppendRequest =
+            serde_json::from_slice(&guard[0].body).expect("legacy JSON body");
+        assert_eq!(legacy_body.frames, frames);
+        assert_eq!(legacy_body.last_event_seq, 7);
     }
 }

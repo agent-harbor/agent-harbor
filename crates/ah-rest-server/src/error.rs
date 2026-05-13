@@ -50,6 +50,9 @@ pub enum ServerError {
     #[error("Precondition failed: {0}")]
     PreconditionFailed(String),
 
+    #[error("Unsupported media type: {0}")]
+    UnsupportedMediaType(String),
+
     #[error("Internal server error: {0}")]
     Internal(String),
 
@@ -141,6 +144,13 @@ impl ServerError {
                 problem_type: "https://docs.example.com/errors/precondition-failed".to_string(),
                 title: "Precondition Failed".to_string(),
                 status: Some(StatusCode::PRECONDITION_FAILED.as_u16()),
+                detail: msg.clone(),
+                errors: Default::default(),
+            },
+            ServerError::UnsupportedMediaType(msg) => ProblemDetails {
+                problem_type: "https://docs.example.com/errors/unsupported-media-type".to_string(),
+                title: "Unsupported Media Type".to_string(),
+                status: Some(StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16()),
                 detail: msg.clone(),
                 errors: Default::default(),
             },

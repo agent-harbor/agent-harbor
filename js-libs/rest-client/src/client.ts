@@ -75,6 +75,10 @@ import type {
   RepositoryItem,
   ResetPasswordConfirmRequest,
   ResetPasswordRequest,
+  RecordingAppendRequest,
+  RecordingAppendResponse,
+  RecordingFinalizeRequest,
+  RecordingFinalizeResponse,
   ResearchThreadsResponse,
   RespondToFeedbackRequest,
   RespondToFeedbackResponse,
@@ -131,6 +135,10 @@ import type {
   LeaderboardResponse,
   UserPreferences,
 } from './types.js';
+
+const AHR_FRAMES_CONTENT_TYPE = 'application/vnd.ah.ahr-frames';
+const HEADER_LAST_EVENT_SEQ = 'X-AH-Last-Event-Seq';
+const HEADER_FRAME_COUNT = 'X-AH-Frame-Count';
 
 // =============================================================================
 // Environment Detection & Task Executor Helpers
@@ -526,6 +534,61 @@ export class ApiClient {
     return this.request(`/sessions/${id}/messages`, {
       method: 'POST',
       body: JSON.stringify({ message }),
+    });
+  }
+
+  /**
+   * Appends length-prefixed AHR record frames to a session recording.
+   *
+   * Sends the binary upload format by default and falls back to the legacy JSON
+   * envelope only when the server explicitly rejects the binary media type.
+   */
+  async recordingAppend(
+    id: string,
+    data: RecordingAppendRequest,
+  ): Promise<RecordingAppendResponse> {
+    const frames = toUint8Array(data.frames);
+    const binaryHeaders: Record<string, string> = {
+      'Content-Type': AHR_FRAMES_CONTENT_TYPE,
+      [HEADER_LAST_EVENT_SEQ]: data.lastEventSeq.toString(),
+    };
+    const frameCount = countLengthPrefixedFrames(frames);
+    if (frameCount !== undefined) {
+      binaryHeaders[HEADER_FRAME_COUNT] = frameCount.toString();
+    }
+
+    try {
+      return await this.request(`/sessions/${id}/recording/append`, {
+        method: 'POST',
+        headers: binaryHeaders,
+        body: toArrayBuffer(frames),
+      });
+    } catch (error) {
+      if (error instanceof ApiClientError && error.status === 415) {
+        return this.request(`/sessions/${id}/recording/append`, {
+          method: 'POST',
+          body: JSON.stringify({
+            frames: Array.from(frames),
+            last_event_seq: data.lastEventSeq,
+          }),
+        });
+      }
+      throw error;
+    }
+  }
+
+  /**
+   * Marks a session recording stream as finalized.
+   */
+  async recordingFinalize(
+    id: string,
+    data: RecordingFinalizeRequest,
+  ): Promise<RecordingFinalizeResponse> {
+    return this.request(`/sessions/${id}/recording/finalize`, {
+      method: 'POST',
+      body: JSON.stringify({
+        final_event_seq: data.finalEventSeq,
+      }),
     });
   }
 
@@ -2098,6 +2161,46 @@ export class ApiClient {
       body: JSON.stringify(prefs),
     });
   }
+}
+
+function toUint8Array(buffer: RecordingAppendRequest['frames']): Uint8Array {
+  if (buffer instanceof Uint8Array) {
+    return buffer;
+  }
+  if (ArrayBuffer.isView(buffer)) {
+    return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  }
+  if (buffer instanceof ArrayBuffer) {
+    return new Uint8Array(buffer);
+  }
+  return Uint8Array.from(buffer);
+}
+
+function toArrayBuffer(buffer: Uint8Array): ArrayBuffer {
+  const copy = new Uint8Array(buffer.byteLength);
+  copy.set(buffer);
+  return copy.buffer;
+}
+
+function countLengthPrefixedFrames(buffer: Uint8Array): number | undefined {
+  let offset = 0;
+  let count = 0;
+
+  while (offset < buffer.byteLength) {
+    if (offset + 4 > buffer.byteLength) {
+      return undefined;
+    }
+    const view = new DataView(buffer.buffer, buffer.byteOffset + offset, 4);
+    const frameLength = view.getUint32(0, true);
+    offset += 4;
+    if (offset + frameLength > buffer.byteLength) {
+      return undefined;
+    }
+    offset += frameLength;
+    count += 1;
+  }
+
+  return count;
 }
 
 // =============================================================================

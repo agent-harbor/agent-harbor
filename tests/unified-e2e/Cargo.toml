@@ -30,6 +30,7 @@ agent-client-protocol = { workspace = true }
 ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 ah-local-db = { workspace = true }
+ah-recorder = { workspace = true }
 ah-rest-api-contract = { workspace = true }
 ah-rest-client = { workspace = true }
 tracing-subscriber = { workspace = true }

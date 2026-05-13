@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 pub struct RecordingAppendRequest {
     #[serde(with = "serde_bytes")]
     pub frames: Vec<u8>,
+    #[serde(alias = "lastEventSeq")]
     pub last_event_seq: u64,
 }
 
