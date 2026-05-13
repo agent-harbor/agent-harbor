@@ -14,6 +14,7 @@ use axum::{
 };
 use clap::{Parser, Subcommand};
 use futures::stream;
+use llm_api_proxy::mitm::{MitmRoute, TlsMitmConfig, TlsMitmProxy};
 use llm_api_proxy::notification_socket::{
     ExpectedEventRequest, NotificationSocketServer, SubAgentBoundaryData,
 };
@@ -477,6 +478,36 @@ enum Commands {
         #[arg(long = "capture-all-llm-requests")]
         capture_all_llm_requests: bool,
     },
+    /// Run a narrow raw TLS MITM listener for redirected HTTPS TCP connections.
+    RawTlsMitm {
+        /// Port to bind the MITM listener to
+        #[arg(long, default_value = "18443")]
+        port: u16,
+
+        /// Host address to bind the MITM listener to
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+
+        /// Local CA certificate PEM path. The redirected client must trust this CA explicitly.
+        #[arg(long = "ca-cert")]
+        ca_cert: PathBuf,
+
+        /// Local CA private key PEM path used to issue the listener certificate.
+        #[arg(long = "ca-key")]
+        ca_key: PathBuf,
+
+        /// Origin route in HOST=UPSTREAM_BASE_URL form. Repeat for multiple hosts.
+        #[arg(long = "route", value_name = "HOST=URL", action = clap::ArgAction::Append)]
+        routes: Vec<String>,
+
+        /// Optional upstream CA certificate PEM path trusted only by the MITM upstream client.
+        #[arg(long = "upstream-ca-cert")]
+        upstream_ca_cert: Option<PathBuf>,
+
+        /// Unix socket path for sending LlmApiCall notifications for completed MITM requests.
+        #[arg(long = "notification-socket")]
+        notification_socket: Option<PathBuf>,
+    },
     /// Run a test server for integration testing
     TestServer {
         /// Port to bind the test server to
@@ -578,6 +609,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             )
             .await?;
         }
+        Commands::RawTlsMitm {
+            port,
+            host,
+            ca_cert,
+            ca_key,
+            routes,
+            upstream_ca_cert,
+            notification_socket,
+        } => {
+            run_raw_tls_mitm(
+                port,
+                host,
+                ca_cert,
+                ca_key,
+                routes,
+                upstream_ca_cert,
+                notification_socket,
+            )
+            .await?;
+        }
         Commands::TestServer {
             port,
             host,
@@ -614,6 +665,74 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    Ok(())
+}
+
+async fn run_raw_tls_mitm(
+    port: u16,
+    host: String,
+    ca_cert: PathBuf,
+    ca_key: PathBuf,
+    route_args: Vec<String>,
+    upstream_ca_cert: Option<PathBuf>,
+    notification_socket: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
+    let mut routes = HashMap::new();
+    for route in route_args {
+        let (origin_host, upstream_base_url) = route.split_once('=').ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "invalid --route '{}', expected HOST=UPSTREAM_BASE_URL",
+                    route
+                ),
+            )
+        })?;
+        routes.insert(
+            origin_host.to_string(),
+            MitmRoute {
+                upstream_base_url: upstream_base_url.to_string(),
+            },
+        );
+    }
+
+    let notification_event_tx = if let Some(socket_path) = notification_socket {
+        tracing::info!("Starting notification socket server at {:?}", socket_path);
+        let server = NotificationSocketServer::bind(&socket_path).await?;
+        let event_tx = server.event_sender();
+        tokio::spawn(async move {
+            if let Err(e) = server.run().await {
+                tracing::error!("Notification socket server error: {}", e);
+            }
+        });
+        Some(event_tx)
+    } else {
+        None
+    };
+
+    let proxy = TlsMitmProxy::bind(TlsMitmConfig {
+        listen_addr: SocketAddr::new(bind_host, port),
+        ca_cert_path: ca_cert,
+        ca_key_path: ca_key,
+        routes,
+        upstream_ca_cert_path: upstream_ca_cert,
+        capture_tx: None,
+        event_tx: notification_event_tx,
+    })
+    .await?;
+    let actual_addr = proxy.local_addr()?;
+    tracing::info!("Raw TLS MITM listener on {}", actual_addr);
+    #[allow(clippy::disallowed_methods)]
+    {
+        println!("[llm-api-proxy] Raw TLS MITM listening on {}", actual_addr);
+    }
+    proxy.run().await?;
     Ok(())
 }
 

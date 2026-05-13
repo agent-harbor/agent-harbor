@@ -10,6 +10,7 @@ pub mod cursor_proto;
 pub mod error;
 pub mod expected_events;
 pub mod metrics;
+pub mod mitm;
 pub mod notification_socket;
 pub mod openai_responses_types;
 pub mod proxy;

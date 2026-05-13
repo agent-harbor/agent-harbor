@@ -34,8 +34,8 @@ clap = { version = "4.0", features = ["derive"] }
 # Configuration
 config = "0.15"
 futures = "0.3"
-tokio-util = "0.7"
 hyper = "1.0"
+rcgen = { workspace = true, features = ["x509-parser"] }
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = [
   "json",
@@ -45,6 +45,8 @@ reqwest = { version = "0.12", default-features = false, features = [
   "charset",
   "gzip",
 ] }
+rustls-pemfile = { workspace = true }
+tokio-util = "0.7"
 
 # Serialization
 serde = { version = "1.0", features = ["derive"] }
@@ -55,6 +57,7 @@ ssz_derive = { package = "ethereum_ssz_derive", version = "0.8" }
 thiserror = "2.0"
 # Core async and HTTP
 tokio = { version = "1.0", features = ["full"] }
+tokio-rustls = "0.26"
 tower = "0.5"
 tower-http = { version = "0.6", features = ["cors", "request-id"] }
 

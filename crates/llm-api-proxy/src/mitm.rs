@@ -1,0 +1,592 @@
+// Copyright 2025 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Narrow raw TLS MITM listener for redirected HTTPS TCP connections.
+//!
+//! This module intentionally implements only the first production replacement
+//! slice for mitmproxy: accept a local TCP connection redirected from an HTTPS
+//! origin, terminate TLS with process-provided CA material, parse one HTTP/1.1
+//! request, route by Host, forward to a configured upstream base URL, and
+//! return the upstream response. HTTP/2, ALPN negotiation, CONNECT proxying,
+//! streaming bodies, and provider-grade event fusion are intentionally left for
+//! follow-up work.
+
+use std::{
+    collections::HashMap,
+    io::Cursor,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+use chrono::Utc;
+use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    sync::broadcast,
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        crypto::aws_lc_rs,
+        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    },
+};
+
+use crate::notification_socket::{ExpectedEventRequest, LlmApiCallData};
+
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Route for one intercepted origin host.
+#[derive(Debug, Clone)]
+pub struct MitmRoute {
+    /// Upstream base URL, for example `https://api.anthropic.com`.
+    pub upstream_base_url: String,
+}
+
+/// Runtime configuration for the raw TLS MITM listener.
+#[derive(Clone)]
+pub struct TlsMitmConfig {
+    /// Local address to bind. Use port 0 in tests to request an OS-assigned port.
+    pub listen_addr: SocketAddr,
+    /// PEM path for the local CA certificate trusted by the redirected client.
+    pub ca_cert_path: PathBuf,
+    /// PEM path for the local CA private key used to issue the listener cert.
+    pub ca_key_path: PathBuf,
+    /// Explicit origin host routing table.
+    pub routes: HashMap<String, MitmRoute>,
+    /// Optional CA PEM trusted only by the MITM's upstream HTTP client.
+    pub upstream_ca_cert_path: Option<PathBuf>,
+    /// Optional in-process metadata sink, used by focused integration tests.
+    pub capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    /// Optional Agent Harbor event sink. When set, the MITM emits an
+    /// `ExpectedEventRequest::LlmApiCall` record for each completed request.
+    pub event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+}
+
+/// Metadata captured for a completed MITM exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MitmCapture {
+    pub origin_host: String,
+    pub upstream_url: String,
+    pub method: String,
+    pub path: String,
+    pub status: u16,
+    pub request_body_bytes: usize,
+    pub response_body_bytes: usize,
+}
+
+/// Generated local CA material.
+#[derive(Debug, Clone)]
+pub struct GeneratedCa {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+}
+
+/// Generated server certificate material signed by a local CA.
+#[derive(Debug, Clone)]
+pub struct GeneratedServerCertificate {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub cert_der: Vec<u8>,
+    pub key_der: Vec<u8>,
+}
+
+/// Bound raw TLS MITM listener.
+pub struct TlsMitmProxy {
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    routes: Arc<HashMap<String, MitmRoute>>,
+    http_client: reqwest::Client,
+    capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+}
+
+impl TlsMitmProxy {
+    /// Bind a MITM listener and prepare a single SAN certificate for all
+    /// configured route hosts.
+    pub async fn bind(config: TlsMitmConfig) -> Result<Self> {
+        if config.routes.is_empty() {
+            bail!("raw TLS MITM requires at least one route");
+        }
+
+        let ca_cert_pem = std::fs::read_to_string(&config.ca_cert_path)
+            .with_context(|| format!("read CA cert {}", config.ca_cert_path.display()))?;
+        let ca_key_pem = std::fs::read_to_string(&config.ca_key_path)
+            .with_context(|| format!("read CA key {}", config.ca_key_path.display()))?;
+        let subject_names =
+            config.routes.keys().map(|host| normalize_host(host)).collect::<Vec<_>>();
+        let server_cert = issue_server_certificate(&ca_cert_pem, &ca_key_pem, &subject_names)
+            .context("issue MITM listener certificate")?;
+        let ca_der = first_pem_cert_der(&ca_cert_pem).context("decode CA cert PEM")?;
+
+        let tls_config =
+            ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+                .with_safe_default_protocol_versions()
+                .context("configure MITM TLS protocol versions")?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(server_cert.cert_der),
+                        CertificateDer::from(ca_der),
+                    ],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_cert.key_der)),
+                )
+                .context("build MITM TLS server config")?;
+
+        let http_client = build_upstream_client(config.upstream_ca_cert_path.as_deref())?;
+        let listener = TcpListener::bind(config.listen_addr)
+            .await
+            .with_context(|| format!("bind MITM listener {}", config.listen_addr))?;
+
+        Ok(Self {
+            listener,
+            acceptor: TlsAcceptor::from(Arc::new(tls_config)),
+            routes: Arc::new(
+                config
+                    .routes
+                    .into_iter()
+                    .map(|(host, route)| (normalize_host(&host), route))
+                    .collect(),
+            ),
+            http_client,
+            capture_tx: config.capture_tx,
+            event_tx: config.event_tx,
+        })
+    }
+
+    /// Return the actual local address. This is useful when binding port 0.
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        Ok(self.listener.local_addr()?)
+    }
+
+    /// Run the listener until its task is cancelled or the listener errors.
+    pub async fn run(self) -> Result<()> {
+        loop {
+            let (stream, peer_addr) = self.listener.accept().await?;
+            let acceptor = self.acceptor.clone();
+            let routes = self.routes.clone();
+            let http_client = self.http_client.clone();
+            let capture_tx = self.capture_tx.clone();
+            let event_tx = self.event_tx.clone();
+
+            tokio::spawn(async move {
+                match acceptor.accept(stream).await {
+                    Ok(mut tls_stream) => {
+                        if let Err(error) = handle_tls_connection(
+                            &mut tls_stream,
+                            routes,
+                            http_client,
+                            capture_tx,
+                            event_tx,
+                        )
+                        .await
+                        {
+                            tracing::warn!(%peer_addr, %error, "raw TLS MITM connection failed");
+                            let _ = write_error_response(&mut tls_stream, 502, "Bad Gateway").await;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(%peer_addr, %error, "raw TLS MITM handshake failed");
+                    }
+                }
+            });
+        }
+    }
+}
+
+/// Generate a process/test-scoped local CA.
+pub fn generate_ca(common_name: &str) -> Result<GeneratedCa> {
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.distinguished_name = DistinguishedName::new();
+    params.distinguished_name.push(DnType::CommonName, common_name);
+
+    let key_pair = KeyPair::generate().context("generate CA key pair")?;
+    let cert = params.self_signed(&key_pair).context("self-sign CA")?;
+
+    Ok(GeneratedCa {
+        cert_pem: cert.pem(),
+        key_pem: key_pair.serialize_pem(),
+        cert_der: cert.der().to_vec(),
+        key_der: key_pair.serialize_der(),
+    })
+}
+
+/// Write generated CA material to a directory as `ca.pem` and `ca-key.pem`.
+pub fn write_ca_to_dir(ca: &GeneratedCa, dir: &Path) -> Result<(PathBuf, PathBuf)> {
+    std::fs::create_dir_all(dir)?;
+    let cert_path = dir.join("ca.pem");
+    let key_path = dir.join("ca-key.pem");
+    std::fs::write(&cert_path, ca.cert_pem.as_bytes())?;
+    std::fs::write(&key_path, ca.key_pem.as_bytes())?;
+    Ok((cert_path, key_path))
+}
+
+/// Issue a server certificate from local CA PEM material.
+pub fn issue_server_certificate(
+    ca_cert_pem: &str,
+    ca_key_pem: &str,
+    subject_names: &[String],
+) -> Result<GeneratedServerCertificate> {
+    if subject_names.is_empty() {
+        bail!("server certificate requires at least one subject name");
+    }
+
+    let ca_params =
+        CertificateParams::from_ca_cert_pem(ca_cert_pem).context("parse CA certificate")?;
+    let ca_key = KeyPair::from_pem(ca_key_pem).context("parse CA key")?;
+    let ca_cert = ca_params.self_signed(&ca_key).context("reconstruct CA issuer")?;
+
+    let leaf_key = KeyPair::generate().context("generate leaf key")?;
+    let mut leaf_params =
+        CertificateParams::new(subject_names.to_vec()).context("build leaf params")?;
+    leaf_params.is_ca = IsCa::ExplicitNoCa;
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .context("sign leaf certificate")?;
+
+    Ok(GeneratedServerCertificate {
+        cert_pem: leaf_cert.pem(),
+        key_pem: leaf_key.serialize_pem(),
+        cert_der: leaf_cert.der().to_vec(),
+        key_der: leaf_key.serialize_der(),
+    })
+}
+
+async fn handle_tls_connection<S>(
+    stream: &mut S,
+    routes: Arc<HashMap<String, MitmRoute>>,
+    http_client: reqwest::Client,
+    capture_tx: Option<broadcast::Sender<MitmCapture>>,
+    event_tx: Option<broadcast::Sender<ExpectedEventRequest>>,
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let request = read_http11_request(stream).await?;
+    let origin_host = normalize_host(&request.host);
+    let route = routes
+        .get(&origin_host)
+        .ok_or_else(|| anyhow!("no MITM route configured for host {}", origin_host))?;
+    let upstream_url = upstream_url(&route.upstream_base_url, &request.target)?;
+
+    let mut builder = http_client.request(
+        reqwest::Method::from_bytes(request.method.as_bytes())
+            .with_context(|| format!("unsupported method {}", request.method))?,
+        upstream_url.clone(),
+    );
+    for (name, value) in &request.headers {
+        if should_forward_request_header(name) {
+            builder = builder.header(name.as_str(), value.as_str());
+        }
+    }
+    if !request.body.is_empty() {
+        builder = builder.body(request.body.clone());
+    }
+
+    let response = builder.send().await.context("forward upstream request")?;
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.bytes().await.context("read upstream response body")?;
+
+    write_upstream_response(stream, status, &headers, &body).await?;
+
+    let capture = MitmCapture {
+        origin_host,
+        upstream_url: upstream_url.to_string(),
+        method: request.method,
+        path: request.target,
+        status: status.as_u16(),
+        request_body_bytes: request.body.len(),
+        response_body_bytes: body.len(),
+    };
+    if let Some(tx) = capture_tx {
+        let _ = tx.send(capture.clone());
+    }
+    if let Some(tx) = event_tx {
+        let _ = tx.send(ExpectedEventRequest::LlmApiCall(llm_api_call_data(
+            &capture,
+            &request.body,
+            &body,
+        )));
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+struct RawHttpRequest {
+    method: String,
+    target: String,
+    host: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+async fn read_http11_request<R>(reader: &mut R) -> Result<RawHttpRequest>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    let header_end = loop {
+        if buffer.len() > MAX_HEADER_BYTES {
+            bail!("HTTP headers exceed {} bytes", MAX_HEADER_BYTES);
+        }
+        let read = reader.read(&mut chunk).await?;
+        if read == 0 {
+            bail!("connection closed before HTTP request headers");
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = find_header_end(&buffer) {
+            break pos;
+        }
+    };
+
+    let header_bytes = &buffer[..header_end];
+    let header_text = std::str::from_utf8(header_bytes).context("HTTP headers are not UTF-8")?;
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| anyhow!("missing request line"))?;
+    let mut request_parts = request_line.split_whitespace();
+    let method = request_parts
+        .next()
+        .ok_or_else(|| anyhow!("missing request method"))?
+        .to_string();
+    let target = request_parts
+        .next()
+        .ok_or_else(|| anyhow!("missing request target"))?
+        .to_string();
+    let version = request_parts.next().ok_or_else(|| anyhow!("missing request version"))?;
+    if version != "HTTP/1.1" {
+        bail!("raw TLS MITM supports HTTP/1.1 only, got {}", version);
+    }
+
+    let mut headers = Vec::new();
+    let mut host = None;
+    let mut content_length = 0_usize;
+    let mut transfer_encoding = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) =
+            line.split_once(':').ok_or_else(|| anyhow!("malformed HTTP header line"))?;
+        let name = name.trim().to_string();
+        let value = value.trim().to_string();
+        if name.eq_ignore_ascii_case("host") {
+            host = Some(value.clone());
+        } else if name.eq_ignore_ascii_case("content-length") {
+            content_length = value
+                .parse::<usize>()
+                .with_context(|| format!("invalid content-length {}", value))?;
+            if content_length > MAX_BODY_BYTES {
+                bail!("HTTP body exceeds {} bytes", MAX_BODY_BYTES);
+            }
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            transfer_encoding = Some(value.clone());
+        }
+        headers.push((name, value));
+    }
+    if let Some(encoding) = transfer_encoding {
+        if encoding.to_ascii_lowercase().contains("chunked") {
+            bail!("raw TLS MITM does not support chunked request bodies yet");
+        }
+    }
+
+    let body_start = header_end + 4;
+    let mut body = buffer[body_start..].to_vec();
+    if body.len() < content_length {
+        body.resize(content_length, 0);
+        reader
+            .read_exact(&mut body[buffer.len() - body_start..])
+            .await
+            .context("read HTTP request body")?;
+    } else {
+        body.truncate(content_length);
+    }
+
+    let host = host
+        .or_else(|| host_from_absolute_target(&target))
+        .ok_or_else(|| anyhow!("HTTP/1.1 request is missing Host header"))?;
+
+    Ok(RawHttpRequest {
+        method,
+        target,
+        host,
+        headers,
+        body,
+    })
+}
+
+fn upstream_url(base_url: &str, target: &str) -> Result<reqwest::Url> {
+    if let Ok(url) = reqwest::Url::parse(target) {
+        return Ok(url);
+    }
+
+    let base = reqwest::Url::parse(base_url)
+        .with_context(|| format!("invalid upstream base URL {}", base_url))?;
+    base.join(target.trim_start_matches('/'))
+        .with_context(|| format!("join upstream base {} and target {}", base_url, target))
+}
+
+fn host_from_absolute_target(target: &str) -> Option<String> {
+    reqwest::Url::parse(target)
+        .ok()
+        .and_then(|url| url.host_str().map(ToOwned::to_owned))
+}
+
+fn normalize_host(host: &str) -> String {
+    host.trim()
+        .trim_end_matches('.')
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .to_ascii_lowercase()
+}
+
+fn find_header_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+fn should_forward_request_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "content-length"
+            | "host"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+fn should_forward_response_header(name: &str) -> bool {
+    !matches!(
+        name.to_ascii_lowercase().as_str(),
+        "connection"
+            | "content-length"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
+}
+
+async fn write_upstream_response<W>(
+    writer: &mut W,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    body: &[u8],
+) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let reason = status.canonical_reason().unwrap_or("");
+    writer
+        .write_all(format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason).as_bytes())
+        .await?;
+    writer
+        .write_all(format!("content-length: {}\r\n", body.len()).as_bytes())
+        .await?;
+    writer.write_all(b"connection: close\r\n").await?;
+    for (name, value) in headers {
+        if should_forward_response_header(name.as_str()) {
+            writer.write_all(name.as_str().as_bytes()).await?;
+            writer.write_all(b": ").await?;
+            writer.write_all(value.as_bytes()).await?;
+            writer.write_all(b"\r\n").await?;
+        }
+    }
+    writer.write_all(b"\r\n").await?;
+    writer.write_all(body).await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+async fn write_error_response<W>(writer: &mut W, status: u16, reason: &str) -> Result<()>
+where
+    W: AsyncWrite + Unpin,
+{
+    let body = reason.as_bytes();
+    writer
+        .write_all(
+            format!(
+                "HTTP/1.1 {} {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                status,
+                reason,
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await?;
+    writer.write_all(body).await?;
+    writer.shutdown().await?;
+    Ok(())
+}
+
+fn build_upstream_client(upstream_ca_cert_path: Option<&Path>) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().use_rustls_tls();
+    if let Some(path) = upstream_ca_cert_path {
+        let pem = std::fs::read(path)
+            .with_context(|| format!("read upstream CA cert {}", path.display()))?;
+        let cert = reqwest::Certificate::from_pem(&pem)
+            .with_context(|| format!("parse upstream CA cert {}", path.display()))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    builder.build().context("build upstream HTTP client")
+}
+
+fn first_pem_cert_der(pem: &str) -> Result<Vec<u8>> {
+    let mut reader = Cursor::new(pem.as_bytes());
+    let cert = rustls_pemfile::certs(&mut reader)
+        .next()
+        .ok_or_else(|| anyhow!("no certificate in PEM"))?
+        .context("parse PEM certificate")?;
+    Ok(cert.to_vec())
+}
+
+fn llm_api_call_data(
+    capture: &MitmCapture,
+    request_body: &[u8],
+    response_body: &[u8],
+) -> LlmApiCallData {
+    let request_json = serde_json::from_slice::<serde_json::Value>(request_body).ok();
+    let model = request_json
+        .as_ref()
+        .and_then(|value| value.get("model"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let message_count = request_json
+        .as_ref()
+        .and_then(|value| value.get("messages"))
+        .and_then(|value| value.as_array())
+        .map(|messages| messages.len() as u32)
+        .unwrap_or(0);
+    let response_summary =
+        String::from_utf8_lossy(response_body).chars().take(500).collect::<String>();
+
+    LlmApiCallData {
+        session_id: capture.origin_host.as_bytes().to_vec(),
+        model: model.as_bytes().to_vec(),
+        message_count,
+        has_tool_calls: false,
+        input_tokens: 0,
+        output_tokens: 0,
+        response_summary: response_summary.into_bytes(),
+        received_at_ns: Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+    }
+}
