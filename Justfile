@@ -727,11 +727,12 @@ user-setup:
     # from keychain and may pick a different cert type (e.g. Developer ID)
     # than CODESIGN_IDENTITY, causing a host/extension signing mismatch that
     # prevents FSKit extension activation.
+    CERT_NAME_ESCAPED=$(printf "%s" "$CERT_NAME" | sed "s/'/'\\\\''/g")
     {
         echo "# Auto-detected by 'just user-setup' on $(date -Iseconds)"
         echo "# Certificate: $CERT_NAME"
         echo "CODESIGN_IDENTITY=$SHA1"
-        echo "CSC_NAME=$CERT_NAME"
+        echo "CSC_NAME='$CERT_NAME_ESCAPED'"
     } >> "$CONFIG_FILE"
 
     echo ""
