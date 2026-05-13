@@ -28,7 +28,7 @@
  * console.log(`Session status: ${session.status}`);
  * ```
  */
-import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
+import type { AdminCustomer, AdminCustomerDetail, AdminExecutorFleetItem, AgentType, AppendContextFileRequest, AuthMessageResponse, BillingPeriodSummary, ChangeRoleRequest, CheckoutSessionResponse, ConversationExportResponse, CreateOrgRequest, CreateTaskRequest, CreateWorkspaceRequest, DeleteOrgConfirmation, CreateTaskResponse, DraftCreate, DraftTask, DraftUpdate, ExecutorSummaryResponse, ExecutorUsageData, FeatureCatalogResponse, FeedbackListResponse, FeedbackResponse, FleetAvailabilityQuery, FleetAvailabilityResponse, Invitation, Invoice, InviteMembersRequest, ListContextFilesResponse, LogsResponse, MachineClass, ManagedExecutor, MilestoneProgressResponse, OrgMember, OrgResponse, OrgSettings, PaymentMethod, PortalSessionResponse, ProvisionExecutorRequest, RefreshTokenRequest, RepositoriesListResponse, RepositoryItem, ResetPasswordConfirmRequest, ResetPasswordRequest, ResearchThreadsResponse, RespondToFeedbackRequest, RespondToFeedbackResponse, RevenueMetrics, RuntimeType, SeatUsageData, SemanticSearchRequest, SemanticSearchResponse, SemanticSearchStatusResponse, SendInvitationRequest, Session, SessionEventHandler, SessionPromptResponse, SessionsListResponse, SignInRequest, SignInResponse, SignUpRequest, SubscriptionInfo, TaskDiffResponse, TaskExecutorRequest, TaskSessionsResponse, UpdateOrgRequest, UsageExportParams, MemoryFile, MemoryFileContent, MemorySearchResult, SearchResponse, Workspace, WorkspaceDetail, ManagerNotification, NotificationListResponse, NotificationChannel, CreateChannelRequest, UpdateChannelRequest, Credential, CreateCredentialRequest, DesktopSession, AccessibilityNode, VoiceSession, VoiceTranscript, ConfigEntry, ConfigUpdateRequest, MilestoneTracker, BrowserProfile, BrowserProfileListResponse, FsBranch, SnapshotBrowserData, ArenaStartRequest, ArenaBattle, ArenaVoteRequest, ArenaVoteResponse, ArenaCategory, LeaderboardFilters, LeaderboardResponse, UserPreferences } from './types.js';
 /**
  * Checks if the code is running in an Electron renderer process.
  *
@@ -205,6 +205,17 @@ export declare class ApiClient {
     stopSession(id: string): Promise<{
         status: string;
     }>;
+    /**
+     * Sends a prompt to an existing session.
+     *
+     * This mirrors ACP `session/prompt` over REST and injects text into a
+     * running session.
+     *
+     * @param id - Session ID
+     * @param text - Prompt text
+     * @returns Prompt acceptance response
+     */
+    promptSession(id: string, text: string): Promise<SessionPromptResponse>;
     /**
      * Cancels a session immediately.
      *

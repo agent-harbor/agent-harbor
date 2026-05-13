@@ -111,6 +111,32 @@ describe('ApiClient Service', () => {
       expect(mockClient.getSession).toHaveBeenCalledWith('session-123');
     });
 
+    it('should wrap REST client promptSession method correctly', async () => {
+      const mockResponse = {
+        sessionId: 'leaf-session-1',
+        accepted: true,
+      };
+
+      const mockClient = {
+        promptSession: vi.fn().mockResolvedValue(mockResponse),
+      };
+
+      const testLayer = TestApiClient(mockClient);
+
+      const program = Effect.gen(function* () {
+        const client = yield* ApiClient;
+        return yield* client.promptSession('leaf-session-1', 'continue from the selected leaf');
+      });
+
+      const result = await Effect.runPromise(Effect.provide(program, testLayer));
+
+      expect(result).toEqual(mockResponse);
+      expect(mockClient.promptSession).toHaveBeenCalledWith(
+        'leaf-session-1',
+        'continue from the selected leaf',
+      );
+    });
+
     it('should wrap REST client draft methods correctly', async () => {
       const mockDraft = {
         id: 'draft-1',

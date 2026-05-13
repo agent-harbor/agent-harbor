@@ -131,31 +131,34 @@ the harness in that tree if introducing a crate adds unnecessary churn.
 
 ** M1: Wire current Task Details REST gaps
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-- [ ] Add =apiClient.promptSession(sessionId, text)= for
+- [X] Add =apiClient.promptSession(sessionId, text)= for
   =POST /api/v1/sessions/{id}/prompt=.
-- [ ] Wire the Task Details Instructions Card to submit prompts to the
+- [X] Wire the Task Details Instructions Card to submit prompts to the
   currently focused leaf session rather than the task id.
-- [ ] Wire the Hero Card stop action to the existing session stop endpoint.
-- [ ] Remove stale semantic-search work from this milestone; semantic search
+- [X] Wire the Hero Card stop action to the existing session stop endpoint.
+- [X] Remove stale semantic-search work from this milestone; semantic search
   already exists in the server, REST client, and Task Details panel.
-- [ ] Preserve the existing manager-message context-file behavior while
+- [X] Preserve the existing manager-message context-file behavior while
   touching the route.
 
 *** Verification
 - test_name: test_rest_client_prompt_session
+  file: js-libs/rest-client/tests/m1-prompt-session.test.ts
   description: Mock-fetch unit test verifies promptSession calls POST /api/v1/sessions/{id}/prompt with the expected body.
-  status: pending
+  status: passing
 - test_name: e2e_complete_rest_m1_task_details_prompt_and_stop
+  file: webui/e2e-tests/tests/complete-rest-m1-task-details.spec.ts
   description: Browser-driven Task Details opens a real task with multiple sessions, submits a follow-up to the selected leaf session, stops that same session, and verifies REST calls, SSE/history events, and UI state all reference the leaf session id rather than the task id.
-  status: pending
+  status: passing
 - test_name: test_task_details_selected_leaf_session_resolution
+  file: webui/app/src/viewmodel/__tests__/task-details-session-resolution-vm.test.ts
   description: Unit test covers root-only, single-leaf, multi-leaf, and stale-selection cases for resolving the session id used by prompt and stop actions.
-  status: pending
+  status: passing
 
 *** Implementation Details
 The server already has =handlers/sessions.rs::prompt_session= and

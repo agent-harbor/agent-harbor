@@ -338,7 +338,7 @@ export interface CreateTaskResponse {
         logs: string;
     };
     /**
-     * Current execution phase from the loop driver (e.g., "startup",
+     * Current execution phase from the loop driver (e.g., "manager",
      * "implementation", "review", "completed").
      * Undefined for one-off tasks or when the loop driver hasn't started.
      */
@@ -394,7 +394,7 @@ export interface TaskResponse {
         events: string;
     };
     /**
-     * Current execution phase from the loop driver (e.g., "startup",
+     * Current execution phase from the loop driver (e.g., "manager",
      * "implementation", "review", "completed").
      * Undefined for one-off tasks or when the loop driver hasn't started.
      */
@@ -532,6 +532,39 @@ export interface TaskSessionsResponse {
     sessions: TaskSessionInfo[];
     /** Total number of sessions */
     total: number;
+}
+/**
+ * Request body for prompting an existing session.
+ *
+ * Sent to `POST /api/v1/sessions/{id}/prompt`.
+ */
+export interface SessionPromptRequest {
+    /** Text prompt to inject into the running session */
+    prompt: string;
+}
+/**
+ * Response from prompting an existing session.
+ *
+ * The server may reject prompts that would exceed the context limit while still
+ * returning a 200-series response with `accepted: false`.
+ */
+export interface SessionPromptResponse {
+    /** Session that received the prompt */
+    sessionId: string;
+    /** Whether the prompt was accepted for delivery */
+    accepted: boolean;
+    /** Optional reason when accepted is false */
+    stopReason?: string;
+    /** Server context limit in characters */
+    limitChars?: number;
+    /** Total characters that would be used */
+    usedChars?: number;
+    /** Current session context size in characters */
+    currentChars?: number;
+    /** Characters over the limit */
+    overLimitBy?: number;
+    /** Remaining characters before the submitted prompt */
+    remainingChars?: number;
 }
 /**
  * Paginated list of sessions.

@@ -27,6 +27,10 @@ export type {
   // Session types
   SessionStatus,
   Session,
+  TaskSessionInfo,
+  TaskSessionsResponse,
+  SessionPromptRequest,
+  SessionPromptResponse,
   SessionsListResponse,
   // Event types
   SessionEvent,

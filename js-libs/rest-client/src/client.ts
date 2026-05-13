@@ -87,6 +87,7 @@ import type {
   SendInvitationRequest,
   Session,
   SessionEventHandler,
+  SessionPromptResponse,
   SessionsListResponse,
   SignInRequest,
   SignInResponse,
@@ -337,12 +338,18 @@ export class ApiClient {
       throw await ApiClientError.fromResponse(response);
     }
 
-    // Handle 204 No Content responses
+    // Handle responses with no body. Some REST handlers return 200 OK with an
+    // empty body for command-style operations such as session stop.
     if (response.status === 204) {
       return undefined as T;
     }
 
-    return response.json() as Promise<T>;
+    const text = await response.text();
+    if (text.length === 0) {
+      return undefined as T;
+    }
+
+    return JSON.parse(text) as T;
   }
 
   // ===========================================================================
@@ -416,6 +423,23 @@ export class ApiClient {
   async stopSession(id: string): Promise<{ status: string }> {
     return this.request(`/sessions/${id}/stop`, {
       method: 'POST',
+    });
+  }
+
+  /**
+   * Sends a prompt to an existing session.
+   *
+   * This mirrors ACP `session/prompt` over REST and injects text into a
+   * running session.
+   *
+   * @param id - Session ID
+   * @param text - Prompt text
+   * @returns Prompt acceptance response
+   */
+  async promptSession(id: string, text: string): Promise<SessionPromptResponse> {
+    return this.request(`/sessions/${id}/prompt`, {
+      method: 'POST',
+      body: JSON.stringify({ prompt: text }),
     });
   }
 

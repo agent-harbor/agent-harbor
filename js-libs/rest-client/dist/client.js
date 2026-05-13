@@ -193,11 +193,16 @@ export class ApiClient {
         if (!response.ok) {
             throw await ApiClientError.fromResponse(response);
         }
-        // Handle 204 No Content responses
+        // Handle responses with no body. Some REST handlers return 200 OK with an
+        // empty body for command-style operations such as session stop.
         if (response.status === 204) {
             return undefined;
         }
-        return response.json();
+        const text = await response.text();
+        if (text.length === 0) {
+            return undefined;
+        }
+        return JSON.parse(text);
     }
     // ===========================================================================
     // Task Operations
@@ -263,6 +268,22 @@ export class ApiClient {
     async stopSession(id) {
         return this.request(`/sessions/${id}/stop`, {
             method: 'POST',
+        });
+    }
+    /**
+     * Sends a prompt to an existing session.
+     *
+     * This mirrors ACP `session/prompt` over REST and injects text into a
+     * running session.
+     *
+     * @param id - Session ID
+     * @param text - Prompt text
+     * @returns Prompt acceptance response
+     */
+    async promptSession(id, text) {
+        return this.request(`/sessions/${id}/prompt`, {
+            method: 'POST',
+            body: JSON.stringify({ prompt: text }),
         });
     }
     /**

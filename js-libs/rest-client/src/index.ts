@@ -211,6 +211,8 @@ export type {
   // Task session types (session graph)
   TaskSessionInfo,
   TaskSessionsResponse,
+  SessionPromptRequest,
+  SessionPromptResponse,
   // Task diff types
   TaskDiffResponse,
   // Conversation export types

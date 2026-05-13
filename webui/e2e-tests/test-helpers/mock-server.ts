@@ -66,6 +66,8 @@ export interface MockSessionInput {
   workspace?: { snapshotProvider?: string; mountPath?: string };
   startedAt?: string | null;
   endedAt?: string | null;
+  parentSessionIds?: string[];
+  continuesFrom?: string;
 }
 
 /**
@@ -153,10 +155,10 @@ export class MockServerClient {
  */
 export class TestContext {
   public readonly tenantId: string;
-  public readonly projectId: string;
+  public readonly projectId: string | undefined;
   private baseUrl: string;
 
-  constructor(baseUrl: string, tenantId: string, projectId: string) {
+  constructor(baseUrl: string, tenantId: string, projectId?: string) {
     this.baseUrl = baseUrl;
     this.tenantId = tenantId;
     this.projectId = projectId;
@@ -356,6 +358,8 @@ export class TestContext {
         status: session.status || 'queued',
         started_at: session.startedAt || null,
         ended_at: session.endedAt || null,
+        parentSessionIds: session.parentSessionIds || [],
+        ...(session.continuesFrom ? { continuesFrom: session.continuesFrom } : {}),
         links: session.links || {
           self: `/api/v1/sessions/${sessionId}`,
           events: `/api/v1/sessions/${sessionId}/events`,
@@ -505,8 +509,10 @@ export class TestContext {
   async verifyRequest(matcher: RequestMatcher): Promise<CapturedRequest[]> {
     const params = new URLSearchParams({
       tenant_id: this.tenantId,
-      project_id: this.projectId,
     });
+    if (this.projectId !== undefined) {
+      params.append('project_id', this.projectId);
+    }
 
     if (matcher.method) {
       params.append('method', matcher.method);
@@ -534,8 +540,10 @@ export class TestContext {
   async cleanup(): Promise<void> {
     const params = new URLSearchParams({
       tenant_id: this.tenantId,
-      project_id: this.projectId,
     });
+    if (this.projectId !== undefined) {
+      params.append('project_id', this.projectId);
+    }
 
     const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/reset?${params}`, {
       method: 'DELETE',
@@ -563,10 +571,13 @@ export class TestContext {
    * ```
    */
   getQueryParams(): Record<string, string> {
-    return {
+    const params: Record<string, string> = {
       tenant_id: this.tenantId,
-      project_id: this.projectId,
     };
+    if (this.projectId !== undefined) {
+      params.project_id = this.projectId;
+    }
+    return params;
   }
 
   /**

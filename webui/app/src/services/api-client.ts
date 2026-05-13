@@ -9,6 +9,7 @@ import {
   type CreateTaskRequest,
   type CreateTaskResponse,
   type Session,
+  type SessionPromptResponse,
   type SessionsListResponse,
   type DraftCreate,
   type DraftTask,
@@ -73,6 +74,18 @@ export interface ApiClient {
    * @returns Effect that completes when session is stopped
    */
   readonly stopSession: (sessionId: string) => Effect.Effect<void, Error>;
+
+  /**
+   * Sends a prompt to a running session.
+   *
+   * @param sessionId - Session ID
+   * @param text - Prompt text
+   * @returns Effect that yields prompt acceptance response
+   */
+  readonly promptSession: (
+    sessionId: string,
+    text: string,
+  ) => Effect.Effect<SessionPromptResponse, Error>;
 
   /**
    * Cancels a session.
@@ -279,6 +292,12 @@ export function createApiClientService(client: typeof defaultApiClient) {
     stopSession: (sessionId: string) =>
       Effect.tryPromise({
         try: () => client.stopSession(sessionId),
+        catch: error => error as Error,
+      }),
+
+    promptSession: (sessionId: string, text: string) =>
+      Effect.tryPromise({
+        try: () => client.promptSession(sessionId, text),
         catch: error => error as Error,
       }),
 

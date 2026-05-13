@@ -68,9 +68,14 @@ import { useContextFiles } from '../../../hooks/useContextFiles';
 import { useTokenUsage } from '../../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../../hooks/useManagerFollowup';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
-import type { FeedbackResponseItem, SemanticSearchStatusResponse } from '../../../lib/api';
+import type {
+  FeedbackResponseItem,
+  SemanticSearchStatusResponse,
+  SessionEvent,
+} from '../../../lib/api';
 import type { SessionInfo } from '../../../viewmodel/session-breadcrumbs-vm';
 import { buildSessionGraph } from '../../../viewmodel/session-breadcrumbs-vm';
+import { resolveSelectedLeafSessionId } from '../../../viewmodel/task-details-session-resolution-vm';
 
 export default function TaskDetailsPage() {
   const params = useParams();
@@ -82,12 +87,70 @@ export default function TaskDetailsPage() {
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(false);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
+  const [promptSubmissionState, setPromptSubmissionState] = createSignal<
+    'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
+  >('idle');
   const [semanticIndexStatus, setSemanticIndexStatus] =
     createSignal<SemanticSearchStatusResponse | null>(null);
 
-  // Fetch session metadata from the REST API
-  const [taskData] = createResource(taskId, async id => {
+  // Fetch the task's session DAG so session-scoped actions can target the
+  // focused leaf session rather than the logical task id from the route.
+  const [taskSessionsData] = createResource(taskId, async id => {
     if (!id) return null;
+    try {
+      return await apiClient.getTaskSessions(id);
+    } catch {
+      return null;
+    }
+  });
+
+  const standaloneSessionId = createMemo(() => {
+    if (taskSessionsData.loading) return undefined;
+    const taskSessions = taskSessionsData();
+    if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    return taskId();
+  });
+
+  const [standaloneSessionData] = createResource(standaloneSessionId, async id => {
+    if (!id) return null;
+    try {
+      return await apiClient.getSession(id);
+    } catch {
+      return null;
+    }
+  });
+
+  const focusedSessionId = createMemo(() => {
+    const taskSessions = taskSessionsData();
+    if (taskSessionsData.loading) {
+      return undefined;
+    }
+
+    if (taskSessions != null && taskSessions.sessions.length > 0) {
+      const id = taskId();
+      return (
+        resolveSelectedLeafSessionId({
+          taskId: id,
+          sessions: taskSessions.sessions,
+          selectedSessionId: null,
+        }) ?? undefined
+      );
+    }
+
+    if (standaloneSessionData.loading) {
+      return undefined;
+    }
+
+    return standaloneSessionData()?.id;
+  });
+
+  // Fetch metadata for the resolved leaf session. A standalone session route is
+  // only accepted after `/sessions/{id}` confirms the route id is a session.
+  const [taskData] = createResource(focusedSessionId, async id => {
+    if (!id) return null;
+    const standaloneSession = standaloneSessionData();
+    if (standaloneSession?.id === id) return standaloneSession;
+
     try {
       return await apiClient.getSession(id);
     } catch (error) {
@@ -218,6 +281,17 @@ export default function TaskDetailsPage() {
 
   const pendingFeedbackCount = createMemo(() => pendingFeedbackItems().length);
 
+  const recentSessionEvents = createMemo((): SessionEvent[] => {
+    const events = task()?.recent_events ?? [];
+    return events.filter((event): event is SessionEvent => {
+      return (
+        typeof event === 'object' &&
+        event !== null &&
+        typeof (event as { type?: unknown }).type === 'string'
+      );
+    });
+  });
+
   const handleFeedbackRespond = async (feedbackId: string, response: Record<string, unknown>) => {
     const id = taskId();
     if (!id) return;
@@ -229,9 +303,35 @@ export default function TaskDetailsPage() {
     }
   };
 
+  const handleSubmitPrompt = async (text: string) => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) return;
+
+    setPromptSubmissionState('submitting');
+    try {
+      const response = await apiClient.promptSession(sessionId, text);
+      setPromptSubmissionState(response.accepted ? 'confirmed' : 'idle');
+      window.setTimeout(() => setPromptSubmissionState('idle'), 1200);
+    } catch (error) {
+      console.error('Failed to submit prompt:', error);
+      setPromptSubmissionState('idle');
+    }
+  };
+
+  const handleStopFocusedSession = async () => {
+    const sessionId = focusedSessionId();
+    if (!sessionId) return;
+
+    try {
+      await apiClient.stopSession(sessionId);
+    } catch (error) {
+      console.error('Failed to stop session:', error);
+    }
+  };
+
   // SSE-driven state: subscribes to live session events for both
   // the activity timeline and modified files panels.
-  const sessionDetails = useSessionDetails(taskId, {
+  const sessionDetails = useSessionDetails(focusedSessionId, {
     autoSubscribe: true,
     onError: err => {
       console.error('[TaskDetails] SSE error:', err);
@@ -324,14 +424,14 @@ export default function TaskDetailsPage() {
   });
 
   // M5: Token usage accumulation from TurnComplete SSE events.
-  // Subscribes to the same session's SSE stream (deduplicated by SSE manager)
+  // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and publishes token snapshots to the TokenUsageContext for the Footer.
-  useTokenUsage(taskId);
+  useTokenUsage(focusedSessionId);
 
   // Context files tracking from ContextFiles SSE events.
-  // Subscribes to the same session's SSE stream (deduplicated by SSE manager)
+  // Subscribes to the same focused leaf session's SSE stream (deduplicated by SSE manager)
   // and maintains a ContextFilesVM for the sidebar panel.
-  const contextFilesResult = useContextFiles(taskId);
+  const contextFilesResult = useContextFiles(focusedSessionId);
   const contextFilesGrouped = createMemo(() => {
     contextFilesResult.updateTrigger();
     return contextFilesResult.contextFiles().grouped;
@@ -637,18 +737,18 @@ export default function TaskDetailsPage() {
                 <MilestoneDetailView data={milestoneData() ?? null} />
               </div>
             </Show>
-            <ActivityTimeline sessionId={taskId() ?? ''} class="flex-1 min-h-0" />
+            <ActivityTimeline
+              sessionId={focusedSessionId() ?? ''}
+              initialEvents={recentSessionEvents()}
+              class="flex-1 min-h-0"
+              onHeroStop={handleStopFocusedSession}
+            />
             <div class="border-t border-bdr">
               <InstructionsCard
-                onSubmit={text => {
-                  console.log('[TaskDetails] Submit instructions:', text);
-                  // TODO: Wire to apiClient.submitInstructions(taskId(), text)
-                }}
-                onStop={() => {
-                  console.log('[TaskDetails] Stop requested');
-                  // TODO: Wire to apiClient.stopSession(taskId())
-                }}
+                onSubmit={text => void handleSubmitPrompt(text)}
+                onStop={() => void handleStopFocusedSession()}
                 isProcessing={false}
+                submissionState={promptSubmissionState()}
               />
             </div>
           </div>

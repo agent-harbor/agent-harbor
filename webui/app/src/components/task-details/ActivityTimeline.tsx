@@ -43,6 +43,7 @@
 import { createSignal, createEffect, createMemo, onCleanup, For, Show, type JSX } from 'solid-js';
 
 import { useActivityTimeline, type SSEConnectionState } from '~/hooks/useActivityTimeline';
+import type { SessionEvent } from '~/lib/api';
 import {
   useReducedMotion,
   useFocusManagement,
@@ -83,8 +84,12 @@ import { SubAgentActivityCard } from './HarnessActivityCards';
 export interface ActivityTimelineProps {
   /** Session ID to subscribe to for SSE events */
   sessionId: string;
+  /** Initial REST-provided events to render before live SSE events arrive */
+  initialEvents?: SessionEvent[];
   /** Callback when an event card is selected */
   onEventSelect?: (eventId: string) => void;
+  /** Callback when the hero stop button is clicked */
+  onHeroStop?: () => void;
   /** Optional class name for the container */
   class?: string;
   /** Whether to enable virtual scrolling (default: true for large lists) */
@@ -919,6 +924,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   const { timeline, isLoading, error, connectionState, updateTrigger } = useActivityTimeline(
     () => props.sessionId,
     {
+      initialEvents: props.initialEvents ?? [],
       autoSubscribe: true,
       onError: err => {
         console.error('[ActivityTimeline] SSE error:', err);
@@ -971,7 +977,7 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
   const heroVM = new HeroCardVM({
     onStop: cardId => {
       console.log('[ActivityTimeline] Stop requested for card:', cardId);
-      // TODO: Wire to session stop API
+      props.onHeroStop?.();
     },
   });
 
@@ -1163,49 +1169,38 @@ export function ActivityTimeline(props: ActivityTimelineProps): JSX.Element {
     setSearchError(searchVM.lastSearchError);
   };
 
-  // ---------------------------------------------------------------------------
-  // Build view props
-  // ---------------------------------------------------------------------------
-
   const classValue = props.class;
-  const viewProps: ActivityTimelineViewProps = {
-    timeline: timeline(),
-    isLoading: isLoading(),
-    connectionState: connectionState(),
-    error: error(),
-    isAutoFollowPaused: isAutoFollowPaused(),
-    unseenEventCount: unseenEventCount(),
-    onEventSelect: handleEventSelect,
-    onJumpToLatest: handleJumpToLatest,
-    onScroll: handleScroll,
-  };
-
-  // Only add optional props if they're defined (exactOptionalPropertyTypes requirement)
-  if (classValue !== undefined) {
-    viewProps.class = classValue;
-  }
-  if (props.enableVirtualScroll !== undefined) {
-    viewProps.enableVirtualScroll = props.enableVirtualScroll;
-  }
-  if (props.virtualScrollThreshold !== undefined) {
-    viewProps.virtualScrollThreshold = props.virtualScrollThreshold;
-  }
-
-  // Wire branch insertion point handler (M8)
-  viewProps.onBranch = handleBranch;
-
-  // Wire hero card props when a hero card is active or completed
-  if (heroCardId() !== null) {
-    viewProps.heroCardId = heroCardId();
-    viewProps.heroElapsedMs = heroElapsedMs();
-    viewProps.heroIsRunning = heroVM.state === 'active';
-    viewProps.onHeroStop = () => heroVM.stop();
-  }
 
   return (
     <div class="flex flex-col h-full">
       <div class="flex-1 min-h-0">
-        <ActivityTimelineView {...viewProps} />
+        <ActivityTimelineView
+          timeline={timeline()}
+          isLoading={isLoading()}
+          connectionState={connectionState()}
+          error={error()}
+          isAutoFollowPaused={isAutoFollowPaused()}
+          unseenEventCount={unseenEventCount()}
+          onEventSelect={handleEventSelect}
+          onJumpToLatest={handleJumpToLatest}
+          onScroll={handleScroll}
+          onBranch={handleBranch}
+          {...(classValue !== undefined ? { class: classValue } : {})}
+          {...(props.enableVirtualScroll !== undefined
+            ? { enableVirtualScroll: props.enableVirtualScroll }
+            : {})}
+          {...(props.virtualScrollThreshold !== undefined
+            ? { virtualScrollThreshold: props.virtualScrollThreshold }
+            : {})}
+          {...(heroCardId() !== null
+            ? {
+                heroCardId: heroCardId(),
+                heroElapsedMs: heroElapsedMs(),
+                heroIsRunning: heroVM.state === 'active',
+                onHeroStop: () => heroVM.stop(),
+              }
+            : {})}
+        />
       </div>
       <TimelineSearchOverlay
         isOpen={isSearchOpen()}

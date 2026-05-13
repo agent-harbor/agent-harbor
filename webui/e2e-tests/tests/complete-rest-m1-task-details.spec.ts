@@ -1,0 +1,167 @@
+/**
+ * Copyright 2025 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { expect, test } from '@playwright/test';
+import { MockServerClient, TestContext } from '../test-helpers/mock-server';
+
+test.describe('Complete REST M1 Task Details', () => {
+  test('e2e_complete_rest_m1_task_details_prompt_and_stop', async ({ page }) => {
+    const mockServer = new MockServerClient();
+    const context = mockServer.createTestContext('complete-rest-m1-task-details');
+    const defaultContext = new TestContext('http://localhost:3001', 'default');
+    const taskId = 'task-rest-m1';
+    const leafSessionId = 'implementation-leaf-session';
+    const promptRequests: unknown[] = [];
+    const stopRequests: string[] = [];
+    const runningToolEvent = {
+      type: 'tool_execution',
+      sessionId: leafSessionId,
+      ts: '2026-05-13T10:03:00Z',
+      tool_name: 'bash',
+      tool_args: {
+        command: 'just test-rust-single checkout_regression',
+      },
+      tool_status: 'running',
+    };
+
+    const sessions = [
+      {
+        id: 'manager-root-session',
+        status: 'completed',
+        prompt: 'Manage REST M1',
+        startedAt: '2026-05-13T10:00:00Z',
+      },
+      {
+        id: leafSessionId,
+        status: 'running',
+        prompt: 'Implement REST M1 task details wiring',
+        startedAt: '2026-05-13T10:01:00Z',
+        parentSessionIds: ['manager-root-session'],
+        recent_events: [runningToolEvent],
+      },
+      {
+        id: 'completed-review-session',
+        status: 'completed',
+        prompt: 'Review REST M1',
+        startedAt: '2026-05-13T10:02:00Z',
+        parentSessionIds: ['manager-root-session'],
+      },
+    ];
+    await context.setSessionsState(sessions);
+    await defaultContext.setSessionsState(sessions);
+
+    await page.route(`**/api/v1/tasks/${taskId}/sessions`, async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          task_id: taskId,
+          total: 3,
+          sessions: [
+            {
+              id: 'manager-root-session',
+              role: 'manager',
+              status: 'completed',
+              started_at: '2026-05-13T10:00:00Z',
+            },
+            {
+              id: leafSessionId,
+              role: 'implementation',
+              status: 'running',
+              started_at: '2026-05-13T10:01:00Z',
+              parentSessionIds: ['manager-root-session'],
+            },
+            {
+              id: 'completed-review-session',
+              role: 'reviewer',
+              status: 'completed',
+              started_at: '2026-05-13T10:02:00Z',
+              parentSessionIds: ['manager-root-session'],
+            },
+          ],
+        }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}`, async route => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: leafSessionId,
+          status: 'running',
+          createdAt: '2026-05-13T10:00:00Z',
+          prompt: 'Implement REST M1 task details wiring',
+          vcs: { repo_url: 'https://github.com/acme/project', branch: 'rest-m1' },
+          runtime: { type: 'local' },
+          agent: { type: 'claude-code', version: 'latest' },
+          links: {
+            self: `/api/v1/sessions/${leafSessionId}`,
+            events: `/api/v1/sessions/${leafSessionId}/events`,
+            logs: `/api/v1/sessions/${leafSessionId}/logs`,
+          },
+          recent_events: [runningToolEvent],
+        }),
+      });
+    });
+
+    await page.route(`**/api/v1/sessions/${leafSessionId}/events`, async route => {
+      await route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'text/event-stream' },
+        body: 'event: session\n' + `data: ${JSON.stringify(runningToolEvent)}\n\n`,
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/prompt`, async route => {
+      promptRequests.push(route.request().postDataJSON());
+      await route.fulfill({
+        status: 202,
+        contentType: 'application/json',
+        body: JSON.stringify({ sessionId: leafSessionId, accepted: true }),
+      });
+    });
+    await page.route(`**/api/v1/sessions/${leafSessionId}/stop`, async route => {
+      stopRequests.push(route.request().url());
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: '{}',
+      });
+    });
+    await page.route(`**/api/v1/sessions/${taskId}/**`, route => {
+      throw new Error(`Task id was incorrectly used as a session id: ${route.request().url()}`);
+    });
+
+    try {
+      const leafEventsRequest = page.waitForRequest(
+        request => request.url().includes(`/api/v1/sessions/${leafSessionId}/events`),
+        { timeout: 20_000 },
+      );
+
+      await context.gotoWithMockData(page, `/tasks/${taskId}`, '[data-testid="instructions-card"]');
+      await leafEventsRequest;
+      await expect(page.getByTestId('hero-stop-button')).toBeVisible({ timeout: 10_000 });
+
+      const promptText = 'rerun the checkout regression and summarize failures';
+      const instructionsInput = page.getByTestId('instructions-input');
+      await instructionsInput.fill(promptText);
+      await expect(instructionsInput).toHaveValue(promptText);
+      await expect(page.getByTestId('submit-button')).toBeEnabled();
+      await page.getByTestId('submit-button').click();
+
+      await expect.poll(() => promptRequests.length).toBe(1);
+
+      await page.getByTestId('hero-stop-button').click();
+
+      await expect.poll(() => stopRequests.length).toBe(1);
+
+      expect(promptRequests[0]).toEqual({ prompt: promptText });
+      expect(stopRequests[0]).toContain(`/api/v1/sessions/${leafSessionId}/stop`);
+      expect(stopRequests[0]).not.toContain(`/api/v1/sessions/${taskId}/stop`);
+    } finally {
+      await context.cleanup();
+      await defaultContext.cleanup();
+    }
+  });
+});
