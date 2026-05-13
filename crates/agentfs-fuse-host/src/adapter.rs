@@ -1831,6 +1831,26 @@ impl fuser::Filesystem for AgentFsFuse {
         #[cfg(target_os = "linux")]
         {
             if self.enable_passthrough {
+                // The kernel sets `fc->passthrough = 1` only when BOTH the
+                // FUSE_PASSTHROUGH capability is requested AND the INIT
+                // message's `max_stack_depth > 0` (see fs/fuse/inode.c in
+                // Linux 6.12).  Fuser defaults `max_stack_depth = 0`, so
+                // negotiating the capability alone is insufficient — every
+                // subsequent `FUSE_DEV_IOC_BACKING_OPEN` returns EPERM from
+                // the `!fc->passthrough` check in
+                // `fuse_backing_open()` (fs/fuse/passthrough.c).  Setting
+                // depth=1 unlocks the path; depth=2 would also allow the
+                // backing files to live on a stacked filesystem
+                // (overlayfs etc.).  We use 1 here because the HostFs
+                // backstore is a plain filesystem.
+                match config.set_max_stack_depth(1) {
+                    Ok(_) => {}
+                    Err(prev) => warn!(
+                        "Kernel rejected max_stack_depth=1 (previous value {prev}); \
+                         passthrough negotiation may still report success but \
+                         every BACKING_OPEN will fail with EPERM"
+                    ),
+                }
                 match config.add_capabilities(FUSE_PASSTHROUGH) {
                     Ok(()) => {
                         self.passthrough_ready = true;
