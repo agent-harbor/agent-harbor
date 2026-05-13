@@ -52,9 +52,28 @@ mod fuse_tests {
                 .map_err(|e| format!("tempdir: {e}"))?;
             let mount_path = mount_dir.path().to_path_buf();
 
+            // Write a config that mirrors the production-daemon defaults:
+            // `direct_io = true` is what `ah-fs-snapshots-daemon::build_fs_config`
+            // sets for branch mounts, and is what closes the cross-process
+            // size-cache race these tests reproduce.  Without it the
+            // heaviest test (`many_subprocesses_concurrent_create_read`)
+            // hits the FUSE-WRITE-doesn't-carry-attrs bug and flakes;
+            // with it the test is a green regression guard.  Passthrough
+            // is left off because the test binary doesn't have
+            // `CAP_SYS_ADMIN` and we don't want the negotiation warn-log
+            // noise on every test run.
+            let config_path = mount_dir.path().join("agentfs-test-config.json");
+            fs::write(
+                &config_path,
+                r#"{ "cache": { "attr_ttl_ms": 1000, "entry_ttl_ms": 1000, "negative_ttl_ms": 1000, "enable_readdir_plus": true, "auto_cache": true, "writeback_cache": false, "direct_io": true, "enable_passthrough": false } }"#,
+            )
+            .map_err(|e| format!("write config: {e}"))?;
+
             let process = Command::new(&bin_path)
                 .arg(&mount_path)
                 .arg("--auto-unmount")
+                .arg("--config")
+                .arg(&config_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
