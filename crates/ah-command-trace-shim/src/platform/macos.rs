@@ -33,6 +33,12 @@ fn initialize_shim() {
         // receive a CommandStart for the initial process.
         let _ = crate::posix::initialize_client();
         info!("[ah-command-trace-shim] Shim initialized with hooks (self-reported)");
+    } else if crate::net_redirect::is_configured() {
+        // No recorder socket is required for TCP connect redirection. Keep this
+        // path opt-in through AH_CMDTRACE_CONNECT_REDIRECTS so injection without
+        // monitoring config remains fail-open.
+        stackable_hooks::enable_hooks();
+        info!("[ah-command-trace-shim] Shim initialized with connect redirection only");
     } else {
         // No socket configured - skip hooks but auto-propagation is still active
         info!("[ah-command-trace-shim] Shim in propagation-only mode (no socket configured)");

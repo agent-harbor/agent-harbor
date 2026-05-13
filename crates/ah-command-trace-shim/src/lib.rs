@@ -36,6 +36,9 @@ pub use unsupported::*;
 #[cfg(target_os = "macos")]
 pub mod hook_safe_io;
 
+/// Process-scoped TCP connect redirection.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub mod net_redirect;
 /// Passthrough recorder rewrite helpers (shim-side).
 pub mod passthrough;
 /// Shared POSIX functionality

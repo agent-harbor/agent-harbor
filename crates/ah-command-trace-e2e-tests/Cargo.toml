@@ -32,6 +32,10 @@ path = "src/bin/fork_writer.rs"
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { version = "0.29", features = ["process", "signal"] }
 
+[[bin]]
+name = "connect_probe"
+path = "src/bin/connect_probe.rs"
+
 # macOS-specific dependencies
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation = "0.10"

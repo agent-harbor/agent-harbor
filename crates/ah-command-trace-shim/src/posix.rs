@@ -1023,6 +1023,22 @@ stackable_hooks::hook! {
     }
 }
 
+stackable_hooks::hook! {
+    unsafe fn connect(fd: libc::c_int, addr: *const libc::sockaddr, addrlen: libc::socklen_t) -> libc::c_int => my_connect {
+        if let Some((redirected, redirected_len)) =
+            unsafe { crate::net_redirect::redirected_sockaddr(fd, addr, addrlen) }
+        {
+            return stackable_hooks::call_next!(
+                fd,
+                redirected.as_ptr() as *const libc::sockaddr,
+                redirected_len
+            );
+        }
+
+        stackable_hooks::call_next!(fd, addr, addrlen)
+    }
+}
+
 // Process wait hooks for CommandEnd event generation
 //
 // These hooks intercept wait/waitpid/wait4/waitid to detect when child processes
