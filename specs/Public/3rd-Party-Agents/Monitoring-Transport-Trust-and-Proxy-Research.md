@@ -1,8 +1,9 @@
 # Monitoring Transport Trust Injection and Transparent Proxy Feasibility
 
-<!-- cspell:words HTTPX mitmdump uprobes SSLKEYLOGFILE Redirector redirector confdir connectx -->
+<!-- cspell:words HTTPX mitmdump uprobes SSLKEYLOGFILE Redirector redirector confdir connectx badssl -->
 
-**Status (as of 2026-05-13):** research findings and implementation guidance.
+**Status (as of 2026-05-13):** research findings, implementation guidance, and
+local-capture prototype notes.
 
 ## 1) Goal
 
@@ -65,16 +66,16 @@ This is relevant for helper tools and provider plugins, even if the main agent i
 
 ## 4) Target-agent findings
 
-| Agent | Proxy path | Process-local CA path | Confidence | Notes |
-| --- | --- | --- | --- | --- |
-| Claude Code | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` documented. | `NODE_EXTRA_CA_CERTS` and `CLAUDE_CODE_CERT_STORE` documented. | High | Best fit for explicit proxy plus per-process trust injection. Docs also cover mTLS variables. |
-| GitHub Copilot CLI / Copilot integrations | GitHub documents proxy env priority: `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`. | GitHub documents OS trust store plus `NODE_EXTRA_CA_CERTS`. | High | Docs explicitly mention transparent proxy and Zscaler-style setups for custom certs. |
-| OpenCode | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` documented. | `NODE_EXTRA_CA_CERTS` documented. | High | Docs require `NO_PROXY=localhost,127.0.0.1` because the TUI talks to a local HTTP server. |
-| Goose | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` documented. | No dedicated custom CA variable found in Goose docs. | Medium | Proxy behavior is documented. CA behavior must be validated against the packaged runtime and providers. |
-| Gemini CLI | Enterprise docs show proxy env injection patterns, and the CLI is Node-based. | No Gemini-specific custom CA variable found; use Node `NODE_EXTRA_CA_CERTS` only after validation. | Medium | Node runtime gives a likely path, but provider/auth flows should be tested. |
-| OpenAI Codex CLI | Official config reference documents `permissions.network.proxy_url`, `socks_url`, and `allow_upstream_proxy`. | No stable public custom CA env contract found for all Codex request/auth paths. | Medium for proxy, low for CA | Current Codex is a Rust/native CLI. Do not assume `NODE_EXTRA_CA_CERTS`. Known corporate CA login reports point to request paths that did not trust custom CAs. |
-| Cursor CLI | No stable official CLI proxy or CA env reference found. | Not confirmed. | Low | Official CLI docs cover auth/config/session usage, but not network proxy or per-process CA behavior. Treat as requiring empirical validation or transparent fallback. |
-| Sourcegraph Cody CLI | CLI docs document `SRC_ENDPOINT` and `SRC_ACCESS_TOKEN`; Sourcegraph Cody proxy docs focus on VS Code/JetBrains settings. | Not confirmed for CLI. | Low | Sourcegraph self-hosted services document proxy env behavior, but that is not proof for Cody CLI. Cody CLI is also deprecated for several plan tiers. |
+| Agent                                     | Proxy path                                                                                                                | Process-local CA path                                                                              | Confidence                   | Notes                                                                                                                                                                 |
+| ----------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | ---------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Code                               | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` documented.                                                                       | `NODE_EXTRA_CA_CERTS` and `CLAUDE_CODE_CERT_STORE` documented.                                     | High                         | Best fit for explicit proxy plus per-process trust injection. Docs also cover mTLS variables.                                                                         |
+| GitHub Copilot CLI / Copilot integrations | GitHub documents proxy env priority: `HTTPS_PROXY`, `https_proxy`, `HTTP_PROXY`, `http_proxy`.                            | GitHub documents OS trust store plus `NODE_EXTRA_CA_CERTS`.                                        | High                         | Docs explicitly mention transparent proxy and Zscaler-style setups for custom certs.                                                                                  |
+| OpenCode                                  | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` documented.                                                                       | `NODE_EXTRA_CA_CERTS` documented.                                                                  | High                         | Docs require `NO_PROXY=localhost,127.0.0.1` because the TUI talks to a local HTTP server.                                                                             |
+| Goose                                     | `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY` documented.                                                                       | No dedicated custom CA variable found in Goose docs.                                               | Medium                       | Proxy behavior is documented. CA behavior must be validated against the packaged runtime and providers.                                                               |
+| Gemini CLI                                | Enterprise docs show proxy env injection patterns, and the CLI is Node-based.                                             | No Gemini-specific custom CA variable found; use Node `NODE_EXTRA_CA_CERTS` only after validation. | Medium                       | Node runtime gives a likely path, but provider/auth flows should be tested.                                                                                           |
+| OpenAI Codex CLI                          | Official config reference documents `permissions.network.proxy_url`, `socks_url`, and `allow_upstream_proxy`.             | No stable public custom CA env contract found for all Codex request/auth paths.                    | Medium for proxy, low for CA | Current Codex is a Rust/native CLI. Do not assume `NODE_EXTRA_CA_CERTS`. Known corporate CA login reports point to request paths that did not trust custom CAs.       |
+| Cursor CLI                                | No stable official CLI proxy or CA env reference found.                                                                   | Not confirmed.                                                                                     | Low                          | Official CLI docs cover auth/config/session usage, but not network proxy or per-process CA behavior. Treat as requiring empirical validation or transparent fallback. |
+| Sourcegraph Cody CLI                      | CLI docs document `SRC_ENDPOINT` and `SRC_ACCESS_TOKEN`; Sourcegraph Cody proxy docs focus on VS Code/JetBrains settings. | Not confirmed for CLI.                                                                             | Low                          | Sourcegraph self-hosted services document proxy env behavior, but that is not proof for Cody CLI. Cody CLI is also deprecated for several plan tiers.                 |
 
 ## 5) Transparent proxy feasibility
 
@@ -165,16 +166,16 @@ transparent_capture = "off"        # off | mitmproxy_local_pid | mitmproxy_local
 
 Initial defaults:
 
-| Agent | Default monitoring mode | Trust injection |
-| --- | --- | --- |
-| Claude Code | `explicit_proxy` | `node_extra_ca` |
-| GitHub Copilot CLI | `explicit_proxy` | `node_extra_ca` |
-| OpenCode | `explicit_proxy` | `node_extra_ca` |
-| Goose | `explicit_proxy` | none until CA path is validated |
-| Gemini CLI | `explicit_proxy` | `node_extra_ca` after validation |
-| Codex CLI | Codex `permissions.network.proxy_url` where possible | none until custom CA path is validated |
-| Cursor CLI | `local_capture` experiment only | none until validated |
-| Sourcegraph Cody CLI | disabled/low-priority | none until validated |
+| Agent                | Default monitoring mode                              | Trust injection                        |
+| -------------------- | ---------------------------------------------------- | -------------------------------------- |
+| Claude Code          | `explicit_proxy`                                     | `node_extra_ca`                        |
+| GitHub Copilot CLI   | `explicit_proxy`                                     | `node_extra_ca`                        |
+| OpenCode             | `explicit_proxy`                                     | `node_extra_ca`                        |
+| Goose                | `explicit_proxy`                                     | none until CA path is validated        |
+| Gemini CLI           | `explicit_proxy`                                     | `node_extra_ca` after validation       |
+| Codex CLI            | Codex `permissions.network.proxy_url` where possible | none until custom CA path is validated |
+| Cursor CLI           | `local_capture` experiment only                      | none until validated                   |
+| Sourcegraph Cody CLI | disabled/low-priority                                | none until validated                   |
 
 ## 8) Prototype plan
 
@@ -257,6 +258,88 @@ Regression coverage:
   the payload.
 - The same test file proves that shim injection without
   `AH_CMDTRACE_CONNECT_REDIRECTS` connects to the original destination.
+
+### 2026-05-13 mitmproxy local-capture launcher milestone
+
+Milestone 2 adds a reusable prototype harness for validating mitmproxy local
+mode against spawned third-party agents without adding TLS MITM support to
+`llm-api-proxy`.
+
+Implemented helper:
+
+```text
+scripts/mitmproxy_local_capture.py
+```
+
+The helper:
+
+- Spawns a paused Python wrapper first and captures that PID with
+  `mitmdump --mode local:<pid>`.
+- Uses a per-session `confdir` and waits for
+  `mitmproxy-ca-cert.pem` before releasing the wrapper.
+- Releases the wrapper by creating a file; the wrapper then `exec`s the real
+  agent so the PID remains stable across the final process image.
+- Injects `NODE_EXTRA_CA_CERTS=<confdir>/mitmproxy-ca-cert.pem` for Node-style
+  agents by default.
+- Injects `NO_PROXY=no_proxy=localhost,127.0.0.1,::1` by default to keep local
+  control-plane traffic out of explicit proxy paths when a target runtime uses
+  proxy environment variables.
+- Writes both mitmproxy's binary flow file (`flows.mitm`) and decoded request /
+  response artifacts via `scripts/mitm_dump_addon.py`.
+- Terminates `mitmdump` after the child exits and escalates to kill if needed.
+
+Example local harness usage:
+
+```bash
+python3 scripts/mitmproxy_local_capture.py \
+  --confdir /tmp/ah-mitm-conf \
+  --outdir /tmp/ah-mitm-capture \
+  --ssl-insecure \
+  -- node ./fake-agent.js https://localhost:9443/v1/messages?beta=true
+```
+
+Opt-in Claude Code smoke-test shape:
+
+```bash
+AH_RUN_CLAUDE_MITMPROXY_LOCAL=1 \
+python3 scripts/mitmproxy_local_capture.py \
+  --confdir /tmp/ah-claude-mitm-conf \
+  --outdir /tmp/ah-claude-mitm-capture \
+  -- claude --max-budget-usd 0.02 -p "hi"
+```
+
+Only run the Claude path when Claude Code is already authenticated and the user
+explicitly accepts that the command may spend provider budget. Normal automated
+tests do not call real providers.
+
+Regression coverage:
+
+- `python3 -m unittest tests.mitmproxy_local_capture.test_mitmproxy_local_capture`
+  includes a pure environment-construction test.
+- On macOS with `mitmdump`, Node.js, outbound network access, and the Mitmproxy
+  Redirector Network Extension activated, the same test module launches a
+  Node-style fake agent against `https://self-signed.badssl.com/`. Direct Node
+  TLS validation would reject that upstream certificate, so a successful request
+  proves that PID-targeted mitmproxy local capture intercepted the connection and
+  that process-scoped `NODE_EXTRA_CA_CERTS` trusted the mitmproxy leaf
+  certificate. The test also verifies that mitmproxy writes a decoded request for
+  `self-signed.badssl.com`.
+
+Platform gating:
+
+- The local-capture integration test is active on macOS when the mitmproxy
+  redirector is available and activated.
+- The integration test is explicitly skipped on Linux because mitmproxy local
+  mode needs elevated eBPF setup there; this is not suitable for normal CI until
+  a sudo/capability-managed runner is provided.
+- The test avoids the global CA trust store. The upstream server certificate is
+  intentionally self-signed, and the Node client receives only
+  `NODE_EXTRA_CA_CERTS` pointing at the per-test mitmproxy CA.
+- Same-host loopback HTTPS targets were tried first, but macOS local capture did
+  not intercept `localhost` or the host's own non-loopback local IPv4 address in
+  this environment. The automated test therefore uses a public non-provider TLS
+  interoperability endpoint plus a local fake Node-style client. It still avoids
+  real LLM providers, credentials, and provider billing.
 
 Current limitations:
 
