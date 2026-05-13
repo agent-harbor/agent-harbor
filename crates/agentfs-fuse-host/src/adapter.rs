@@ -1130,8 +1130,19 @@ impl AgentFsFuse {
             kind: FileType::Directory,
             perm: 0o755,
             nlink: 2,
-            uid: self.process_uid,
-            gid: self.process_gid,
+            // Virtual directories (the root `/`, `/branches/`, each
+            // `/branches/<id>/` root, and `/.agentfs/`) follow the
+            // FsConfig's chosen ownership rather than the FUSE host
+            // process's identity.  Using `process_uid`/`process_gid`
+            // here previously caused the daemon-spawned host (running as
+            // root or as the daemon-drop-target uid) to report virtual
+            // dirs as owned by the *host process*, which doesn't match
+            // the rest of the mount's ownership and breaks
+            // `mkdir`/`creat` under the kernel's `DefaultPermissions`
+            // check when the calling process's uid differs from the
+            // host's.
+            uid: self.config.security.default_uid,
+            gid: self.config.security.default_gid,
             rdev: 0,
             blksize: 512,
             flags: 0,
