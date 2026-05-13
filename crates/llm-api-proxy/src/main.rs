@@ -460,6 +460,16 @@ enum Commands {
         #[arg(long = "notification-socket")]
         notification_socket: Option<PathBuf>,
 
+        /// Comma-separated list of local inference backend URLs.
+        /// Enables health checking, model discovery, and session-affinity routing.
+        /// Example: --backends http://gpu-001:8000,http://gpu-002:8000
+        #[arg(long, value_delimiter = ',')]
+        backends: Option<Vec<String>>,
+
+        /// Disable session affinity (consistent hashing) for backend routing.
+        #[arg(long)]
+        no_session_affinity: bool,
+
         /// Capture all LLM API requests/responses (not just tool-bearing ones).
         /// When enabled, sends LlmApiCall notifications for every request,
         /// including thinking, planning, and text-only responses.
@@ -547,6 +557,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             log_responses,
             minimize_logs,
             notification_socket,
+            backends,
+            no_session_affinity,
             capture_all_llm_requests,
         } => {
             run_proxy_server(
@@ -560,6 +572,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 log_responses,
                 minimize_logs,
                 notification_socket,
+                backends,
+                no_session_affinity,
                 capture_all_llm_requests,
             )
             .await?;
@@ -616,6 +630,8 @@ async fn run_proxy_server(
     log_responses: bool,
     minimize_logs: bool,
     notification_socket: Option<PathBuf>,
+    backends: Option<Vec<String>>,
+    no_session_affinity: bool,
     capture_all_llm_requests: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Starting LLM API Proxy server on port {}", port);
@@ -666,6 +682,30 @@ async fn run_proxy_server(
     config.scenario.enabled = false; // Disable scenario mode
     config.routing.default_provider = provider.unwrap_or_else(|| "openai".to_string());
     config.scenario.minimize_logs = minimize_logs;
+
+    // Configure local inference backends.
+    if let Some(backend_urls) = backends {
+        if !backend_urls.is_empty() {
+            tracing::info!(
+                "Configuring {} local inference backends",
+                backend_urls.len()
+            );
+            let backend_configs: Vec<llm_api_proxy::config::BackendConfig> = backend_urls
+                .into_iter()
+                .enumerate()
+                .map(|(i, url)| llm_api_proxy::config::BackendConfig {
+                    name: format!("backend-{}", i + 1),
+                    url,
+                    health_endpoint: None,
+                })
+                .collect();
+            config.backends = Some(llm_api_proxy::config::BackendsConfig {
+                backends: backend_configs,
+                health_check_interval_secs: 10,
+                session_affinity: !no_session_affinity,
+            });
+        }
+    }
 
     // Override API key if provided via command line
     if let Some(api_key) = api_key {
@@ -850,9 +890,12 @@ async fn run_proxy_server(
     );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
-    let bind_host: IpAddr = host
-        .parse::<IpAddr>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid host '{}': {}", host, e)))?;
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
     let addr = SocketAddr::new(bind_host, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();
@@ -1088,9 +1131,12 @@ async fn run_test_server(
     );
 
     // Bind to address. Port 0 requests dynamic allocation from the OS.
-    let bind_host: IpAddr = host
-        .parse::<IpAddr>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid host '{}': {}", host, e)))?;
+    let bind_host: IpAddr = host.parse::<IpAddr>().map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid host '{}': {}", host, e),
+        )
+    })?;
     let addr = SocketAddr::new(bind_host, port);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let actual_port = listener.local_addr()?.port();

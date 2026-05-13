@@ -359,6 +359,8 @@ pub struct LlmApiProxy {
     session_manager: Arc<SessionManager>,
     http_client: reqwest::Client,
     browser_backend_pool: Arc<BrowserBackendPool>,
+    /// Optional local backend router (health checks + session affinity).
+    backend_router: Option<Arc<crate::backends::BackendRouter>>,
 }
 
 impl LlmApiProxy {
@@ -384,6 +386,18 @@ impl LlmApiProxy {
             .timeout(std::time::Duration::from_secs(300))
             .build()?;
 
+        // Initialize local backend router if configured.
+        let backend_router = {
+            let cfg = config.read().await;
+            cfg.backends.as_ref().and_then(|bc| {
+                if bc.backends.is_empty() {
+                    None
+                } else {
+                    Some(Arc::new(crate::backends::BackendRouter::new(bc)))
+                }
+            })
+        };
+
         let browser_backend_pool = Arc::new(BrowserBackendPool::new());
 
         Ok(Self {
@@ -394,6 +408,7 @@ impl LlmApiProxy {
             session_manager,
             http_client,
             browser_backend_pool,
+            backend_router,
         })
     }
 
@@ -496,6 +511,17 @@ impl LlmApiProxy {
 
     /// Handle a live API request (route to real providers)
     async fn handle_live_request(&self, request: &ProxyRequest) -> Result<ProxyResponse> {
+        // Try local backends first (if configured).
+        if let Some(backend_router) = &self.backend_router {
+            if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
+                if let Some(route) =
+                    backend_router.try_route(model, &request.headers, &request.payload).await
+                {
+                    return self.send_backend_request(&route.backend, request).await;
+                }
+            }
+        }
+
         // Check if this request has a session-based configuration
         let api_key = self.extract_api_key_from_request(request)?;
         let session_config = if let Some(api_key) = &api_key {
@@ -523,6 +549,65 @@ impl LlmApiProxy {
         let final_response = self.convert_response_for_client(response, request).await?;
 
         Ok(final_response)
+    }
+
+    /// Forward a request to a local inference backend.
+    async fn send_backend_request(
+        &self,
+        backend: &crate::backends::backend::Backend,
+        request: &ProxyRequest,
+    ) -> Result<ProxyResponse> {
+        backend.increment_load();
+
+        let url = backend.chat_completions_url();
+
+        let mut req_builder = self
+            .http_client
+            .post(&url)
+            .json(&request.payload)
+            .timeout(std::time::Duration::from_secs(300));
+
+        for (key, value) in &request.headers {
+            match key.as_str() {
+                "host" | "connection" | "content-length" | "transfer-encoding" => continue,
+                _ => {
+                    req_builder = req_builder.header(key.as_str(), value.as_str());
+                }
+            }
+        }
+
+        let result = req_builder.send().await;
+
+        backend.decrement_load();
+
+        match result {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let success = resp.status().is_success();
+                backend.circuit_breaker().record_outcome(success);
+
+                let body: serde_json::Value = resp.json().await.map_err(|e| Error::Provider {
+                    provider: backend.name.clone(),
+                    status: 0,
+                    message: format!("Failed to parse backend response: {}", e),
+                })?;
+
+                Ok(ProxyResponse {
+                    status,
+                    payload: body,
+                    headers: HashMap::new(),
+                    sse_data: None,
+                })
+            }
+            Err(e) => {
+                backend.circuit_breaker().record_outcome(false);
+                Err(Error::Provider {
+                    provider: backend.name.clone(),
+                    status: 0,
+                    message: format!("Backend {} request failed: {}", backend.name, e),
+                })
+            }
+        }
     }
 
     /// Handle a scenario playback request
@@ -1002,7 +1087,25 @@ impl LlmApiProxy {
         // Drop the config lock before making the HTTP request
         drop(config);
 
-        self.send_models_request(&provider_config).await
+        let mut response = self.send_models_request(&provider_config).await?;
+
+        // Merge in models from local backends if configured.
+        if let Some(backend_router) = &self.backend_router {
+            let backend_models = backend_router.all_models().await;
+            if !backend_models.is_empty() {
+                if let Some(data) = response.payload.get_mut("data").and_then(|d| d.as_array_mut())
+                {
+                    data.extend(backend_models.clone());
+                }
+                if let Some(models) =
+                    response.payload.get_mut("models").and_then(|m| m.as_array_mut())
+                {
+                    models.extend(backend_models);
+                }
+            }
+        }
+
+        Ok(response)
     }
 
     /// Send GET /models (or /v1/models) to a provider and return its response.

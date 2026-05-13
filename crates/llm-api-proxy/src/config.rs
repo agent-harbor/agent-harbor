@@ -27,6 +27,12 @@ pub struct ProxyConfig {
 
     /// Scenario playback configuration
     pub scenario: ScenarioConfig,
+
+    /// Local inference backend configuration (optional).
+    /// When set, the proxy can route requests to self-hosted OpenAI-compatible
+    /// backends with health checking and optional session affinity.
+    #[serde(default)]
+    pub backends: Option<BackendsConfig>,
 }
 
 impl Default for ProxyConfig {
@@ -132,6 +138,7 @@ impl Default for ProxyConfig {
             metrics: MetricsConfig::default(),
             security: SecurityConfig::default(),
             scenario: ScenarioConfig::default(),
+            backends: None,
         }
     }
 }
@@ -311,6 +318,54 @@ impl std::hash::Hash for RoutingConfig {
         self.enable_fallback.hash(state);
         self.max_retries.hash(state);
         self.retry_delay_ms.hash(state);
+    }
+}
+
+/// Local inference backend routing configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackendsConfig {
+    /// OpenAI-compatible backend endpoints.
+    pub backends: Vec<BackendConfig>,
+
+    /// Health check interval in seconds.
+    pub health_check_interval_secs: u64,
+
+    /// Keep requests from the same session routed to the same backend.
+    pub session_affinity: bool,
+}
+
+impl Default for BackendsConfig {
+    fn default() -> Self {
+        Self {
+            backends: Vec::new(),
+            health_check_interval_secs: 10,
+            session_affinity: true,
+        }
+    }
+}
+
+/// A single OpenAI-compatible inference backend.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackendConfig {
+    /// Human-readable backend name.
+    pub name: String,
+
+    /// Base URL for the backend API.
+    pub url: String,
+
+    /// Optional health endpoint path or URL.
+    pub health_endpoint: Option<String>,
+}
+
+impl Default for BackendConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            url: String::new(),
+            health_endpoint: None,
+        }
     }
 }
 

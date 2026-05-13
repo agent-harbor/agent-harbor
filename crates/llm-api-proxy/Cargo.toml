@@ -34,6 +34,7 @@ clap = { version = "4.0", features = ["derive"] }
 # Configuration
 config = "0.15"
 futures = "0.3"
+tokio-util = "0.7"
 hyper = "1.0"
 regex = "1.10"
 reqwest = { version = "0.12", default-features = false, features = [
