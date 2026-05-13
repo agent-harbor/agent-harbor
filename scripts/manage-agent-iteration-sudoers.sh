@@ -88,9 +88,6 @@ EOF
   sudo install -d -m 0750 -o root -g root /etc/sudoers.d
   sudo install -m 0440 -o root -g root "$TMP" "$DROP_IN"
 
-  # Confirm the rule is actually in effect by asking sudo to list
-  # what it would permit.  `sudo -ln` prints the matched rules
-  # without prompting for a password if any apply.
   echo
   echo "Installed: $DROP_IN"
   echo
@@ -99,13 +96,42 @@ EOF
   echo "  sudo $REPO_ROOT/scripts/stop-ah-fs-snapshots-daemon.sh"
   echo "  sudo $REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh"
   echo
-  if sudo -nl "$REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh" >/dev/null 2>&1; then
-    echo "Verified: passwordless invocation of the restart script is active."
+
+  # Verify the drop-in is actually being loaded.  A naive `sudo -nl
+  # <script>` check is fooled by broad rules like `(ALL : ALL)
+  # SETENV: ALL` (which permits the command but still requires a
+  # password); we need to confirm our specific drop-in file appears
+  # as a rule source AND that its options include `!authenticate`.
+  #
+  # `sudo -nll` prints a per-rule report with `Sudoers entry: <path>`
+  # headers.  If our drop-in is listed there, the system is reading
+  # it.  We pair that with a grep for `!authenticate` against the
+  # restart script to confirm the NOPASSWD tag survived.
+  rules="$(sudo -nll 2>/dev/null || true)"
+  if echo "$rules" | grep -qF "Sudoers entry: $DROP_IN" &&
+    echo "$rules" | awk -v p="$REPO_ROOT/scripts/restart-ah-fs-snapshots-daemon.sh" '
+            /^Sudoers entry:/ { in_block=0 }
+            $0 ~ "Sudoers entry: " p { next }
+            /Options:.*!authenticate/ { auth_off=1 }
+            $0 ~ p { in_block=1 }
+            END { exit !(auth_off && in_block) }
+         '; then
+    echo "Verified: drop-in is loaded by sudo and NOPASSWD applies."
   else
-    echo "WARNING: sudo cannot confirm the rule is active.  Either /etc/sudoers"
-    echo "         on this system does not include /etc/sudoers.d/ (NixOS may"
-    echo "         require \`security.sudo.extraRules\` instead), or another"
-    echo "         rule overrides this one.  Inspect with: sudo -ll"
+    echo "WARNING: drop-in installed but NOT picked up by sudo on this host."
+    echo
+    echo "  This usually means /etc/sudoers does not contain"
+    echo "      @includedir /etc/sudoers.d"
+    echo "  (or the older spelling \`#includedir\`).  On NixOS the file is"
+    echo "  generated from configuration.nix, so add this to your config:"
+    echo
+    echo "      security.sudo.extraConfig = ''"
+    echo "        @includedir /etc/sudoers.d"
+    echo "      '';"
+    echo
+    echo "  …then \`sudo nixos-rebuild switch\` and re-run this target."
+    echo "  Inspect live rules with: sudo -ll"
+    exit 1
   fi
   ;;
 disable)
